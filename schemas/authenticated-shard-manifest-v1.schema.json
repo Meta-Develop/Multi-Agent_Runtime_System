@@ -1,0 +1,26 @@
+{
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/authenticated-shard-manifest-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "hmac_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "manifest": {
+      "$ref": "shard-manifest-v1.schema.json"
+    },
+    "run_id": {
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "manifest",
+    "hmac_sha256"
+  ],
+  "title": "Authenticated exploration shard manifest",
+  "type": "object"
+}

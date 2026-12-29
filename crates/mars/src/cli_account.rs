@@ -88,6 +88,52 @@ enum AccountSubcommand {
     Remove(RemoveArgs),
     /// Show per-account usage, ranking and reset timing.
     Usage(UsageArgs),
+    /// Configure per-account soft/hard usage thresholds and a reserve floor.
+    Limits(LimitsArgs),
+    /// Manage manually announced quota resets.
+    ResetOverride(ResetOverrideArgs),
+}
+
+#[derive(Debug, Args)]
+struct ResetOverrideArgs {
+    #[command(subcommand)]
+    command: ResetOverrideSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ResetOverrideSubcommand {
+    /// Set an upcoming reset for a provider or one account.
+    Set(ResetOverrideSetArgs),
+    /// List upcoming overrides.
+    List(ListArgs),
+    /// Remove the override for a provider or one account.
+    Clear(ResetOverrideScopeArgs),
+}
+
+#[derive(Debug, Args)]
+struct ResetOverrideScopeArgs {
+    #[arg(value_name = "PROVIDER", value_parser = parse_provider)]
+    provider: String,
+    #[arg(long, value_name = "ACCOUNT_ID")]
+    account: Option<String>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("reset_time").required(true).args(["at", "in_duration"])))]
+struct ResetOverrideSetArgs {
+    #[command(flatten)]
+    scope: ResetOverrideScopeArgs,
+    /// Absolute reset time.
+    #[arg(long, value_name = "RFC3339")]
+    at: Option<String>,
+    /// Time until reset, for example 30m or 1h30m.
+    #[arg(long = "in", value_name = "DURATION")]
+    in_duration: Option<String>,
+    /// Optional note about the reset announcement.
+    #[arg(long, value_name = "TEXT")]
+    note: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -172,6 +218,37 @@ struct UsageArgs {
     common: CommonArgs,
 }
 
+#[derive(Debug, Args)]
+struct LimitsArgs {
+    #[arg(value_name = "PROVIDER", value_parser = parse_provider)]
+    provider: String,
+    #[arg(value_name = "ACCOUNT_ID")]
+    account_id: String,
+    /// Soft threshold (fraction of a provider window, 0.0-1.0): deprioritize and warn.
+    #[arg(long, value_name = "FRACTION")]
+    soft: Option<f64>,
+    /// Hard threshold (fraction, 0.0-1.0): never auto-select at or above it.
+    #[arg(long, value_name = "FRACTION")]
+    hard: Option<f64>,
+    /// Reserve floor (fraction, 0.0-1.0): always keep this share of the window unspent.
+    #[arg(long, value_name = "FRACTION")]
+    reserve: Option<f64>,
+    /// Remove the soft threshold only.
+    #[arg(long, conflicts_with = "soft")]
+    clear_soft: bool,
+    /// Remove the hard threshold only.
+    #[arg(long, conflicts_with = "hard")]
+    clear_hard: bool,
+    /// Remove the reserve floor only.
+    #[arg(long, conflicts_with = "reserve")]
+    clear_reserve_floor: bool,
+    /// Remove every configured limit of the account.
+    #[arg(long, conflicts_with_all = ["soft", "hard", "reserve", "clear_soft", "clear_hard", "clear_reserve_floor"])]
+    clear: bool,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
 impl AccountCommand {
     pub(super) fn run(self) -> Result<()> {
         imp::run(self.command)
@@ -191,16 +268,21 @@ mod imp {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use super::{
-        AccountSubcommand, AddArgs, AuthKindArg, AutoArgs, CommonArgs, ListArgs, RemoveArgs,
-        UsageArgs, UseArgs,
+        AccountSubcommand, AddArgs, AuthKindArg, AutoArgs, CommonArgs, LimitsArgs, ListArgs,
+        RemoveArgs, ResetOverrideSubcommand, UsageArgs, UseArgs,
     };
     use anyhow::{anyhow, bail, Context, Result};
     use coding_agent_manager_lib::account_authority::{
         GeminiLoginPort, LoginPort, StoredAccountRegistry,
     };
+    use coding_agent_manager_lib::account_limits::{AccountLimitsStore, LimitUpdate, LimitsPatch};
     use coding_agent_manager_lib::account_selection::{
         best_eligible, rank_accounts, AccountCandidateUsage, AccountEligibility,
         AccountSelectionMode, ProviderSelectionPolicy, SelectionPolicyStore,
+    };
+    use coding_agent_manager_lib::account_usage::{
+        build_account_detail, totals_by_unit, AccountDetailInput, AccountUsageDetail,
+        AccountUsageLedger, UnitTotal, UsageRecorder,
     };
     use coding_agent_manager_lib::login::{
         LoginAccountBinding, LoginService, LoginStartRequest, LoginState,
@@ -223,6 +305,9 @@ mod imp {
         ProviderAdapter,
     };
     use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+    use coding_agent_manager_lib::reset_override::{
+        ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
+    };
     use coding_agent_manager_lib::{fsx, paths, storage};
     use serde_json::{json, Value};
     use std::path::PathBuf;
@@ -249,6 +334,8 @@ mod imp {
             AccountSubcommand::Auto(args) => auto(args),
             AccountSubcommand::Remove(args) => remove(args),
             AccountSubcommand::Usage(args) => usage(args),
+            AccountSubcommand::Limits(args) => limits(args),
+            AccountSubcommand::ResetOverride(args) => reset_override(args.command),
         }
     }
 
@@ -750,34 +837,84 @@ mod imp {
         let context = AccountContext::resolve(&args.common)?;
         let account = context.find_account(provider, &args.account_id)?;
         let adapter = context.adapter(provider)?;
-        providers::delete_managed_account_fenced(
+        // The cleanup runs inside the locked registry transaction: a leased
+        // account fails busy BEFORE anything is touched, and a failing cleanup
+        // keeps the registry entry so retrying the removal retries the cleanup.
+        // Every cleanup step runs regardless of the others' failures.
+        let mut was_pinned = false;
+        let mut selection_mode = "auto";
+        let data_dir = context.data_dir.clone();
+        let account_id = account.id.clone();
+        let incarnation = account.account_incarnation.clone();
+        let cleanup = |_: &coding_agent_manager_lib::model::StoredAccountMetadata| -> std::result::Result<(), coding_agent_manager_lib::error::Error> {
+            let mut failures: Vec<String> = Vec::new();
+            match context.policy_store().and_then(|mut policies| {
+                let pinned = policies
+                    .clear_pin_if_matches(provider, &account_id)
+                    .map_err(anyhow::Error::from)?;
+                Ok((pinned, mode_name(policies.policy_for(provider).mode)))
+            }) {
+                Ok((pinned, mode)) => {
+                    was_pinned = pinned;
+                    selection_mode = mode;
+                }
+                Err(error) => failures.push(format!("clearing its pin failed: {error:#}")),
+            }
+            let ledger = paths::usage_ledger_path(&data_dir);
+            // The watermark is written even when no ledger exists yet, so a relay
+            // that later merges an older in-flight observation discards it. A
+            // failed persist fails the cleanup.
+            if let Err(error) = ObservedQuotaCache::with_persistence(ledger)
+                .try_invalidate_account_incarnation(provider, &account_id, Some(incarnation.as_str()))
+            {
+                failures.push(format!("persisting its quota invalidation failed: {error:#}"));
+            }
+            // Limits and durable local usage belong to the removed account only.
+            if let Err(error) = AccountLimitsStore::load(&data_dir).and_then(|mut limits| {
+                limits.clear_account_incarnation(provider, &account_id, incarnation.as_str())
+            }) {
+                failures.push(format!("clearing its limits failed: {error:#}"));
+            }
+            let usage_path = paths::account_usage_path(&data_dir);
+            if usage_path.exists() {
+                if let Err(error) = UsageRecorder::new(&data_dir).invalidate_account(
+                    provider,
+                    &account_id,
+                    Some(incarnation.as_str()),
+                    unix_now(),
+                ) {
+                    failures.push(format!("clearing its local usage failed: {error:#}"));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(coding_agent_manager_lib::error::Error::ConfigWrite {
+                    provider: provider.to_owned(),
+                    reason: format!(
+                        "cleanup failed and the account was kept, retry the removal: {}",
+                        failures.join("; ")
+                    ),
+                })
+            }
+        };
+        providers::delete_managed_account_fenced_with_cleanup(
             &context.registry,
             adapter.as_ref(),
             &account.id,
             Some(account.account_incarnation.as_str()),
+            cleanup,
             storage::default_store,
         )
         .with_context(|| format!("cannot remove account `{}`", account.id))?;
 
-        let mut policies = context.policy_store()?;
-        let was_pinned = policies
-            .clear_pin_if_matches(provider, &account.id)
-            .context("the account was removed but clearing its pin failed")?;
-        let ledger = paths::usage_ledger_path(&context.data_dir);
-        if ledger.exists() {
-            ObservedQuotaCache::with_persistence(ledger).invalidate_account_incarnation(
-                provider,
-                &account.id,
-                Some(account.account_incarnation.as_str()),
-            );
-        }
         if args.common.json {
             print_json(&json!({
                 "provider_id": provider,
                 "account_id": account.id,
                 "removed": true,
                 "pin_cleared": was_pinned,
-                "selection_mode": if was_pinned { "auto" } else { mode_name(policies.policy_for(provider).mode) },
+                "selection_mode": selection_mode,
             }))
         } else {
             println!(
@@ -800,11 +937,7 @@ mod imp {
     // (std `From` impls) and RFC 3339 is handled with plain integer math.
 
     fn unix_now() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-            })
+        unix_from_instant(SystemTime::now())
     }
 
     fn instant_from_unix<T: From<SystemTime>>(unix: i64) -> T {
@@ -957,6 +1090,142 @@ mod imp {
         }
     }
 
+    fn parse_reset_duration_seconds(mut input: &str) -> Option<i64> {
+        let mut total = 0_i64;
+        while !input.is_empty() {
+            let end = input.bytes().position(|byte| !byte.is_ascii_digit())?;
+            let (digits, unit_and_rest) = input.split_at(end);
+            let (unit, rest) = unit_and_rest.split_at_checked(1)?;
+            let scale = match unit {
+                "s" => 1,
+                "m" => 60,
+                "h" => 3_600,
+                "d" => 86_400,
+                _ => return None,
+            };
+            let seconds = digits.parse::<i64>().ok()?.checked_mul(scale)?;
+            total = total.checked_add(seconds)?;
+            input = rest;
+        }
+        (total > 0).then_some(total)
+    }
+
+    fn reset_override_json(entry: &ManualResetOverride) -> Value {
+        json!({
+            "provider_id": entry.provider_id,
+            "account_id": entry.account_id,
+            "resets_at": entry.resets_at,
+            "created_at": entry.created_at,
+            "source": entry.source,
+            "note": entry.note,
+        })
+    }
+
+    fn reset_override_scope(account: Option<&str>) -> String {
+        account.map_or_else(|| "all accounts".to_owned(), |id| format!("account {id}"))
+    }
+
+    fn reset_override_text(entry: &ManualResetOverride) -> String {
+        let scope = reset_override_scope(entry.account_id.as_deref());
+        let note = reset_override_note(entry);
+        format!(
+            "{}  {}  resets={}{note}",
+            entry.provider_id, scope, entry.resets_at
+        )
+    }
+
+    fn reset_override_note(entry: &ManualResetOverride) -> String {
+        entry
+            .note
+            .as_deref()
+            .map_or_else(String::new, |note| format!("  note={note}"))
+    }
+
+    fn reset_override(command: ResetOverrideSubcommand) -> Result<()> {
+        match command {
+            ResetOverrideSubcommand::Set(args) => {
+                let context = AccountContext::resolve(&args.scope.common)?;
+                let now = SystemTime::now();
+                let now_unix = unix_from_instant(now);
+                let resets_at = match (args.at, args.in_duration) {
+                    (Some(at), None) => at,
+                    (None, Some(duration)) => {
+                        let seconds = parse_reset_duration_seconds(&duration)
+                            .context("--in requires a positive duration such as 30m or 1h30m")?;
+                        let at = now_unix
+                            .checked_add(seconds)
+                            .filter(|at| *at < days_from_civil(10_000, 1, 1) * 86_400)
+                            .context("--in produces a reset outside the RFC3339 date range")?;
+                        format_rfc3339_unix(at)
+                    }
+                    _ => bail!("specify exactly one of --at or --in"),
+                };
+                // Keep passed boundaries available if this set replaces one.
+                let previous = ResetOverrideStore::load(&context.data_dir)?;
+                let mut store = ResetOverrideStore::load(&context.data_dir)?;
+                let entry = store.set_override(
+                    ManualResetOverride {
+                        provider_id: args.scope.provider,
+                        account_id: args.scope.account,
+                        resets_at,
+                        created_at: format_rfc3339_unix(now_unix),
+                        source: ResetOverrideSource::Manual,
+                        note: args.note,
+                    },
+                    now.into(),
+                )?;
+                let cache = ObservedQuotaCache::with_persistence(paths::usage_ledger_path(
+                    &context.data_dir,
+                ));
+                cache.apply_reset_overrides(&previous, now.into());
+                if args.scope.common.json {
+                    print_json(&reset_override_json(&entry))
+                } else {
+                    println!("{}", reset_override_text(&entry));
+                    Ok(())
+                }
+            }
+            ResetOverrideSubcommand::List(args) => {
+                let context = AccountContext::resolve(&args.common)?;
+                let store = ResetOverrideStore::load(&context.data_dir)?;
+                let entries = store.list_active(args.provider.as_deref(), SystemTime::now().into());
+                if args.common.json {
+                    let entries: Vec<_> = entries.iter().map(reset_override_json).collect();
+                    print_json(&json!({ "overrides": entries }))
+                } else {
+                    if entries.is_empty() {
+                        println!("No active reset overrides.");
+                    }
+                    for entry in &entries {
+                        println!("{}", reset_override_text(entry));
+                    }
+                    Ok(())
+                }
+            }
+            ResetOverrideSubcommand::Clear(args) => {
+                let context = AccountContext::resolve(&args.common)?;
+                let mut store = ResetOverrideStore::load(&context.data_dir)?;
+                let removed = store.clear_override(&args.provider, args.account.as_deref())?;
+                if args.common.json {
+                    print_json(&json!({
+                        "provider_id": args.provider,
+                        "account_id": args.account,
+                        "removed": removed,
+                    }))
+                } else {
+                    let scope = reset_override_scope(args.account.as_deref());
+                    let status = if removed {
+                        "Removed reset override"
+                    } else {
+                        "No matching reset override"
+                    };
+                    println!("{status} for {} ({scope}).", args.provider);
+                    Ok(())
+                }
+            }
+        }
+    }
+
     // ---- usage ---------------------------------------------------------
 
     struct ObservedWindow {
@@ -984,8 +1253,18 @@ mod imp {
         }
         let context = AccountContext::resolve(&args.common)?;
         let policies = context.policy_store()?;
+        let overrides = ResetOverrideStore::load(&context.data_dir)?;
         let ledger_path = paths::usage_ledger_path(&context.data_dir);
         let cache = ObservedQuotaCache::with_persistence(ledger_path);
+        let usage_ledger = AccountUsageLedger::load(
+            &paths::account_usage_path(&context.data_dir),
+            instant_from_unix(unix_now()),
+        )
+        .context("cannot load the durable account usage ledger")?;
+        let limit_store = AccountLimitsStore::load(&context.data_dir)
+            .context("cannot load the account limits")?;
+        let mut wall_time = SystemTime::now();
+        cache.apply_reset_overrides(&overrides, wall_time.into());
 
         let mut refresh_notes: Vec<(String, String, String)> = Vec::new();
         let mut providers_json = Vec::new();
@@ -1007,12 +1286,19 @@ mod imp {
             }
             if args.refresh && !complete.is_empty() {
                 refresh_provider(&context, &cache, &provider, &complete, &mut refresh_notes)?;
+                wall_time = SystemTime::now();
+                cache.apply_reset_overrides(&overrides, wall_time.into());
             }
 
             let policy = policies.policy_for(&provider);
-            let now_unix = unix_now();
-            let now = instant_from_unix(now_unix);
+            let now_unix = unix_from_instant(wall_time);
+            let now = wall_time.into();
+            let provider_override = overrides
+                .list_active(Some(&provider), now)
+                .into_iter()
+                .find(|entry| entry.account_id.is_none());
             let mut windows: Vec<Option<ObservedWindow>> = Vec::new();
+            let mut details: Vec<AccountUsageDetail> = Vec::new();
             let mut candidates = Vec::new();
             for account in &complete {
                 let incarnation = Some(account.account_incarnation.as_str());
@@ -1023,6 +1309,27 @@ mod imp {
                     now,
                 );
                 let window = binding_window(&snapshots);
+                let account_limits =
+                    limit_store.limits_for(&provider, &account.id, &account.account_incarnation);
+                let throttled = cache.throttle_until_for_incarnation_at(
+                    &provider,
+                    &account.id,
+                    incarnation,
+                    now,
+                );
+                details.push(build_account_detail(&AccountDetailInput {
+                    provider_id: &provider,
+                    account_id: &account.id,
+                    account_incarnation: &account.account_incarnation,
+                    snapshots: &snapshots,
+                    throttled_until: throttled,
+                    ledger: &usage_ledger,
+                    limits: account_limits,
+                    now,
+                }));
+                let burn = window.as_ref().and_then(|window| {
+                    cache.learned_burn_rate(&provider, &account.id, window.window_label.as_deref())
+                });
                 candidates.push(AccountCandidateUsage {
                     account_id: account.id.clone(),
                     is_selected: account.is_selected,
@@ -1032,13 +1339,17 @@ mod imp {
                         .as_ref()
                         .and_then(|w| w.resets_at_unix)
                         .map(instant_from_unix),
-                    throttled_until: cache.throttle_until_for_incarnation_at(
+                    manual_resets_at: overrides.effective_manual_reset_at(
                         &provider,
                         &account.id,
-                        incarnation,
                         now,
                     ),
+                    learned_burn_rate_per_hour: burn.map(|rate| rate.utilization_per_hour),
+                    burn_rate_samples: burn.map_or(0, |rate| rate.sample_count),
+                    throttled_until: throttled,
                     has_overage: false,
+                    soft_threshold: account_limits.soft_threshold,
+                    hard_ceiling: account_limits.hard_ceiling(),
                 });
                 windows.push(window);
             }
@@ -1053,6 +1364,12 @@ mod imp {
                 mode_name(policy.mode),
                 pinned.map_or(String::new(), |id| format!(" pinned={id}"))
             ));
+            if let Some(entry) = &provider_override {
+                text.push_str(&format!(
+                    "  Manual reset override: {}\n",
+                    reset_override_text(entry)
+                ));
+            }
             if ranked.is_empty() {
                 text.push_str("  (no complete accounts registered)\n");
             }
@@ -1070,24 +1387,32 @@ mod imp {
                 };
                 let account = &complete[position];
                 let window = windows[position].as_ref();
+                let candidate = &candidates[position];
+                let manual_override =
+                    overrides.effective_manual_override(&provider, &account.id, now);
                 let eligibility = match entry.eligibility {
                     AccountEligibility::Throttled => "throttled",
                     AccountEligibility::Exhausted => "exhausted",
+                    AccountEligibility::LimitReached => "limit_reached",
+                    AccountEligibility::LimitUnverifiable => "limit_unverifiable",
                     AccountEligibility::Eligible if entry.utilization.is_none() => "unknown_quota",
                     AccountEligibility::Eligible if entry.near_exhaustion => "near_exhaustion",
                     AccountEligibility::Eligible => "eligible",
                 };
-                let resets_at = entry.resets_at.map(unix_from_instant);
+                let effective_reset = entry.resets_at.map(unix_from_instant);
+                let resets_at = window.and_then(|w| w.resets_at_unix);
                 let throttled_until = entry.throttled_until.map(unix_from_instant);
                 let is_winner = winner.as_deref() == Some(entry.account_id.as_str());
                 let is_pinned = pinned == Some(entry.account_id.as_str());
-                let reset_text = match (resets_at, throttled_until) {
-                    (_, Some(until)) => format!("retry {}", countdown(until - now_unix)),
-                    (Some(at), None) => {
+                let reset_text = match effective_reset {
+                    Some(at) => {
                         format!("{} ({})", format_rfc3339_unix(at), countdown(at - now_unix))
                     }
-                    (None, None) => "unknown".to_owned(),
+                    None => "unknown".to_owned(),
                 };
+                let retry = throttled_until.map_or_else(String::new, |until| {
+                    format!("  retry {}", countdown(until - now_unix))
+                });
                 let tags = [
                     is_winner.then_some("  auto-selected"),
                     is_pinned.then_some("  pinned"),
@@ -1095,8 +1420,31 @@ mod imp {
                 .into_iter()
                 .flatten()
                 .collect::<String>();
+                let manual = manual_override.as_ref().map_or_else(String::new, |entry| {
+                    let scope = reset_override_scope(entry.account_id.as_deref());
+                    let note = if entry.account_id.is_some() {
+                        reset_override_note(entry)
+                    } else {
+                        String::new()
+                    };
+                    format!("  manual_reset={} ({scope}){note}", entry.resets_at)
+                });
+                let burn = candidate
+                    .learned_burn_rate_per_hour
+                    .map_or_else(String::new, |rate| {
+                        format!(
+                            "  burn={:.2}%/h ({} samples)",
+                            rate * 100.0,
+                            candidate.burn_rate_samples
+                        )
+                    });
+                let boost = if entry.burn_down_boost > 0.0 {
+                    format!("  burn_down_boost={:.3}", entry.burn_down_boost)
+                } else {
+                    String::new()
+                };
                 text.push_str(&format!(
-                    "  #{rank} {marker}{id}  {eligibility}  window={window}  used={used}  resets={reset_text}{tags}\n",
+                    "  #{rank} {marker}{id}  {eligibility}  window={window}  used={used}  resets={reset_text}{retry}{manual}{burn}{boost}{tags}\n",
                     rank = index + 1,
                     marker = if is_winner { "> " } else { "" },
                     id = entry.account_id,
@@ -1108,6 +1456,7 @@ mod imp {
                         .map_or_else(|| "unknown".to_owned(), |u| format!("{:.0}%", u * 100.0)),
                     tags = tags,
                 ));
+                text.push_str(&detail_text(&details[position]));
                 rows.push(json!({
                     "rank": index + 1,
                     "account_id": entry.account_id,
@@ -1118,18 +1467,35 @@ mod imp {
                     "resets_at": resets_at.map(format_rfc3339_unix),
                     "resets_in_seconds": resets_at.map(|at| (at - now_unix).max(0)),
                     "resets_in": resets_at.map(|at| countdown(at - now_unix)),
+                    "effective_resets_at": effective_reset.map(format_rfc3339_unix),
+                    "manual_reset_override": manual_override.as_ref().map(reset_override_json),
+                    "learned_burn_rate_per_hour": candidate.learned_burn_rate_per_hour,
+                    "burn_rate_samples": candidate.burn_rate_samples,
+                    "burn_down_boost": entry.burn_down_boost,
                     "throttled_until": throttled_until.map(format_rfc3339_unix),
                     "is_auto_selected": is_winner,
                     "is_pinned": is_pinned,
                     "is_selected": account.is_selected,
+                    // Desktop wire shape: unit-tagged windows with provenance,
+                    // active reservations, limits and exhaustion warnings.
+                    "detail": serde_json::to_value(&details[position])?,
                 }));
             }
+            let totals = totals_by_unit(
+                complete
+                    .iter()
+                    .zip(details.iter())
+                    .map(|(account, detail)| (account.id.as_str(), detail)),
+            );
+            text.push_str(&totals_text(&totals));
             providers_json.push(json!({
                 "provider_id": provider,
                 "selection_mode": mode_name(policy.mode),
                 "pinned_account_id": policy.pinned_account_id,
                 "auto_selected_account_id": winner,
+                "provider_reset_override": provider_override.as_ref().map(reset_override_json),
                 "accounts": rows,
+                "totals_by_unit": serde_json::to_value(&totals)?,
             }));
         }
 
@@ -1153,6 +1519,137 @@ mod imp {
                 text.push_str("no accounts registered\n");
             }
             print!("{text}");
+            Ok(())
+        }
+    }
+
+    fn fraction_text(value: Option<f64>) -> String {
+        value.map_or_else(|| "-".to_owned(), |v| format!("{:.0}%", v * 100.0))
+    }
+
+    fn amount_text(value: f64) -> String {
+        if value.fract() == 0.0 {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.2}")
+        }
+    }
+
+    /// Indented detail lines for one account: local consumption/reservations
+    /// with provenance, configured limits and exhaustion warnings.
+    fn detail_text(detail: &AccountUsageDetail) -> String {
+        let mut text = String::new();
+        for window in &detail.windows {
+            let consumed = window
+                .consumed
+                .map_or_else(|| "no signal".to_owned(), amount_text);
+            text.push_str(&format!(
+                "      window {} [{}] {consumed} {:?}  reserved={}  source={:?}\n",
+                window.window_label,
+                window.resets_at.as_deref().unwrap_or("reset unknown"),
+                window.unit,
+                amount_text(window.reserved),
+                window.provenance,
+            ));
+        }
+        if let Some(limits) = &detail.limits {
+            text.push_str(&format!(
+                "      limits soft={} hard={} reserve={} state={:?}\n",
+                fraction_text(limits.soft_threshold),
+                fraction_text(limits.hard_threshold),
+                fraction_text(limits.reserve_floor),
+                detail.limit_state,
+            ));
+        }
+        for warning in &detail.warnings {
+            text.push_str(&format!("      warning: {}\n", warning.message));
+        }
+        text
+    }
+
+    fn totals_text(totals: &[UnitTotal]) -> String {
+        if totals.is_empty() {
+            return String::new();
+        }
+        let mut text =
+            String::from("  totals by unit (incomparable units are never summed together):\n");
+        for total in totals {
+            text.push_str(&format!(
+                "    {:?}: consumed={} reserved={} accounts={}{}\n",
+                total.unit,
+                total.consumed.map_or_else(|| "n/a".to_owned(), amount_text),
+                total.reserved.map_or_else(|| "n/a".to_owned(), amount_text),
+                total.accounts,
+                if total.excluded_stale > 0 {
+                    format!(" stale_excluded={}", total.excluded_stale)
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        text
+    }
+
+    // ---- limits --------------------------------------------------------
+
+    fn limits(args: LimitsArgs) -> Result<()> {
+        let context = AccountContext::resolve(&args.common)?;
+        let account = context.find_account(&args.provider, &args.account_id)?;
+        // Only the fields named on the command line change; every omitted limit
+        // keeps its stored value, so `--soft` alone never drops `--hard`.
+        let field = |set: Option<f64>, clear: bool| match (set, clear) {
+            (Some(value), _) => LimitUpdate::Set(value),
+            (None, true) => LimitUpdate::Clear,
+            (None, false) => LimitUpdate::Keep,
+        };
+        let patch = if args.clear {
+            LimitsPatch {
+                soft_threshold: LimitUpdate::Clear,
+                hard_threshold: LimitUpdate::Clear,
+                reserve_floor: LimitUpdate::Clear,
+            }
+        } else {
+            LimitsPatch {
+                soft_threshold: field(args.soft, args.clear_soft),
+                hard_threshold: field(args.hard, args.clear_hard),
+                reserve_floor: field(args.reserve, args.clear_reserve_floor),
+            }
+        };
+        if patch.is_noop() {
+            bail!(
+                "pass at least one of --soft, --hard, --reserve, --clear-soft, --clear-hard, --clear-reserve-floor (or --clear)"
+            );
+        }
+        let mut store = AccountLimitsStore::load(&context.data_dir)
+            .context("cannot load the account limits")?;
+        let requested = store
+            .update(
+                &args.provider,
+                &account.id,
+                &account.account_incarnation,
+                patch,
+            )
+            .context("cannot persist the account limits")?;
+        if args.common.json {
+            print_json(&json!({
+                "provider_id": args.provider,
+                "account_id": account.id,
+                "limits": serde_json::to_value(requested)?,
+                "effective_hard_ceiling": requested.hard_ceiling(),
+            }))
+        } else {
+            if requested.is_empty() {
+                println!("cleared limits of {} account {}", args.provider, account.id);
+            } else {
+                println!(
+                    "{} account {}: soft={} hard={} reserve={}",
+                    args.provider,
+                    account.id,
+                    fraction_text(requested.soft_threshold),
+                    fraction_text(requested.hard_threshold),
+                    fraction_text(requested.reserve_floor),
+                );
+            }
             Ok(())
         }
     }

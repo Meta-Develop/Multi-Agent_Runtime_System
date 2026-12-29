@@ -206,6 +206,284 @@ fn write_injected_direct_worker_report(
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn contract_first_scheduler_checks_fanout_and_supersedes_lanes_after_approved_revision(
+) -> Result<()> {
+    use crate::merge::{preview_merge_apply, MergeCollectOptions, MergePreviewOptions};
+    use crate::supervise::escalation::{
+        EscalationProposalKind, OperatorEscalationAction, OperatorEscalationDecision,
+        OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+    };
+
+    skip_without_containment!(ok);
+    let (temp, repo) = injected_repository();
+    fs::create_dir(repo.join("checks"))?;
+    fs::write(
+        repo.join("checks/contract.sh"),
+        r#"case "$1" in
+    freeze) grep -qxE 'frozen|revised' README.md ;;
+    left) grep -qx frozen README.md && grep -qx implemented left.txt ;;
+    right) grep -qx frozen README.md && grep -qx implemented right.txt ;;
+    *) exit 2 ;;
+esac
+"#,
+    )?;
+    for file in ["left.txt", "right.txt"] {
+        fs::write(repo.join(file), "initial\n")?;
+    }
+    commit_injected_repository(&repo, "add contract check and implementation fixtures");
+    let original = current_head_oid(&repo)?;
+    let mut freeze = injected_named_terminal_worker_assignment("freeze", "README.md");
+    freeze.assigned_paths.push("checks/contract.sh".into());
+    let left = injected_named_terminal_worker_assignment("left", "left.txt");
+    let right = injected_named_terminal_worker_assignment("right", "right.txt");
+    let mut plan = injected_multi_plan(vec![freeze, left, right], 0);
+    plan.max_child_assignments = 4;
+    let mut document = serde_json::to_value(&plan)?;
+    document["contract_first"] = json!({
+        "contract_wave": "freeze",
+        "frozen_contract_paths": ["README.md", "checks/contract.sh"],
+        "contract_checks": [["sh", "checks/contract.sh", "freeze"]],
+        "parallel_impl_wave": {
+            "left": [["sh", "checks/contract.sh", "left"]],
+            "right": [["sh", "checks/contract.sh", "right"]],
+        }
+    });
+    let mut loaded = parse_supervisor_plan_with_consultant(&document.to_string())?;
+    let mut options = injected_options(&repo, temp.path(), "contract-first-scheduler");
+    options.allow_dirty_primary = false;
+    let run_id = options.run_id.clone();
+    let manager = WorktreeManager::new(&repo);
+    let cleanliness = manager.acquire_repository_cleanliness()?;
+    let worktree_creation = SupervisorWorktreeCreation::Bound(&cleanliness);
+    let catalog = test_runtime_model_catalog(&loaded.plan, options.runtime)?;
+    let _cam = crate::supervise::scheduler::install_positive_injected_cam_fixture(&temp, &catalog)?;
+    let _routing = bind_assessed_injected_plan(&loaded.plan, &repo, &mut loaded.plan_metadata)?;
+
+    let assignments = loaded.plan.assignments.clone();
+    let dispatched = Mutex::new(Vec::new());
+    let audited = Mutex::new(Vec::new());
+    let runner = |command: &ExternalAgentCommand,
+                  _: &ProcessCancellation,
+                  _: Option<ExternalPreActionReviewRuntime<'_>>| {
+        let id = injected_command_assignment_id(command);
+        let assignment_id = id.split("-review-auditor").next().expect("assigned id");
+        let revision = assignment_id.starts_with("o1-replan-");
+        let synthetic_revision = injected_named_assignment(assignment_id, "README.md");
+        let assignment = if revision {
+            &synthetic_revision
+        } else {
+            assignments
+                .iter()
+                .find(|a| a.id == assignment_id)
+                .expect("worker")
+        };
+        let (changed, contents) = match assignment_id {
+            "freeze" => ("README.md", "frozen\n"),
+            "left" => ("left.txt", "implemented\n"),
+            "right" => ("right.txt", "broken\n"),
+            _ if revision => ("README.md", "revised\n"),
+            _ => panic!("unexpected assignment {assignment_id}"),
+        };
+        let mut child = injected_child_report(assignment);
+        child.files_changed = vec![changed.into()];
+        if id == review_lens_auditor_id(assignment, 0) {
+            audited
+                .lock()
+                .expect("audit log")
+                .push(assignment_id.to_owned());
+            write_injected_json(
+                &command.output_last_message,
+                &injected_auditor_report(assignment, &child),
+            );
+        } else {
+            let head = current_head_oid(&command.cwd).expect("assignment checkout HEAD");
+            let contract =
+                fs::read_to_string(command.cwd.join("README.md")).expect("contract file");
+            assert_eq!(
+                contract,
+                if assignment_id == "freeze" {
+                    "baseline\n"
+                } else {
+                    "frozen\n"
+                }
+            );
+            dispatched
+                .lock()
+                .expect("dispatch log")
+                .push((assignment_id.to_owned(), head));
+            fs::write(command.cwd.join(changed), contents).expect("write candidate");
+            if revision {
+                write_injected_json(&command.output_last_message, &child);
+            } else {
+                let mut worker = injected_direct_worker_report(assignment);
+                worker.files_changed = child.files_changed;
+                if assignment_id == "left" {
+                    worker.escalation_proposals.push(EscalationProposal {
+                        proposal_id: "revise-interface".into(),
+                        origin_assignment_id: "left".into(),
+                        origin_role: AgentRole::Worker,
+                        kind: EscalationProposalKind::ArchitectureConflict,
+                        summary: "The interface needs a recoverable error".into(),
+                        evidence: vec!["The left consumer must report an error".into()],
+                        suggested_paths: vec!["README.md".into()],
+                        blocking: true,
+                    });
+                }
+                write_injected_json(&command.output_last_message, &worker);
+            }
+        }
+        write_injected_usage(command, 40, 20);
+        injected_verified_run(command)
+    };
+
+    let paused = crate::supervise::scheduler::run_supervisor_plan_with_runner_and_creation(
+        loaded,
+        options.clone(),
+        2,
+        SupervisorExecutionRuntime::Verified,
+        worktree_creation,
+        Ok(catalog.clone()),
+        &runner,
+    )?;
+    assert!(!paused.success, "{paused:#?}");
+    assert_eq!(
+        paused.run_lifecycle,
+        SupervisorRunLifecycle::Resumable,
+        "{paused:#?}"
+    );
+    for (id, expected) in [
+        ("freeze", ReviewStatus::Succeeded),
+        ("left", ReviewStatus::Succeeded),
+        ("right", ReviewStatus::Failed),
+    ] {
+        let report = paused
+            .orchestrator_reports
+            .iter()
+            .find(|report| report.id == id)
+            .with_context(|| format!("missing {id} report: {paused:#?}"))?;
+        assert!(
+            report
+                .validation_results
+                .iter()
+                .any(|check| { check.name == "contract check 1" && check.status == expected }),
+            "{report:#?}"
+        );
+    }
+    assert!(!audited
+        .lock()
+        .expect("audit log")
+        .contains(&"right".to_owned()));
+    let lane = manager
+        .list()?
+        .into_iter()
+        .find(|record| record.name == "left")
+        .context("left worktree")?;
+    let bound = manager
+        .frozen_contract_base(&lane)?
+        .context("frozen lane binding")?;
+    let frozen = Oid::from_str(&bound.commit)?;
+    assert_ne!(frozen, original);
+    assert!(!bound.superseded);
+    {
+        let dispatched = dispatched.lock().expect("dispatch log");
+        assert_eq!(dispatched.first(), Some(&("freeze".into(), original)));
+        assert_eq!(
+            dispatched[1..].iter().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([("left".into(), frozen), ("right".into(), frozen)])
+        );
+        assert_eq!(dispatched.len(), 3);
+    }
+    let awaiting = crate::supervise::inspect_supervisor_awaiting_human(&repo, run_id.clone())?;
+    let [record] = awaiting.as_slice() else {
+        bail!("expected one frozen contract escalation: {awaiting:#?}");
+    };
+    assert_eq!(record.proposal.proposal_id, "revise-interface");
+    crate::supervise::record_supervisor_escalation_decision(
+        &repo,
+        OperatorEscalationDecision {
+            schema_version: OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+            run_id: run_id.as_str().to_owned(),
+            proposal_id: record.proposal.proposal_id.clone(),
+            proposal_sha256: record.proposal.canonical_sha256()?,
+            decided_by: "operator".into(),
+            approval_note: "Approve a recoverable contract error".into(),
+            action: OperatorEscalationAction::ApproveReplan {
+                override_paths: Vec::new(),
+                additional_guidance: None,
+            },
+        },
+    )?;
+
+    let resumed = crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
+        &repo,
+        run_id.clone(),
+        options,
+        SupervisorExecutionRuntime::Verified,
+        worktree_creation,
+        Ok(catalog),
+        &runner,
+    )?;
+    assert_eq!(
+        resumed.run_lifecycle,
+        SupervisorRunLifecycle::Finalized,
+        "{resumed:#?}"
+    );
+    assert!(
+        !resumed.success,
+        "the superseded implementation remains incomplete"
+    );
+    let [revision] = resumed.plan_revisions.as_slice() else {
+        bail!("expected one approved plan revision: {resumed:#?}");
+    };
+    let [approved_id] = revision.added_o1_assignment_ids.as_slice() else {
+        bail!("expected one approved assignment: {revision:#?}");
+    };
+    assert_eq!(
+        &dispatched.lock().expect("dispatch log")[3..],
+        &[(approved_id.clone(), frozen)]
+    );
+    let reader = ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id)?;
+    let initial: Value = serde_json::from_slice(&reader.read("reports/contract-freeze.json")?)?;
+    assert_eq!(initial["frozen_base"], frozen.to_string());
+    assert_eq!(initial["source_base"], original.to_string());
+    let receipt: Value = serde_json::from_slice(&reader.read(format!(
+        "reports/contract-refreeze-{}.json",
+        revision.revision
+    ))?)?;
+    assert_eq!(receipt["assignment_id"], approved_id.as_str());
+    assert_eq!(receipt["source_base"], frozen.to_string());
+    let refrozen = Oid::from_str(receipt["frozen_base"].as_str().context("refrozen base")?)?;
+    assert_ne!(refrozen, frozen);
+    let repository = crate::git_repository::open(&repo)?;
+    let commit = repository.find_commit(refrozen)?;
+    assert_eq!(commit.parent_id(0)?, frozen);
+    let entry = commit.tree()?.get_path(Path::new("README.md"))?;
+    assert_eq!(repository.find_blob(entry.id())?.content(), b"revised\n");
+    assert_eq!(current_head_oid(&repo)?, original);
+    assert!(SyncStore::open(&repo)?.snapshot()?.is_empty());
+
+    for (id, path) in [("left", "left.txt"), ("right", "right.txt")] {
+        let error = preview_merge_apply(MergePreviewOptions {
+            collect: MergeCollectOptions {
+                repo: repo.clone(),
+                agent_id: id.into(),
+                claimed_paths: vec![path.into()],
+                include_full_diff: true,
+                diff_summary_char_limit: 4096,
+                validations: Vec::new(),
+            },
+            forces: crate::merge::MergeForceOptions::default(),
+            require_validation: false,
+            review_intent: crate::merge::MergeApplyReviewIntent::default(),
+        })
+        .expect_err("superseded lanes cannot be previewed");
+        assert!(format!("{error:#}").contains("superseded by an accepted contract revision"));
+    }
+    Ok(())
+}
+
 fn admission_schedule_metadata(plan: &SupervisorPlan) -> SupervisorPlanMetadata {
     SupervisorPlanMetadata {
         assignment_schedule: plan
@@ -521,7 +799,7 @@ fn network_auto_policy_serializes_overlap_without_head_of_line_blocking() {
         SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::from_parallelism(
             NonZeroUsize::new(2).expect("test capacity is non-zero"),
         ));
-    assert_eq!(auto_bound, 4);
+    assert_eq!(auto_bound, 8);
 
     // Exercise the exact selector used by concurrent admission without coupling this scheduler
     // invariant to the environment-bound candidate capture and report-binding pipeline.

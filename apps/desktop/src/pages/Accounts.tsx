@@ -1,6 +1,8 @@
+import { Plus, X } from 'lucide-react'
 import {
   Fragment,
   useEffect,
+  useRef,
   useState,
   type ReactElement,
   type ReactNode,
@@ -19,6 +21,7 @@ import NotImplemented from '@/components/NotImplemented'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
+import { Badge, Button, Card, Select } from '@/components/ui'
 import {
   useAccountMutation,
   type PendingConfirmation,
@@ -32,6 +35,8 @@ import type {
   ProviderDescriptor,
   ProviderQuotaList,
 } from '@/types'
+
+const RETIRED_PROVIDER_IDS = new Set(['gemini-cli'])
 
 /**
  * Lists accounts from every adapter, grouped by provider. Empty, unfinished,
@@ -48,6 +53,10 @@ export default function Accounts() {
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [addPanelOpen, setAddPanelOpen] = useState(false)
+  const [addProviderId, setAddProviderId] = useState('')
+  const [addPanelFocusCount, setAddPanelFocusCount] = useState(0)
+  const addPanelRef = useRef<HTMLDivElement | null>(null)
   const {
     busy,
     pending,
@@ -69,8 +78,12 @@ export default function Accounts() {
     Promise.all([listProviders(), listAccounts()])
       .then(([nextProviders, nextListings]) => {
         if (cancelled) return
-        setProviders(nextProviders)
-        setListings(nextListings)
+        setProviders(
+          nextProviders.filter((p) => !RETIRED_PROVIDER_IDS.has(p.id)),
+        )
+        setListings(
+          nextListings.filter((l) => !RETIRED_PROVIDER_IDS.has(l.providerId)),
+        )
         setError(null)
       })
       .catch((cause: unknown) => {
@@ -101,7 +114,7 @@ export default function Accounts() {
     listQuota().then(
       (rows) => {
         if (current) {
-          setQuota(rows)
+          setQuota(rows.filter((r) => !RETIRED_PROVIDER_IDS.has(r.providerId)))
           setQuotaState('ready')
         }
       },
@@ -116,11 +129,44 @@ export default function Accounts() {
 
   const selected = providers.find((p) => p.id === providerFilter)
   const visibleProviders = selected ? [selected] : providers
+  const addableProviders = providers.filter((provider) =>
+    hasCapability(provider, 'add-account'),
+  )
+  const activeAddProvider =
+    addableProviders.find((provider) => provider.id === addProviderId) ??
+    addableProviders[0] ??
+    null
   const cannotSelectOrSwitch = visibleProviders.filter(
     (provider) =>
       !hasCapability(provider, 'switch-account') &&
       !hasCapability(provider, 'launch-tool'),
   )
+
+  useEffect(() => {
+    if (!addPanelOpen || addPanelFocusCount === 0) return
+    const panel = addPanelRef.current
+    if (!panel) return
+    panel.focus({ preventScroll: true })
+    if (typeof panel.scrollIntoView === 'function') {
+      panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [addPanelOpen, addPanelFocusCount])
+
+  function openAddPanel(preferredProviderId?: string) {
+    const preferred =
+      preferredProviderId !== undefined
+        ? addableProviders.find((p) => p.id === preferredProviderId)
+        : undefined
+    const fallback =
+      selected !== undefined && hasCapability(selected, 'add-account')
+        ? selected
+        : addableProviders[0]
+    const target = preferred ?? fallback
+    if (target === undefined) return
+    setAddProviderId(target.id)
+    setAddPanelOpen(true)
+    setAddPanelFocusCount((count) => count + 1)
+  }
 
   function handleConfirmPending() {
     if (pending === null) return
@@ -150,10 +196,83 @@ export default function Accounts() {
       <PageHeader
         title="Accounts"
         description="Every account this application can see, grouped by provider. Some adapters switch the tool itself; launch-selected adapters change only which account this application uses for a child process it launches."
+        actions={
+          addableProviders.length > 0 ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={loading || busy}
+              aria-expanded={addPanelOpen}
+              onClick={() => openAddPanel(selected?.id)}
+            >
+              <Plus aria-hidden="true" />
+              Add account
+            </Button>
+          ) : undefined
+        }
       />
       <LaunchOperations />
+      {addPanelOpen && activeAddProvider !== null && (
+        <Card
+          ref={addPanelRef}
+          tabIndex={-1}
+          role="region"
+          aria-labelledby="add-account-panel-heading"
+          className="mb-6 focus:outline-none"
+          data-testid="top-add-account-panel"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2
+              id="add-account-panel-heading"
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+            >
+              Add account
+            </h2>
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              onClick={() => setAddPanelOpen(false)}
+            >
+              <X aria-hidden="true" />
+              Close
+            </Button>
+          </div>
+          {addableProviders.length > 1 && (
+            <label className="mt-3 flex flex-wrap items-center gap-3 text-[13px] font-medium">
+              Provider for new account
+              <Select
+                className="w-auto min-w-48"
+                value={activeAddProvider.id}
+                disabled={busy}
+                onChange={(event) => setAddProviderId(event.target.value)}
+              >
+                {addableProviders.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.displayName}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          )}
+          <AddAccountForm
+            key={activeAddProvider.id}
+            provider={activeAddProvider}
+            disabled={busy}
+            onAdd={(accountId, authKind) =>
+              runMutation(
+                'add',
+                activeAddProvider,
+                accountId,
+                accountId,
+                authKind,
+              )
+            }
+          />
+        </Card>
+      )}
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading accounts…
         </p>
       )}
@@ -163,17 +282,17 @@ export default function Accounts() {
         </p>
       )}
       {!loading && error === null && (
-        <div className="space-y-10" aria-busy={busy}>
+        <div className="space-y-8" aria-busy={busy}>
           {providers.length === 0 && (
-            <p className="text-sm text-ink-muted">
+            <p className="text-[13px] text-ink-muted">
               No providers were returned.
             </p>
           )}
           {providers.length > 1 && (
-            <label className="flex items-center gap-3 text-sm font-medium">
+            <label className="flex items-center gap-3 text-[13px] font-medium">
               Provider
-              <select
-                className="rounded border border-border-subtle bg-surface-raised px-3 py-2"
+              <Select
+                className="w-auto min-w-44"
                 value={selected?.id ?? ''}
                 disabled={busy || pending !== null}
                 onChange={(event) => {
@@ -192,7 +311,7 @@ export default function Accounts() {
                     {provider.displayName}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
           {visibleProviders.map((provider) => (
@@ -208,9 +327,7 @@ export default function Accounts() {
                   ? pending
                   : null
               }
-              onAdd={(accountId, authKind) =>
-                runMutation('add', provider, accountId, accountId, authKind)
-              }
+              onOpenAdd={() => openAddPanel(provider.id)}
               onLaunch={(account) => {
                 void runLaunch(
                   provider,
@@ -253,7 +370,7 @@ function ProviderAccounts({
   listing,
   busy,
   pending,
-  onAdd,
+  onOpenAdd,
   onLaunch,
   onRequest,
   onCancelPending,
@@ -265,7 +382,7 @@ function ProviderAccounts({
   listing: ProviderAccountList | undefined
   busy: boolean
   pending: PendingConfirmation | null
-  onAdd: (accountId: string, authKind?: AuthKind) => Promise<boolean>
+  onOpenAdd: () => void
   onLaunch: (account: Account) => void
   onRequest: (
     accountId: string,
@@ -290,22 +407,36 @@ function ProviderAccounts({
     <section
       aria-labelledby={headingId}
       data-provider={provider.id}
-      className="provider-block"
+      className="provider-block rounded-panel bg-surface-card p-4"
     >
-      <div className="flex items-start gap-3">
-        <InitialMark name={provider.displayName} />
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2
-              id={headingId}
-              className="text-base font-semibold tracking-tight"
-            >
-              {provider.displayName}
-            </h2>
-            <span className="provider-chip">{provider.vendor}</span>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <InitialMark name={provider.displayName} />
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2
+                id={headingId}
+                className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+              >
+                {provider.displayName}
+              </h2>
+              <Badge>{provider.vendor}</Badge>
+            </div>
+            <p className="mt-1 text-xs text-ink-muted">{provider.maturity}</p>
           </div>
-          <p className="mt-1 text-xs text-ink-muted">{provider.maturity}</p>
         </div>
+        {canAdd && (
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={busy}
+            aria-label={`Add ${provider.displayName} account`}
+            onClick={onOpenAdd}
+          >
+            <Plus aria-hidden="true" />
+            Add
+          </Button>
+        )}
       </div>
       {listingBody({
         quota,
@@ -331,14 +462,11 @@ function ProviderAccounts({
         hideWhenEmpty
       />
       {canAdd && listingHasUnstored(listing) && (
-        <p className="mt-3 text-sm text-ink-muted">
+        <p className="mt-3 text-[13px] text-ink-muted">
           {canLaunch
             ? "The tool's current identity is not stored here, so this application cannot select it for an app-owned launch."
             : "The tool's current identity is not stored here, so this application cannot switch back to it."}
         </p>
-      )}
-      {canAdd && (
-        <AddAccountForm provider={provider} disabled={busy} onAdd={onAdd} />
       )}
       {selectedAccount !== undefined && (
         <SelectedAccountObservation
@@ -390,7 +518,7 @@ function listingBody({
 }): ReactElement {
   if (listing === undefined) {
     return (
-      <p className="mt-3 text-sm text-ink-muted">
+      <p className="mt-3 text-[13px] text-ink-muted">
         No listing was returned for this provider.
       </p>
     )
@@ -419,7 +547,7 @@ function listingBody({
     case 'listed':
       if (listing.accounts.length === 0) {
         return (
-          <p className="mt-3 text-sm text-ink-muted">
+          <p className="mt-3 text-[13px] text-ink-muted">
             Nothing is configured for this provider on this machine.
           </p>
         )
@@ -453,7 +581,7 @@ function listingBody({
           {listing.accounts.length > 0 ? (
             table(listing.accounts)
           ) : (
-            <p className="mt-3 text-sm text-ink-muted">
+            <p className="mt-3 text-[13px] text-ink-muted">
               No stored copy is available to switch over the damaged file.
             </p>
           )}
@@ -506,7 +634,7 @@ function DamagedLiveFileNote({
 function LimitationNote({ children }: { children: React.ReactNode }) {
   return (
     <div className="notice notice-empty mt-3">
-      <p className="text-sm">{children}</p>
+      <p className="text-[13px]">{children}</p>
     </div>
   )
 }
@@ -564,13 +692,13 @@ function AccountTable({
   return (
     <>
       {!activeKnown && (
-        <p id={unknownActiveId} className="mt-3 text-sm text-ink-muted">
+        <p id={unknownActiveId} className="mt-3 text-[13px] text-ink-muted">
           Active account is not known for this provider.
         </p>
       )}
       <div className="table-frame mt-3 w-0 min-w-full overflow-x-auto">
         <table
-          className="accounts-table text-left text-sm"
+          className="accounts-table text-left text-[13px]"
           aria-labelledby={headingId}
           aria-describedby={activeKnown ? undefined : unknownActiveId}
         >
@@ -583,7 +711,7 @@ function AccountTable({
             {showExpires && <col className="col-expires" />}
             {showActions && <col className="col-actions" />}
           </colgroup>
-          <thead className="text-xs uppercase tracking-wide text-ink-muted">
+          <thead className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
             <tr>
               <th scope="col" className="py-2 pr-3 pl-3">
                 Label
@@ -917,14 +1045,6 @@ function deleteConfirmation(
       </>
     )
   }
-  if (provider.id === 'gemini-cli') {
-    return (
-      <>
-        Delete {name} from CredentialStore and forget its manager metadata?
-        Already-running {provider.displayName} processes are unaffected.
-      </>
-    )
-  }
   return (
     <>
       Forget this application&apos;s stored copy of {name}?{' '}
@@ -962,7 +1082,6 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
-    (provider.id === 'gemini-cli' && account.authKind === 'oauth') ||
     (provider.id === 'vibe-cli' && account.authKind === 'oauth')
   )
 }

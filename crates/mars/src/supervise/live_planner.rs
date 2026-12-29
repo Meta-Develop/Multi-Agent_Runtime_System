@@ -1,11 +1,14 @@
 //! Optional live planning for goals that deterministic planning cannot scope.
 //!
-//! One read-only Codex turn proposes the exact files. MARS validates the reply
-//! against the real repository, binds the lowered plan to the run with the
-//! repository key, and archives it with the run artifacts. Later lowering of the
-//! same goal, on either launch route or on resume, reuses that plan. Any failure
-//! ends the launch before a run exists, so no Worker starts. The same holds when
-//! the planner asks the owner one question instead of guessing.
+//! Provider-neutral read-only planning turns (Codex, Claude, Gemini CLI, or
+//! Antigravity) propose exact files, greenfield `new_files`, dependency-ordered
+//! waves (`depends_on`), and optional bounded multi-step recursive subtree
+//! refinement (`needs_refinement`). MARS validates every reply against the real
+//! repository, binds the lowered plan to the run with the repository key, and
+//! archives it with the run artifacts. Later lowering of the same goal, on
+//! either launch route or on resume, reuses that plan. Any failure ends the
+//! launch before a run exists, so no Worker starts. The same holds when the
+//! planner asks the owner one question instead of guessing.
 use super::*;
 use crate::{
     artifacts::{
@@ -19,31 +22,77 @@ use crate::{
     },
     machine_global::MachineGlobalRetentionBinding,
     mutation_taxonomy::{
-        admit_consult_codex_process_intent, AssignmentProcessLaunchKind, CONSULTANT_PROCESS_DUTY,
+        admit_assignment_child_process_intent, admit_consult_codex_process_intent,
+        AssignmentProcessLaunchKind, ASSIGNMENT_CHILD_PROCESS_DUTY, CONSULTANT_PROCESS_DUTY,
     },
     planning::{OwnerQuestion, ProviderInventoryMode, ProviderNeedsOwner, ProviderPlanningConfig},
+    runtime_adapter::RuntimeAdapterConfig,
     safe_state::BoundedRegularReader,
-    selection::routing_policy::{
-        bind_routing_policy, load_routing_policy, validate_selected_launch, FrozenRoutingPolicy,
+    selection::{
+        routing_policy::{
+            bind_routing_policy, current_routing_policy, load_routing_policy,
+            seal_selected_candidate, validate_selected_launch, FrozenRoutingPolicy,
+            RoutingPolicyReceipt, TaskRoutingFeatures,
+        },
+        BudgetSignal, DecisionStatus, DynamicSignals, ObjectiveProfileRef, OperatorConstraints,
+        RuntimePoolState, SelectionInput,
     },
 };
 use anyhow::ensure;
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    marker::PhantomData,
+    rc::Rc,
+    sync::Arc,
+};
 
 const ARTIFACT: &str = "planner/plan.json";
 const RECORD_SCHEMA_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const RECORD_TAG_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0live-planner-record\0v1\0");
-/// Same bound as the pre-claim scope limit.
+/// Same bound as the deterministic preclaim scope limit (`post_work_verification::MAX_PATHS`).
 const MAX_ASSIGNMENT_PATHS: usize = 16;
-const MAX_WORKERS: usize = 8;
+/// Path ceiling for aggregated internal `Planning` nodes whose paths cover
+/// their children's scopes.
+const MAX_PLANNING_NODE_PATHS: usize = post_work_verification::MAX_PLANNING_NODE_PATHS;
+/// Policy-bounded ceiling for planner assignments/workers.
+const MAX_WORKERS: usize = 32;
+/// Maximum provider tree depth admitted by the live planner (1..=4).
+const MAX_PLANNER_DEPTH: usize = 4;
+/// Strict hard ceiling on multi-step recursive subtree refinement rounds.
+pub(crate) const MAX_REFINEMENT_ROUNDS: usize = 3;
+/// Default bounded refinement rounds when not overridden by CLI.
+pub(crate) const DEFAULT_MAX_REFINEMENT_ROUNDS: usize = 2;
 const MAX_PLANNING_DURATION: Duration = Duration::from_secs(600);
 const RESERVATION_TOKENS: usize = 1_024;
-const PROVIDER_ID: &str = "codex-live-planner";
 /// Request label only. The provider selects the exact model at launch and reports
 /// it in the response.
 const CONFIGURED_MODEL: &str = "configured-default";
+
+/// Supported read-only runtimes for the live planner.
+pub(crate) fn is_supported_live_planner_runtime(runtime: SupervisorRuntime) -> bool {
+    matches!(
+        runtime,
+        SupervisorRuntime::Codex
+            | SupervisorRuntime::ClaudeCode
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::Antigravity
+    )
+}
+
+fn effective_live_planner_runtime(runtime: Option<SupervisorRuntime>) -> SupervisorRuntime {
+    runtime.unwrap_or(SupervisorRuntime::Codex)
+}
+
+fn provider_id_for_runtime(runtime: SupervisorRuntime) -> String {
+    format!("{}-live-planner", runtime_name(runtime))
+}
+
+/// Generate a fresh run ID for standalone `mars plan --from-goal --live-planner`.
+pub(crate) fn generated_plan_run_id() -> Result<RunId> {
+    super::generated_run_id()
+}
 /// One `0700` subdirectory of the planner scratch per artifact class, matching
 /// `mars consult`: only `incoming/` becomes the child-writable artifact root, so
 /// the read-only prompt and the parent-owned event log stay outside it.
@@ -92,10 +141,14 @@ pub(crate) struct LivePlannerLaunch<'a> {
     pub goal: &'a str,
     pub runtime: Option<SupervisorRuntime>,
     pub codex_bin: &'a Path,
+    /// Explicit executable for the selected live planner runtime. Never falls
+    /// back to `codex_bin` when the live planner runtime is non-Codex.
+    pub runtime_bin: Option<&'a Path>,
     pub budget_overrides: RunBudgetLimits,
     pub budget_max_duration_seconds: Option<u64>,
     pub rolling_quota: Option<crate::budget_ledger::RollingBudgetQuota>,
     pub machine_global_retention: MachineGlobalRetentionBinding,
+    pub max_refinement_rounds: usize,
 }
 
 #[derive(Debug)]
@@ -106,6 +159,8 @@ struct BoundPlan {
     /// Normalized plan document, kept as text so that every load is identical.
     plan: String,
     budget: RunBudgetReport,
+    #[cfg(all(test, not(target_os = "linux")))]
+    unsigned_test_plan: bool,
 }
 
 thread_local! {
@@ -145,21 +200,220 @@ pub(crate) enum LivePlannerOutcome {
     NeedsOwner(OwnerQuestion),
 }
 
+#[cfg(test)]
+type TestPlanAndBindOverride = Box<dyn Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PLAN_AND_BIND_OVERRIDE: RefCell<Option<TestPlanAndBindOverride>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_plan_and_bind_override<T>(
+    override_fn: impl Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<TestPlanAndBindOverride>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| slot.borrow_mut().replace(Box::new(override_fn)));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// Plan `launch.goal` with the live planner if deterministic planning is not
 /// enough. Every failure is an error.
 pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> {
+    #[cfg(test)]
+    {
+        let override_result = TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|override_fn| override_fn(launch))
+        });
+        if let Some(result) = override_result {
+            return result;
+        }
+    }
     plan_and_bind_with_runner(launch, &select_live_model, &run_external_agent)
 }
 
-/// Exact Researcher model and effort from the live Codex catalog and the
+/// Exact Researcher model and effort from the selected runtime's catalog and the
 /// repository routing policy, which the caller has bound.
 fn select_live_model(
     launch: &LivePlannerLaunch<'_>,
     policy: &FrozenRoutingPolicy,
 ) -> Result<ExecutableResearcherSelection> {
-    let catalog = load_live_planner_codex_catalog(launch.run_id, launch.codex_bin, launch.repo)
-        .map_err(|failure| anyhow!(failure.summary))?;
-    select_executable_researcher_codex(&catalog, policy)
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    match runtime {
+        SupervisorRuntime::Codex => {
+            let program = launch.runtime_bin.unwrap_or(launch.codex_bin);
+            let catalog = load_live_planner_codex_catalog(launch.run_id, program, launch.repo)
+                .map_err(|failure| anyhow!(failure.summary))?;
+            select_executable_researcher_codex(&catalog, policy)
+        }
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
+            select_executable_researcher_for_adapter_runtime(runtime, policy)
+        }
+        other => bail!(
+            "live planner runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
+            runtime_name(other)
+        ),
+    }
+}
+
+/// Provider-neutral Researcher model selection for non-Codex read-only runtimes
+/// (`ClaudeCode`, `GeminiCli`, `Antigravity`) under the bound routing policy.
+fn select_executable_researcher_for_adapter_runtime(
+    runtime: SupervisorRuntime,
+    routing_policy: &FrozenRoutingPolicy,
+) -> Result<ExecutableResearcherSelection> {
+    ensure!(
+        current_routing_policy().as_ref() == Some(routing_policy),
+        "{} Researcher selection requires the caller's matching frozen routing policy",
+        runtime_name(runtime)
+    );
+    let role = AgentRole::Researcher;
+    let runtime_id = runtime_name(runtime);
+    let task = task_profile_for_role(role);
+    let priors = selector_priors_with_terminal_worker_economics()?;
+    let runtime_catalog = runtime_catalog_from_priors(
+        runtime_id,
+        &RuntimeModelCatalog::OperatorDeclared,
+        &task,
+        &priors,
+    )?;
+    let catalog_revision = runtime_catalog.revision.clone();
+    let (calibration_name, calibration_version) = priors
+        .objective_profiles
+        .first()
+        .map(|calibration| (calibration.name.clone(), calibration.version))
+        .context("built-in selector data has no objective profile")?;
+    let mut allowed_runtimes = BTreeSet::new();
+    allowed_runtimes.insert(runtime_id.to_string());
+    let mut input = SelectionInput {
+        task,
+        assignment_shape_identity: None,
+        catalogs: vec![runtime_catalog],
+        pools: vec![RuntimePoolState {
+            account_id: None,
+            runtime: runtime_id.to_string(),
+            admission_open: true,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 1,
+            entitlement_remaining_units: 1,
+            pool_pressure_basis_points: 0,
+            reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: false,
+            limit_closed: false,
+            soft_reached: false,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: catalog_revision,
+            observation_source: None,
+            admission_provenance:
+                "crate-internal live planner admits one non-delegating read-only researcher"
+                    .to_string(),
+            failover_provenance: None,
+        }],
+        quota_source: None,
+        constraints: OperatorConstraints {
+            allowed_runtimes,
+            allowed_models: BTreeSet::new(),
+            forbidden_runtimes: BTreeSet::new(),
+            forbidden_models: BTreeSet::new(),
+            forbidden_candidates: BTreeSet::new(),
+            allow_debug_override: false,
+        },
+        priors,
+        objective_profile: ObjectiveProfileRef {
+            name: calibration_name,
+            version: calibration_version,
+            expected_digest: None,
+        },
+        resolved_objective_profile: crate::objective_profile::default_resolved_objective_profile()
+            .context("resolve live planner objective profile")?,
+        outcomes: Vec::new(),
+        signals: DynamicSignals {
+            retry_count: 0,
+            budget_signal: BudgetSignal::Continue,
+            previous_choice: None,
+            prior_failed_choices: Vec::new(),
+            previous_catalog_digest: None,
+            environment_rejections: Vec::new(),
+            review_author_runtime: None,
+            accepted_task_cost_context: None,
+            accepted_task_cost_observations: Vec::new(),
+        },
+        debug_override: None,
+        operational_observations: None,
+    };
+    crate::selection::runtime_model_policy::constrain(&mut input);
+    let receipt = RoutingPolicyReceipt {
+        frozen: routing_policy.clone(),
+        role: role.as_str().to_string(),
+        features: TaskRoutingFeatures {
+            scope_paths: 0,
+            scope_modules: 0,
+            complexity: 0,
+            risk: 0,
+            horizon: 0,
+            context_tokens: 0,
+            dependency_edges: 0,
+            independent_groups: 1,
+            evidence: vec![
+                "Read-only live planner turn before execution; dimensions are unassessed lower bounds"
+                    .to_string(),
+            ],
+        },
+    };
+    let provenance =
+        crate::selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt)).map_err(
+            |error| anyhow!("{runtime_id} Researcher selector rejected its input: {error}"),
+        )?;
+    if provenance.status != DecisionStatus::Selected {
+        bail!(
+            "{runtime_id} Researcher selector failed closed: {:?}",
+            provenance.status
+        );
+    }
+    let candidate = &provenance
+        .choice
+        .as_ref()
+        .context("Researcher selector reported selected status without a choice")?
+        .candidate;
+    let model = candidate.model.as_str();
+    ensure!(
+        runtime_from_name(&candidate.runtime)? == runtime,
+        "{runtime_id} Researcher selector returned mismatched runtime '{}'",
+        candidate.runtime
+    );
+    super::model_policy::reject_static_tier_override_of_measured(role, model)
+        .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
+    let capability = trusted_model_capability(model).with_context(|| {
+        format!("selected Researcher model '{model}' lost its trusted capability evidence")
+    })?;
+    validate_phase_model_binding(role, OrchestrationPhase::Planning, None, capability)
+        .with_context(|| {
+            format!("selected model '{model}' is below the Researcher planning floor")
+        })?;
+    seal_selected_candidate(role.as_str(), &provenance)?;
+    Ok(ExecutableResearcherSelection {
+        model: model.to_string(),
+        effort: selector_effort_as_str(candidate.effort).to_string(),
+    })
 }
 
 fn plan_and_bind_with_runner(
@@ -167,6 +421,21 @@ fn plan_and_bind_with_runner(
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
 ) -> Result<LivePlannerOutcome> {
+    ensure!(
+        launch.max_refinement_rounds <= MAX_REFINEMENT_ROUNDS,
+        "live planner max_refinement_rounds {} exceeds ceiling {}",
+        launch.max_refinement_rounds,
+        MAX_REFINEMENT_ROUNDS
+    );
+    if planning::contract_first_goal_document(launch.goal)?.is_some() {
+        plan_api::supervisor_plan_and_consultant_from_goal_spec(
+            launch.repo,
+            "",
+            launch.goal,
+            None,
+        )?;
+        return Ok(LivePlannerOutcome::Deterministic);
+    }
     let Some(reason) = planning_need(launch.repo, "", launch.goal) else {
         return Ok(LivePlannerOutcome::Deterministic);
     };
@@ -190,14 +459,10 @@ fn plan_and_bind_with_runner(
         launch.budget_max_duration_seconds,
     )
     .context("failed to initialize the live planner budget")?;
-    let mut provider = CodexLivePlanner {
-        launch,
-        policy: &policy,
-        ledger: &ledger,
-        model_selector,
-        runner,
-    };
-    let planned = bind_with_provider(
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    let mut provider =
+        RuntimeLivePlanner::new(runtime, launch, &policy, &ledger, model_selector, runner);
+    let planned = bind_with_provider_and_refinement(
         launch.repo,
         launch.run_id,
         "",
@@ -205,6 +470,7 @@ fn plan_and_bind_with_runner(
         &policy,
         &mut provider,
         &ledger,
+        launch.max_refinement_rounds,
     );
     planner_outcome(planned)
         .with_context(|| format!("live planning failed before any Worker launch ({reason})"))
@@ -268,6 +534,7 @@ pub(crate) fn needs_owner_message(question: &OwnerQuestion) -> String {
     message
 }
 
+#[cfg(test)]
 pub(super) fn bind_with_provider(
     repo: &Path,
     run_id: &RunId,
@@ -277,8 +544,39 @@ pub(super) fn bind_with_provider(
     provider: &mut dyn LlmProvider,
     ledger: &RunBudgetLedger,
 ) -> Result<LivePlannerGuard> {
+    bind_with_provider_and_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        ledger,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_with_provider_and_refinement(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+    ledger: &RunBudgetLedger,
+    max_refinement_rounds: usize,
+) -> Result<LivePlannerGuard> {
     let repo = discover_repo_root(repo)?;
-    let loaded = plan_with_provider(&repo, run_id, goal, spec, policy, provider)?;
+    let loaded = plan_with_provider_and_refinement(
+        &repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        max_refinement_rounds,
+    )?;
     let budget = ledger.report()?;
     ensure!(
         budget.new_dispatch_allowed,
@@ -292,6 +590,8 @@ pub(super) fn bind_with_provider(
         goal_sha256: goal_sha256(goal, spec),
         plan,
         budget,
+        #[cfg(all(test, not(target_os = "linux")))]
+        unsigned_test_plan: false,
     }))
 }
 
@@ -299,6 +599,9 @@ pub(super) fn bind_with_provider(
 /// every assignment has a typed contract or a check known before launch needs
 /// no planner.
 fn planning_need(repo: &Path, goal: &str, spec: &str) -> Option<&'static str> {
+    if crate::sharding::is_sharded_goal(spec) {
+        return None;
+    }
     let Ok(proposal) = planning::propose_task_decomposition(repo, goal, spec) else {
         return Some("deterministic planning could not resolve the goal");
     };
@@ -370,38 +673,282 @@ fn asks_for_new_test(text: &str) -> bool {
 }
 
 fn require_available(runtime: Option<SupervisorRuntime>) -> Result<()> {
+    let effective = effective_live_planner_runtime(runtime);
     ensure!(
-        runtime.is_none_or(|runtime| runtime == SupervisorRuntime::Codex),
-        "the live planner runs on Codex; use --runtime codex or omit --runtime"
+        is_supported_live_planner_runtime(effective),
+        "the live planner supports codex, claude-code, gemini-cli, or antigravity; got '{}'",
+        runtime_name(effective)
     );
     #[cfg(not(target_os = "linux"))]
     bail!("the live planner requires managed Linux containment");
     #[cfg(target_os = "linux")]
     {
-        ensure!(
-            scheduler::vm_cam_catalog_for_selection()?.is_none(),
-            "the attached VM account has no Codex launch authority for the live planner"
-        );
+        if effective == SupervisorRuntime::Codex {
+            ensure!(
+                scheduler::vm_cam_catalog_for_selection()?.is_none(),
+                "the attached VM account has no Codex launch authority for the live planner"
+            );
+        }
         Ok(())
     }
 }
 
-/// Ask `provider` for a flat plan of terminal Workers, validate it, and bind it.
-fn plan_with_provider(
+/// Derive the live planner's provider tree max depth from the frozen routing
+/// policy, clamped safely to `1..=MAX_PLANNER_DEPTH`. Provider roots lower to
+/// `MIN_SUPERVISOR_DEPTH` (depth 2), so subtracting `MIN_SUPERVISOR_DEPTH - 1`
+/// keeps lowered supervisor depth aligned with `policy.policy.tree.max_depth`.
+fn planner_max_depth(policy: &FrozenRoutingPolicy) -> usize {
+    policy
+        .policy
+        .tree
+        .max_depth
+        .saturating_sub(usize::from(MIN_SUPERVISOR_DEPTH).saturating_sub(1))
+        .clamp(1, MAX_PLANNER_DEPTH)
+}
+
+/// Recursively collect `new_files` across every node in the validated provider
+/// assignment tree (roots and nested descendants).
+fn collect_provider_tree_new_files(
+    nodes: &[planning::ProviderTaskAssignmentTree],
+    new_files: &mut BTreeMap<String, Vec<PathBuf>>,
+) {
+    for node in nodes {
+        new_files.insert(node.id.clone(), node.new_files.clone());
+        collect_provider_tree_new_files(&node.child_assignments, new_files);
+    }
+}
+
+fn schedule_is_ancestor<'a>(
+    parents: &BTreeMap<&str, Option<&'a str>>,
+    ancestor: &str,
+    mut descendant: &'a str,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    while let Some(Some(parent)) = parents.get(descendant) {
+        if *parent == ancestor {
+            return true;
+        }
+        if !visited.insert(*parent) {
+            break;
+        }
+        descendant = parent;
+    }
+    false
+}
+
+/// Verify every lowered planner assignment (including nested assignments) obeys
+/// the path ceiling (`MAX_ASSIGNMENT_PATHS` for execution leaves,
+/// `MAX_PLANNING_NODE_PATHS` for aggregated internal `Planning` nodes),
+/// canonical repo-relative path rules, parent-covers-child containment, and
+/// sibling scope disjointness.
+fn validate_lowered_planner_assignments(
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+) -> Result<()> {
+    for assignment in &plan.assignments {
+        ensure!(
+            !assignment.assigned_paths.is_empty(),
+            "planner assignment '{}' has no assigned files",
+            assignment.id
+        );
+        let max_paths = if assignment.phase == AssignmentPhase::Planning {
+            MAX_PLANNING_NODE_PATHS
+        } else {
+            MAX_ASSIGNMENT_PATHS
+        };
+        ensure!(
+            assignment.assigned_paths.len() <= max_paths,
+            "planner assignment '{}' has more than {max_paths} files",
+            assignment.id
+        );
+        for path in &assignment.assigned_paths {
+            let normalized = normalize_repo_relative_path(path).with_context(|| {
+                format!(
+                    "planner assignment '{}' has non-canonical path '{}'",
+                    assignment.id,
+                    path.display()
+                )
+            })?;
+            ensure!(
+                !normalized.as_os_str().is_empty() && normalized == *path,
+                "planner assignment '{}' path '{}' is not canonical repo-relative",
+                assignment.id,
+                path.display()
+            );
+        }
+    }
+    let parents = schedule
+        .iter()
+        .map(|entry| {
+            (
+                entry.assignment_id.as_str(),
+                entry.parent_assignment_id.as_deref(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let assignments_by_id = plan
+        .assignments
+        .iter()
+        .map(|assignment| (assignment.id.as_str(), assignment))
+        .collect::<BTreeMap<_, _>>();
+    for assignment in &plan.assignments {
+        if let Some(Some(parent_id)) = parents.get(assignment.id.as_str()) {
+            let parent = assignments_by_id.get(parent_id).with_context(|| {
+                format!(
+                    "planner assignment '{}' references unknown parent '{parent_id}'",
+                    assignment.id
+                )
+            })?;
+            for child_path in &assignment.assigned_paths {
+                ensure!(
+                    parent
+                        .assigned_paths
+                        .iter()
+                        .any(|parent_path| path_is_covered_by_claim(child_path, parent_path)),
+                    "planner child assignment '{}' owns path '{}' outside parent '{}' scope",
+                    assignment.id,
+                    child_path.display(),
+                    parent.id
+                );
+            }
+        }
+    }
+    let leaf_new_files = plan
+        .assignments
+        .iter()
+        .filter(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .filter_map(|assignment| new_files.get(&assignment.id))
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    for assignment in &plan.assignments {
+        if assignment.phase != AssignmentPhase::Planning {
+            continue;
+        }
+        if let Some(planned_new_files) = new_files.get(&assignment.id) {
+            if let Some(orphan) = planned_new_files
+                .iter()
+                .find(|path| !leaf_new_files.contains(*path))
+            {
+                bail!(
+                    "planner internal assignment '{}' declares new_file '{}' that no execution leaf creates",
+                    assignment.id,
+                    orphan.display()
+                );
+            }
+        }
+    }
+    for (left_index, left) in plan.assignments.iter().enumerate() {
+        for right in &plan.assignments[left_index + 1..] {
+            if schedule_is_ancestor(&parents, &left.id, &right.id)
+                || schedule_is_ancestor(&parents, &right.id, &left.id)
+            {
+                continue;
+            }
+            for left_path in &left.assigned_paths {
+                for right_path in &right.assigned_paths {
+                    ensure!(
+                        !path_is_covered_by_claim(left_path, right_path)
+                            && !path_is_covered_by_claim(right_path, left_path),
+                        "planner sibling assignments '{}' and '{}' overlap on '{}' and '{}'",
+                        left.id,
+                        right.id,
+                        left_path.display(),
+                        right_path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lowered planner artifacts before cryptographic contract attachment.
+type LoweredPlannerOutput = (
+    LoadedSupervisorPlan,
+    BTreeMap<String, Vec<PathBuf>>,
+    BTreeMap<String, Vec<String>>,
+);
+
+/// Collect only the outermost (top-down) nodes requesting refinement in the
+/// current round. Refining an ancestor replaces its entire child subtree, so
+/// queueing a descendant alongside its ancestor in the same round would either
+/// wastefully refine before replacement or fail against a stale ID.
+fn collect_top_down_refinement_targets(
+    nodes: &[planning::ProviderTaskAssignmentTree],
+    requested: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for node in nodes {
+        if requested.contains(&node.id) {
+            out.push(node.id.clone());
+            continue;
+        }
+        collect_top_down_refinement_targets(&node.child_assignments, requested, out);
+    }
+}
+
+/// Ask `provider` for a policy-bounded (possibly recursive) plan, execute up to
+/// `max_refinement_rounds` (capped at `MAX_REFINEMENT_ROUNDS`) of focused
+/// read-only subtree refinement whenever nodes request `needs_refinement: true`,
+/// validate every assignment, recursive `new_files` declaration, and DAG-ordered
+/// `depends_on` edges, and return the lowered plan alongside `new_files` and
+/// `depends_on`.
+fn lower_provider_plan_for_live_planner_with_refinement(
     repo: &Path,
     run_id: &RunId,
     goal: &str,
     spec: &str,
     policy: &FrozenRoutingPolicy,
     provider: &mut dyn LlmProvider,
-) -> Result<LoadedSupervisorPlan> {
+    max_refinement_rounds: usize,
+) -> Result<LoweredPlannerOutput> {
+    ensure!(
+        max_refinement_rounds <= MAX_REFINEMENT_ROUNDS,
+        "live planner max_refinement_rounds {max_refinement_rounds} exceeds ceiling {MAX_REFINEMENT_ROUNDS}"
+    );
+    let max_child_assignments = MAX_WORKERS.min(policy.policy.tree.max_workers);
+    let max_depth = planner_max_depth(policy);
     let config =
         ProviderPlanningConfig::new(format!("{}-planner", run_id.as_str()), CONFIGURED_MODEL)
-            .with_max_child_assignments(MAX_WORKERS.min(policy.policy.tree.max_workers))
-            .with_max_depth(1)
+            .with_max_child_assignments(max_child_assignments)
+            .with_max_depth(max_depth)
             .with_inventory_mode(ProviderInventoryMode::SelfExplore);
-    let session =
+    let mut session =
         planning::propose_task_decomposition_with_provider(repo, goal, spec, provider, &config)?;
+    let mut round = 0usize;
+    while !session.refinement_requested_ids().is_empty() {
+        round = round.saturating_add(1);
+        ensure!(
+            round <= max_refinement_rounds,
+            "live planner subtree refinement exceeded the maximum of {max_refinement_rounds} round(s) with unrefined assignment(s): {:?}",
+            session.refinement_requested_ids()
+        );
+        let mut targets = Vec::new();
+        collect_top_down_refinement_targets(
+            session.provider_assignment_tree(),
+            session.refinement_requested_ids(),
+            &mut targets,
+        );
+        ensure!(
+            !targets.is_empty(),
+            "live planner refinement target(s) {:?} are absent from the provider assignment tree",
+            session.refinement_requested_ids()
+        );
+        for target_id in targets {
+            if !session.refinement_requested_ids().contains(&target_id) {
+                continue;
+            }
+            planning::refine_provider_subtree_with_provider(
+                repo,
+                &mut session,
+                &target_id,
+                round,
+                provider,
+                &config,
+            )?;
+        }
+    }
     let mut loaded = plan_api::supervisor_plan_and_consultant_from_provider_session(
         goal,
         spec,
@@ -410,17 +957,25 @@ fn plan_with_provider(
         Some(repo),
         Some(policy.clone()),
     )?;
-    let new_files = session
-        .provider_assignment_tree()
-        .iter()
-        .map(|assignment| (assignment.id.clone(), assignment.new_files.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let mut new_files = BTreeMap::new();
+    collect_provider_tree_new_files(session.provider_assignment_tree(), &mut new_files);
+    let dependencies = session.assignment_dependencies().clone();
+    validate_lowered_planner_assignments(
+        &loaded.plan,
+        &loaded.plan_metadata.assignment_schedule,
+        &new_files,
+    )?;
+    if !dependencies.is_empty() {
+        plan_validation::validate_plan_dependency_dag(
+            &loaded.plan.assignments,
+            &loaded.plan_metadata.assignment_schedule,
+            Some(&dependencies),
+        )?;
+    }
     for assignment in &mut loaded.plan.assignments {
-        ensure!(
-            assignment.assigned_paths.len() <= MAX_ASSIGNMENT_PATHS,
-            "planner assignment '{}' has more than {MAX_ASSIGNMENT_PATHS} files",
-            assignment.id
-        );
+        if assignment.phase != AssignmentPhase::Execution {
+            continue;
+        }
         let created = new_files.get(&assignment.id).filter(|new| !new.is_empty());
         if let (Some(created), Some(task)) = (created, &mut assignment.task) {
             task.push_str("\n\nCreate these new files:");
@@ -429,12 +984,79 @@ fn plan_with_provider(
             }
         }
     }
+    post_work_verification::validate_plan(&loaded.plan)?;
+    Ok((loaded, new_files, dependencies))
+}
+
+#[cfg(test)]
+fn lower_provider_plan_for_live_planner(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+) -> Result<(LoadedSupervisorPlan, BTreeMap<String, Vec<PathBuf>>)> {
+    let (loaded, new_files, _) = lower_provider_plan_for_live_planner_with_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )?;
+    Ok((loaded, new_files))
+}
+
+/// Ask `provider` for a policy-bounded (flat or recursive) plan, validate it,
+/// and bind it.
+#[cfg(test)]
+fn plan_with_provider(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+) -> Result<LoadedSupervisorPlan> {
+    plan_with_provider_and_refinement(
+        repo,
+        run_id,
+        goal,
+        spec,
+        policy,
+        provider,
+        DEFAULT_MAX_REFINEMENT_ROUNDS,
+    )
+}
+
+fn plan_with_provider_and_refinement(
+    repo: &Path,
+    run_id: &RunId,
+    goal: &str,
+    spec: &str,
+    policy: &FrozenRoutingPolicy,
+    provider: &mut dyn LlmProvider,
+    max_refinement_rounds: usize,
+) -> Result<LoadedSupervisorPlan> {
+    let (mut loaded, new_files, dependencies) =
+        lower_provider_plan_for_live_planner_with_refinement(
+            repo,
+            run_id,
+            goal,
+            spec,
+            policy,
+            provider,
+            max_refinement_rounds,
+        )?;
     let authenticator = repository_auth_writer(repo)?.into_authenticator()?;
-    post_work_verification::attach_planner(
+    post_work_verification::attach_planner_with_dependencies(
         repo,
         &authenticator,
         run_id.as_str(),
         &new_files,
+        &dependencies,
         &mut loaded.plan.assignments,
     )?;
     post_work_verification::validate_plan(&loaded.plan)?;
@@ -459,18 +1081,31 @@ fn load_plan(repo: &Path, run_id: &str, plan: &str) -> Result<LoadedSupervisorPl
         !loaded.plan.assignments.is_empty(),
         "the live planner plan has no assignment"
     );
+    post_work_verification::validate_plan(&loaded.plan)?;
+    let mut execution_workers = 0usize;
     for assignment in &loaded.plan.assignments {
-        let contract = post_work_verification::declaration(assignment)?
-            .context("a live planner assignment lost its verification contract")?;
-        ensure!(
-            contract
-                .planner()
-                .is_some_and(|planner| planner.run_id == run_id),
-            "the live planner plan belongs to another run"
-        );
-        post_work_verification::authenticate(repo, &contract)?;
-        post_work_verification::bound_execution(&loaded.plan.assignments, &contract)?;
+        if assignment.phase == AssignmentPhase::Execution && assignment.role == AgentRole::Worker {
+            let contract = post_work_verification::declaration(assignment)?
+                .context("a live planner assignment lost its verification contract")?;
+            ensure!(
+                contract
+                    .planner()
+                    .is_some_and(|planner| planner.run_id == run_id),
+                "the live planner plan belongs to another run"
+            );
+            post_work_verification::authenticate(repo, &contract)?;
+            post_work_verification::bound_execution(&loaded.plan.assignments, &contract)?;
+            execution_workers += 1;
+        } else {
+            post_work_verification::ensure_valid_planner_internal_node(assignment).context(
+                "a live planner non-worker node is not an uncontracted Planning ChildOrchestrator",
+            )?;
+        }
     }
+    ensure!(
+        execution_workers > 0,
+        "the live planner plan has no execution Worker assignment"
+    );
     Ok(loaded)
 }
 
@@ -490,6 +1125,14 @@ pub(super) fn bound_plan(
     };
     if bound.repo != discover_repo_root(repo)? || bound.goal_sha256 != goal_sha256(goal, spec) {
         return Ok(None);
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
+    if bound.unsigned_test_plan {
+        return plan_api::parse_supervisor_plan_with_consultant_in_repo(
+            &bound.plan,
+            Some(&bound.repo),
+        )
+        .map(Some);
     }
     load_plan(&bound.repo, &bound.run_id, &bound.plan).map(Some)
 }
@@ -629,18 +1272,45 @@ pub(super) fn archived_plan(
 type ModelSelector<'a> = dyn Fn(&LivePlannerLaunch<'_>, &FrozenRoutingPolicy) -> Result<ExecutableResearcherSelection>
     + 'a;
 
-/// One budgeted, contained, read-only Codex turn per request.
-struct CodexLivePlanner<'a> {
+/// Provider-neutral budgeted, contained, read-only planner turn per request
+/// across MARS's supported read-only runtimes (`Codex`, `ClaudeCode`,
+/// `GeminiCli`, `Antigravity`).
+struct RuntimeLivePlanner<'a> {
+    runtime: SupervisorRuntime,
+    provider_id: String,
     launch: &'a LivePlannerLaunch<'a>,
     policy: &'a FrozenRoutingPolicy,
     ledger: &'a RunBudgetLedger,
     model_selector: &'a ModelSelector<'a>,
     runner: &'a dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+    attempt: Cell<usize>,
 }
 
-impl LlmProvider for CodexLivePlanner<'_> {
+impl<'a> RuntimeLivePlanner<'a> {
+    fn new(
+        runtime: SupervisorRuntime,
+        launch: &'a LivePlannerLaunch<'a>,
+        policy: &'a FrozenRoutingPolicy,
+        ledger: &'a RunBudgetLedger,
+        model_selector: &'a ModelSelector<'a>,
+        runner: &'a dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+    ) -> Self {
+        Self {
+            runtime,
+            provider_id: provider_id_for_runtime(runtime),
+            launch,
+            policy,
+            ledger,
+            model_selector,
+            runner,
+            attempt: Cell::new(0),
+        }
+    }
+}
+
+impl LlmProvider for RuntimeLivePlanner<'_> {
     fn provider_id(&self) -> &str {
-        PROVIDER_ID
+        &self.provider_id
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -660,9 +1330,155 @@ impl LlmProvider for CodexLivePlanner<'_> {
     }
 }
 
-impl CodexLivePlanner<'_> {
+/// Build a runtime-appropriate read-only `ExternalAgentCommand` for one live
+/// planner turn on `Codex`, `ClaudeCode`, `GeminiCli`, or `Antigravity`.
+#[allow(clippy::too_many_arguments)]
+fn build_live_planner_command(
+    runtime: SupervisorRuntime,
+    launch: &LivePlannerLaunch<'_>,
+    selection: &ExecutableResearcherSelection,
+    prompt: &Path,
+    capture_log: PathBuf,
+    output_path: PathBuf,
+    subject: &str,
+    attempt: usize,
+    timeout: Duration,
+) -> Result<ExternalAgentCommand> {
+    ensure!(
+        is_supported_live_planner_runtime(runtime),
+        "live planner runtime '{}' is unsupported",
+        runtime_name(runtime)
+    );
+    let program = match runtime {
+        SupervisorRuntime::Codex => launch.runtime_bin.unwrap_or(launch.codex_bin).to_path_buf(),
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => match launch.runtime_bin {
+            Some(bin) => bin.to_path_buf(),
+            None => configured_runtime_program(runtime, None)?,
+        },
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    };
+    let mut command = match runtime {
+        SupervisorRuntime::Codex => ExternalAgentCommand::codex_read_only_consultant(
+            program,
+            launch.repo,
+            prompt,
+            capture_log,
+            output_path,
+            timeout,
+        )
+        .with_model_selection(
+            Some(selection.model.clone()),
+            Some(selection.effort.clone()),
+        ),
+        SupervisorRuntime::ClaudeCode => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?
+                .with_claude_read_only_template();
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            .with_model_selection(
+                Some(selection.model.clone()),
+                Some(selection.effort.clone()),
+            )
+        }
+        SupervisorRuntime::GeminiCli => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?;
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            // Gemini CLI is model-only; effort is used for routing selection only.
+            .with_model_selection(Some(selection.model.clone()), None)
+        }
+        SupervisorRuntime::Antigravity => {
+            let adapter_config = RuntimeAdapterConfig::try_from_environment(runtime)?;
+            ExternalAgentCommand::for_supervised_launch(
+                program,
+                launch.repo,
+                prompt,
+                capture_log,
+                output_path,
+                timeout,
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_runtime_adapter(runtime, adapter_config)
+            .with_model_selection(
+                Some(selection.model.clone()),
+                Some(selection.effort.clone()),
+            )
+        }
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    }
+    .with_machine_global_retention(launch.machine_global_retention.clone())
+    .with_agent_lifecycle(
+        launch.repo,
+        AgentRole::Researcher.as_str(),
+        launch.run_id.as_str(),
+        subject,
+    );
+
+    let (kind, grant) = match runtime {
+        SupervisorRuntime::Codex => (
+            AssignmentProcessLaunchKind::ConsultCodex,
+            admit_consult_codex_process_intent(
+                launch.run_id.as_str(),
+                subject,
+                attempt,
+                Path::new("codex"),
+                command.model.as_deref(),
+                CONSULTANT_PROCESS_DUTY,
+            )
+            .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?,
+        ),
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => (
+            AssignmentProcessLaunchKind::AssignmentChild,
+            admit_assignment_child_process_intent(
+                launch.run_id.as_str(),
+                subject,
+                attempt,
+                Path::new("codex"),
+                command.model.as_deref(),
+                ASSIGNMENT_CHILD_PROCESS_DUTY,
+            )
+            .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?,
+        ),
+        other => bail!(
+            "live planner runtime '{}' is unsupported",
+            runtime_name(other)
+        ),
+    };
+    command = command.with_assignment_process_launch(kind, grant);
+    Ok(command)
+}
+
+impl RuntimeLivePlanner<'_> {
     fn launch(&self, request: &LlmRequest) -> Result<LlmResponse> {
         let launch = self.launch;
+        let attempt = self.attempt.get().saturating_add(1);
+        self.attempt.set(attempt);
         let timeout = launch
             .budget_max_duration_seconds
             .map(Duration::from_secs)
@@ -670,7 +1486,9 @@ impl CodexLivePlanner<'_> {
             .min(MAX_PLANNING_DURATION);
         // Same frozen account as the later Codex roles of this run.
         #[cfg(target_os = "linux")]
-        scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
+        if self.runtime == SupervisorRuntime::Codex {
+            scheduler::freeze_selected_codex_launch_binding(Some(launch.run_id.as_str()))?;
+        }
         // The policy and the sealed selection authorize the launch until the
         // runner returns. Dropping the guard restores the previous state.
         let _policy = bind_routing_policy(Some(self.policy.clone()))?;
@@ -683,36 +1501,17 @@ impl CodexLivePlanner<'_> {
         let prompt = prompt_dir.join("prompt.txt");
         fs::write(&prompt, request.prompt.render())?;
         let subject = format!("{}-planner", launch.run_id.as_str());
-        let mut command = ExternalAgentCommand::codex_read_only_consultant(
-            launch.codex_bin,
-            launch.repo,
+        let mut command = build_live_planner_command(
+            self.runtime,
+            launch,
+            &selection,
             &prompt,
             capture_dir.join("events.jsonl"),
             incoming_dir.join("plan.json"),
-            timeout,
-        )
-        .with_model_selection(
-            Some(selection.model.clone()),
-            Some(selection.effort.clone()),
-        )
-        .with_machine_global_retention(launch.machine_global_retention.clone())
-        .with_agent_lifecycle(
-            launch.repo,
-            AgentRole::Researcher.as_str(),
-            launch.run_id.as_str(),
-            subject.as_str(),
-        );
-        let grant = admit_consult_codex_process_intent(
-            launch.run_id.as_str(),
             &subject,
-            1,
-            Path::new("codex"),
-            command.model.as_deref(),
-            CONSULTANT_PROCESS_DUTY,
-        )
-        .map_err(|error| anyhow!("live planner launch grant refused: {}", error.cause_id()))?;
-        command = command
-            .with_assignment_process_launch(AssignmentProcessLaunchKind::ConsultCodex, grant);
+            attempt,
+            timeout,
+        )?;
 
         // The launch path checks the evidence requirements too, but only after
         // the reservation. A refusal here reserves and charges nothing.
@@ -721,14 +1520,14 @@ impl CodexLivePlanner<'_> {
             .map_err(|error| anyhow!("live planner launch refused: {error}"))?;
         validate_selected_launch(
             AgentRole::Researcher.as_str(),
-            runtime_name(SupervisorRuntime::Codex),
+            runtime_name(self.runtime),
             &selection.model,
             &selection.effort,
         )?;
 
         let mut reservation = self.reserve(&command)?;
         command.bind_live_token_grant(self.ledger.live_token_grant(reservation.reservation.id)?);
-        reservation.mark_invoked_for_runtime(SupervisorRuntime::Codex)?;
+        reservation.mark_invoked_for_runtime(self.runtime)?;
         let run = (self.runner)(&command);
         let settlement = reservation.settle_bound_runtime(&run, &command)?;
         if !run.scratch_quiescence_verified() {
@@ -738,6 +1537,8 @@ impl CodexLivePlanner<'_> {
         }
         planner_reply(
             &run,
+            self.runtime,
+            &self.provider_id,
             request,
             selection.model,
             settlement.observed_usage.unwrap_or_default(),
@@ -756,7 +1557,7 @@ impl CodexLivePlanner<'_> {
             &unpriced,
             &budget,
             self.ledger,
-            (AgentRole::Researcher, SupervisorRuntime::Codex),
+            (AgentRole::Researcher, self.runtime),
             command,
             &ExecutorSelection::Local,
             &ProcessCancellation::default(),
@@ -772,13 +1573,15 @@ impl CodexLivePlanner<'_> {
 /// Accept only the complete last message of a verified, successful run.
 fn planner_reply(
     run: &ExternalAgentRun,
+    runtime: SupervisorRuntime,
+    provider_id: &str,
     request: &LlmRequest,
     model: String,
     usage: Usage,
 ) -> Result<LlmResponse> {
     ensure!(!run.timed_out, "the live planner timed out");
     ensure!(
-        run.succeeded() && external_safety_verified(run, SupervisorRuntime::Codex),
+        run.succeeded() && external_safety_verified(run, runtime),
         "the live planner run failed or was not contained: {}",
         run.error.as_deref().unwrap_or("no verified completion")
     );
@@ -799,7 +1602,7 @@ fn planner_reply(
     );
     Ok(LlmResponse {
         request_id: request.request_id.clone(),
-        provider_id: PROVIDER_ID.to_string(),
+        provider_id: provider_id.to_string(),
         model,
         proposal: WorkProposal::summary(reply),
         usage,
@@ -825,6 +1628,1339 @@ mod scratch_mode_tests {
             assert_eq!(mode(&sub)?, 0o700);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recursive_planning_tests {
+    use super::*;
+    use crate::llm::FakeProvider;
+    use crate::planning::with_index_inventory_for_test;
+
+    const RUN: &str = "recursive-run";
+    const REQUEST: &str = "recursive-run-planner-proposal";
+
+    fn init_repo(files: &[(&str, &str)], dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let repository = Repository::init(&repo).expect("init repo");
+        for dir in dirs {
+            fs::create_dir_all(repo.join(dir)).expect("create dir");
+        }
+        let mut index = repository.index().expect("index");
+        for (path, contents) in files {
+            let full = repo.join(path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&full, contents).expect("write file");
+            index.add_path(Path::new(path)).expect("stage file");
+        }
+        index.write().expect("write index");
+        if !files.is_empty() {
+            let tree = repository
+                .find_tree(index.write_tree().expect("write tree"))
+                .expect("find tree");
+            let sig =
+                git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
+            repository
+                .commit(Some("HEAD"), &sig, &sig, "baseline", &tree, &[])
+                .expect("commit baseline");
+        }
+        let repo = fs::canonicalize(repo).expect("canonical repo");
+        (temp, repo)
+    }
+
+    fn policy_with_tree(repo: &Path, max_depth: usize, max_workers: usize) -> FrozenRoutingPolicy {
+        let mut frozen = load_routing_policy(repo).expect("routing policy");
+        frozen.policy.tree.max_depth = max_depth;
+        frozen.policy.tree.max_workers = max_workers;
+        frozen.policy.tree.max_workers_per_coordinator = None;
+        frozen.sha256 = sha256_hex(&serde_json::to_vec(&frozen.policy).expect("encode policy"));
+        frozen
+    }
+
+    fn scripted(reply: &Value) -> FakeProvider {
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider
+            .push_json_response(REQUEST, reply)
+            .expect("script reply");
+        provider
+    }
+
+    #[test]
+    fn planner_max_depth_clamps_policy_depth_safely() {
+        let (_temp, repo) = init_repo(&[("README.md", "# empty\n")], &[]);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 1, 8)), 1);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 2, 8)), 1);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 3, 8)), 2);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 4, 8)), 3);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 5, 8)), 4);
+        assert_eq!(planner_max_depth(&policy_with_tree(&repo, 12, 8)), 4);
+    }
+
+    #[test]
+    fn recursive_multi_depth_plan_lowers_with_nested_new_files_and_validates() -> Result<()> {
+        let (_temp, repo) = init_repo(
+            &[
+                ("foo.py", "def foo():\n    return 1\n"),
+                ("bar.py", "def bar():\n    return 2\n"),
+            ],
+            &["tests"],
+        );
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal =
+            "- Fix foo.py and add tests/test_foo.py.\n- Fix bar.py and add tests/test_bar.py.";
+
+        let recursive_reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate foo and bar workstreams.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/test_foo.py", "tests/test_bar.py"],
+                "child_assignments": [
+                    {
+                        "id": "sub-plan-foo",
+                        "task": "Plan foo implementation and regression test.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/test_foo.py"],
+                        "child_assignments": [{
+                            "id": "leaf-foo",
+                            "task": "Fix foo.py and create its regression test.",
+                            "fragment_ids": ["fragment-001"],
+                            "assigned_paths": ["foo.py"],
+                            "new_files": ["tests/test_foo.py"]
+                        }]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Fix bar.py and create its regression test.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/test_bar.py"]
+                    }
+                ]
+            }]
+        });
+
+        let mut provider = scripted(&recursive_reply);
+        let (loaded, new_files) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        let loaded = plan_api::bind_generated_assignment_shapes(loaded)?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+
+        assert_eq!(loaded.plan.max_depth, 4);
+        assert_eq!(loaded.plan.assignments.len(), 4);
+        assert_eq!(loaded.plan.assignments[0].id, "root-plan");
+        assert_eq!(loaded.plan.assignments[0].phase, AssignmentPhase::Planning);
+        assert_eq!(loaded.plan.assignments[1].id, "sub-plan-foo");
+        assert_eq!(loaded.plan.assignments[1].phase, AssignmentPhase::Planning);
+        assert_eq!(loaded.plan.assignments[2].id, "leaf-foo");
+        assert_eq!(loaded.plan.assignments[2].phase, AssignmentPhase::Execution);
+        assert_eq!(loaded.plan.assignments[2].role, AgentRole::Worker);
+        assert_eq!(loaded.plan.assignments[3].id, "leaf-bar");
+        assert_eq!(loaded.plan.assignments[3].phase, AssignmentPhase::Execution);
+        assert_eq!(loaded.plan.assignments[3].role, AgentRole::Worker);
+
+        // Nested leaf new_files must be collected recursively and attached to leaf tasks.
+        assert_eq!(
+            new_files.get("leaf-foo"),
+            Some(&vec![PathBuf::from("tests/test_foo.py")])
+        );
+        assert_eq!(
+            new_files.get("leaf-bar"),
+            Some(&vec![PathBuf::from("tests/test_bar.py")])
+        );
+        assert!(loaded.plan.assignments[2]
+            .task
+            .as_deref()
+            .is_some_and(|task| task.contains("Create these new files:\n- tests/test_foo.py")));
+        assert!(loaded.plan.assignments[3]
+            .task
+            .as_deref()
+            .is_some_and(|task| task.contains("Create these new files:\n- tests/test_bar.py")));
+        // Read-only internal planning nodes must not receive file creation instructions.
+        assert!(loaded.plan.assignments[0]
+            .task
+            .as_deref()
+            .is_none_or(|task| !task.contains("Create these new files:")));
+
+        // Exceeding policy depth (depth 3 tree when policy allows only flat depth 1) fails closed.
+        let shallow_policy = policy_with_tree(&repo, 2, 12);
+        let mut provider = scripted(&recursive_reply);
+        assert!(with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &shallow_policy,
+                &mut provider,
+            )
+        })
+        .is_err());
+
+        // Overlapping sibling new_files under a recursive root must fail closed.
+        let overlapping_reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate overlapping leaves.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/shared.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-foo",
+                        "task": "Update foo.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/shared.py"]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Update bar.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/shared.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&overlapping_reply);
+        assert!(with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })
+        .is_err());
+
+        // Exceeding MAX_ASSIGNMENT_PATHS (16) on an execution leaf fails closed.
+        let extra_files = (0..=MAX_PLANNING_NODE_PATHS)
+            .map(|index| format!("src/f{index:02}.py"))
+            .collect::<Vec<_>>();
+        let owned_pairs = extra_files
+            .iter()
+            .map(|path| (path.as_str(), "X = 1\n"))
+            .collect::<Vec<_>>();
+        let (_wide_temp, wide_repo) = init_repo(&owned_pairs, &[]);
+        let wide_policy = policy_with_tree(&wide_repo, 4, 12);
+        let oversized_leaf_reply = json!({
+            "assignments": [{
+                "id": "too-many-files",
+                "task": "Touch too many files.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": &extra_files[..=MAX_ASSIGNMENT_PATHS],
+                "new_files": []
+            }]
+        });
+        let mut provider = scripted(&oversized_leaf_reply);
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "Update all files.",
+                &wide_policy,
+                &mut provider,
+            )
+        })
+        .expect_err("oversized execution leaf must fail closed");
+        assert!(
+            format!("{error:#}").contains(&format!("more than {MAX_ASSIGNMENT_PATHS} files")),
+            "{error:#}"
+        );
+
+        // An internal Planning node aggregating 20 paths (<= MAX_PLANNING_NODE_PATHS)
+        // across two 10-file leaves is admitted, while > MAX_PLANNING_NODE_PATHS fails closed.
+        let aggregated_reply = json!({
+            "assignments": [{
+                "id": "wide-root",
+                "task": "Coordinate two 10-file branches.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": &extra_files[..20],
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "branch-a",
+                        "task": "Update first 10 files.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &extra_files[..10],
+                        "new_files": []
+                    },
+                    {
+                        "id": "branch-b",
+                        "task": "Update next 10 files.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &extra_files[10..20],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&aggregated_reply);
+        let (aggregated, _) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update first batch.\n- Update second batch.",
+                &wide_policy,
+                &mut provider,
+            )
+        })?;
+        assert_eq!(aggregated.plan.assignments[0].assigned_paths.len(), 20);
+
+        let oversized_planning_reply = json!({
+            "assignments": [{
+                "id": "too-wide-root",
+                "task": "Coordinate too many aggregated files.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": &extra_files[..=MAX_PLANNING_NODE_PATHS],
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "part-1",
+                        "task": "Update batch 1.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &extra_files[..11],
+                        "new_files": []
+                    },
+                    {
+                        "id": "part-2",
+                        "task": "Update batch 2.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &extra_files[11..22],
+                        "new_files": []
+                    },
+                    {
+                        "id": "part-3",
+                        "task": "Update batch 3.",
+                        "fragment_ids": ["fragment-003"],
+                        "assigned_paths": &extra_files[22..=MAX_PLANNING_NODE_PATHS],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&oversized_planning_reply);
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update batch 1.\n- Update batch 2.\n- Update batch 3.",
+                &wide_policy,
+                &mut provider,
+            )
+        })
+        .expect_err("oversized planning node must fail closed");
+        assert!(
+            format!("{error:#}").contains(&format!("more than {MAX_PLANNING_NODE_PATHS} files")),
+            "{error:#}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn greenfield_empty_repo_lowers_new_files_only_plan_via_live_planner() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 8);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Create src/app.py.\n- Create tests/test_app.py.";
+        let greenfield_reply = json!({
+            "assignments": [{
+                "id": "greenfield-root",
+                "task": "Plan greenfield Python module and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/app.py", "tests/test_app.py"],
+                "child_assignments": [
+                    {
+                        "id": "create-app",
+                        "task": "Create src/app.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/app.py"]
+                    },
+                    {
+                        "id": "create-tests",
+                        "task": "Create tests/test_app.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_app.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&greenfield_reply);
+        let (loaded, new_files) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+        assert_eq!(loaded.plan.assignments.len(), 3);
+        assert_eq!(
+            loaded.plan.assignments[1].assigned_paths,
+            vec![PathBuf::from("src/app.py")]
+        );
+        assert_eq!(
+            loaded.plan.assignments[2].assigned_paths,
+            vec![PathBuf::from("tests/test_app.py")]
+        );
+        assert_eq!(
+            new_files.get("create-app"),
+            Some(&vec![PathBuf::from("src/app.py")])
+        );
+        assert_eq!(
+            new_files.get("create-tests"),
+            Some(&vec![PathBuf::from("tests/test_app.py")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "creating the repository key needs Linux"
+    )]
+    fn recursive_plan_with_provider_attaches_leaf_contracts_and_roundtrips_load_plan() -> Result<()>
+    {
+        let (_temp, repo) = init_repo(
+            &[
+                ("foo.py", "def foo():\n    return 1\n"),
+                ("bar.py", "def bar():\n    return 2\n"),
+            ],
+            &["tests"],
+        );
+        let policy = policy_with_tree(&repo, 4, 8);
+        let run_id = RunId::new(RUN)?;
+        let goal =
+            "- Fix foo.py and add tests/test_foo.py.\n- Fix bar.py and add tests/test_bar.py.";
+        let reply = json!({
+            "assignments": [{
+                "id": "root-plan",
+                "task": "Coordinate foo and bar.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": ["foo.py", "bar.py"],
+                "new_files": ["tests/test_foo.py", "tests/test_bar.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-foo",
+                        "task": "Fix foo.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": ["foo.py"],
+                        "new_files": ["tests/test_foo.py"]
+                    },
+                    {
+                        "id": "leaf-bar",
+                        "task": "Fix bar.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": ["bar.py"],
+                        "new_files": ["tests/test_bar.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = scripted(&reply);
+        let loaded = with_index_inventory_for_test(|| {
+            plan_with_provider(&repo, &run_id, "", goal, &policy, &mut provider)
+        })?;
+        post_work_verification::validate_plan(&loaded.plan)?;
+        let serialized = plan_text(&loaded)?;
+        let reloaded = load_plan(&repo, run_id.as_str(), &serialized)?;
+        assert_eq!(reloaded.plan.assignments.len(), 3);
+        assert!(post_work_verification::declaration(&reloaded.plan.assignments[0])?.is_none());
+        let leaf_foo_contract = post_work_verification::declaration(&reloaded.plan.assignments[1])?
+            .expect("leaf-foo contract");
+        let leaf_bar_contract = post_work_verification::declaration(&reloaded.plan.assignments[2])?
+            .expect("leaf-bar contract");
+        assert_eq!(
+            post_work_verification::bound_execution(
+                &reloaded.plan.assignments,
+                &leaf_foo_contract
+            )?
+            .id,
+            "leaf-foo"
+        );
+        assert_eq!(
+            post_work_verification::bound_execution(
+                &reloaded.plan.assignments,
+                &leaf_bar_contract
+            )?
+            .id,
+            "leaf-bar"
+        );
+        let preclaim =
+            scheduler::preclaim_committed_repository_for_test(&repo, &reloaded.plan.assignments)?;
+        assert_eq!(preclaim[0], (true, true));
+        assert_eq!(preclaim[1], (true, true));
+        assert_eq!(preclaim[2], (true, true));
+
+        // Tampering with the internal Planning node invalidates the cryptographically
+        // bound assignment_set_sha256 for the Planning root and both Execution leaves.
+        let mut tampered = reloaded.plan.clone();
+        tampered.assignments[0].task = Some("Tampered planning task.".to_string());
+        assert!(
+            post_work_verification::bound_execution(&tampered.assignments, &leaf_foo_contract)
+                .is_err()
+        );
+        let tampered_preclaim =
+            scheduler::preclaim_committed_repository_for_test(&repo, &tampered.assignments)?;
+        assert_eq!(tampered_preclaim[0], (false, false));
+        assert_eq!(tampered_preclaim[1], (false, false));
+        assert_eq!(tampered_preclaim[2], (false, false));
+
+        // A 20-file aggregated Planning root across two 10-file execution leaves
+        // passes plan_with_provider, load_plan, and preclaim (including preclaim[0]).
+        let wide_files = (0..20)
+            .map(|index| format!("src/w{index:02}.py"))
+            .collect::<Vec<_>>();
+        let wide_pairs = wide_files
+            .iter()
+            .map(|path| (path.as_str(), "X = 1\n"))
+            .collect::<Vec<_>>();
+        let (_wide_temp, wide_repo) = init_repo(&wide_pairs, &[]);
+        let wide_policy = policy_with_tree(&wide_repo, 4, 8);
+        let wide_reply = json!({
+            "assignments": [{
+                "id": "wide-root",
+                "task": "Coordinate two 10-file branches.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": &wide_files,
+                "new_files": [],
+                "child_assignments": [
+                    {
+                        "id": "wide-a",
+                        "task": "Update first 10 files.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": &wide_files[..10],
+                        "new_files": []
+                    },
+                    {
+                        "id": "wide-b",
+                        "task": "Update next 10 files.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": &wide_files[10..20],
+                        "new_files": []
+                    }
+                ]
+            }]
+        });
+        let mut wide_provider = scripted(&wide_reply);
+        let wide_loaded = with_index_inventory_for_test(|| {
+            plan_with_provider(
+                &wide_repo,
+                &run_id,
+                "",
+                "- Update first batch.\n- Update second batch.",
+                &wide_policy,
+                &mut wide_provider,
+            )
+        })?;
+        let wide_reloaded = load_plan(&wide_repo, run_id.as_str(), &plan_text(&wide_loaded)?)?;
+        let wide_preclaim = scheduler::preclaim_committed_repository_for_test(
+            &wide_repo,
+            &wide_reloaded.plan.assignments,
+        )?;
+        assert_eq!(
+            wide_preclaim,
+            vec![(true, true), (true, true), (true, true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_multi_step_refinement_and_dependency_waves_lower_under_single_o2() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Define src/schema.py.\n- Implement src/core.py.\n- Add tests/test_core.py.";
+
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "root-build",
+                "task": "Plan greenfield multi-stage build.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py", "src/core.py", "tests/test_core.py"],
+                "needs_refinement": true
+            }]
+        });
+        let round1_reply = json!({
+            "assignments": [
+                {
+                    "id": "stage-schema",
+                    "task": "Create src/schema.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"]
+                },
+                {
+                    "id": "stage-work",
+                    "task": "Implement core and tests after schema.",
+                    "fragment_ids": ["fragment-002", "fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py", "tests/test_core.py"],
+                    "depends_on": ["stage-schema"],
+                    "needs_refinement": true
+                }
+            ]
+        });
+        let round2_reply = json!({
+            "assignments": [
+                {
+                    "id": "leaf-tests",
+                    "task": "Add tests/test_core.py.",
+                    "fragment_ids": ["fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["tests/test_core.py"],
+                    "depends_on": ["leaf-core"]
+                },
+                {
+                    "id": "leaf-core",
+                    "task": "Implement src/core.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"]
+                }
+            ]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-02-stage-work", &round2_reply)?;
+
+        let (loaded, new_files, dependencies) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut provider,
+                2,
+            )
+        })?;
+        assert_eq!(provider.calls().len(), 3);
+        let ids = loaded
+            .plan
+            .assignments
+            .iter()
+            .map(|assignment| assignment.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                "root-build",
+                "stage-schema",
+                "stage-work",
+                "leaf-core",
+                "leaf-tests"
+            ]
+        );
+        assert_eq!(
+            dependencies.get("stage-work"),
+            Some(&vec!["stage-schema".to_string()])
+        );
+        assert_eq!(
+            dependencies.get("leaf-tests"),
+            Some(&vec!["leaf-core".to_string()])
+        );
+        assert_eq!(
+            new_files.get("leaf-core"),
+            Some(&vec![PathBuf::from("src/core.py")])
+        );
+
+        // Exceeding max_refinement_rounds (cap = 1 when 2 rounds are requested) must fail closed.
+        let mut capped_provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        capped_provider.push_json_response(REQUEST, &initial_reply)?;
+        capped_provider
+            .push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut capped_provider,
+                1,
+            )
+        })
+        .expect_err("exceeding max_refinement_rounds must fail closed");
+        assert!(
+            format!("{error:#}").contains("exceeded the maximum of 1 round(s)"),
+            "{error:#}"
+        );
+
+        // Configuring max_refinement_rounds > MAX_REFINEMENT_ROUNDS fails closed immediately.
+        let mut unused_provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        let error = lower_provider_plan_for_live_planner_with_refinement(
+            &repo,
+            &run_id,
+            "",
+            goal,
+            &policy,
+            &mut unused_provider,
+            MAX_REFINEMENT_ROUNDS + 1,
+        )
+        .expect_err("rounds above hard cap must fail closed");
+        assert!(
+            format!("{error:#}").contains("exceeds ceiling"),
+            "{error:#}"
+        );
+        assert!(unused_provider.calls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_stage_depends_on_lowers_binds_and_enforces_subtree_fresh_and_resumed_admission(
+    ) -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Define src/schema.py.\n- Implement src/core.py.";
+
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "root-build",
+                "task": "Plan staged greenfield build.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py", "src/core.py"],
+                "needs_refinement": true
+            }]
+        });
+        let round1_reply = json!({
+            "assignments": [
+                {
+                    "id": "stage-schema",
+                    "task": "Coordinate schema creation.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"],
+                    "needs_refinement": true
+                },
+                {
+                    "id": "stage-work",
+                    "task": "Coordinate core implementation after schema.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"],
+                    "depends_on": ["stage-schema"],
+                    "needs_refinement": true
+                }
+            ]
+        });
+        let round2_schema_reply = json!({
+            "assignments": [{
+                "id": "leaf-schema",
+                "task": "Create src/schema.py.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py"]
+            }]
+        });
+        let round2_work_reply = json!({
+            "assignments": [{
+                "id": "leaf-core",
+                "task": "Implement src/core.py.",
+                "fragment_ids": ["fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/core.py"]
+            }]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response("recursive-run-planner-refine-01-root-build", &round1_reply)?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-02-stage-schema",
+            &round2_schema_reply,
+        )?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-02-stage-work",
+            &round2_work_reply,
+        )?;
+
+        #[cfg(target_os = "linux")]
+        let loaded = with_index_inventory_for_test(|| {
+            plan_with_provider_and_refinement(&repo, &run_id, "", goal, &policy, &mut provider, 2)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let loaded = {
+            let (loaded, _new_files, _dependencies) = with_index_inventory_for_test(|| {
+                lower_provider_plan_for_live_planner_with_refinement(
+                    &repo,
+                    &run_id,
+                    "",
+                    goal,
+                    &policy,
+                    &mut provider,
+                    2,
+                )
+            })?;
+            loaded
+        };
+
+        // Serialize through the real bound-plan JSON serializer and reload through the real loader.
+        let serialized_text = plan_text(&loaded)?;
+        let archived_plan: Value = serde_json::from_str(&serialized_text)?;
+        #[cfg(target_os = "linux")]
+        let reloaded = load_plan(&repo, run_id.as_str(), &serialized_text)?;
+        #[cfg(not(target_os = "linux"))]
+        let reloaded =
+            plan_api::parse_supervisor_plan_with_consultant_in_repo(&serialized_text, Some(&repo))?;
+
+        let ids = reloaded
+            .plan
+            .assignments
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                "root-build",
+                "stage-schema",
+                "leaf-schema",
+                "stage-work",
+                "leaf-core"
+            ]
+        );
+        // Verify internal Planning stage `stage-work` preserved its `depends_on` through serialization and reload.
+        assert_eq!(
+            reloaded.assignment_metadata.depends_on.get("stage-work"),
+            Some(&vec!["stage-schema".to_string()])
+        );
+        let serialized_assignments = archived_plan
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("serialized recursive plan missing assignments")?;
+        assert_eq!(
+            serialized_assignments[3].get("depends_on"),
+            Some(&json!(["stage-schema"]))
+        );
+        assert!(archived_plan.get("dependency_waves").is_some());
+
+        let schedule = &reloaded.plan_metadata.assignment_schedule;
+        let accepted = |id: &str, role: AgentRole| AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: id.to_string(),
+                role,
+                assigned_paths: Vec::new(),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: Vec::new(),
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: Vec::new(),
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        };
+
+        // Drive BOTH fresh edges (from reloaded plan + metadata) and resumed edges (from archived JSON).
+        let fresh_edges = plan_validation::merged_plan_dependency_edges(
+            &reloaded.plan.assignments,
+            &reloaded.assignment_metadata,
+            None,
+        )?;
+        let resumed_edges = plan_validation::merged_plan_dependency_edges(
+            &reloaded.plan.assignments,
+            &AssignmentMetadata::new(),
+            Some(&archived_plan),
+        )?;
+        for (mode, edges) in [("fresh", fresh_edges), ("resumed", resumed_edges)] {
+            let mut outcomes: Vec<Option<AssignmentExecutionOutcome>> =
+                (0..5).map(|_| None).collect();
+            // Step 1: root-build and stage-schema succeed, leaf-schema has NOT run yet.
+            outcomes[0] = Some(accepted("root-build", AgentRole::ChildOrchestrator));
+            outcomes[1] = Some(accepted("stage-schema", AgentRole::ChildOrchestrator));
+
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    2,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: leaf-schema must be Ready once stage-schema succeeds"
+            );
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    3,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: stage-work must remain Waiting after stage-schema succeeds until leaf-schema succeeds"
+            );
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: leaf-core must remain Waiting until leaf-schema succeeds"
+            );
+            // Only leaf-schema (index 2) is selectable while leaf-schema is incomplete.
+            let pending_after_stage_schema: BTreeSet<usize> = [2, 3, 4].into_iter().collect();
+            assert_eq!(
+                scheduler::select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                    &pending_after_stage_schema,
+                    schedule,
+                    &outcomes,
+                    &reloaded.plan,
+                    std::iter::empty(),
+                    &[],
+                    &edges,
+                )?,
+                Some(2),
+                "{mode}: scheduler must admit leaf-schema before stage-work/leaf-core"
+            );
+            assert_eq!(
+                scheduler::select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                    &BTreeSet::from([3, 4]),
+                    schedule,
+                    &outcomes,
+                    &reloaded.plan,
+                    [2].into_iter(),
+                    &[],
+                    &edges,
+                )?,
+                None,
+                "{mode}: neither stage-work nor leaf-core may run concurrently with leaf-schema"
+            );
+
+            // Descendant inheritance guard: even if stage-work already had an accepted outcome
+            // while leaf-schema is still incomplete, leaf-core MUST still wait.
+            let hypothetical: Vec<Option<AssignmentExecutionOutcome>> = vec![
+                Some(accepted("root-build", AgentRole::ChildOrchestrator)),
+                Some(accepted("stage-schema", AgentRole::ChildOrchestrator)),
+                None,
+                Some(accepted("stage-work", AgentRole::ChildOrchestrator)),
+                None,
+            ];
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &hypothetical,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Waiting,
+                "{mode}: leaf-core must inherit stage-work's wait on leaf-schema"
+            );
+
+            // Step 2: once leaf-schema succeeds, stage-work becomes Ready; after stage-work succeeds, leaf-core becomes Ready.
+            outcomes[2] = Some(accepted("leaf-schema", AgentRole::Worker));
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    3,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: stage-work must become Ready once leaf-schema succeeds"
+            );
+            outcomes[3] = Some(accepted("stage-work", AgentRole::ChildOrchestrator));
+            assert_eq!(
+                gate_health::assignment_admission_state_with_plan(
+                    4,
+                    Some(&reloaded.plan),
+                    schedule,
+                    &outcomes,
+                    &[],
+                    &edges,
+                )?,
+                AssignmentAdmissionState::Ready,
+                "{mode}: leaf-core must become Ready once stage-work and stage-schema subtree succeed"
+            );
+
+            // Step 3: if leaf-schema FAILS after stage-schema succeeded, BOTH stage-work and leaf-core are suppressed.
+            let mut failed_outcomes: Vec<Option<AssignmentExecutionOutcome>> =
+                (0..5).map(|_| None).collect();
+            failed_outcomes[0] = Some(accepted("root-build", AgentRole::ChildOrchestrator));
+            failed_outcomes[1] = Some(accepted("stage-schema", AgentRole::ChildOrchestrator));
+            let mut failed_leaf_schema = accepted("leaf-schema", AgentRole::Worker);
+            failed_leaf_schema.assignment_failed = true;
+            if let Some(report) = failed_leaf_schema.report.as_mut() {
+                report.accepted = false;
+                report.rejected = true;
+                report.status = ReviewStatus::Rejected;
+            }
+            failed_outcomes[2] = Some(failed_leaf_schema);
+            let mut pending_failed: BTreeSet<usize> = [3, 4].into_iter().collect();
+            let mut suppressed = Vec::new();
+            gate_health::suppress_failed_descendants_with_revisions_and_edges(
+                &mut pending_failed,
+                &mut failed_outcomes,
+                &reloaded.plan,
+                schedule,
+                &[],
+                &edges,
+                |assignment, prereq| {
+                    suppressed.push((assignment.id.clone(), prereq.to_string()));
+                    Ok(())
+                },
+            )?;
+            assert!(
+                pending_failed.is_empty(),
+                "{mode}: failed leaf-schema must suppress all downstream work without deadlock"
+            );
+            assert_eq!(
+                suppressed,
+                vec![
+                    ("stage-work".to_string(), "stage-schema".to_string()),
+                    ("leaf-core".to_string(), "stage-work".to_string()),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_neutral_live_planner_builds_read_only_commands_for_all_supported_runtimes(
+    ) -> Result<()> {
+        let (_temp, repo) = init_repo(&[("foo.py", "def foo():\n    return 1\n")], &["tests"]);
+        let run_id = RunId::new(RUN)?;
+        let scratch = create_live_planner_scratch()?;
+        let prompt = scratch.path().join("prompt.txt");
+        fs::write(&prompt, "{}")?;
+        let retention = MachineGlobalRetentionBinding {
+            config: repo.join("unused-machine-global.json"),
+            root_id: "runtime".to_string(),
+            owner: "mars-test".to_string(),
+            correction_correlation_id: RUN.to_string(),
+        };
+
+        for (runtime, model, effort, expected_effort) in [
+            (
+                SupervisorRuntime::Codex,
+                "gpt-6.3-astra",
+                "medium",
+                Some("medium"),
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                "claude-sonnet-4-6",
+                "medium",
+                Some("medium"),
+            ),
+            (
+                SupervisorRuntime::GeminiCli,
+                "gemini-2.5-pro",
+                "medium",
+                None,
+            ),
+            (
+                SupervisorRuntime::Antigravity,
+                "gemini-4-carbon-medium",
+                "medium",
+                Some("medium"),
+            ),
+        ] {
+            assert!(is_supported_live_planner_runtime(runtime));
+            let launch = LivePlannerLaunch {
+                repo: &repo,
+                run_id: &run_id,
+                goal: "Fix foo.py",
+                runtime: Some(runtime),
+                codex_bin: Path::new("/custom/codex-should-not-leak"),
+                runtime_bin: None,
+                budget_overrides: RunBudgetLimits::default(),
+                budget_max_duration_seconds: None,
+                rolling_quota: None,
+                machine_global_retention: retention.clone(),
+                max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
+            };
+            let selection = ExecutableResearcherSelection {
+                model: model.to_string(),
+                effort: effort.to_string(),
+            };
+            let command = build_live_planner_command(
+                runtime,
+                &launch,
+                &selection,
+                &prompt,
+                scratch
+                    .path()
+                    .join(format!("{}-events.jsonl", runtime_name(runtime))),
+                scratch
+                    .path()
+                    .join(format!("{}-plan.json", runtime_name(runtime))),
+                "recursive-run-planner",
+                1,
+                MAX_PLANNING_DURATION,
+            )?;
+            if runtime == SupervisorRuntime::Codex {
+                assert_eq!(
+                    command.program,
+                    Path::new("/custom/codex-should-not-leak"),
+                    "Codex runtime should use codex_bin when runtime_bin is omitted"
+                );
+            } else {
+                assert_ne!(
+                    command.program,
+                    Path::new("/custom/codex-should-not-leak"),
+                    "non-Codex runtime {} must never inherit codex_bin",
+                    runtime_name(runtime)
+                );
+                let explicit_bin = PathBuf::from(format!("/opt/{}-bin", runtime_name(runtime)));
+                let explicit_launch = LivePlannerLaunch {
+                    runtime_bin: Some(&explicit_bin),
+                    ..launch
+                };
+                let explicit_cmd = build_live_planner_command(
+                    runtime,
+                    &explicit_launch,
+                    &selection,
+                    &prompt,
+                    scratch
+                        .path()
+                        .join(format!("{}-explicit-events.jsonl", runtime_name(runtime))),
+                    scratch
+                        .path()
+                        .join(format!("{}-explicit-plan.json", runtime_name(runtime))),
+                    "recursive-run-planner",
+                    2,
+                    MAX_PLANNING_DURATION,
+                )?;
+                assert_eq!(explicit_cmd.program, explicit_bin);
+            }
+            assert_eq!(
+                command.workspace_access,
+                WorkspaceAccess::ReadOnly,
+                "live planner command for {} must stay read-only",
+                runtime_name(runtime)
+            );
+            assert_eq!(command.model.as_deref(), Some(model));
+            assert_eq!(command.reasoning_effort.as_deref(), expected_effort);
+            if runtime != SupervisorRuntime::Codex {
+                assert!(
+                    command.runtime_adapter.is_some(),
+                    "{} must bind a runtime adapter",
+                    runtime_name(runtime)
+                );
+            }
+        }
+
+        // Unsupported runtimes fail closed.
+        for unsupported in [
+            SupervisorRuntime::Grok,
+            SupervisorRuntime::Fake,
+            SupervisorRuntime::Vibe,
+        ] {
+            assert!(!is_supported_live_planner_runtime(unsupported));
+            assert!(require_available(Some(unsupported)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_down_refinement_skips_descendants_of_refined_ancestor_in_same_round() -> Result<()> {
+        let (_temp, repo) = init_repo(&[], &["src", "tests"]);
+        let policy = policy_with_tree(&repo, 4, 12);
+        let run_id = RunId::new(RUN)?;
+        let goal = "- Create src/a.py.\n- Create src/b.py.";
+
+        // Both parent (`parent-stage`) and children (`alpha-child` sorting before parent,
+        // `zeta-child` sorting after parent) request refinement in the initial tree.
+        // Top-down refinement must refine ONLY `parent-stage` in round 1 and must never
+        // refine the invalidated children before or after `parent-stage` replaces them.
+        let initial_reply = json!({
+            "assignments": [{
+                "id": "parent-stage",
+                "task": "Coordinate a and b.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/a.py", "src/b.py"],
+                "needs_refinement": true,
+                "child_assignments": [
+                    {
+                        "id": "alpha-child",
+                        "task": "Stale child sorting before parent.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/a.py"],
+                        "needs_refinement": true
+                    },
+                    {
+                        "id": "zeta-child",
+                        "task": "Stale child sorting after parent.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["src/b.py"],
+                        "needs_refinement": true
+                    }
+                ]
+            }]
+        });
+        let parent_refinement = json!({
+            "assignments": [
+                {
+                    "id": "leaf-a",
+                    "task": "Create src/a.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/a.py"]
+                },
+                {
+                    "id": "leaf-b",
+                    "task": "Create src/b.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/b.py"]
+                }
+            ]
+        });
+
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_json_response(REQUEST, &initial_reply)?;
+        provider.push_json_response(
+            "recursive-run-planner-refine-01-parent-stage",
+            &parent_refinement,
+        )?;
+
+        let (loaded, _new_files, _dependencies) = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                goal,
+                &policy,
+                &mut provider,
+                2,
+            )
+        })?;
+        assert_eq!(
+            provider.calls().len(),
+            2,
+            "only initial proposal + ancestor refinement should execute"
+        );
+        let ids = loaded
+            .plan
+            .assignments
+            .iter()
+            .map(|assignment| assignment.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["parent-stage", "leaf-a", "leaf-b"]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test(
+    launch: &LivePlannerLaunch<'_>,
+    reply_json: &str,
+) -> Result<LivePlannerOutcome> {
+    let runtime = effective_live_planner_runtime(launch.runtime);
+    let policy = load_routing_policy(&discover_repo_root(launch.repo)?)
+        .context("failed to load live planner routing policy in CLI test")?;
+    let ledger = RunBudgetLedger::new_composed(
+        RunBudgetLimits::default(),
+        launch.budget_overrides,
+        None,
+        launch.budget_max_duration_seconds,
+    )?;
+    let reply = reply_json.to_string();
+    let model_selector = |_: &LivePlannerLaunch<'_>, policy: &FrozenRoutingPolicy| match runtime {
+        SupervisorRuntime::Codex => {
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+            catalog.client_version = Some("0.179.0".to_string());
+            select_executable_researcher_codex(&catalog, policy)
+        }
+        SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
+            select_executable_researcher_for_adapter_runtime(runtime, policy)
+        }
+        other => bail!("unsupported test runtime '{}'", runtime_name(other)),
+    };
+    let runner = move |command: &ExternalAgentCommand| {
+        assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+        fs::write(&command.output_last_message, &reply).expect("write fake live planner reply");
+        super::tests::injected_verified_run(command)
+    };
+    let mut provider =
+        RuntimeLivePlanner::new(runtime, launch, &policy, &ledger, &model_selector, &runner);
+    #[cfg(target_os = "linux")]
+    {
+        let planned = crate::planning::with_index_inventory_for_test(|| {
+            bind_with_provider_and_refinement(
+                launch.repo,
+                launch.run_id,
+                "",
+                launch.goal,
+                &policy,
+                &mut provider,
+                &ledger,
+                launch.max_refinement_rounds,
+            )
+        });
+        planner_outcome(planned)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (loaded, _new_files, _dependencies) =
+            crate::planning::with_index_inventory_for_test(|| {
+                lower_provider_plan_for_live_planner_with_refinement(
+                    launch.repo,
+                    launch.run_id,
+                    "",
+                    launch.goal,
+                    &policy,
+                    &mut provider,
+                    launch.max_refinement_rounds,
+                )
+            })?;
+        let plan = plan_text(&loaded)?;
+        let budget = ledger.report()?;
+        let guard = install(BoundPlan {
+            repo: discover_repo_root(launch.repo)?,
+            run_id: launch.run_id.as_str().to_string(),
+            goal_sha256: goal_sha256("", launch.goal),
+            plan,
+            budget,
+            unsigned_test_plan: true,
+        });
+        Ok(LivePlannerOutcome::Planned(guard))
     }
 }
 

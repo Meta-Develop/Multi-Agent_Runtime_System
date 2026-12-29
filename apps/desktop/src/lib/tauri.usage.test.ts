@@ -1,9 +1,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  clearResetOverride,
   getSelectionPolicy,
   listAccountUsage,
+  listResetOverrides,
   refreshAccountUsage,
+  setResetOverride,
   setSelectionPolicy,
 } from '@/lib/tauri'
 
@@ -25,6 +28,36 @@ describe('multi-account usage IPC wrappers', () => {
       ['list_account_usage', { providerId: 'codex-cli' }],
       ['refresh_account_usage', { providerId: null }],
       ['refresh_account_usage', { providerId: 'vibe-cli' }],
+    ])
+  })
+
+  it('uses the manual-reset IPC contract for provider and account scopes', async () => {
+    const providerId = 'codex-cli'
+    const resetsAt = '2026-12-29T02:00:00Z'
+    await listResetOverrides()
+    await listResetOverrides(providerId)
+    await setResetOverride({ providerId, resetsAt })
+    await setResetOverride({
+      providerId,
+      accountId: 'work',
+      resetsAt,
+      note: 'Published reset',
+    })
+    await clearResetOverride(providerId)
+    await clearResetOverride(providerId, 'work')
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ['list_reset_overrides', { providerId: null }],
+      ['list_reset_overrides', { providerId }],
+      [
+        'set_reset_override',
+        { providerId, accountId: null, resetsAt, note: null },
+      ],
+      [
+        'set_reset_override',
+        { providerId, accountId: 'work', resetsAt, note: 'Published reset' },
+      ],
+      ['clear_reset_override', { providerId, accountId: null }],
+      ['clear_reset_override', { providerId, accountId: 'work' }],
     ])
   })
 

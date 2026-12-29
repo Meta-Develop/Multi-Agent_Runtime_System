@@ -10,6 +10,8 @@ mod test_support;
 
 pub mod account_admission;
 pub(crate) mod account_authority;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod account_usage_sink;
 pub mod active_session_gate;
 pub mod agent;
 pub mod agent_lifecycle;
@@ -22,6 +24,7 @@ pub mod consult;
 #[doc(hidden)]
 pub mod containment_probe;
 pub mod credential_relay;
+pub mod credential_relay_bridge;
 pub mod darwin_vm;
 pub mod decision_claim;
 pub mod decision_provider;
@@ -80,6 +83,7 @@ pub mod scope;
 pub mod secret_lifecycle;
 pub mod selection;
 pub mod semantic_coord;
+mod sharding;
 pub(crate) mod shared_quota_cli;
 pub mod steering;
 pub mod supervise;

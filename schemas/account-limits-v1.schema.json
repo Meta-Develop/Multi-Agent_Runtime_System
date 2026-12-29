@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "credentialShaped": {
+      "anyOf": [
+        {
+          "pattern": "^(?:[Ss][Kk]-|[Ss][Kk]_|[Gg][Hh][Pp]_|[Gg][Hh][Oo]_|[Gg][Hh][Uu]_|[Gg][Hh][Ss]_|[Gg][Hh][Rr]_|[Gg][Ii][Tt][Hh][Uu][Bb]_[Pp][Aa][Tt]_|[Xx][Oo][Xx][Bb]-|[Xx][Oo][Xx][Pp]-|[Xx][Oo][Xx][Aa]-|[Xx][Oo][Xx][Ss]-|[Yy][Aa]29\\.|[Yy][Aa]29-|[Aa][Ii][Zz][Aa]|[Ee][Yy][Jj]|[Bb][Ee][Aa][Rr][Ee][Rr]|[Gg][Ll][Pp][Aa][Tt]-|[Aa][Kk][Ii][Aa]|[Nn][Pp][Mm]_|[Rr][Kk]_[Ll][Ii][Vv][Ee]|[Pp][Kk]_[Ll][Ii][Vv][Ee]|[Ss][Hh][Pp][Aa][Tt]_|[Gg][Ss][Kk]_)"
+        },
+        {
+          "pattern": "^[^.]{8,}\\.[^.]{8,}\\.[^.]{8,}$"
+        },
+        {
+          "allOf": [
+            {
+              "pattern": "^.{40,}$"
+            },
+            {
+              "pattern": "[A-Z]"
+            },
+            {
+              "pattern": "[a-z]"
+            },
+            {
+              "pattern": "[0-9]"
+            }
+          ]
+        }
+      ],
+      "description": "Mirrors credential_shaped in crates/account-manager/src/usage_redaction.rs: a known secret prefix (any case), a JWT-like three-segment value, or a 40+ character run mixing upper case, lower case and digits. Identifiers of this shape are refused before persistence."
+    }
+  },
+  "$id": "account-limits-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "integrity": {
+      "description": "Keyed HMAC-SHA-256 tag over the document without this field, verified on every read; a missing or mismatching tag makes the document untrusted.",
+      "pattern": "^hmac-sha256-v1:[A-Za-z0-9+/]{43}$",
+      "type": "string"
+    },
+    "limits": {
+      "items": {
+        "additionalProperties": false,
+        "description": "This schema validates each field's own bounds (thresholds in [0.0, 1.0], softThreshold and hardThreshold above 0.0, reserveFloor below 1.0). JSON Schema Draft 2020-12 cannot compare two instance values, so the cross-field invariants are enforced at Rust load and write time (crates/account-manager/src/account_limits.rs, AccountLimits::validate): softThreshold <= hardThreshold, and softThreshold <= 1 - reserveFloor (the effective hard ceiling is min(hardThreshold, 1 - reserveFloor)). A document violating them passes this schema but is refused by the writer and the loader.",
+        "properties": {
+          "accountId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 128,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "accountIncarnation": {
+            "description": "Authority-assigned account incarnation: 32 lowercase hexadecimal digits.",
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "hardThreshold": {
+            "description": "At or above it the account is never auto-selected. Per-field bound only: the cross-field rule hardThreshold >= softThreshold is enforced by the Rust validator, not by this schema.",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "providerId": {
+            "description": "Opaque application-assigned identifier; values outside this grammar are refused before persistence.",
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "$ref": "#/$defs/credentialShaped"
+            },
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "reserveFloor": {
+            "description": "Fraction of the window that must stay unspent; lowers the effective hard ceiling to 1 - reserveFloor.",
+            "exclusiveMaximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "softThreshold": {
+            "description": "Fraction of a provider window; at or above it the account is deprioritized and a warning is raised. Per-field bound only: the cross-field rule softThreshold <= hardThreshold (and <= 1 - reserveFloor) is enforced by the Rust validator, not by this schema.",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "providerId",
+          "accountId",
+          "accountIncarnation"
+        ],
+        "type": "object"
+      },
+      "maxItems": 256,
+      "type": "array"
+    },
+    "schemaVersion": {
+      "const": 1
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "integrity"
+  ],
+  "title": "Operator per-account soft/hard thresholds and reserve floors (account-limits.json)",
+  "type": "object"
+}

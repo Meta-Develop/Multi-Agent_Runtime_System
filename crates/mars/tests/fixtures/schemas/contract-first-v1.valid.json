@@ -1,0 +1,27 @@
+{
+  "contract_checks": [
+    [
+      "./check-wire",
+      "schema"
+    ]
+  ],
+  "contract_wave": "freeze",
+  "frozen_contract_paths": [
+    "schema/wire.json",
+    "check-wire"
+  ],
+  "parallel_impl_wave": {
+    "consumer": [
+      [
+        "./check-wire",
+        "consumer"
+      ]
+    ],
+    "producer": [
+      [
+        "./check-wire",
+        "producer"
+      ]
+    ]
+  }
+}

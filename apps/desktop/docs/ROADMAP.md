@@ -175,12 +175,17 @@ crate's parsers or, for Copilot, from the response shape CodexBar consumes
 transports only; no live vendor run has qualified them. The Claude Code and
 Gemini CLI probes are likewise exercised against fakes.
 
-Grok CLI and Cursor report no numeric signal. Observations live in `ObservedQuotaCache`, a disposable in-memory cache
-(512 entries; entries without a reset time expire after 15 minutes) that also
-tracks 429 throttle deadlines. It is never persisted, and there is no refresh
-scheduler. Absent, failed, stale, or malformed data renders as "no signal" or a
-failure and gates quota-limited routes closed; it is never converted to a
-number.
+Grok CLI and Cursor report no numeric signal. Observations live in `ObservedQuotaCache`
+(512 entries; entries without a reset time expire after 15 minutes), which also
+tracks 429 throttle deadlines. A cache opened with persistence writes verified,
+incarnation-bound snapshots and 429 cooldowns through to the secret-free
+`usage-ledger.json` (atomic, locked reload-merge-write, with per-incarnation
+invalidation watermarks), so a restart never loses them; the disposable
+`ObservedQuotaCache::new()` stays in-memory. Local consumption, holds and
+settled receipts are likewise durable in `account-usage.json` (see
+`SPEC.md` and `MARS_INTEGRATION.md`). There is no refresh scheduler. Absent,
+failed, stale, or malformed data renders as "no signal" or a failure and gates
+quota-limited routes closed; it is never converted to a number.
 
 **Exit criteria.** Every provider either shows a sourced number with its
 `capturedAt` age, or states that it publishes no signal. Met. Codex and relay
@@ -188,6 +193,28 @@ headers are exercised against fakes; no real vendor account was used to verify
 a live quota value.
 
 ---
+
+### Multi-account usage and quota management (issue #1232)
+
+Delivered on top of M4/M6: durable per-account quota snapshots and cooldowns,
+usage/reset-based Auto selection with an explicit pin override, `mars account
+usage`, live probes, and the Desktop usage panel; plus durable local consumption
+and active reservations with explicit provenance, per-account soft/hard
+thresholds and reserve floors with exact warnings, enforcement in relay routing
+and optimizer quota pools (a limit-closed pool is distinct from an exhausted one
+and never fails over outside its authorized alternatives), authenticated,
+allowlist-redacted state documents, per-workspace attribution with estimate
+labelling, settlement-time reconciliation, and bucket-grouped cross-account totals
+in the CLI and Desktop.
+
+Not covered: usage outside MARS/CAM against the same account stays unobserved
+until a probe or relay header refreshes it, and providers that publish no signal
+still show "no signal" — nothing is estimated for them. A provider without a
+verified, unexpired utilization signal cannot prove a configured hard ceiling or
+reserve floor, so selection fails closed (`LimitUnverifiable`) instead of treating
+the limit as unenforced; a soft-only configuration merely warns. Desktop does not
+yet edit limits in the UI (the `set_account_limits` command and `mars account
+limits` do).
 
 ## M5 — Relay
 

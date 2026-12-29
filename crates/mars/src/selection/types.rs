@@ -276,6 +276,9 @@ pub struct RuntimePoolState {
     /// 10_000 = full window remaining). `None` preserves unadjusted scarcity scoring.
     #[serde(default)]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub marginal_cost_microunits: u64,
     /// Explicit exhaustion observation. Unbounded metered pools remain false.
@@ -292,7 +295,31 @@ pub struct RuntimePoolState {
     #[serde(default)]
     pub observation_source: Option<ConsumptionSource>,
     pub admission_provenance: String,
+    /// Admission is closed by an operator hard threshold or reserve floor (not
+    /// by entitlement exhaustion). A limit-closed configured source pool is
+    /// unavailable for routing exactly like an exhausted one: it may only fall
+    /// back to its own authorized alternatives and never lets ordinary
+    /// selection move spend to an unauthorized pool. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub limit_closed: bool,
+    /// The pool crossed its operator soft threshold but remains open: among
+    /// otherwise equal pools it ranks below one that is still within limits.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub soft_reached: bool,
     pub failover_provenance: Option<String>,
+}
+
+impl RuntimePoolState {
+    /// The configured source can no longer take new work, either because its
+    /// entitlement is exhausted or because an operator limit closed it.
+    pub fn source_unavailable(&self) -> bool {
+        self.exhausted || self.limit_closed
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_true() -> bool {
@@ -328,9 +355,17 @@ fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
+
+/// Minimum authenticated measured transition samples required before fitted
+/// switch costs replace the conservative objective-profile fallback constants.
+pub const MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -620,6 +655,78 @@ pub struct FixedCauseRelaunchEvidence {
     pub same_cause_fix_verification: String,
 }
 
+/// Observed downstream amplification telemetry bound to an authenticated attempt.
+///
+/// Captures how much downstream worker token spend, cost, retry/churn, and conflict
+/// overhead followed a planner or worker attempt, paired with the parent review outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannerAmplificationTelemetry {
+    pub planner_tokens: u64,
+    pub downstream_worker_tokens: u64,
+    pub downstream_worker_cost_microunits: u64,
+    pub retry_count: u32,
+    pub churn_count: u32,
+    pub conflict_count: u32,
+    /// Downstream worker tokens per planner token in basis points (`10_000` = 1.0x).
+    pub amplification_ratio_bp: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_review_outcome: Option<OutcomeResult>,
+}
+
+impl PlannerAmplificationTelemetry {
+    /// Construct validated amplification telemetry from observed counters.
+    ///
+    /// Returns `None` when downstream worker tokens are nonzero without nonzero
+    /// planner tokens, or if ratio calculation overflows.
+    pub fn from_observed(
+        planner_tokens: u64,
+        downstream_worker_tokens: u64,
+        downstream_worker_cost_microunits: u64,
+        retry_count: u32,
+        churn_count: u32,
+        conflict_count: u32,
+        parent_review_outcome: Option<OutcomeResult>,
+    ) -> Option<Self> {
+        let amplification_ratio_bp =
+            Self::compute_ratio_bp(planner_tokens, downstream_worker_tokens)?;
+        Some(Self {
+            planner_tokens,
+            downstream_worker_tokens,
+            downstream_worker_cost_microunits,
+            retry_count,
+            churn_count,
+            conflict_count,
+            amplification_ratio_bp,
+            parent_review_outcome,
+        })
+    }
+
+    pub fn compute_ratio_bp(planner_tokens: u64, downstream_worker_tokens: u64) -> Option<u32> {
+        if planner_tokens == 0 {
+            return (downstream_worker_tokens == 0).then_some(0);
+        }
+        let scaled = u128::from(downstream_worker_tokens).checked_mul(10_000)?;
+        let rounded = scaled
+            .checked_add(u128::from(planner_tokens) / 2)?
+            .checked_div(u128::from(planner_tokens))?;
+        u32::try_from(rounded.min(u128::from(u32::MAX))).ok()
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let expected =
+            Self::compute_ratio_bp(self.planner_tokens, self.downstream_worker_tokens).ok_or(
+                "amplification telemetry requires nonzero planner_tokens when downstream_worker_tokens is nonzero",
+            )?;
+        if self.amplification_ratio_bp != expected {
+            return Err(
+                "amplification_ratio_bp does not match planner_tokens and downstream_worker_tokens",
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeRecord {
@@ -644,6 +751,9 @@ pub struct OutcomeRecord {
     pub environment_cost_microunits: u64,
     pub environment_failures: Vec<EnvironmentFailure>,
     pub fixed_cause_relaunch: Option<FixedCauseRelaunchEvidence>,
+    /// Optional authenticated downstream amplification telemetry bound to this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amplification: Option<PlannerAmplificationTelemetry>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -828,6 +938,18 @@ pub struct LedgerSummary {
     pub rereview_cost_microunits: u64,
     pub environment_cost_microunits: u64,
     pub total_cycle_cost_microunits: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub amplification_samples: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub downstream_worker_cost_microunits: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub downstream_retry_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub downstream_churn_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub downstream_conflict_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_amplification_ratio_bp: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -883,6 +1005,11 @@ pub struct ScoreBreakdown {
     /// normalized per accepted task.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub trait_risk_cost_microunits: u64,
+    /// Downstream planner-to-worker amplification cost and retry/churn/conflict
+    /// overhead observed in authenticated historical attempts, normalized per
+    /// accepted task.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub downstream_amplification_cost_microunits: u64,
     /// Discount applied when a reviewer/auditor belongs to a different runtime
     /// family than the author of the diff under review.
     #[serde(default, skip_serializing_if = "is_zero_u64")]

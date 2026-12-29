@@ -1,3 +1,7 @@
+pub(crate) use crate::sharding::{
+    enumerate as enumerate_exploration_shards, parse_goal as parse_sharded_goal,
+};
+
 use crate::{
     decision_ref::DecisionRef,
     llm::{LlmProvider, LlmRequest, LlmResponse, PromptContext, Redactor, RequestBudget, Usage},
@@ -164,8 +168,11 @@ pub struct ProviderTaskAssignmentTree {
     pub id: String,
     pub task: String,
     pub fragment_ids: Vec<String>,
+    #[serde(default)]
     pub assigned_paths: Vec<PathBuf>,
+    #[serde(default)]
     pub semantic_symbols: Vec<String>,
+    #[serde(default)]
     pub semantic_modules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_dependencies: Vec<String>,
@@ -266,12 +273,76 @@ fn is_invisible_format(ch: char) -> bool {
 #[error("the planner needs an owner decision: {}", .0.question)]
 pub struct ProviderNeedsOwner(pub OwnerQuestion);
 
+/// Wire representation of a provider-proposed recursive assignment node.
+/// Extends [`ProviderTaskAssignmentTree`] with optional dependency edges
+/// (`depends_on`) and bounded multi-step subtree refinement flags
+/// (`needs_refinement`) without changing the public struct layout.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawProviderTaskAssignmentTree {
+    id: String,
+    task: String,
+    fragment_ids: Vec<String>,
+    #[serde(default)]
+    assigned_paths: Vec<PathBuf>,
+    #[serde(default)]
+    semantic_symbols: Vec<String>,
+    #[serde(default)]
+    semantic_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decision_dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    needs_refinement: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    new_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    child_assignments: Vec<RawProviderTaskAssignmentTree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawProviderRecursiveTaskPlan {
+    assignments: Vec<RawProviderTaskAssignmentTree>,
+}
+
+impl From<TaskAssignmentProposal> for RawProviderTaskAssignmentTree {
+    fn from(assignment: TaskAssignmentProposal) -> Self {
+        Self {
+            id: assignment.id,
+            task: assignment.task,
+            fragment_ids: assignment.fragment_ids,
+            assigned_paths: assignment.assigned_paths,
+            semantic_symbols: assignment.semantic_symbols,
+            semantic_modules: assignment.semantic_modules,
+            decision_dependencies: assignment.decision_dependencies,
+            depends_on: Vec::new(),
+            needs_refinement: false,
+            new_files: Vec::new(),
+            child_assignments: Vec::new(),
+        }
+    }
+}
+
+impl From<ProviderTaskPlan> for RawProviderRecursiveTaskPlan {
+    fn from(plan: ProviderTaskPlan) -> Self {
+        Self {
+            assignments: plan
+                .assignments
+                .into_iter()
+                .map(RawProviderTaskAssignmentTree::from)
+                .collect(),
+        }
+    }
+}
+
 /// A self-exploring provider's reply: assignments or a question, never both.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SelfExploreReply {
     #[serde(default)]
-    assignments: Vec<ProviderTaskAssignmentTree>,
+    assignments: Vec<RawProviderTaskAssignmentTree>,
     #[serde(default)]
     needs_owner: Option<OwnerQuestion>,
 }
@@ -487,6 +558,9 @@ pub struct TaskPlanningSession {
     completed_fragment_ids: BTreeSet<String>,
     completed_assignments: Vec<TaskAssignmentProposal>,
     provider_assignment_tree: Vec<ProviderTaskAssignmentTree>,
+    assignment_dependencies: BTreeMap<String, Vec<String>>,
+    dependency_waves: Vec<Vec<String>>,
+    refinement_requested_ids: BTreeSet<String>,
 }
 
 impl TaskPlanningSession {
@@ -522,6 +596,22 @@ impl TaskPlanningSession {
     /// validation. Heuristic-only sessions return an empty slice.
     pub fn provider_assignment_tree(&self) -> &[ProviderTaskAssignmentTree] {
         &self.provider_assignment_tree
+    }
+
+    /// Validated per-assignment explicit prerequisite IDs (`depends_on`).
+    pub fn assignment_dependencies(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.assignment_dependencies
+    }
+
+    /// Validated DAG-ordered wave buckets computed from `assignment_dependencies`.
+    /// Empty when no assignment declared explicit dependencies.
+    pub fn dependency_waves(&self) -> &[Vec<String>] {
+        &self.dependency_waves
+    }
+
+    /// Assignment IDs that explicitly requested a bounded follow-up refinement pass.
+    pub fn refinement_requested_ids(&self) -> &BTreeSet<String> {
+        &self.refinement_requested_ids
     }
 
     pub fn completed_fragment_ids(&self) -> &BTreeSet<String> {
@@ -860,6 +950,9 @@ pub(crate) fn task_planning_session_with_test_inventory(
         completed_fragment_ids: BTreeSet::new(),
         completed_assignments: Vec::new(),
         provider_assignment_tree: Vec::new(),
+        assignment_dependencies: BTreeMap::new(),
+        dependency_waves: Vec::new(),
+        refinement_requested_ids: BTreeSet::new(),
     })
 }
 
@@ -1761,6 +1854,9 @@ pub fn propose_task_decomposition_with_optional_provider(
             completed_fragment_ids: BTreeSet::new(),
             completed_assignments: Vec::new(),
             provider_assignment_tree: Vec::new(),
+            assignment_dependencies: BTreeMap::new(),
+            dependency_waves: Vec::new(),
+            refinement_requested_ids: BTreeSet::new(),
         }),
     }
 }
@@ -1805,6 +1901,8 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
                 "semantic_symbols": ["crate::module::symbol"],
                 "semantic_modules": ["crate::module"],
                 "decision_dependencies": ["question.key"],
+                "depends_on": ["optional-prerequisite-assignment-id"],
+                "needs_refinement": false,
                 "child_assignments": ["recursive assignment objects with this same schema"]
             }]
         },
@@ -1843,7 +1941,7 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
     } else {
         parse_provider_task_plan(&response, "provider task decomposition")?
     };
-    let (mut proposal, provider_assignment_tree) = validated_provider_proposal(
+    let mut validated = validated_provider_proposal(
         fragments,
         provider_plan,
         &allowed_fragment_ids,
@@ -1857,11 +1955,18 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         config,
         "provider task decomposition",
     )?;
-    record_nested_repository_boundaries(&mut proposal.diagnostics, &nested_repository_boundaries);
-    append_provider_diagnostics(&mut proposal.diagnostics, &response, "initial proposal");
+    record_nested_repository_boundaries(
+        &mut validated.proposal.diagnostics,
+        &nested_repository_boundaries,
+    );
+    append_provider_diagnostics(
+        &mut validated.proposal.diagnostics,
+        &response,
+        "initial proposal",
+    );
 
     Ok(TaskPlanningSession {
-        proposal,
+        proposal: validated.proposal,
         source: TaskPlanningSource::Provider,
         provider_id: Some(response.provider_id),
         model: Some(response.model),
@@ -1869,7 +1974,10 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         replans_used: 0,
         completed_fragment_ids: BTreeSet::new(),
         completed_assignments: Vec::new(),
-        provider_assignment_tree,
+        provider_assignment_tree: validated.roots,
+        assignment_dependencies: validated.assignment_dependencies,
+        dependency_waves: validated.dependency_waves,
+        refinement_requested_ids: validated.refinement_requested_ids,
     })
 }
 
@@ -1908,6 +2016,33 @@ fn self_explore_payload(
         .len()
         .saturating_sub(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
     largest.truncate(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
+    let child_schema = if config.max_depth > 1 {
+        serde_json::json!(["recursive assignment objects with this same schema"])
+    } else {
+        serde_json::json!([])
+    };
+    let mut requirements = vec![
+        "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
+        "Reply with only the JSON object: no prose and no code fence.",
+        "Reply in response_schema, or in needs_owner_response_schema when the goal has materially different interpretations or needs a choice that only the owner can make. Never guess such a choice and never combine the two forms.",
+        "Read the repository before you ask. Do not ask about anything that the repository, the goal or a reasonable default answers.",
+        "needs_owner has exactly one single-line question of at most 512 bytes, an optional single-line reason of at most 512 bytes, and at most 5 different options of at most 256 bytes each.",
+        "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
+        "assigned_paths lists existing files to edit (and may be empty for greenfield work covered solely by new_files). new_files lists files to create; each must not exist yet and its parent directory must exist.",
+        "Every assignment must own at least one file (via assigned_paths or new_files). List exact files, never directories or patterns, and no file that needs no change.",
+        "When a fragment asks for a test, include the test file in assigned_paths or new_files of the same assignment.",
+        "Executable leaves must cover every supplied fragment exactly once.",
+        "Concurrent branches must not share any file; only strict ancestor/descendant nodes may share scope. Prefer one assignment unless the work is independent.",
+        "Cite every spec design-decision question key on each dependent assignment via decision_dependencies.",
+    ];
+    if config.max_depth > 1 {
+        requirements.push(
+            "Internal planning nodes may delegate to recursive child_assignments up to max_depth; internal fragment_ids must equal the union of descendant leaf fragment_ids. Set needs_refinement: true on a coarse node below max_depth only if you want a focused follow-up refinement turn to split its subtree.",
+        );
+    }
+    requirements.push(
+        "Use depends_on to declare acyclic prerequisite assignment IDs between sibling stages (for example schema -> implementation -> tests). Cycles, self-dependencies, and unknown IDs fail closed.",
+    );
     serde_json::json!({
         "operation": "propose",
         "response_schema": {
@@ -1920,7 +2055,9 @@ fn self_explore_payload(
                 "semantic_symbols": [],
                 "semantic_modules": [],
                 "decision_dependencies": ["question.key"],
-                "child_assignments": []
+                "depends_on": ["optional-prerequisite-assignment-id"],
+                "needs_refinement": false,
+                "child_assignments": child_schema
             }]
         },
         "needs_owner_response_schema": {
@@ -1935,20 +2072,7 @@ fn self_explore_payload(
             "max_depth": config.max_depth,
             "depth_semantics": "root assignments are depth 1; direct children are depth 2"
         },
-        "requirements": [
-            "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
-            "Reply with only the JSON object: no prose and no code fence.",
-            "Reply in response_schema, or in needs_owner_response_schema when the goal has materially different interpretations or needs a choice that only the owner can make. Never guess such a choice and never combine the two forms.",
-            "Read the repository before you ask. Do not ask about anything that the repository, the goal or a reasonable default answers.",
-            "needs_owner has exactly one single-line question of at most 512 bytes, an optional single-line reason of at most 512 bytes, and at most 5 different options of at most 256 bytes each.",
-            "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
-            "assigned_paths lists existing files to edit. new_files lists files to create; each must not exist yet and its parent directory must exist.",
-            "Every assignment must own at least one file. List exact files, never directories or patterns, and no file that needs no change.",
-            "When a fragment asks for a test, include the test file in assigned_paths or new_files of the same assignment.",
-            "Executable leaves must cover every supplied fragment exactly once.",
-            "Concurrent assignments must not share any file. Prefer one assignment unless the work is independent.",
-            "Cite every spec design-decision question key on each dependent assignment via decision_dependencies."
-        ],
+        "requirements": requirements,
         "fragments": fragments,
         "design_decisions": design_decisions,
         "repository_summary": {
@@ -2071,7 +2195,7 @@ pub fn replan_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         payload,
     )?;
     let provider_plan = parse_provider_task_plan(&response, "provider task re-planning")?;
-    let (mut proposal, provider_assignment_tree) = validated_provider_proposal(
+    let mut validated = validated_provider_proposal(
         session.proposal.fragments.clone(),
         provider_plan,
         &allowed_fragment_ids,
@@ -2085,9 +2209,12 @@ pub fn replan_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         config,
         "provider task re-planning",
     )?;
-    record_nested_repository_boundaries(&mut proposal.diagnostics, &nested_repository_boundaries);
+    record_nested_repository_boundaries(
+        &mut validated.proposal.diagnostics,
+        &nested_repository_boundaries,
+    );
     append_provider_diagnostics(
-        &mut proposal.diagnostics,
+        &mut validated.proposal.diagnostics,
         &response,
         &format!("re-plan attempt {next_attempt}"),
     );
@@ -2095,11 +2222,286 @@ pub fn replan_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
     session.provider_id = Some(response.provider_id);
     session.model = Some(response.model);
     session.provider_usage = session.provider_usage.saturating_add(response.usage);
-    session.proposal = proposal;
-    session.provider_assignment_tree = provider_assignment_tree;
+    session.proposal = validated.proposal;
+    session.provider_assignment_tree = validated.roots;
+    session.assignment_dependencies = validated.assignment_dependencies;
+    session.dependency_waves = validated.dependency_waves;
+    session.refinement_requested_ids = validated.refinement_requested_ids;
     session.completed_fragment_ids = next_completed_fragment_ids;
     session.completed_assignments = next_completed_assignments;
     Ok(())
+}
+
+/// Ask `provider` for one focused read-only refinement of `target_assignment_id`
+/// within its parent scope, depth, and assignment budget, merge the returned
+/// `child_assignments` into the session tree, and re-validate the entire merged
+/// tree (path containment, disjointness, new_files, depth, and DAG acyclicity).
+pub fn refine_provider_subtree_with_provider<P: LlmProvider + ?Sized>(
+    repo: &Path,
+    session: &mut TaskPlanningSession,
+    target_assignment_id: &str,
+    round: usize,
+    provider: &mut P,
+    config: &ProviderPlanningConfig,
+) -> Result<()> {
+    validate_provider_planning_config(config)?;
+    if session.source != TaskPlanningSource::Provider || session.provider_assignment_tree.is_empty()
+    {
+        anyhow::bail!("provider subtree refinement requires a provider planning session");
+    }
+    let (target_depth, target_node) =
+        find_provider_tree_node(&session.provider_assignment_tree, target_assignment_id, 1)
+            .with_context(|| {
+                format!("provider subtree refinement target '{target_assignment_id}' not found")
+            })?;
+    if target_depth >= config.max_depth {
+        anyhow::bail!(
+            "provider subtree refinement target '{target_assignment_id}' is at depth {target_depth} and cannot expand within max_depth {}",
+            config.max_depth
+        );
+    }
+    let total_nodes = count_provider_tree_nodes(&session.provider_assignment_tree);
+    let existing_descendants = count_provider_tree_nodes(&target_node.child_assignments);
+    let remaining_child_slots = config
+        .max_child_assignments
+        .saturating_sub(total_nodes.saturating_sub(existing_descendants));
+    if remaining_child_slots == 0 {
+        anyhow::bail!(
+            "provider subtree refinement for '{target_assignment_id}' has no remaining assignment budget"
+        );
+    }
+    let RepositoryFileInventory {
+        files,
+        nested_repository_boundaries,
+    } = collect_repo_file_inventory(repo)
+        .context("repository inventory failed while preparing provider subtree refinement")?;
+    let self_explore = config.inventory_mode == ProviderInventoryMode::SelfExplore;
+    let semantic_inventory = if self_explore {
+        ProviderSemanticInventory::default()
+    } else {
+        collect_provider_semantic_inventory(repo, &files)
+    };
+    let target_fragment_set = target_node
+        .fragment_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let target_fragments = session
+        .proposal
+        .fragments
+        .iter()
+        .filter(|fragment| target_fragment_set.contains(&fragment.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let declared_design_decisions = declared_design_decisions_from_fragments(
+        &session.proposal.fragments,
+        Some(&target_fragment_set),
+    )?;
+    let remaining_depth = config.max_depth.saturating_sub(target_depth);
+    let child_schema = if remaining_depth > 1 {
+        serde_json::json!(["recursive assignment objects with this same schema"])
+    } else {
+        serde_json::json!([])
+    };
+    let target_depends_on = session
+        .assignment_dependencies
+        .get(target_assignment_id)
+        .cloned()
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "operation": "refine_subtree",
+        "round": round,
+        "target_assignment_id": target_assignment_id,
+        "parent_scope": {
+            "id": target_node.id,
+            "task": target_node.task,
+            "fragment_ids": target_node.fragment_ids,
+            "assigned_paths": target_node.assigned_paths,
+            "new_files": target_node.new_files,
+            "depends_on": target_depends_on,
+        },
+        "bounds": {
+            "remaining_depth": remaining_depth,
+            "remaining_child_assignments": remaining_child_slots,
+            "max_child_assignments": config.max_child_assignments,
+            "max_depth": config.max_depth,
+        },
+        "response_schema": {
+            "assignments": [{
+                "id": "non-empty unique string",
+                "task": "bounded implementation task",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": ["existing/repository/relative/file"],
+                "new_files": ["repository/relative/file/to/create"],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+                "decision_dependencies": ["question.key"],
+                "depends_on": ["optional-prerequisite-assignment-id"],
+                "needs_refinement": false,
+                "child_assignments": child_schema,
+            }]
+        },
+        "requirements": [
+            "Read the repository in the working directory without editing anything and refine ONLY target_assignment_id into disjoint child_assignments.",
+            "Reply with only the JSON object: no prose and no code fence.",
+            "Every child assigned_paths and new_files entry must stay strictly within parent_scope.",
+            "Executable descendant leaves must cover parent_scope.fragment_ids exactly once.",
+            "Sibling branches must be scope-disjoint; use depends_on for acyclic stage ordering without cycles or unknown IDs.",
+            "Set needs_refinement: true only if a refined child still requires another bounded pass within remaining_depth."
+        ],
+        "fragments": target_fragments,
+        "design_decisions": declared_design_decisions,
+    });
+    let request_id = format!(
+        "{}-refine-{round:02}-{target_assignment_id}",
+        config.request_id_prefix.trim()
+    );
+    let response = complete_provider_planning_request(
+        provider,
+        config,
+        request_id,
+        "provider subtree refinement",
+        payload,
+    )?;
+    let refined_children = if self_explore {
+        parse_self_explore_reply(&response, "provider subtree refinement")?
+    } else {
+        parse_provider_task_plan(&response, "provider subtree refinement")?
+    };
+    if refined_children.assignments.is_empty() {
+        anyhow::bail!(
+            "provider subtree refinement for '{target_assignment_id}' returned no child assignments"
+        );
+    }
+
+    let mut raw_roots = session
+        .provider_assignment_tree
+        .iter()
+        .map(|node| {
+            raw_tree_from_validated(
+                node,
+                &session.assignment_dependencies,
+                &session.refinement_requested_ids,
+            )
+        })
+        .collect::<Vec<_>>();
+    let replaced = replace_raw_tree_children(
+        &mut raw_roots,
+        target_assignment_id,
+        refined_children.assignments,
+    );
+    if !replaced {
+        anyhow::bail!(
+            "provider subtree refinement target '{target_assignment_id}' disappeared during merge"
+        );
+    }
+    let allowed_fragment_ids = session
+        .proposal
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id.clone())
+        .filter(|fragment_id| !session.completed_fragment_ids.contains(fragment_id))
+        .collect::<BTreeSet<_>>();
+    let mut validated = validated_provider_proposal(
+        session.proposal.fragments.clone(),
+        RawProviderRecursiveTaskPlan {
+            assignments: raw_roots,
+        },
+        &allowed_fragment_ids,
+        NewFileScope {
+            repo,
+            nested_repository_boundaries: &nested_repository_boundaries,
+        },
+        &files,
+        &semantic_inventory,
+        &session.completed_assignments,
+        config,
+        "provider subtree refinement",
+    )?;
+    record_nested_repository_boundaries(
+        &mut validated.proposal.diagnostics,
+        &nested_repository_boundaries,
+    );
+    append_provider_diagnostics(
+        &mut validated.proposal.diagnostics,
+        &response,
+        &format!("subtree refinement round {round} ({target_assignment_id})"),
+    );
+    session.provider_id = Some(response.provider_id);
+    session.model = Some(response.model);
+    session.provider_usage = session.provider_usage.saturating_add(response.usage);
+    session.proposal = validated.proposal;
+    session.provider_assignment_tree = validated.roots;
+    session.assignment_dependencies = validated.assignment_dependencies;
+    session.dependency_waves = validated.dependency_waves;
+    session.refinement_requested_ids = validated.refinement_requested_ids;
+    Ok(())
+}
+
+fn find_provider_tree_node<'a>(
+    nodes: &'a [ProviderTaskAssignmentTree],
+    target_id: &str,
+    depth: usize,
+) -> Option<(usize, &'a ProviderTaskAssignmentTree)> {
+    for node in nodes {
+        if node.id == target_id {
+            return Some((depth, node));
+        }
+        if let Some(found) = find_provider_tree_node(&node.child_assignments, target_id, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn count_provider_tree_nodes(nodes: &[ProviderTaskAssignmentTree]) -> usize {
+    nodes
+        .iter()
+        .map(|node| 1usize.saturating_add(count_provider_tree_nodes(&node.child_assignments)))
+        .sum()
+}
+
+fn raw_tree_from_validated(
+    node: &ProviderTaskAssignmentTree,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    refinement_requested: &BTreeSet<String>,
+) -> RawProviderTaskAssignmentTree {
+    RawProviderTaskAssignmentTree {
+        id: node.id.clone(),
+        task: node.task.clone(),
+        fragment_ids: node.fragment_ids.clone(),
+        assigned_paths: node.assigned_paths.clone(),
+        semantic_symbols: node.semantic_symbols.clone(),
+        semantic_modules: node.semantic_modules.clone(),
+        decision_dependencies: node.decision_dependencies.clone(),
+        depends_on: dependencies.get(&node.id).cloned().unwrap_or_default(),
+        needs_refinement: refinement_requested.contains(&node.id),
+        new_files: node.new_files.clone(),
+        child_assignments: node
+            .child_assignments
+            .iter()
+            .map(|child| raw_tree_from_validated(child, dependencies, refinement_requested))
+            .collect(),
+    }
+}
+
+fn replace_raw_tree_children(
+    nodes: &mut [RawProviderTaskAssignmentTree],
+    target_id: &str,
+    new_children: Vec<RawProviderTaskAssignmentTree>,
+) -> bool {
+    for node in nodes {
+        if node.id == target_id {
+            node.needs_refinement = false;
+            node.child_assignments = new_children;
+            return true;
+        }
+        if replace_raw_tree_children(&mut node.child_assignments, target_id, new_children.clone()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Revises remaining heuristic work from execution feedback without invoking a planner model.
@@ -2327,7 +2729,7 @@ fn complete_provider_planning_request<P: LlmProvider + ?Sized>(
 fn parse_self_explore_reply(
     response: &LlmResponse,
     operation: &str,
-) -> Result<ProviderRecursiveTaskPlan> {
+) -> Result<RawProviderRecursiveTaskPlan> {
     let summary = &response.proposal.summary;
     let mentions_owner = serde_json::from_str::<serde_json::Value>(summary)
         .is_ok_and(|reply| reply.get("needs_owner").is_some());
@@ -2337,7 +2739,7 @@ fn parse_self_explore_reply(
     let reply: SelfExploreReply = serde_json::from_str(summary)
         .with_context(|| format!("{operation} response has a malformed needs_owner reply"))?;
     let Some(question) = reply.needs_owner else {
-        return Ok(ProviderRecursiveTaskPlan {
+        return Ok(RawProviderRecursiveTaskPlan {
             assignments: reply.assignments,
         });
     };
@@ -2353,17 +2755,22 @@ fn parse_self_explore_reply(
 fn parse_provider_task_plan(
     response: &LlmResponse,
     operation: &str,
-) -> Result<ProviderRecursiveTaskPlan> {
+) -> Result<RawProviderRecursiveTaskPlan> {
     let summary = &response.proposal.summary;
-    if let Ok(recursive) = serde_json::from_str::<ProviderRecursiveTaskPlan>(summary) {
+    if let Ok(recursive) = serde_json::from_str::<RawProviderRecursiveTaskPlan>(summary) {
         return Ok(recursive);
     }
     let flat: ProviderTaskPlan = serde_json::from_str(summary).with_context(|| {
         format!("{operation} response summary is not a recursive provider task-plan JSON object")
     })?;
-    // The flat form ignores unknown assignment fields and has no new files.
-    if summary.contains("\"new_files\"") {
-        anyhow::bail!("{operation} response declares new_files outside the recursive schema");
+    // The flat form ignores unknown assignment fields and has no recursive fields.
+    if summary.contains("\"new_files\"")
+        || summary.contains("\"depends_on\"")
+        || summary.contains("\"needs_refinement\"")
+    {
+        anyhow::bail!(
+            "{operation} response declares new_files, depends_on, or needs_refinement outside the recursive schema"
+        );
     }
     Ok(flat.into())
 }
@@ -2411,6 +2818,9 @@ fn collect_provider_semantic_inventory(
 
 struct ProviderTreeValidationState {
     ids: BTreeSet<String>,
+    parent_by_id: BTreeMap<String, Option<String>>,
+    depends_on: BTreeMap<String, Vec<String>>,
+    refinement_requested_ids: BTreeSet<String>,
     leaf_fragment_ids: BTreeSet<String>,
     leaf_assignments: Vec<TaskAssignmentProposal>,
     /// New files by portable key, so two spellings cannot name one file.
@@ -2425,6 +2835,9 @@ impl ProviderTreeValidationState {
     fn new() -> Self {
         Self {
             ids: BTreeSet::new(),
+            parent_by_id: BTreeMap::new(),
+            depends_on: BTreeMap::new(),
+            refinement_requested_ids: BTreeSet::new(),
             leaf_fragment_ids: BTreeSet::new(),
             leaf_assignments: Vec::new(),
             new_files: BTreeMap::new(),
@@ -2436,15 +2849,23 @@ impl ProviderTreeValidationState {
     }
 }
 
-/// Whether a provider's new-file path has no control or glob character and no
-/// component with surrounding whitespace.
+struct ValidatedProviderProposalOutput {
+    proposal: TaskDecompositionProposal,
+    roots: Vec<ProviderTaskAssignmentTree>,
+    assignment_dependencies: BTreeMap<String, Vec<String>>,
+    dependency_waves: Vec<Vec<String>>,
+    refinement_requested_ids: BTreeSet<String>,
+}
+
+/// Whether a provider's new-file path has no control or glob character, no
+/// component with surrounding whitespace, and no hidden dot-prefixed component.
 fn is_plain_new_file_name(target: &str) -> bool {
     !target
         .chars()
         .any(|ch| ch.is_control() || matches!(ch, '*' | '?' | '[' | ']'))
         && target
             .split('/')
-            .all(|component| component.trim() == component)
+            .all(|component| component.trim() == component && !component.starts_with('.'))
 }
 
 /// A comparison key that is equal for paths that differ only in letter case or
@@ -2494,7 +2915,7 @@ struct NewFileScope<'a> {
 #[allow(clippy::too_many_arguments)]
 fn validated_provider_proposal(
     fragments: Vec<TaskSpecFragment>,
-    provider_plan: ProviderRecursiveTaskPlan,
+    provider_plan: RawProviderRecursiveTaskPlan,
     allowed_fragment_ids: &BTreeSet<String>,
     new_file_scope: NewFileScope<'_>,
     files: &[PathBuf],
@@ -2502,7 +2923,7 @@ fn validated_provider_proposal(
     completed_assignments: &[TaskAssignmentProposal],
     config: &ProviderPlanningConfig,
     operation: &str,
-) -> Result<(TaskDecompositionProposal, Vec<ProviderTaskAssignmentTree>)> {
+) -> Result<ValidatedProviderProposalOutput> {
     if provider_plan.assignments.is_empty() {
         anyhow::bail!("{operation} returned no actionable assignments");
     }
@@ -2517,8 +2938,9 @@ fn validated_provider_proposal(
     let mut state = ProviderTreeValidationState::new();
     let mut normalized_roots = Vec::with_capacity(provider_plan.assignments.len());
     for (root_index, root) in provider_plan.assignments.into_iter().enumerate() {
-        let (normalized, _) = normalize_provider_assignment_tree(
+        let (normalized, _, _) = normalize_provider_assignment_tree(
             root,
+            None,
             1,
             vec![root_index],
             allowed_fragment_ids,
@@ -2548,24 +2970,322 @@ fn validated_provider_proposal(
         &normalized_roots,
         operation,
     )?;
-    validate_task_assignment_disjointness(&state.leaf_assignments)
+    let dependency_waves = validate_and_order_provider_dependency_waves(
+        &mut normalized_roots,
+        &state.depends_on,
+        &state.parent_by_id,
+        operation,
+    )?;
+    // Reorder executable leaves to match the DAG-ordered DFS preorder of the tree.
+    let mut leaves_by_id = state
+        .leaf_assignments
+        .into_iter()
+        .map(|leaf| (leaf.id.clone(), leaf))
+        .collect::<BTreeMap<_, _>>();
+    let mut ordered_leaves = Vec::with_capacity(leaves_by_id.len());
+    collect_ordered_leaf_proposals(&normalized_roots, &mut leaves_by_id, &mut ordered_leaves);
+    validate_task_assignment_disjointness(&ordered_leaves)
         .with_context(|| format!("{operation} executable leaves failed disjointness validation"))?;
-    let disjointness = task_assignment_disjointness(&state.leaf_assignments)?;
-    Ok((
-        TaskDecompositionProposal {
+    let disjointness = task_assignment_disjointness(&ordered_leaves)?;
+    Ok(ValidatedProviderProposalOutput {
+        proposal: TaskDecompositionProposal {
             fragments,
-            assignments: state.leaf_assignments,
+            assignments: ordered_leaves,
             coverage_gaps: Vec::new(),
             diagnostics: TaskPathProposalDiagnostics::default(),
             disjointness,
         },
-        normalized_roots,
-    ))
+        roots: normalized_roots,
+        assignment_dependencies: state.depends_on,
+        dependency_waves,
+        refinement_requested_ids: state.refinement_requested_ids,
+    })
+}
+
+fn collect_ordered_leaf_proposals(
+    nodes: &[ProviderTaskAssignmentTree],
+    leaves_by_id: &mut BTreeMap<String, TaskAssignmentProposal>,
+    out: &mut Vec<TaskAssignmentProposal>,
+) {
+    for node in nodes {
+        if node.child_assignments.is_empty() {
+            if let Some(leaf) = leaves_by_id.remove(&node.id) {
+                out.push(leaf);
+            }
+        } else {
+            collect_ordered_leaf_proposals(&node.child_assignments, leaves_by_id, out);
+        }
+    }
+}
+
+/// Validate a directed acyclic dependency graph (`depends_on`) across a set of
+/// assignment IDs with optional tree parentage, rejecting unknown IDs,
+/// self-dependencies, duplicate dependencies, ancestor/descendant dependencies,
+/// and cycles fail-closed. Returns wave buckets when any dependency is declared.
+pub fn validate_dependency_dag(
+    ordered_ids: &[String],
+    parent_by_id: &BTreeMap<String, Option<String>>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    require_ordered_prerequisites: bool,
+    operation: &str,
+) -> Result<Vec<Vec<String>>> {
+    let index_by_id = ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut normalized_deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, deps) in dependencies {
+        if !index_by_id.contains_key(id.as_str()) {
+            anyhow::bail!("{operation} dependency map references unknown assignment '{id}'");
+        }
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::with_capacity(deps.len());
+        for dep in deps {
+            let dep = dep.trim();
+            if dep.is_empty() {
+                anyhow::bail!("{operation} assignment '{id}' has an empty depends_on entry");
+            }
+            if dep == id {
+                anyhow::bail!("{operation} assignment '{id}' cannot depend on itself");
+            }
+            if !seen.insert(dep) {
+                anyhow::bail!("{operation} assignment '{id}' repeats dependency '{dep}'");
+            }
+            if !index_by_id.contains_key(dep) {
+                anyhow::bail!(
+                    "{operation} assignment '{id}' depends on unknown assignment '{dep}'"
+                );
+            }
+            if dependency_is_ancestor(parent_by_id, id, dep)
+                || dependency_is_ancestor(parent_by_id, dep, id)
+            {
+                anyhow::bail!(
+                    "{operation} assignment '{id}' cannot declare ancestor/descendant dependency '{dep}'"
+                );
+            }
+            if require_ordered_prerequisites
+                && index_by_id.get(dep).copied().unwrap_or(usize::MAX)
+                    >= index_by_id.get(id.as_str()).copied().unwrap_or(0)
+            {
+                anyhow::bail!(
+                    "{operation} assignment '{id}' depends on '{dep}' which does not precede it in wave order"
+                );
+            }
+            entries.push(dep);
+        }
+        if !entries.is_empty() {
+            normalized_deps.insert(id.as_str(), entries);
+        }
+    }
+    if normalized_deps.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Kahn's topological sort over explicit dependency edges + parent-before-child
+    // ordering to guarantee global acyclicity and compute deterministic wave ranks.
+    let mut indegree: BTreeMap<&str, usize> =
+        ordered_ids.iter().map(|id| (id.as_str(), 0usize)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, deps) in &normalized_deps {
+        for dep in deps {
+            dependents.entry(*dep).or_default().push(*id);
+            if let Some(degree) = indegree.get_mut(*id) {
+                *degree = degree.saturating_add(1);
+            }
+        }
+    }
+    for (id, parent) in parent_by_id {
+        if let Some(parent_id) = parent.as_deref() {
+            if index_by_id.contains_key(id.as_str()) && index_by_id.contains_key(parent_id) {
+                dependents.entry(parent_id).or_default().push(id.as_str());
+                if let Some(degree) = indegree.get_mut(id.as_str()) {
+                    *degree = degree.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut ready = BTreeSet::new();
+    for (index, id) in ordered_ids.iter().enumerate() {
+        if indegree.get(id.as_str()).copied().unwrap_or(0) == 0 {
+            ready.insert(index);
+        }
+    }
+    let mut visited = 0usize;
+    let mut wave_rank: BTreeMap<&str, usize> = BTreeMap::new();
+    while let Some(index) = ready.pop_first() {
+        let id = ordered_ids[index].as_str();
+        visited = visited.saturating_add(1);
+        let parent_wave = parent_by_id
+            .get(id)
+            .and_then(|parent| parent.as_deref())
+            .and_then(|parent_id| wave_rank.get(parent_id).copied())
+            .unwrap_or(0);
+        let dep_wave = normalized_deps
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| wave_rank.get(*dep).copied())
+            .map(|rank| rank.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        wave_rank.insert(id, parent_wave.max(dep_wave));
+        if let Some(next_list) = dependents.get(id) {
+            for next in next_list {
+                if let Some(degree) = indegree.get_mut(*next) {
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
+                        if let Some(next_index) = index_by_id.get(*next).copied() {
+                            ready.insert(next_index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if visited != ordered_ids.len() {
+        anyhow::bail!("{operation} assignment dependency graph contains a cycle");
+    }
+
+    let max_wave = wave_rank.values().copied().max().unwrap_or(0);
+    let mut waves = vec![Vec::new(); max_wave.saturating_add(1)];
+    for id in ordered_ids {
+        let rank = wave_rank.get(id.as_str()).copied().unwrap_or(0);
+        if let Some(bucket) = waves.get_mut(rank) {
+            bucket.push(id.clone());
+        }
+    }
+    Ok(waves)
+}
+
+fn dependency_is_ancestor<'a>(
+    parent_by_id: &'a BTreeMap<String, Option<String>>,
+    ancestor: &str,
+    mut descendant: &'a str,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    while let Some(Some(parent)) = parent_by_id.get(descendant) {
+        if parent == ancestor {
+            return true;
+        }
+        if !seen.insert(parent.as_str()) {
+            break;
+        }
+        descendant = parent.as_str();
+    }
+    false
+}
+
+fn collect_tree_preorder_ids(nodes: &[ProviderTaskAssignmentTree], out: &mut Vec<String>) {
+    for node in nodes {
+        out.push(node.id.clone());
+        collect_tree_preorder_ids(&node.child_assignments, out);
+    }
+}
+
+fn collect_subtree_id_set<'a>(node: &'a ProviderTaskAssignmentTree, out: &mut BTreeSet<&'a str>) {
+    out.insert(node.id.as_str());
+    for child in &node.child_assignments {
+        collect_subtree_id_set(child, out);
+    }
+}
+
+fn topo_order_provider_siblings(
+    siblings: &mut Vec<ProviderTaskAssignmentTree>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    operation: &str,
+) -> Result<()> {
+    for sibling in siblings.iter_mut() {
+        if !sibling.child_assignments.is_empty() {
+            topo_order_provider_siblings(&mut sibling.child_assignments, dependencies, operation)?;
+        }
+    }
+    if siblings.len() <= 1 || dependencies.is_empty() {
+        return Ok(());
+    }
+    let subtree_ids = siblings
+        .iter()
+        .map(|node| {
+            let mut set = BTreeSet::new();
+            collect_subtree_id_set(node, &mut set);
+            set
+        })
+        .collect::<Vec<_>>();
+    let mut owner_by_id = BTreeMap::new();
+    for (sibling_index, set) in subtree_ids.iter().enumerate() {
+        for id in set {
+            owner_by_id.insert(*id, sibling_index);
+        }
+    }
+    let mut indegree = vec![0usize; siblings.len()];
+    let mut edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); siblings.len()];
+    for (id, deps) in dependencies {
+        let Some(&target_sibling) = owner_by_id.get(id.as_str()) else {
+            continue;
+        };
+        for dep in deps {
+            let Some(&source_sibling) = owner_by_id.get(dep.as_str()) else {
+                continue;
+            };
+            if source_sibling != target_sibling && edges[source_sibling].insert(target_sibling) {
+                indegree[target_sibling] = indegree[target_sibling].saturating_add(1);
+            }
+        }
+    }
+    let mut ready = BTreeSet::new();
+    for (index, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            ready.insert(index);
+        }
+    }
+    let mut order = Vec::with_capacity(siblings.len());
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for &next in &edges[index] {
+            indegree[next] = indegree[next].saturating_sub(1);
+            if indegree[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if order.len() != siblings.len() {
+        anyhow::bail!("{operation} assignment dependency graph contains a cycle");
+    }
+    let mut slots: Vec<Option<ProviderTaskAssignmentTree>> = siblings.drain(..).map(Some).collect();
+    for index in order {
+        if let Some(node) = slots[index].take() {
+            siblings.push(node);
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_order_provider_dependency_waves(
+    roots: &mut Vec<ProviderTaskAssignmentTree>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    parent_by_id: &BTreeMap<String, Option<String>>,
+    operation: &str,
+) -> Result<Vec<Vec<String>>> {
+    let mut initial_ids = Vec::new();
+    collect_tree_preorder_ids(roots, &mut initial_ids);
+    if dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
+    // First validate IDs, non-self/non-ancestor edges, and direct acyclicity.
+    validate_dependency_dag(&initial_ids, parent_by_id, dependencies, false, operation)?;
+    // Topologically order every sibling list so prerequisites precede dependents.
+    topo_order_provider_siblings(roots, dependencies, operation)?;
+    // Verify the final DFS preorder satisfies every dependency edge and compute waves.
+    let mut ordered_ids = Vec::new();
+    collect_tree_preorder_ids(roots, &mut ordered_ids);
+    validate_dependency_dag(&ordered_ids, parent_by_id, dependencies, true, operation)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn normalize_provider_assignment_tree(
-    node: ProviderTaskAssignmentTree,
+    node: RawProviderTaskAssignmentTree,
+    parent_id: Option<&str>,
     depth: usize,
     lineage: Vec<usize>,
     allowed_fragment_ids: &BTreeSet<String>,
@@ -2575,7 +3295,11 @@ fn normalize_provider_assignment_tree(
     config: &ProviderPlanningConfig,
     operation: &str,
     state: &mut ProviderTreeValidationState,
-) -> Result<(ProviderTaskAssignmentTree, BTreeSet<String>)> {
+) -> Result<(
+    ProviderTaskAssignmentTree,
+    BTreeSet<String>,
+    BTreeSet<PathBuf>,
+)> {
     if depth > config.max_depth {
         anyhow::bail!(
             "{operation} assignment tree reaches depth {depth} but max_depth is {} (roots are depth 1)",
@@ -2612,6 +3336,36 @@ fn normalize_provider_assignment_tree(
     }
     if !state.ids.insert(id.clone()) {
         anyhow::bail!("{operation} repeats assignment id '{id}'");
+    }
+    state
+        .parent_by_id
+        .insert(id.clone(), parent_id.map(str::to_string));
+    if !node.depends_on.is_empty() {
+        let mut normalized_deps = Vec::with_capacity(node.depends_on.len());
+        let mut seen_deps = BTreeSet::new();
+        for dep in &node.depends_on {
+            let dep = dep.trim();
+            if dep.is_empty() {
+                anyhow::bail!("{operation} assignment '{id}' has an empty depends_on entry");
+            }
+            if dep == id {
+                anyhow::bail!("{operation} assignment '{id}' cannot depend on itself");
+            }
+            if !seen_deps.insert(dep.to_string()) {
+                anyhow::bail!("{operation} assignment '{id}' repeats dependency '{dep}'");
+            }
+            normalized_deps.push(dep.to_string());
+        }
+        state.depends_on.insert(id.clone(), normalized_deps);
+    }
+    if node.needs_refinement {
+        if depth >= config.max_depth {
+            anyhow::bail!(
+                "{operation} assignment '{id}' requests subtree refinement at depth {depth} but max_depth is {}",
+                config.max_depth
+            );
+        }
+        state.refinement_requested_ids.insert(id.clone());
     }
     let task = node.task.trim().to_string();
     if task.is_empty() {
@@ -2665,11 +3419,10 @@ fn normalize_provider_assignment_tree(
                 )
             })
             .and_then(|target| Some((portable_path_key(&target)?, target)))
-            // A planner never adds private agent context.
+            // A planner never adds hidden config, secret, workflow, or private agent files.
             .filter(|(key, _)| {
-                !key.split('/').any(|component| {
-                    matches!(component, ".agent" | ".agents" | ".git" | ".mars" | ".maco")
-                })
+                !key.split('/')
+                    .any(|component| component.starts_with('.'))
             })
             .with_context(|| {
                 format!(
@@ -2760,7 +3513,7 @@ fn normalize_provider_assignment_tree(
 
     let is_leaf = node.child_assignments.is_empty();
     let mut normalized_children = Vec::with_capacity(node.child_assignments.len());
-    let descendant_fragment_ids = if is_leaf {
+    let (descendant_fragment_ids, descendant_leaf_new_files) = if is_leaf {
         for fragment_id in &fragment_ids {
             if !state.leaf_fragment_ids.insert(fragment_id.clone()) {
                 anyhow::bail!(
@@ -2769,25 +3522,41 @@ fn normalize_provider_assignment_tree(
             }
         }
         state.leaf_assignments.push(assignment.clone());
-        fragment_ids.clone()
+        (fragment_ids.clone(), new_files.clone())
     } else {
         let mut descendants = BTreeSet::new();
+        let mut leaf_new_files = BTreeSet::new();
         for (child_index, child) in node.child_assignments.into_iter().enumerate() {
             let mut child_lineage = lineage.clone();
             child_lineage.push(child_index);
-            let (normalized_child, child_fragments) = normalize_provider_assignment_tree(
-                child,
-                depth.saturating_add(1),
-                child_lineage,
-                allowed_fragment_ids,
-                new_file_scope,
-                file_set,
-                semantic_inventory,
-                config,
-                operation,
-                state,
-            )?;
+            let (normalized_child, child_fragments, child_leaf_new_files) =
+                normalize_provider_assignment_tree(
+                    child,
+                    Some(&id),
+                    depth.saturating_add(1),
+                    child_lineage,
+                    allowed_fragment_ids,
+                    new_file_scope,
+                    file_set,
+                    semantic_inventory,
+                    config,
+                    operation,
+                    state,
+                )?;
+            for child_path in normalized_child.owned_paths() {
+                if !assignment.assigned_paths.iter().any(|parent_path| {
+                    child_path == *parent_path || child_path.starts_with(parent_path)
+                }) {
+                    anyhow::bail!(
+                        "{operation} child assignment '{}' owns path '{}' outside parent '{}' scope",
+                        normalized_child.id,
+                        child_path.display(),
+                        id
+                    );
+                }
+            }
             descendants.extend(child_fragments);
+            leaf_new_files.extend(child_leaf_new_files);
             normalized_children.push(normalized_child);
         }
         if fragment_ids != descendants {
@@ -2795,7 +3564,16 @@ fn normalize_provider_assignment_tree(
                 "{operation} internal assignment '{id}' fragment_ids must exactly match its descendant executable leaves"
             );
         }
-        descendants
+        if let Some(orphan) = new_files
+            .iter()
+            .find(|path| !leaf_new_files.contains(*path))
+        {
+            anyhow::bail!(
+                "{operation} internal assignment '{id}' declares new_file '{}' that no descendant executable leaf creates",
+                orphan.display()
+            );
+        }
+        (descendants, leaf_new_files)
     };
 
     Ok((
@@ -2811,6 +3589,7 @@ fn normalize_provider_assignment_tree(
             child_assignments: normalized_children,
         },
         descendant_fragment_ids,
+        descendant_leaf_new_files,
     ))
 }
 
@@ -5762,6 +6541,33 @@ fn collapse_covered_paths(paths: BTreeSet<PathBuf>) -> Vec<PathBuf> {
         collapsed.push(path);
     }
     collapsed
+}
+
+/// Read an explicitly authored two-wave plan from a goal document. Ordinary
+/// prose follows repository decomposition without introducing a serial wave.
+pub(crate) fn contract_first_goal_document(spec: &str) -> Result<Option<serde_json::Value>> {
+    const START: &str = "```mars-contract-first";
+    let mut lines = spec.lines();
+    if lines.by_ref().all(|line| line.trim() != START) {
+        return Ok(None);
+    }
+    let mut block = String::new();
+    for line in lines.by_ref() {
+        if line.trim() == "```" {
+            let value: serde_json::Value = serde_json::from_str(&block)
+                .context("invalid JSON in mars-contract-first goal section")?;
+            if !value.is_object() || value.get("contract_first").is_none() {
+                bail!("mars-contract-first goal section requires a contract_first plan object");
+            }
+            if lines.any(|line| line.trim() == START) {
+                bail!("goal document contains multiple mars-contract-first sections");
+            }
+            return Ok(Some(value));
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    bail!("mars-contract-first goal section is missing its closing fence")
 }
 
 #[cfg(test)]
@@ -10634,5 +11440,515 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         assert!(proposal.assignments.iter().any(|assignment| assignment
             .assigned_paths
             .contains(&PathBuf::from("src/helpers.rs"))));
+    }
+
+    #[test]
+    fn greenfield_self_explore_lowers_new_files_only_leaves_and_rejects_unsafe_or_overlapping_targets(
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git2::Repository::init(repo).expect("init empty repo");
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::create_dir_all(repo.join("tests")).expect("create tests");
+        fs::create_dir_all(repo.join(".agents")).expect("create .agents");
+        fs::create_dir_all(repo.join(".github/workflows")).expect("create .github/workflows");
+        fs::create_dir_all(repo.join(".claude")).expect("create .claude");
+
+        let config = ProviderPlanningConfig::new("greenfield", "planner-model")
+            .with_max_child_assignments(8)
+            .with_max_depth(2)
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+        let spec =
+            "- Build core calculator in src/calc.py.\n- Add unit tests in tests/test_calc.py.";
+
+        // Valid greenfield plan on an empty repo: zero pre-existing assigned_paths,
+        // both explicit empty assigned_paths and omitted assigned_paths work cleanly.
+        let valid_reply = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate greenfield calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py", "tests/test_calc.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &valid_reply)
+            .expect("script valid greenfield reply");
+        let session = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect("greenfield new_files-only plan should succeed");
+        assert_eq!(session.proposal().assignments.len(), 2);
+        assert_eq!(
+            session.proposal().assignments[0].assigned_paths,
+            vec![PathBuf::from("src/calc.py")]
+        );
+        assert_eq!(
+            session.proposal().assignments[1].assigned_paths,
+            vec![PathBuf::from("tests/test_calc.py")]
+        );
+        assert_eq!(session.provider_assignment_tree().len(), 1);
+        assert_eq!(
+            session.provider_assignment_tree()[0].child_assignments[0].new_files,
+            vec![PathBuf::from("src/calc.py")]
+        );
+        assert_eq!(
+            session.provider_assignment_tree()[0].child_assignments[1].new_files,
+            vec![PathBuf::from("tests/test_calc.py")]
+        );
+
+        // Zero-file assignment (neither assigned_paths nor new_files) must fail closed.
+        let zero_file_reply = serde_json::json!({
+            "assignments": [{
+                "id": "empty-leaf",
+                "task": "Do nothing.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": []
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &zero_file_reply)
+            .expect("script zero-file reply");
+        assert!(with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .is_err());
+
+        // Traversal, hidden dot-prefixed components (.env, .github/workflows/ci.yml,
+        // .claude/settings.json, .git/.mars/.agents), and empty paths must fail closed.
+        for bad_target in [
+            "../escape.py",
+            "src/../escape.py",
+            ".env",
+            "src/.env",
+            ".github/workflows/ci.yml",
+            ".claude/settings.json",
+            ".git/hooks/pre-commit",
+            ".mars/state.json",
+            ".agents/secret.md",
+            "",
+        ] {
+            let bad_reply = serde_json::json!({
+                "assignments": [{
+                    "id": "bad-leaf",
+                    "task": "Write unsafe target.",
+                    "fragment_ids": ["fragment-001", "fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": [bad_target]
+                }]
+            });
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response("greenfield-proposal", &bad_reply)
+                .expect("script bad target");
+            assert!(
+                with_index_inventory_for_test(|| {
+                    propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+                })
+                .is_err(),
+                "unexpectedly accepted unsafe greenfield new_file '{bad_target}'"
+            );
+        }
+
+        // Overlapping sibling new_files (exact and case-folded) must fail closed.
+        for (left_file, right_file) in [
+            ("src/shared.py", "src/shared.py"),
+            ("src/shared.py", "src/SHARED.py"),
+        ] {
+            let overlap_reply = serde_json::json!({
+                "assignments": [
+                    {
+                        "id": "left",
+                        "task": "Create left file.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": [left_file]
+                    },
+                    {
+                        "id": "right",
+                        "task": "Create overlapping right file.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": [right_file]
+                    }
+                ]
+            });
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response("greenfield-proposal", &overlap_reply)
+                .expect("script overlapping siblings");
+            assert!(
+                with_index_inventory_for_test(|| {
+                    propose_task_decomposition_with_provider(
+                        repo,
+                        "",
+                        spec,
+                        &mut provider,
+                        &config,
+                    )
+                })
+                .is_err(),
+                "unexpectedly accepted overlapping sibling new_files '{left_file}' and '{right_file}'"
+            );
+        }
+
+        // Child path outside parent's declared paths must fail closed.
+        let child_outside_parent = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &child_outside_parent)
+            .expect("script child outside parent");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("child path outside parent scope must fail closed");
+        assert!(
+            format!("{error:#}").contains("outside parent 'root-greenfield' scope"),
+            "{error:#}"
+        );
+
+        // Orphaned parent new_file not owned by any descendant leaf must fail closed.
+        let orphan_parent_new_file = serde_json::json!({
+            "assignments": [{
+                "id": "root-greenfield",
+                "task": "Coordinate calculator and tests.",
+                "fragment_ids": ["fragment-001", "fragment-002"],
+                "assigned_paths": [],
+                "new_files": ["src/calc.py", "tests/test_calc.py", "src/orphan.py"],
+                "child_assignments": [
+                    {
+                        "id": "leaf-calc",
+                        "task": "Implement src/calc.py.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/calc.py"]
+                    },
+                    {
+                        "id": "leaf-tests",
+                        "task": "Add tests/test_calc.py.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_calc.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("greenfield-proposal", &orphan_parent_new_file)
+            .expect("script orphaned parent new_file");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("orphaned parent new_file must fail closed");
+        assert!(
+            format!("{error:#}").contains("no descendant executable leaf creates"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn provider_dependency_waves_order_greenfield_stages_and_reject_cycles_or_unknown_ids() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git2::Repository::init(repo).expect("init repo");
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::create_dir_all(repo.join("tests")).expect("create tests");
+
+        let spec =
+            "- Define core schema types.\n- Implement engine logic.\n- Add integration tests.";
+        let config = ProviderPlanningConfig::new("waves", "planner-model")
+            .with_max_depth(3)
+            .with_max_child_assignments(8)
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+
+        // Provider emits stages out of topological order; MARS orders them deterministically.
+        let out_of_order_plan = serde_json::json!({
+            "assignments": [{
+                "id": "greenfield-root",
+                "task": "Coordinate staged greenfield build.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py", "src/engine.py", "tests/test_engine.py"],
+                "child_assignments": [
+                    {
+                        "id": "stage-tests",
+                        "task": "Add integration tests.",
+                        "fragment_ids": ["fragment-003"],
+                        "assigned_paths": [],
+                        "new_files": ["tests/test_engine.py"],
+                        "depends_on": ["stage-impl"]
+                    },
+                    {
+                        "id": "stage-impl",
+                        "task": "Implement engine logic.",
+                        "fragment_ids": ["fragment-002"],
+                        "assigned_paths": [],
+                        "new_files": ["src/engine.py"],
+                        "depends_on": ["stage-schema"]
+                    },
+                    {
+                        "id": "stage-schema",
+                        "task": "Define core schema types.",
+                        "fragment_ids": ["fragment-001"],
+                        "assigned_paths": [],
+                        "new_files": ["src/schema.py"]
+                    }
+                ]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("waves-proposal", &out_of_order_plan)
+            .expect("script out-of-order waves");
+        let session = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect("DAG-ordered waves must validate");
+        let child_ids = session.provider_assignment_tree()[0]
+            .child_assignments
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(child_ids, vec!["stage-schema", "stage-impl", "stage-tests"]);
+        assert_eq!(
+            session.dependency_waves(),
+            &[
+                vec!["greenfield-root".to_string(), "stage-schema".to_string()],
+                vec!["stage-impl".to_string()],
+                vec!["stage-tests".to_string()],
+            ]
+        );
+        assert_eq!(
+            session.assignment_dependencies().get("stage-impl"),
+            Some(&vec!["stage-schema".to_string()])
+        );
+        assert_eq!(
+            session.assignment_dependencies().get("stage-tests"),
+            Some(&vec!["stage-impl".to_string()])
+        );
+
+        // Cyclic dependency graph must fail closed.
+        let cyclic_plan = serde_json::json!({
+            "assignments": [
+                {
+                    "id": "a",
+                    "task": "Stage A.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"],
+                    "depends_on": ["b"]
+                },
+                {
+                    "id": "b",
+                    "task": "Stage B.",
+                    "fragment_ids": ["fragment-002", "fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["src/engine.py"],
+                    "depends_on": ["a"]
+                }
+            ]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("waves-proposal", &cyclic_plan)
+            .expect("script cycle");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("dependency cycle must fail closed");
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+
+        // Unknown dependency ID must fail closed.
+        let unknown_dep_plan = serde_json::json!({
+            "assignments": [{
+                "id": "only",
+                "task": "Stage only.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": [],
+                "new_files": ["src/schema.py"],
+                "depends_on": ["nonexistent"]
+            }]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("waves-proposal", &unknown_dep_plan)
+            .expect("script unknown dep");
+        let error = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect_err("unknown depends_on id must fail closed");
+        assert!(
+            format!("{error:#}").contains("unknown assignment 'nonexistent'"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn provider_subtree_refinement_merges_children_within_envelope_and_rejects_escape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        git2::Repository::init(repo).expect("init repo");
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::create_dir_all(repo.join("tests")).expect("create tests");
+
+        let spec = "- Build core types.\n- Build implementation.\n- Add tests.";
+        let config = ProviderPlanningConfig::new("refine", "planner-model")
+            .with_max_depth(3)
+            .with_max_child_assignments(8)
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+
+        let initial_plan = serde_json::json!({
+            "assignments": [{
+                "id": "coarse-root",
+                "task": "Coordinate full greenfield package.",
+                "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                "assigned_paths": [],
+                "new_files": ["src/types.py", "src/impl.py", "tests/test_impl.py"],
+                "needs_refinement": true
+            }]
+        });
+        let refined_children = serde_json::json!({
+            "assignments": [
+                {
+                    "id": "stage-types",
+                    "task": "Create src/types.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/types.py"]
+                },
+                {
+                    "id": "stage-impl",
+                    "task": "Create src/impl.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/impl.py"],
+                    "depends_on": ["stage-types"]
+                },
+                {
+                    "id": "stage-tests",
+                    "task": "Create tests/test_impl.py.",
+                    "fragment_ids": ["fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["tests/test_impl.py"],
+                    "depends_on": ["stage-impl"]
+                }
+            ]
+        });
+        let mut provider = FakeProvider::new("fake-planner", "planner-model");
+        provider
+            .push_json_response("refine-proposal", &initial_plan)
+            .expect("script initial");
+        provider
+            .push_json_response("refine-refine-01-coarse-root", &refined_children)
+            .expect("script refinement");
+
+        let mut session = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut provider, &config)
+        })
+        .expect("initial coarse plan");
+        assert!(session.refinement_requested_ids().contains("coarse-root"));
+
+        with_index_inventory_for_test(|| {
+            refine_provider_subtree_with_provider(
+                repo,
+                &mut session,
+                "coarse-root",
+                1,
+                &mut provider,
+                &config,
+            )
+        })
+        .expect("refinement merges cleanly");
+        assert!(session.refinement_requested_ids().is_empty());
+        assert_eq!(
+            session.provider_assignment_tree()[0]
+                .child_assignments
+                .len(),
+            3
+        );
+        assert_eq!(session.dependency_waves().len(), 3);
+
+        // Escaping parent scope during refinement must fail closed.
+        let mut escape_provider = FakeProvider::new("fake-planner", "planner-model");
+        escape_provider
+            .push_json_response("refine-proposal", &initial_plan)
+            .expect("script initial");
+        escape_provider
+            .push_json_response(
+                "refine-refine-01-coarse-root",
+                &serde_json::json!({
+                    "assignments": [{
+                        "id": "escaped",
+                        "task": "Escape parent scope.",
+                        "fragment_ids": ["fragment-001", "fragment-002", "fragment-003"],
+                        "assigned_paths": [],
+                        "new_files": ["src/outside.py"]
+                    }]
+                }),
+            )
+            .expect("script escape");
+        let mut escape_session = with_index_inventory_for_test(|| {
+            propose_task_decomposition_with_provider(repo, "", spec, &mut escape_provider, &config)
+        })
+        .expect("initial coarse plan");
+        let error = with_index_inventory_for_test(|| {
+            refine_provider_subtree_with_provider(
+                repo,
+                &mut escape_session,
+                "coarse-root",
+                1,
+                &mut escape_provider,
+                &config,
+            )
+        })
+        .expect_err("refined child escaping parent scope must fail closed");
+        assert!(
+            format!("{error:#}").contains("outside parent 'coarse-root' scope"),
+            "{error:#}"
+        );
     }
 }

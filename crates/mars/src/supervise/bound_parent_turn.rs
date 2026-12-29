@@ -679,7 +679,7 @@ impl IsolatedWorkerAttemptEvidence {
             || report.target_path.is_some()
             || report.assigned_paths != worker.assigned_paths
             || report.semantic_symbols != worker.semantic_symbols
-            || report.semantic_modules != worker.semantic_modules
+            || !semantic_modules_match_declared(&report.semantic_modules, &worker.semantic_modules)
             || report.claim_token != Some(self.claim().token.get())
             || report.semantic_intent_token != self.semantic_token
             || report.no_further_delegation != Some(true)

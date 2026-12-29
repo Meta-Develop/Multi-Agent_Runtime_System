@@ -22,15 +22,23 @@ The current implementation covers a local-first command-line slice:
 - `mars repo map` prints a read-only repository file map with coarse file
   categories and Git status while excluding runtime-only `.mars` output and
   local `.agents/temp`, `.agents/storage`, and `.agents/live` coordination data.
-- `mars repo map --semantic` builds a parser-backed Rust semantic map for modules, symbols, impls, imports, public re-exports, module declarations, import dependencies, and parse errors.
+- `mars repo map --semantic` builds a bounded, parser-backed semantic map for
+  **Rust** (`.rs`), **Python** (`.py`, `.pyi`), **TypeScript/JavaScript**
+  (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, including regex literals, JSX
+  text in `.tsx`/`.jsx`, and UTF-8-safe string/template escapes), and **Go**
+  (`.go`, including UTF-8-safe string/rune escapes), covering modules/packages,
+  symbols (functions, classes/structs, methods with receivers,
+  interfaces/traits, type aliases, enums, exported consts/vars), impls, imports,
+  re-exports, import dependencies, and typed parse/read/unsupported errors while
+  enforcing no-follow and file/total byte limits.
 - `mars repo map --allow-incomplete` (not with `--semantic`) still prints the
   map when an ordinary repository directory cannot be opened or listed because
   of a permission error: the directory itself is listed, its contents are
   omitted, and the result reports `complete: false` with one
   `permission_denied` warning per unreadable directory. The default map and
   every cleanliness, containment and admission check stay strict.
-- `mars repo query symbol <name>` and `mars repo query path <path>` search the semantic Rust map.
-- `mars repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed Rust paths.
+- `mars repo query symbol <name>` and `mars repo query path <path>` search the semantic map across all adapted languages (Rust, Python, TypeScript/JavaScript, and Go).
+- `mars repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed paths across adapted languages (and surfaces typed `unsupported` errors for unadapted languages).
 - `mars coord preview/claim/status/release/release-agent` provides standalone
   repo-local semantic intent coordination for paths, modules, and symbols
   without automatic task planning.
@@ -98,8 +106,9 @@ The current implementation covers a local-first command-line slice:
   with the same inner command, cwd, status and exit code; every execution must be claimed.
   Claims are never unwrapped, so a claimed `-c` wrapper cannot stand in for native `-lc`.
   Validation entries cite distinct successful command entries with the same command array.
-  Generated goal/provider lowering
-  does not emit Researchers. For source packets, an operator-authored Researcher assignment
+  A typed sharded exploration goal can also generate terminal Researcher or Auditor
+  assignments through deterministic lowering. For source packets, an
+  operator-authored Researcher assignment
   may declare `"source_inputs": [{"path": "review-packets/source.diff", "sha256": "<64 lowercase hex digits>"}]`.
   These are exact, non-hidden, repo-relative regular files **already present in the selected
   managed snapshot**, not parent-machine paths. Prepare/commit the packet in the chosen
@@ -445,7 +454,12 @@ tombstone.
 Hard path claims remain the write boundary. Semantic intents sit earlier in the
 workflow as a planning and coordination layer: blocking conflicts can prevent an
 intent from being claimed, while advisory conflicts can warn about likely
-overlap without reserving files. MVP semantic analysis is Rust-only.
+overlap without reserving files. Built-in semantic analysis and strictly
+language-aware symbol-level merge conflict classification cover Rust, Python,
+TypeScript/JavaScript, and Go (so language-specific syntax such as Rust
+`#[...]` attributes, TypeScript `#private` fields, and Go `return "..."`
+statements are never misclassified as `ImportOnly`, while unadapted source
+languages emit typed `unsupported` diagnostics rather than failing the scan).
 
 ```bash
 mars coord preview agent-a --path crates/mars/src/lib.rs --symbol WorktreeManager --repo . --json
@@ -875,3 +889,146 @@ Durable project guidance under `.agents/docs`, `.agents/skills`, and
 `.agents/workflows` may appear in repository maps. Local-only agent scratch
 state under `.agents/temp`, `.agents/storage`, and `.agents/live` is excluded
 from repository maps, semantic maps, and task-path proposal helpers.
+
+## Contract-first run state
+
+A validated `contract_first` plan section binds the freeze assignment, frozen
+paths and executable checks for both waves. A finalized pre-work verification
+decision can use these plan-owned commands as the declared verification path.
+Acceptance still requires supervisor-observed execution and an identical
+candidate binding afterward.
+
+`reports/contract-freeze.json` records the primary HEAD, reviewed tree and
+patch binding, frozen commit, and paths. The frozen commit lives in the
+repository object database. Managed implementation branches retain the
+commit through their creation OID and carry a frozen-base binding in the
+authenticated management registry. Ordinary `RunRetirement` removes eligible
+lane branches and registry records, leaving no extra snapshot ref to clean up.
+Dirty or otherwise ineligible lanes retain their branch under the usual
+retirement rules.
+
+Merge preview verifies the worktree is still at its frozen commit and the
+primary HEAD descends from the original base. It requires exact tree entries
+for frozen paths and for paths changed by the lane, then captures a projected
+candidate tree against the current primary HEAD. The normal freshness and
+review checks bind that HEAD, the lane's HEAD and the resulting diff.
+
+An approved revision persists the existing `assignments/plan-revision-<N>.json`
+before dispatch. Upon acceptance, `reports/contract-refreeze-<N>.json` records
+the new tree and the prior freeze as its source base. The registry marks lanes
+from the prior freeze superseded, and merge preview refuses those lanes.
+Their evidence cannot establish publication readiness for the revision.
+The schema contracts are `schemas/contract-first-v1.schema.json` and
+`schemas/contract-freeze-v1.schema.json`.
+
+## Sharded exploration evidence
+
+A `sharded_exploration` goal is lowered before provider planning. The
+`--shard-preview` option on `mars plan --from-goal` emits a deterministic
+portable manifest. Its content address covers the exact file, blob, and selected symbol
+identities, pinned snapshot, limits, resolved strategy, ordered shard IDs,
+and goal. A plan load with repository context re-enumerates the manifest from
+Git. Launch requires the pinned commit at HEAD and the usual clean managed
+worktree admission. Snapshot and comparison commits require 40-character
+hexadecimal SHA-1 OIDs. Enumeration is bounded to 100,000 Git tree entries
+and 64 MiB of candidate blob data across the run. Per-shard limits include
+8 KiB of combined path and symbol text and 128 symbol identities.
+The scheduler records a repository-keyed HMAC over the
+run ID and manifest in the private `assignments/shard-manifest.json` artifact.
+The normalized plan digest also binds the manifest in the authenticated
+scheduler checkpoint.
+
+`shard_coverage` in the supervisor final and collect reports binds the
+manifest digest and lists each shard as `accepted`, `rejected`, `incomplete`,
+or `unexecuted`. Missing read evidence, mismatched scope, changed files,
+and missing or non-accepting review-lens aggregates prevent complete coverage.
+Resume and operator-rejection finalization recompute coverage using the
+authenticated manifest and retained shard evidence. The reducer normalizes
+repo-relative finding locations, sorts by severity, path list, and message,
+and deduplicates exact findings. Incomplete waves yield an empty reduced
+findings list and an unsuccessful run. Repository shard targets are separate
+from operator-supplied `source_inputs` packets.
+
+## Authenticated design decisions and source-code citations
+
+Repository-wide architectural design decisions are persisted in the
+Git-common `authenticated-decision-registry-v1` snapshot namespace via
+`DecisionStore`, shared across primary and linked agent worktrees. Contradictory
+resolutions over overlapping `DecisionScope` keys fail closed before persist.
+Open claims enforce owning-assignment checks across `resolve_claim`,
+`supersede_claim`, `reconcile_decision`, and `supersede_decision`, and
+reconciling or superseding an active record without explicit scope flags
+preserves its previous `DecisionScope`.
+
+Beyond plan-time (`decision_refs`) and merge-arbitration checks, source files
+may embed machine-checkable citations in comments using
+`MARS_DECISION_REF(question_key=resolution)`. The static scanner
+(`scan_source_decision_citations` / `verify_source_decision_citations`) enforces
+MARS's bounded, streaming, no-follow file-reading invariants:
+
+- Full repository scans enumerate Git-tracked regular files from the repository
+  index when present (falling back to a descriptor-bound no-follow directory
+  walk on empty-index/non-Git directories), so untracked build output is not
+  read while legitimate nested tracked directories such as `src/target/` remain
+  scanned.
+- Every path component is opened without following symlinks (`O_NOFOLLOW` /
+  descriptor checks); explicit CLI `--paths` entries are validated strictly
+  (missing, root-ignored, or symlinked targets/parents fail closed), while
+  post-work candidate diff verification uses `ScanFilterPolicy::AllowDeleted`
+  so deleted files in a diff do not trigger false failures.
+- Binary/non-UTF-8 files (detected via NUL bytes or invalid UTF-8) and symlinks
+  are skipped without following links. Text files are read through a streaming
+  line reader bounded at 64 KiB per line, 16 MiB per text file, 256 MiB total
+  text bytes, 32,768 files, directory depth 64, and 4,096 parsed citations;
+  exceeding any bound fails closed rather than silently skipping large source
+  files.
+- All verification failures and invalidation reports emit normalized
+  repository-relative paths and 1-based line numbers, never absolute host paths.
+- Repositories with zero citations and no `DecisionStore` pass cleanly without
+  creating store state; missing store state when citations exist fails closed.
+
+### Post-work verification integration
+
+`post_work_verification::check_candidate` automatically verifies
+`MARS_DECISION_REF(question_key=resolution)` citations across every modified or
+added file in an execution candidate's worktree (both with and without a
+deferred post-work verification contract) against the repository's
+authenticated `DecisionStore`. Any malformed, unresolved, unknown, or stale
+citation rejects the candidate before parent review. `mars decision verify`
+(with worktree-bounded `--repo` and existing non-symlink `--paths` options) is
+also recognized as a deterministic verification check command in post-work
+verification.
+
+### Downstream invalidation propagation and recovery
+
+When an existing decision is resolved, reconciled, or superseded through
+`DecisionStore` (`resolve_claim_with_propagation`, `reconcile_decision`,
+`supersede_decision`) or the CLI (`mars decision resolve` / `reconcile` /
+`supersede`), MARS scans Git-tracked regular files for citations of that
+`question_key` whose resolution is now stale (or all citations when superseded
+without replacement) and emits a `DecisionPropagationReport` containing:
+
+- A bounded `DecisionInvalidationReport` listing stale `path:line` sites (up to
+  512 sites / 128 target paths), old vs. new resolution, and sorted grouped
+  target paths.
+- Deterministic, single-generation bounded `DecisionFollowUpCandidate` items
+  (`follow_up_queue::decision_invalidation_follow_up_candidates_with_truncation`,
+  capped at 16 candidates) carrying the reconciled `DecisionRef` and scoped
+  repo-relative paths, optionally persisted via `--emit-follow-up-queue <path>`.
+- Deterministic, blocking `EscalationProposal` inputs
+  (`supervise::escalation::decision_invalidation_escalation_proposals_with_truncation`,
+  capped at 16 proposals) with kind `architecture_conflict`, ingestible into
+  `RunEscalationLedger` via `RunEscalationLedger::ingest_decision_invalidation`
+  (and optionally persisted as ledger records via `--emit-escalations <path>`).
+- Explicit `truncated`, `follow_up_candidates_truncated`, and
+  `escalation_proposals_truncated` booleans whenever any bound truncates output.
+
+Read-only recovery is provided by `DecisionStore::recompute_invalidation_for_question`
+and `mars decision invalidations --repo <path> --question-key <key>`, which
+recompute the full propagation report and optional follow-up/escalation
+artifacts from the persisted `DecisionStore` without mutating state. During
+non-simulation supervisor runs, the scheduler also snapshots existing
+`DecisionStore` resolutions before waves and invokes
+`RunEscalationLedger::ingest_decision_invalidation` if a decision transitions
+mid-run with stale tracked citations so blocking escalation records are
+captured in the run's escalation ledger.

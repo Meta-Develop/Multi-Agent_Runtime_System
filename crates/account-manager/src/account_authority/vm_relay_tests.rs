@@ -285,3 +285,138 @@ fn binding_digest_matches_the_doctor_contract() {
     );
     assert_eq!(vm_binding_sha256("authority", &binding), expected);
 }
+
+#[test]
+fn relay_admits_only_selectable_models_without_a_designated_auxiliary() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    assert_eq!(plain.auxiliary_model_id(), None);
+    assert_eq!(relay_models(&plain).unwrap(), vec!["claude-fixture"]);
+}
+
+#[test]
+fn relay_admits_the_catalog_designated_auxiliary_without_duplicates() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    let with_aux = plain
+        .clone()
+        .with_auxiliary_model_id(Some("claude-aux-fixture".into()))
+        .unwrap();
+    assert_eq!(with_aux.auxiliary_model_id(), Some("claude-aux-fixture"));
+    assert_ne!(with_aux.sha256, plain.sha256);
+    with_aux
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .unwrap();
+    assert_eq!(
+        relay_models(&with_aux).unwrap(),
+        vec!["claude-fixture", "claude-aux-fixture"]
+    );
+    let already_selectable = plain
+        .with_auxiliary_model_id(Some("claude-fixture".into()))
+        .unwrap();
+    assert_eq!(
+        relay_models(&already_selectable).unwrap(),
+        vec!["claude-fixture"]
+    );
+}
+
+#[test]
+fn catalog_refuses_malformed_or_unsealed_auxiliary_model_ids() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (_session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let plain = catalog(&registry, &binding);
+    for bad in ["", " claude", "claude aux", "claude\n", "-claude", "a/b"] {
+        assert!(
+            plain
+                .clone()
+                .with_auxiliary_model_id(Some(bad.into()))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    let mut tampered = plain.clone();
+    tampered.auxiliary_model_id = Some("claude-injected".into());
+    assert!(tampered
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .is_err());
+    tampered.auxiliary_model_id = Some("bad id".into());
+    tampered.sha256 = tampered.digest().unwrap();
+    assert!(tampered
+        .validate(&authority_id_for(registry.metadata_path()), &binding)
+        .is_err());
+}
+
+fn write_managed_claude_catalog(home: &Path, aux: bool) {
+    let dir = home.join("cache/model-catalog");
+    fs::create_dir_all(&dir).unwrap();
+    let mut models = vec![serde_json::json!({
+        "id": "claude-main-fixture",
+        "section": "main",
+        "thinking": {
+            "type": "effort",
+            "effort_options": [{"id": "low"}, {"id": "high"}]
+        },
+        "runtime": {"effort_levels": ["low", "high"], "default_effort": "high"}
+    })];
+    if aux {
+        models.push(serde_json::json!({
+            "id": "claude-aux-from-cache",
+            "section": "overflow",
+            "thinking": {"type": "none"}
+        }));
+    }
+    let catalog = serde_json::json!({
+        "version": 2,
+        "fetchedAt": 1_797_889_531_499i64,
+        "catalog": {"surface": "cc", "config": {"models": models}}
+    });
+    fs::write(
+        dir.join("managed.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+}
+
+fn production_catalog(data: &Path, home_dir: &Path, aux: bool) -> VmCamCatalog {
+    let registry = registry_with_selected_account(data);
+    let home = private_home(data);
+    write_managed_claude_catalog(&home, aux);
+    let binding = registry.selected_binding(CLAUDE_CODE).unwrap().unwrap();
+    let adapter =
+        providers::claude_code::ClaudeCodeAdapter::with_home(home_dir).with_data_dir(data);
+    let context = Arc::new(
+        AuthorityContext::new(StoredAccountRegistry::new(registry.metadata_path()))
+            .without_registry_fallback()
+            .with_adapter(Arc::new(adapter)),
+    );
+    prepare_session("egress", context, binding)
+        .unwrap()
+        .catalog()
+        .unwrap()
+}
+
+#[test]
+fn production_catalog_designates_the_auxiliary_from_the_managed_cache_end_to_end() {
+    let data = tempfile::tempdir().unwrap();
+    let ambient = tempfile::tempdir().unwrap();
+    let catalog = production_catalog(data.path(), ambient.path(), true);
+    assert_eq!(catalog.auxiliary_model_id(), Some("claude-aux-from-cache"));
+    assert_eq!(
+        relay_models(&catalog).unwrap(),
+        vec!["claude-main-fixture", "claude-aux-from-cache"]
+    );
+}
+
+#[test]
+fn production_catalog_leaves_the_auxiliary_unset_without_a_designating_cache_entry() {
+    let data = tempfile::tempdir().unwrap();
+    let ambient = tempfile::tempdir().unwrap();
+    let catalog = production_catalog(data.path(), ambient.path(), false);
+    assert_eq!(catalog.auxiliary_model_id(), None);
+    assert_eq!(relay_models(&catalog).unwrap(), vec!["claude-main-fixture"]);
+}

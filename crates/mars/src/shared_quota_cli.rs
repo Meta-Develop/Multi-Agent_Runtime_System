@@ -68,6 +68,18 @@ struct OperatorRoute {
     // account. Omit it when the provider supplied no weekly observation.
     #[serde(default)]
     weekly_exhaustion: Option<WeeklyAllowanceExhausted>,
+    /// Registered account (by id) this coordinator route draws from. When
+    /// present, reservations and settlements are recorded in the durable account
+    /// usage ledger against that exact account incarnation; an account that is
+    /// not a complete registered account of the runtime's provider refuses the
+    /// whole trust file. Omit it to keep the route out of the durable ledger.
+    #[serde(default)]
+    registered_account: Option<String>,
+    /// Allowance units of the account's weekly window. Required for a hard
+    /// ceiling configured on the registered account to be evaluated: without a
+    /// known capacity the durable ledger refuses a bound dispatch (fail closed).
+    #[serde(default)]
+    weekly_capacity_units: Option<u64>,
 }
 
 impl OperatorTrust {
@@ -105,6 +117,7 @@ impl OperatorTrust {
             ) || !runtimes.insert(&route.runtime)
                 || route.account_id == 0
                 || route.dispatch_units == 0
+                || route.weekly_capacity_units.is_some_and(|units| units == 0)
                 || route.weekly_exhaustion.is_some_and(|observation| {
                     observation.observed_at_secs == 0
                         || observation
@@ -183,19 +196,58 @@ impl OperatorTrust {
         self.routes
             .into_iter()
             .map(|route| {
+                let mut admission = CoordinatorAccountAdmission::new(
+                    client.clone(),
+                    route.account_id,
+                    self.host_id,
+                    route.dispatch_units,
+                )?
+                .with_weekly_exhaustion(route.weekly_exhaustion)
+                .with_weekly_capacity_units(route.weekly_capacity_units);
+                if let Some(registered) = route.registered_account.as_deref() {
+                    admission = bind_durable_usage(admission, &route.runtime, registered)?;
+                }
                 Ok(SharedAccountRoute {
                     runtime: route.runtime,
-                    admission: CoordinatorAccountAdmission::new(
-                        client.clone(),
-                        route.account_id,
-                        self.host_id,
-                        route.dispatch_units,
-                    )?
-                    .with_weekly_exhaustion(route.weekly_exhaustion),
+                    admission,
                 })
             })
             .collect()
     }
+}
+
+/// Attach the durable account usage ledger to a coordinator route, addressed by
+/// the exact registered account incarnation frozen now.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bind_durable_usage(
+    admission: CoordinatorAccountAdmission,
+    runtime: &str,
+    registered_account: &str,
+) -> Result<CoordinatorAccountAdmission> {
+    let sink = crate::account_usage_sink::AccountManagerUsageSink::for_registered_account(
+        runtime,
+        registered_account,
+    )
+    .ok_or_else(|| {
+        anyhow!("shared-account route names a registered account that is not a complete account of its provider")
+    })?;
+    let key = crate::account_admission::SharedAllowanceKey::new(
+        runtime,
+        registered_account,
+        "coordinator",
+        "shared",
+    )
+    .map_err(|_| anyhow!("shared-account route names an invalid registered account identifier"))?;
+    Ok(admission.with_durable_usage(std::sync::Arc::new(sink), key))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn bind_durable_usage(
+    _admission: CoordinatorAccountAdmission,
+    _runtime: &str,
+    _registered_account: &str,
+) -> Result<CoordinatorAccountAdmission> {
+    bail!("durable account usage recording is unsupported on this platform")
 }
 
 fn require_absolute(path: &Path) -> Result<()> {

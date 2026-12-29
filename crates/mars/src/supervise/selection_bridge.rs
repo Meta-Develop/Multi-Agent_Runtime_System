@@ -43,6 +43,8 @@ use crate::selection::{
 use coding_agent_manager_lib::account_authority::{
     ModelsObservation, ObservationOutcome, ObservedModel, QuotaObservation,
 };
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+use coding_agent_manager_lib::{model::QuotaSnapshot, usage_ledger::LearnedBurnRate};
 use std::path::Path;
 
 #[path = "selection_preflight.rs"]
@@ -95,12 +97,46 @@ pub(super) struct AdvertisedCatalogSet {
     pub claude_usage: Option<crate::runtime_adapter::claude::ClaudeUsageObservation>,
     pub vibe_usage: Option<crate::runtime_adapter::vibe::VibeUsageObservation>,
     cursor_evidence_gap: Option<CursorCatalogEvidenceGap>,
+    /// Optional runtimes dropped for lack of an eligible launch account.
+    /// Initial selection and replay construct no executable-backed catalog
+    /// for them; configured quota parity sees only an empty, forbidden one.
+    dropped_runtimes: BTreeSet<String>,
 }
 
 impl AdvertisedCatalogSet {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn empty() -> Self {
         Self::default()
+    }
+
+    /// Drop every Cursor advertisement, including the evidence gap that
+    /// would otherwise still construct a Cursor catalog for selection.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn clear_cursor(&mut self) {
+        self.cursor = None;
+        self.cursor_evidence_gap = None;
+    }
+
+    /// Record an optional runtime dropped for lack of an eligible launch
+    /// account, so neither initial selection nor replay can rebuild its
+    /// catalog from a frozen executable and operator priors.
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    pub(super) fn mark_runtime_dropped(&mut self, runtime: SupervisorRuntime) {
+        self.dropped_runtimes
+            .insert(runtime_name(runtime).to_string());
+    }
+
+    fn runtime_dropped(&self, runtime: SupervisorRuntime) -> bool {
+        self.dropped_runtimes.contains(runtime_name(runtime))
+    }
+
+    /// The frozen catalog executable for `runtime`, withheld when the runtime
+    /// was dropped.
+    fn bound_catalog_program(&self, runtime: SupervisorRuntime) -> Option<PathBuf> {
+        if self.runtime_dropped(runtime) {
+            return None;
+        }
+        super::runtime_executables::bound_catalog_program(runtime)
     }
 
     #[cfg(test)]
@@ -476,6 +512,7 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
         claude_usage,
         vibe_usage,
         cursor_evidence_gap,
+        dropped_runtimes: BTreeSet::new(),
     })
 }
 
@@ -541,25 +578,40 @@ fn observe_optional_live_vibe_catalog(
 
 /// Both the ambient cache and a managed model observation can advertise Claude.
 /// Filter them together once, before freezing live inputs for selection and retries.
+///
+/// Readiness is evaluated against the EXACT account each Claude observation
+/// names (the account the run resolved or froze), never blindly against the
+/// provider's default; `ready(deadline, None)` is asked only when no Claude
+/// account was observed (ambient catalog only). An unready account is dropped
+/// on its own, and Claude disappears entirely only when no account is ready.
 pub(super) fn admit_live_secondary_claude(
     primary: SupervisorRuntime,
     child_timeout_seconds: u64,
     advertised: &mut AdvertisedCatalogSet,
     accounts: &mut Vec<(SupervisorRuntime, AccountObserveResult)>,
-    ready: impl FnOnce(u64) -> bool,
+    ready: impl Fn(u64, Option<&str>) -> bool,
 ) {
     let claude = SupervisorRuntime::ClaudeCode;
+    let has_claude_account = accounts.iter().any(|(runtime, _)| *runtime == claude);
     if primary == claude
-        || (advertised.claude.is_none()
-            && advertised.claude_usage.is_none()
-            && !accounts.iter().any(|(runtime, _)| *runtime == claude))
+        || (advertised.claude.is_none() && advertised.claude_usage.is_none() && !has_claude_account)
     {
         return;
     }
     let deadline = crate::execution_backend::unix_millis()
         .ok()
         .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
-    if !deadline.is_some_and(ready) {
+    let any_ready = match deadline {
+        None => false,
+        Some(deadline) if has_claude_account => {
+            accounts.retain(|(runtime, observation)| {
+                *runtime != claude || ready(deadline, Some(&account_identity(observation)))
+            });
+            accounts.iter().any(|(runtime, _)| *runtime == claude)
+        }
+        Some(deadline) => ready(deadline, None),
+    };
+    if !any_ready {
         advertised.claude = None;
         advertised.claude_usage = None;
         accounts.retain(|(runtime, _)| *runtime != claude);
@@ -1001,6 +1053,10 @@ pub(super) struct SupervisorAutomaticSelectionState {
     accepted_task_cost_observations: Vec<selection::AcceptedTaskCostObservation>,
     this_run_outcomes: Vec<OutcomeRecord>,
     this_run_exclusions: Vec<String>,
+    /// Run whose immutable launch bindings restrict replayed role selection.
+    run_id: Option<String>,
+    primary_runtime: Option<SupervisorRuntime>,
+    automatic_default_review_lenses: bool,
 }
 
 impl PartialEq for SupervisorAutomaticSelectionState {
@@ -1020,6 +1076,8 @@ impl PartialEq for SupervisorAutomaticSelectionState {
             && self.accepted_task_cost_observations == other.accepted_task_cost_observations
             && self.this_run_outcomes == other.this_run_outcomes
             && self.this_run_exclusions == other.this_run_exclusions
+            && self.primary_runtime == other.primary_runtime
+            && self.automatic_default_review_lenses == other.automatic_default_review_lenses
     }
 }
 
@@ -1113,6 +1171,7 @@ fn live_catalog_selection_input(
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -1121,6 +1180,8 @@ fn live_catalog_selection_input(
             observation_revision: catalog_revision,
             observation_source: None,
             admission_provenance: admission_provenance.to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: None,
         });
     }
@@ -1649,7 +1710,13 @@ fn initialize_supervisor_selection_with_task_binding(
             selection_preflight_failure: None,
         });
     }
-    let account_observations = account_catalog_set_for_primary(runtime, account_observations)?;
+    // Rank exactly the accounts that are both configured and observed, as
+    // normal intake does: an unconfigured observed sibling never joins the
+    // catalog union or source resolution, and the same set seeds live replay.
+    let account_observations = scope_observations_to_configured_accounts(
+        &account_catalog_set_for_primary(runtime, account_observations)?,
+        &IntakeQuotaScope::from_quota(quota.context, BTreeSet::new()),
+    );
     let account_observation = account_observations
         .iter()
         .find(|(observed_runtime, _)| *observed_runtime == runtime)
@@ -1665,9 +1732,11 @@ fn initialize_supervisor_selection_with_task_binding(
     } = quota;
 
     let automatic = plan.role_models.is_empty();
+    let explicit_auditor_override = plan.role_models.contains_key(&AgentRole::Auditor);
     // Resolve reachable execution roles and mandatory control gates. An unused
     // role preference cannot veto a bounded direct Worker assignment.
-    let roles = required_selector_roles(plan);
+    let contract_revision = assignment_shapes.contract_revision;
+    let roles = required_selector_roles_with_contract_revision(plan, contract_revision);
     if runtime == SupervisorRuntime::Cursor
         && advertised.cursor.is_none()
         && account_observation.is_none()
@@ -1686,11 +1755,13 @@ fn initialize_supervisor_selection_with_task_binding(
             selection_preflight::FrozenSupervisorSelectionInputs {
                 schema_version: 1,
                 plan_sha256: selection_preflight::plan_digest(plan)?,
+                contract_revision,
                 roles: BTreeMap::new(),
                 unavailable: roles
                     .iter()
                     .map(|role| (*role, detail.to_string()))
                     .collect(),
+                launch_accounts: BTreeMap::new(),
             },
         )?;
         let aggregate = selection_preflight::refusal_message(&report)?;
@@ -1715,8 +1786,10 @@ fn initialize_supervisor_selection_with_task_binding(
     let mut frozen_inputs = selection_preflight::FrozenSupervisorSelectionInputs {
         schema_version: 1,
         plan_sha256: selection_preflight::plan_digest(plan)?,
+        contract_revision,
         roles: BTreeMap::new(),
         unavailable: BTreeMap::new(),
+        launch_accounts: BTreeMap::new(),
     };
     let frozen_quota_ledger =
         selection_preflight::freeze_quota_ledger(quota_context, quota_ledger)?;
@@ -1724,6 +1797,15 @@ fn initialize_supervisor_selection_with_task_binding(
         Some(ledger) => Some(ledger.shared_account.clone()),
         None => super::account_quota::capture()?,
     };
+    // A runtime's launch account is the account its run binding is frozen to:
+    // the first scoped observation of that runtime. Authored role overrides
+    // and review lenses both bind to it.
+    let mut launch_accounts = BTreeMap::new();
+    for (observed_runtime, observation) in &account_observations {
+        launch_accounts
+            .entry(runtime_name(*observed_runtime).to_string())
+            .or_insert_with(|| account_identity(observation));
+    }
     let mut base_forbidden_runtimes = BTreeMap::new();
     let mut base_pools = BTreeMap::new();
     for role in roles.iter().copied() {
@@ -1761,12 +1843,15 @@ fn initialize_supervisor_selection_with_task_binding(
                 Some(&routing_features),
                 frozen_policy.as_ref(),
             )?;
+            if let Some(history) = history {
+                seed_live_switch_cost_from_outcome_history(history);
+            }
             if let Some(task) = assignment_shapes.role_profile(plan, role)? {
                 input.task = task;
                 input.outcomes = history
                     .map(|snapshot| snapshot.outcomes_for(&input.task))
                     .unwrap_or_default();
-                input.catalogs = rebuild_selection_catalogs(SelectionCatalogRebuild {
+                let rebuilt = rebuild_selection_catalogs(SelectionCatalogRebuild {
                     role,
                     runtime,
                     catalog,
@@ -1776,6 +1861,12 @@ fn initialize_supervisor_selection_with_task_binding(
                     task: &input.task,
                     priors: &input.priors,
                 })?;
+                input.catalogs = rebuilt.catalogs;
+                // Every rebuild carries its per-account candidate bindings.
+                input
+                    .constraints
+                    .forbidden_candidates
+                    .extend(rebuilt.account_forbidden);
                 let rebuilt_count = input.catalogs.len();
                 append_vibe_catalog(
                     &mut input.catalogs,
@@ -1783,7 +1874,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     input.debug_override.as_ref(),
                     &input.task,
                     &input.priors,
-                    advertised.vibe.as_ref(),
+                    advertised,
                 )?;
                 append_deepseek_worker_catalog(
                     &mut input.catalogs,
@@ -1792,14 +1883,13 @@ fn initialize_supervisor_selection_with_task_binding(
                     &input.task,
                     &input.priors,
                 )?;
-                append_antigravity_catalog(
+                append_advertised_antigravity_catalog(
                     &mut input.catalogs,
                     role,
                     input.debug_override.as_ref(),
                     &input.task,
                     &input.priors,
-                    advertised.antigravity.as_ref(),
-                    advertised.antigravity_usage.as_ref(),
+                    advertised,
                 )?;
                 if input.catalogs.len() != rebuilt_count {
                     if let Some(primary_pool) = input
@@ -1831,6 +1921,7 @@ fn initialize_supervisor_selection_with_task_binding(
             }
             apply_live_runtime_usage_pools(&mut input.pools, admission, advertised);
             constrain_depth_budget_runtimes(&mut input, role, quota_ledger)?;
+            exclude_dropped_runtimes(&mut input, advertised, quota_context);
             ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
@@ -1840,6 +1931,12 @@ fn initialize_supervisor_selection_with_task_binding(
                 &mut input,
                 quota_context.is_some(),
             );
+            if contract_revision && role == AgentRole::ChildOrchestrator {
+                enforce_unmanaged_child_orchestrator_launch_selection(
+                    &mut input,
+                    quota_context.is_some(),
+                );
+            }
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
                 enforce_source_input_capable_researcher_selection(
@@ -1847,12 +1944,30 @@ fn initialize_supervisor_selection_with_task_binding(
                     quota_context.is_some(),
                 );
             }
-            selection_preflight::apply_frozen_quota(
+            selection_preflight::apply_frozen_quota_choosing_account(
                 &mut input,
                 runtime,
                 quota_context,
                 frozen_quota_ledger.as_ref(),
+                |durable_pools| {
+                    observed_source_account_in_pools(
+                        &account_observations,
+                        runtime,
+                        quota_context,
+                        durable_pools,
+                    )
+                },
             )?;
+            selection_preflight::bind_role_override_to_launch_account(
+                &mut input,
+                &launch_accounts,
+            )?;
+            // Same exact `(runtime, account_id)` eligibility as normal intake:
+            // configured AND observed, never a closed pool.
+            let observed_accounts = observed_accounts_by_runtime(&account_observations);
+            let role_scope =
+                IntakeQuotaScope::for_role_pools(quota_context, &observed_accounts, &input.pools);
+            forbid_out_of_scope_account_candidates(&mut input, &observed_accounts, &role_scope);
             if let Some(shared) = &shared_account {
                 let now = crate::budget_ledger::unix_now()?;
                 let requested_runtime = input
@@ -1904,6 +2019,9 @@ fn initialize_supervisor_selection_with_task_binding(
             }
         }
     }
+    // The launch accounts persist in the snapshot, so a saved preflight
+    // replays every authored override and lens on exactly the same account.
+    frozen_inputs.launch_accounts = launch_accounts;
     let mut report =
         selection_preflight::evaluate_supervisor_selection_preflight(plan, runtime, frozen_inputs)?;
     selection_preflight::annotate_current_catalog_version(
@@ -1996,16 +2114,26 @@ fn initialize_supervisor_selection_with_task_binding(
         )?;
     }
 
+    let auditor_provenance = decisions
+        .iter()
+        .find(|event| event.role == AgentRole::Auditor)
+        .map(|event| &event.provenance);
+    let launchable_runtimes = review_launchable_runtimes(runtime, &account_observations);
+    let default_lenses_selected = plan.review_lenses == default_supervisor_review_lenses();
+    let auditor_provenance_for_lenses = if automatic && !explicit_auditor_override {
+        auditor_provenance.filter(|provenance| provenance.normalized_input.debug_override.is_none())
+    } else {
+        None
+    };
     plan.role_models = resolved;
-    if automatic {
-        if plan.review_lenses == default_supervisor_review_lenses() {
-            bind_automatic_review_lenses_to_auditor_selection(plan)?;
-        } else {
-            validate_custom_review_lens_contracts(plan)?;
-        }
-    } else if plan.review_lenses == default_supervisor_review_lenses() {
-        if plan.role_models.contains_key(&AgentRole::Auditor) {
-            bind_automatic_review_lenses_to_auditor_selection(plan)?;
+    if default_lenses_selected {
+        if automatic || plan.role_models.contains_key(&AgentRole::Auditor) {
+            bind_automatic_review_lenses_to_auditor_selection(
+                plan,
+                auditor_provenance_for_lenses,
+                runtime,
+                &launchable_runtimes,
+            )?;
         }
     } else {
         validate_custom_review_lens_contracts(plan)?;
@@ -2033,6 +2161,9 @@ fn initialize_supervisor_selection_with_task_binding(
         state.unmanaged_child_orchestrator_assignments = unmanaged_child_orchestrator_assignments;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
+        state.primary_runtime = Some(runtime);
+        state.automatic_default_review_lenses =
+            default_lenses_selected && !explicit_auditor_override;
     }
     Ok(SupervisorSelectionResolution {
         mode: if automatic {
@@ -2102,7 +2233,30 @@ impl SupervisorAutomaticSelectionState {
             accepted_task_cost_observations: Vec::new(),
             this_run_outcomes: Vec::new(),
             this_run_exclusions: Vec::new(),
+            run_id: None,
+            primary_runtime: None,
+            automatic_default_review_lenses: false,
         })
+    }
+
+    /// Bind replayed selection to the run's immutable launch bindings: a
+    /// runtime whose account is already frozen only ranks that account.
+    pub(super) fn bind_run_id(&mut self, run_id: &str) {
+        self.run_id = Some(run_id.to_string());
+    }
+
+    pub(super) fn uses_automatic_default_review_lenses(&self) -> bool {
+        self.automatic_default_review_lenses
+    }
+
+    pub(super) fn review_launchable_runtimes(
+        &self,
+        fallback_primary: SupervisorRuntime,
+    ) -> BTreeSet<&'static str> {
+        review_launchable_runtimes(
+            self.primary_runtime.unwrap_or(fallback_primary),
+            &self.account_observations,
+        )
     }
 
     pub(super) fn validate_current_assignment(
@@ -2644,6 +2798,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
     weekly_continuation_source: Option<SupervisorRuntime>,
 ) -> Result<SupervisorReselection> {
     let advertised = state.advertised.clone();
+    // A runtime whose launch binding is already immutable can only launch on
+    // that account, so only that account may win a role on its catalog/quota.
+    let account_observations = restrict_observations_to_bound_accounts(
+        state.account_observations.clone(),
+        state.run_id.as_deref(),
+    );
     let mut next_decisions = state.decisions.clone();
     let mut ordered_roles = roles.to_vec();
     ordered_roles.sort();
@@ -2659,6 +2819,15 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             )
         })?;
         let mut input = previous.normalized_input.clone();
+        // Closure is re-derived from the live overlay below; the previous
+        // decision's closed-account exclusions must not outlive the closure.
+        // Any open sibling counts here: lifting a stale forbid is harmless
+        // because the live scope below re-forbids what is not eligible.
+        let previously_closed = closed_accounts_with_open_sibling(&input.pools, |_, _| true);
+        release_closed_account_forbids(&mut input, &previously_closed);
+        if let Some(history) = state.history.as_ref() {
+            seed_live_switch_cost_from_outcome_history(history);
+        }
         if let Some(assignment_id) = assignment_id {
             state.assignment_shapes.bind_input_with_parent(
                 assignment_id,
@@ -2675,16 +2844,21 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
                 })
                 .unwrap_or_default();
         }
-        let mut constructed = rebuild_selection_catalogs(SelectionCatalogRebuild {
+        let rebuilt = rebuild_selection_catalogs(SelectionCatalogRebuild {
             role,
             runtime,
             catalog,
             advertised: &advertised,
             account_observation: state.account_observation.as_ref(),
-            account_observations: &state.account_observations,
+            account_observations: &account_observations,
             task: &input.task,
             priors: &input.priors,
         })?;
+        let mut constructed = rebuilt.catalogs;
+        input
+            .constraints
+            .forbidden_candidates
+            .extend(rebuilt.account_forbidden);
         let constructed_count = constructed.len();
         append_vibe_catalog(
             &mut constructed,
@@ -2692,16 +2866,15 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             None,
             &input.task,
             &input.priors,
-            advertised.vibe.as_ref(),
+            &advertised,
         )?;
-        append_antigravity_catalog(
+        append_advertised_antigravity_catalog(
             &mut constructed,
             role,
             None,
             &input.task,
             &input.priors,
-            advertised.antigravity.as_ref(),
-            advertised.antigravity_usage.as_ref(),
+            &advertised,
         )?;
         if let Some(base_pools) = state.base_pools.get(&role) {
             for pool in base_pools {
@@ -2771,6 +2944,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             .cloned()
             .unwrap_or_default();
         input.catalogs = constructed;
+        exclude_dropped_runtimes(&mut input, &advertised, state.quota_context.as_ref());
         if role == AgentRole::Researcher {
             enforce_researcher_launch_capable_selection(&mut input, state.quota_context.is_some());
             let researcher_is_planning = assignment_id.map_or_else(
@@ -2894,6 +3068,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
                     quota_context,
                     state.quota_ledger.as_ref(),
                     &source_runtime,
+                    None,
                 )?;
             }
             if let Some(shared) = shared {
@@ -2902,6 +3077,15 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         }
         merge_this_run_outcomes_into_input(&mut input, &state.this_run_outcomes);
         constrain_depth_budget_runtimes(&mut input, role, state.quota_ledger.as_ref())?;
+        // Live replay ranks the same exact `(runtime, account_id)` pairs as
+        // frozen selection: configured and observed, never a closed pool.
+        let observed_accounts = observed_accounts_by_runtime(&account_observations);
+        let role_scope = IntakeQuotaScope::for_role_pools(
+            state.quota_context.as_ref(),
+            &observed_accounts,
+            &input.pools,
+        );
+        forbid_out_of_scope_account_candidates(&mut input, &observed_accounts, &role_scope);
 
         let routing_policy = previous.routing_policy.as_ref();
         let mut decision = select_with_live_switch_cost_for_policy(&input, routing_policy)
@@ -3122,6 +3306,18 @@ fn required_selector_roles(plan: &SupervisorPlan) -> Vec<AgentRole> {
     roles.into_iter().collect()
 }
 
+fn required_selector_roles_with_contract_revision(
+    plan: &SupervisorPlan,
+    contract_revision: bool,
+) -> Vec<AgentRole> {
+    let mut roles = required_selector_roles(plan);
+    if contract_revision && !roles.contains(&AgentRole::ChildOrchestrator) {
+        roles.push(AgentRole::ChildOrchestrator);
+        roles.sort_unstable();
+    }
+    roles
+}
+
 #[cfg(test)]
 fn all_selector_roles() -> &'static [AgentRole] {
     &[
@@ -3133,25 +3329,178 @@ fn all_selector_roles() -> &'static [AgentRole] {
     ]
 }
 
-fn bind_automatic_review_lenses_to_auditor_selection(plan: &mut SupervisorPlan) -> Result<()> {
+struct EligibleReviewLensCandidate<'a> {
+    runtime: SupervisorRuntime,
+    candidate: &'a CandidateKey,
+    total_score: u64,
+}
+
+impl EligibleReviewLensCandidate<'_> {
+    fn sort_key(&self) -> (u64, &str, &str, &str) {
+        (
+            self.total_score,
+            self.candidate.runtime.as_str(),
+            self.candidate.model.as_str(),
+            self.candidate.effort.as_str(),
+        )
+    }
+}
+
+pub(super) fn review_launchable_runtimes(
+    primary_runtime: SupervisorRuntime,
+    account_observations: &[(SupervisorRuntime, AccountObserveResult)],
+) -> BTreeSet<&'static str> {
+    if primary_runtime == SupervisorRuntime::Fake {
+        return BTreeSet::from([runtime_name(SupervisorRuntime::Fake)]);
+    }
+    let mut launchable = BTreeSet::new();
+    if primary_runtime != SupervisorRuntime::DeepSeek {
+        launchable.insert(runtime_name(primary_runtime));
+    }
+    for (observed_runtime, _) in account_observations {
+        if !matches!(
+            observed_runtime,
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake
+        ) && (*observed_runtime != SupervisorRuntime::Codex
+            || primary_runtime == SupervisorRuntime::Codex)
+        {
+            launchable.insert(runtime_name(*observed_runtime));
+        }
+    }
+    for local_runtime in [SupervisorRuntime::Antigravity, SupervisorRuntime::Vibe] {
+        if super::runtime_executables::bound_catalog_program(local_runtime).is_some_and(|program| {
+            super::runtime_executables::validate_executable(&program).is_ok()
+        }) {
+            launchable.insert(runtime_name(local_runtime));
+        }
+    }
+    launchable
+}
+
+pub(super) fn bind_automatic_review_lenses_to_auditor_selection(
+    plan: &mut SupervisorPlan,
+    auditor_provenance: Option<&SelectionProvenance>,
+    primary_runtime: SupervisorRuntime,
+    review_launchable_runtimes: &BTreeSet<&'static str>,
+) -> Result<()> {
     let selection = plan
         .role_models
         .get(&AgentRole::Auditor)
         .context("automatic selector did not resolve an auditor model")?;
-    let model = selection
+    let primary_model = selection
         .model
         .as_ref()
         .context("automatic selector returned a runtime-default auditor model")?;
-    for lens in &mut plan.review_lenses {
-        if let ReviewLensBackendConfig::Model {
+    let primary_effort = selection.reasoning_effort.clone();
+    // Respect explicit Auditor overrides by keeping all default lenses bound
+    // homogeneously to the user-authored Auditor choice.
+    let auditor_provenance = auditor_provenance
+        .filter(|provenance| provenance.normalized_input.debug_override.is_none());
+    let winning_auditor_runtime = auditor_provenance
+        .and_then(|provenance| provenance.choice.as_ref())
+        .and_then(|choice| runtime_from_name(&choice.candidate.runtime).ok())
+        .unwrap_or(primary_runtime);
+
+    let eligible_candidates: Vec<EligibleReviewLensCandidate<'_>> = auditor_provenance
+        .map(|provenance| {
+            let allowed_runtimes: BTreeSet<&'static str> = provenance
+                .normalized_input
+                .constraints
+                .allowed_runtimes
+                .iter()
+                .filter_map(|name| runtime_from_name(name).ok().map(runtime_name))
+                .collect();
+            provenance
+                .candidate_set
+                .iter()
+                .filter(|entry| entry.eligible)
+                .filter_map(|entry| {
+                    let runtime = runtime_from_name(&entry.candidate.runtime).ok()?;
+                    if !allowed_runtimes.contains(runtime_name(runtime)) {
+                        return None;
+                    }
+                    if !review_launchable_runtimes.contains(runtime_name(runtime)) {
+                        return None;
+                    }
+                    if runtime == SupervisorRuntime::DeepSeek {
+                        return None;
+                    }
+                    if runtime == SupervisorRuntime::Fake
+                        && winning_auditor_runtime != SupervisorRuntime::Fake
+                    {
+                        return None;
+                    }
+                    let total_score = entry
+                        .score
+                        .as_ref()
+                        .map_or(u64::MAX, |score| score.total_score_microunits);
+                    Some(EligibleReviewLensCandidate {
+                        runtime,
+                        candidate: &entry.candidate,
+                        total_score,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_distinct_candidate = eligible_candidates.iter().any(|entry| {
+        entry.runtime != winning_auditor_runtime || entry.candidate.model != *primary_model
+    });
+
+    let mut assigned_runtimes = BTreeSet::from([runtime_name(winning_auditor_runtime)]);
+    let mut assigned_models = BTreeSet::from([primary_model.clone()]);
+
+    for (index, lens) in plan.review_lenses.iter_mut().enumerate() {
+        let ReviewLensBackendConfig::Model {
+            backend_id,
             model: lens_model,
             reasoning_effort,
             ..
         } = &mut lens.backend
-        {
-            // Bind the authorized triple. Scope never invents an effort preference.
-            *lens_model = model.clone();
-            *reasoning_effort = selection.reasoning_effort.clone();
+        else {
+            continue;
+        };
+        if index == 0 || !has_distinct_candidate {
+            // Bind the authorized primary Auditor triple. Scope never invents an effort preference.
+            *backend_id = "automatic".to_string();
+            *lens_model = primary_model.clone();
+            *reasoning_effort = primary_effort.clone();
+            continue;
+        }
+
+        let selected = eligible_candidates
+            .iter()
+            .filter(|entry| !assigned_runtimes.contains(runtime_name(entry.runtime)))
+            .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            .or_else(|| {
+                eligible_candidates
+                    .iter()
+                    .filter(|entry| !assigned_models.contains(&entry.candidate.model))
+                    .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            })
+            .or_else(|| {
+                eligible_candidates
+                    .iter()
+                    .min_by(|a, b| a.sort_key().cmp(&b.sort_key()))
+            });
+
+        if let Some(chosen) = selected {
+            *lens_model = chosen.candidate.model.clone();
+            *reasoning_effort = Some(selector_effort_as_str(chosen.candidate.effort).to_string());
+            if chosen.runtime != winning_auditor_runtime {
+                *backend_id = backend_id_for_runtime_name(runtime_name(chosen.runtime))?
+                    .as_str()
+                    .to_string();
+            } else {
+                *backend_id = "automatic".to_string();
+            }
+            assigned_runtimes.insert(runtime_name(chosen.runtime));
+            assigned_models.insert(chosen.candidate.model.clone());
+        } else {
+            *backend_id = "automatic".to_string();
+            *lens_model = primary_model.clone();
+            *reasoning_effort = primary_effort.clone();
         }
     }
     Ok(())
@@ -3269,9 +3618,9 @@ impl SelectedReviewLens {
             }
             ReviewLensAuthority::LocalAuth { run_id } => {
                 if candidate.runtime == runtime_name(SupervisorRuntime::Antigravity) {
-                    require_antigravity_local_review()?;
+                    require_antigravity_local_review(run_id)?;
                 } else if candidate.runtime == runtime_name(SupervisorRuntime::Vibe) {
-                    require_vibe_local_review()?;
+                    require_vibe_local_review(run_id)?;
                 } else {
                     require_local_auth_review(run_id)?;
                 }
@@ -3314,13 +3663,30 @@ pub(super) fn frozen_review_account_binding(
                 .map(|binding| binding.to_selected_binding()),
             SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
                 .map(|binding| binding.to_selected_binding()),
+            // A managed Vibe / Antigravity run binding is the lens account: it is
+            // re-observed exactly and goes through the full lens binding check,
+            // and dispatch stages that same frozen managed home. Only a run with
+            // NO managed binding for the runtime takes the local-auth path.
             SupervisorRuntime::Antigravity => {
-                require_antigravity_local_review()?;
-                return Ok(None);
+                match authority::frozen_run_selected_binding(
+                    authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                    run,
+                ) {
+                    Some(binding) => Some(binding),
+                    None => {
+                        require_antigravity_local_review(run)?;
+                        return Ok(None);
+                    }
+                }
             }
             SupervisorRuntime::Vibe => {
-                require_vibe_local_review()?;
-                return Ok(None);
+                match authority::frozen_run_selected_binding(authority::VIBE_CLI_PROVIDER_ID, run) {
+                    Some(binding) => Some(binding),
+                    None => {
+                        require_vibe_local_review(run)?;
+                        return Ok(None);
+                    }
+                }
             }
             SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
         };
@@ -3340,8 +3706,24 @@ fn require_local_auth_review(run_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A managed Vibe / Antigravity run binding forbids the local-auth review
+/// path: the lens must use (and re-observe) that managed account instead.
 #[cfg(target_os = "linux")]
-fn require_antigravity_local_review() -> Result<()> {
+fn require_no_managed_review_binding(provider_id: &str, run_id: &str) -> Result<()> {
+    if crate::account_authority::managed_home_run_account_binding(provider_id, run_id).is_some() {
+        bail!(
+            "local-auth review is refused: the run froze a managed `{provider_id}` account binding"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_antigravity_local_review(run_id: &str) -> Result<()> {
+    require_no_managed_review_binding(
+        crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+        run_id,
+    )?;
     let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
         .context("Antigravity review lens requires a frozen executable binding")?;
     super::runtime_executables::validate_executable(&program)?;
@@ -3349,7 +3731,8 @@ fn require_antigravity_local_review() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn require_vibe_local_review() -> Result<()> {
+fn require_vibe_local_review(run_id: &str) -> Result<()> {
+    require_no_managed_review_binding(crate::account_authority::VIBE_CLI_PROVIDER_ID, run_id)?;
     let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe)
         .context("Vibe review lens requires a frozen executable binding")?;
     super::runtime_executables::validate_executable(&program)?;
@@ -3383,9 +3766,9 @@ pub(super) fn select_authored_review_lens(
             if runtime == SupervisorRuntime::Codex {
                 require_local_auth_review(run_id)?;
             } else if runtime == SupervisorRuntime::Antigravity {
-                require_antigravity_local_review()?;
+                require_antigravity_local_review(run_id)?;
             } else if runtime == SupervisorRuntime::Vibe {
-                require_vibe_local_review()?;
+                require_vibe_local_review(run_id)?;
             } else {
                 bail!("local-auth review is supported only for Codex, Antigravity, or Vibe");
             }
@@ -3482,24 +3865,39 @@ pub(super) fn select_authored_review_lens(
             .context("lens quota source")?
             .runtime
             .clone();
-        apply_live_quota_selection_input(&mut input, context, quota.ledger, source.as_str())?;
-    } else if let (Some(observation), Some(pool)) = (
-        observation,
-        input
+        apply_live_quota_selection_input(&mut input, context, quota.ledger, source.as_str(), None)?;
+    } else if let Some(observation) = observation {
+        // Evaluate the observed launch account's own pool, never a sibling's.
+        let observed_account = account_identity(observation);
+        let runtime_pools = input
             .pools
-            .iter_mut()
-            .find(|pool| pool.runtime == runtime.as_str()),
-    ) {
-        let (pressure_bp, reset_bp) = observation
-            .quota
-            .as_ref()
-            .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
-            .and_then(|category| category.content.as_ref())
-            .and_then(observed_quota_pressure_and_reset_basis_points)
-            .unwrap_or((0, None));
-        pool.pool_pressure_basis_points = pressure_bp;
-        pool.reset_remaining_basis_points = reset_bp;
-        pool.observation_revision = account_observation_revision(observation)?;
+            .iter()
+            .filter(|pool| pool.runtime == runtime.as_str())
+            .count();
+        if let Some(pool) = input.pools.iter_mut().find(|pool| {
+            pool.runtime == runtime.as_str()
+                && (runtime_pools == 1
+                    || pool.account_id.as_deref() == Some(observed_account.as_str())
+                    || pool
+                        .pool_reference
+                        .as_ref()
+                        .is_some_and(|reference| reference.account.as_str() == observed_account))
+        }) {
+            let quota = observed_account_quota(observation).unwrap_or_default();
+            pool.pool_pressure_basis_points = quota.pressure_bp;
+            pool.reset_remaining_basis_points = quota.reset_bp;
+            pool.expected_burn_before_reset_basis_points = quota.expected_burn_bp;
+            pool.observation_revision = account_observation_revision(observation)?;
+        }
+    }
+    match observation {
+        // The override names the observed launch account's own candidate key,
+        // so the lens evaluates the same account's quota and catalog that it
+        // launches on. `quota_source` stays untouched for exhaustion routing.
+        Some(observation) => {
+            bind_override_to_observed_account(&mut input, &account_identity(observation))?;
+        }
+        None => selection_preflight::bind_override_to_resolved_account(&mut input),
     }
     input.operational_observations = Some(live_operational_observations(&input));
     let mut decision = select_with_live_switch_cost_for_policy(&input, Some(receipt))?;
@@ -3546,6 +3944,39 @@ pub(super) fn select_authored_review_lens(
         decision,
         authority,
     })
+}
+
+/// Bind an authored lens override to the candidate key the selector generates
+/// for the observed launch account: the account name when the runtime has named
+/// pools, otherwise the sole pool's unnamed key. The override is never rebound
+/// to a different account (for example the one a quota source names), and a
+/// runtime without a pool for the observed account is refused.
+pub(super) fn bind_override_to_observed_account(
+    input: &mut SelectionInput,
+    observed_account: &str,
+) -> Result<()> {
+    let Some(request) = input.debug_override.as_ref() else {
+        return Ok(());
+    };
+    let runtime = request.candidate.runtime.clone();
+    let entries = selection::candidate_account_identities(input, &runtime);
+    let key_account = match entries.as_slice() {
+        // A sole pool without a recoverable identity is the observed account's own.
+        [(key_account, None)] => key_account.clone(),
+        _ => entries
+            .iter()
+            .find(|(_, identity)| identity.as_deref() == Some(observed_account))
+            .map(|(key_account, _)| key_account.clone())
+            .with_context(|| {
+                format!(
+                    "review lens launch account '{observed_account}' has no '{runtime}' pool in the assessed selection input"
+                )
+            })?,
+    };
+    if let Some(request) = input.debug_override.as_mut() {
+        request.candidate.account_id = key_account;
+    }
+    Ok(())
 }
 
 fn authored_override_runtime(
@@ -3899,6 +4330,10 @@ pub(super) fn select_normal_account_intake_with_history(
 struct NormalIntakeFeasibility {
     forbidden_primaries: BTreeSet<String>,
     feasible_primaries: Vec<SupervisorRuntime>,
+    /// Configured accounts and `(runtime, account_id)` pairs whose projected
+    /// durable pool is closed (exhausted or limit-closed). Final and fallback
+    /// intake selection only pick accounts inside this scope.
+    quota_scope: IntakeQuotaScope,
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -3914,6 +4349,13 @@ struct WholePlanCandidateContext<'a> {
     plan: &'a SupervisorPlan,
     admission: &'a SupervisorAdmissionPolicyInput,
     candidate_primary: SupervisorRuntime,
+    /// The candidate primary's only observed account, when exactly one is
+    /// registered; it names the launch account for operator-pool resolution.
+    candidate_account: Option<String>,
+    /// Accounts observed for the candidate's surviving runtime set.
+    observed_accounts: ObservedAccounts,
+    /// Configured accounts bounding eligibility next to the observed ones.
+    quota_scope: &'a IntakeQuotaScope,
     secondary_executables: &'a [(SupervisorRuntime, PathBuf)],
     quota_context: Option<&'a LiveQuotaSelectionContext>,
     quota_consumption: Option<&'a crate::optimizer::quota_pools::ConsumptionLedger>,
@@ -3933,23 +4375,363 @@ pub(super) fn bound_non_cam_secondary_executables() -> Vec<(SupervisorRuntime, P
     .collect()
 }
 
+/// Project the configured pools with authenticated consumption and durable
+/// accounting (operator limits, reserve floors, active reservations). Empty
+/// when no operator quota is attached; an unverifiable projection fails closed.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn validate_normal_intake_quota_projection(
+fn project_normal_intake_quota_pools(
     quota_context: Option<&LiveQuotaSelectionContext>,
     quota_consumption: Option<&crate::optimizer::quota_pools::ConsumptionLedger>,
-) -> Result<()> {
+) -> Result<Vec<RuntimePoolState>> {
     let Some(quota_context) = quota_context else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let consumption = quota_consumption
         .context("quota-aware normal intake requires an authenticated quota consumption ledger")?;
-    let projected =
-        selection::fail_closed_quota_selector_input(&quota_context.config.pools, consumption)
-            .map_err(|error| anyhow!("quota-aware normal intake failed closed: {error}"))?;
-    selection::runtime_pool_states(&projected).map_err(|error| {
-        anyhow!("quota-aware normal intake pool projection failed closed: {error}")
-    })?;
-    Ok(())
+    let accounting = live_pool_accounting(&quota_context.config)?;
+    project_durable_quota_pools(&quota_context.config, consumption, &accounting)
+        .map_err(|error| anyhow!("quota-aware normal intake failed closed: {error}"))
+}
+
+/// Selector pool states of `config` under `ledger` and per-pool `accounting`.
+fn project_durable_quota_pools(
+    config: &crate::optimizer::quota_pools::QuotaConfig,
+    ledger: &crate::optimizer::quota_pools::ConsumptionLedger,
+    accounting: &BTreeMap<
+        crate::optimizer::quota_pools::PoolKey,
+        crate::optimizer::quota_pools::PoolAccounting,
+    >,
+) -> Result<Vec<RuntimePoolState>> {
+    let projected = selection::fail_closed_quota_selector_input_with_accounting(
+        &config.pools,
+        ledger,
+        accounting,
+    )
+    .map_err(|error| anyhow!("{error}"))?;
+    selection::runtime_pool_states(&projected)
+        .map_err(|error| anyhow!("pool projection failed closed: {error}"))
+}
+
+/// Pool whose durable projection closes its account for new work.
+fn account_pool_closed(pool: &RuntimePoolState) -> bool {
+    !pool.admission_open || pool.exhausted || pool.limit_closed
+}
+
+/// `(runtime, account_id)` of every pool the durable projection closed. A sole
+/// configured pool leaves `account_id` unset on the selector wire form, so the
+/// identity falls back to its quota `pool_reference` account.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn closed_account_pool_keys(pools: &[RuntimePoolState]) -> BTreeSet<(String, String)> {
+    pools
+        .iter()
+        .filter(|pool| account_pool_closed(pool))
+        .filter_map(|pool| {
+            pool.account_id
+                .clone()
+                .or_else(|| {
+                    pool.pool_reference
+                        .as_ref()
+                        .map(|reference| reference.account.as_str().to_string())
+                })
+                .map(|account| (pool.runtime.clone(), account))
+        })
+        .collect()
+}
+
+/// Identity of a pool's account: the explicit `account_id`, otherwise its
+/// quota `pool_reference` account.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn pool_account_identity(pool: &RuntimePoolState) -> Option<&str> {
+    pool.account_id.as_deref().or_else(|| {
+        pool.pool_reference
+            .as_ref()
+            .map(|reference| reference.account.as_str())
+    })
+}
+
+/// Whether `(runtime, account)` is eligible for a role: observed for the run
+/// AND (when the runtime has configured pools) configured by the operator.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn account_observed_and_configured(
+    runtime: &str,
+    account: &str,
+    observed: &ObservedAccounts,
+    configured: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    observed
+        .get(runtime)
+        .is_some_and(|accounts| accounts.contains(account))
+        && configured
+            .get(runtime)
+            .is_none_or(|accounts| accounts.contains(account))
+}
+
+/// Closed accounts a role selection skips: those of a runtime that still has an
+/// open ELIGIBLE (configured AND observed) sibling pool. An unobserved or
+/// unconfigured sibling never counts, so it cannot change sole-account
+/// exhaustion handling. A runtime whose every eligible pool is closed keeps the
+/// selector's own exhaustion semantics (fail closed or an authorized
+/// alternative), so the sole-account route is never turned into a bare refusal
+/// here.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn skippable_closed_account_keys(
+    pools: &[RuntimePoolState],
+    observed: &ObservedAccounts,
+    configured: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<(String, String)> {
+    closed_accounts_with_open_sibling(pools, |runtime, account| {
+        account_observed_and_configured(runtime, account, observed, configured)
+    })
+}
+
+/// Closed accounts of runtimes that still have an open sibling pool whose
+/// account satisfies `counts_as_sibling`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn closed_accounts_with_open_sibling(
+    pools: &[RuntimePoolState],
+    counts_as_sibling: impl Fn(&str, &str) -> bool,
+) -> BTreeSet<(String, String)> {
+    let mut closed = closed_account_pool_keys(pools);
+    closed.retain(|(runtime, _)| {
+        pools.iter().any(|pool| {
+            pool.runtime == *runtime
+                && !account_pool_closed(pool)
+                && pool_account_identity(pool)
+                    .is_some_and(|account| counts_as_sibling(runtime, account))
+        })
+    });
+    closed
+}
+
+/// Account sets that bound normal intake. Feasibility and final intake apply
+/// the same scope, so they rank exactly the same accounts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+struct IntakeQuotaScope {
+    /// Operator-configured accounts per quota runtime.
+    configured: BTreeMap<String, BTreeSet<String>>,
+    /// `(runtime, account_id)` pairs whose durable pool is closed.
+    closed: BTreeSet<(String, String)>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+impl IntakeQuotaScope {
+    fn from_quota(
+        quota_context: Option<&LiveQuotaSelectionContext>,
+        closed: BTreeSet<(String, String)>,
+    ) -> Self {
+        let mut configured: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Some(context) = quota_context {
+            for pool in &context.config.pools {
+                configured
+                    .entry(pool.runtime.as_str().to_string())
+                    .or_default()
+                    .insert(pool.account.as_str().to_string());
+            }
+        }
+        Self { configured, closed }
+    }
+
+    /// Scope for a role selection: the closed accounts it skips are those with
+    /// an open eligible sibling (see [`skippable_closed_account_keys`]).
+    fn for_role_pools(
+        quota_context: Option<&LiveQuotaSelectionContext>,
+        observed: &ObservedAccounts,
+        pools: &[RuntimePoolState],
+    ) -> Self {
+        let mut scope = Self::from_quota(quota_context, BTreeSet::new());
+        scope.closed = skippable_closed_account_keys(pools, observed, &scope.configured);
+        scope
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn without_closed(&self) -> Self {
+        Self {
+            configured: self.configured.clone(),
+            closed: BTreeSet::new(),
+        }
+    }
+}
+
+/// Observed accounts of the runtime (`runtime -> account identities`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+type ObservedAccounts = BTreeMap<String, BTreeSet<String>>;
+
+/// Forbid every candidate whose account is not an exact `(runtime, account_id)`
+/// pair that is both configured under the operator quota and observed, and every
+/// candidate of a closed account. The forbidden keys are the selector's own
+/// candidate keys for the matching pool: `account_id: None` for a sole unnamed
+/// candidate, the account name otherwise.
+///
+/// A NAMED candidate (`account_id: Some(..)`) ALWAYS needs an exact matching
+/// observation, whatever the runtime: there is no runtime-level exemption, so a
+/// named pool carried by a replay input (or an ambient catalog) for a runtime
+/// with neither observations nor operator-configured pools is forbidden too.
+/// An UNNAMED candidate of an unobserved runtime (local auth, non-CAM
+/// secondaries) stays admissible; an observed runtime whose unnamed candidate
+/// cannot be resolved to an observed account fails closed.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn forbid_out_of_scope_account_candidates(
+    input: &mut SelectionInput,
+    observed: &ObservedAccounts,
+    scope: &IntakeQuotaScope,
+) {
+    let mut forbidden = Vec::new();
+    for catalog in &input.catalogs {
+        let runtime = catalog.runtime.as_str();
+        let observed_here = observed
+            .get(runtime)
+            .filter(|accounts| !accounts.is_empty());
+        let configured_here = scope.configured.get(runtime);
+        let sole_observed = observed_here.and_then(|accounts| {
+            let mut iter = accounts.iter();
+            match (iter.next(), iter.next()) {
+                (Some(account), None) => Some(account.as_str()),
+                _ => None,
+            }
+        });
+        let admissible = |account: &str| {
+            configured_here.is_none_or(|accounts| accounts.contains(account))
+                && !scope
+                    .closed
+                    .contains(&(runtime.to_string(), account.to_string()))
+        };
+        for (key_account, identity) in selection::candidate_account_identities(input, runtime) {
+            let in_scope = if let Some(named) = key_account.as_deref() {
+                // A named candidate needs its exact account observed.
+                let account = identity.as_deref().unwrap_or(named);
+                observed_here.is_some_and(|accounts| accounts.contains(account))
+                    && admissible(account)
+            } else {
+                match identity.as_deref().or(sole_observed) {
+                    // An observed CAM runtime must resolve its candidate account.
+                    None => observed_here.is_none(),
+                    Some(account) => {
+                        observed_here.is_none_or(|accounts| accounts.contains(account))
+                            && admissible(account)
+                    }
+                }
+            };
+            if in_scope {
+                continue;
+            }
+            for model in &catalog.models {
+                for effort in &model.supported_efforts {
+                    forbidden.push(CandidateKey {
+                        runtime: runtime.to_string(),
+                        account_id: key_account.clone(),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    });
+                }
+            }
+        }
+    }
+    input.constraints.forbidden_candidates.extend(forbidden);
+}
+
+/// Lift the account-key exclusions a previous decision recorded for accounts
+/// whose pool it saw closed, so a replay re-derives closure from live pools.
+/// Catalog and CLI-gate exclusions of those accounts are re-applied by the
+/// catalog rebuild and the selector's own constraint pass.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn release_closed_account_forbids(input: &mut SelectionInput, closed: &BTreeSet<(String, String)>) {
+    if closed.is_empty() {
+        return;
+    }
+    let released: BTreeSet<(String, Option<String>)> = input
+        .catalogs
+        .iter()
+        .flat_map(|catalog| {
+            selection::candidate_account_identities(input, &catalog.runtime)
+                .into_iter()
+                .filter(|(_, identity)| {
+                    identity.as_ref().is_some_and(|account| {
+                        closed.contains(&(catalog.runtime.clone(), account.clone()))
+                    })
+                })
+                .map(|(key_account, _)| (catalog.runtime.clone(), key_account))
+        })
+        .collect();
+    input
+        .constraints
+        .forbidden_candidates
+        .retain(|key| !released.contains(&(key.runtime.clone(), key.account_id.clone())));
+}
+
+/// Union of one runtime's per-account catalogs plus the candidates each
+/// account must not win: a model or effort its own catalog does not advertise,
+/// and a model its own observed CLI version cannot run. Every account stays
+/// bound to its own menu; siblings neither lose their own models nor win with a
+/// sibling's. Each model's efforts are the union over the siblings, and the
+/// union carries the revision of the sibling whose CLI version satisfies the
+/// most policy floors, so a later version gate over the union only refuses what
+/// no sibling can run.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn bind_account_catalogs(
+    runtime: &str,
+    per_account: &[(String, RuntimeCatalog)],
+) -> Option<(RuntimeCatalog, BTreeSet<CandidateKey>)> {
+    let (_, first) = per_account.first()?;
+    let mut union = first.clone();
+    for (_, catalog) in &per_account[1..] {
+        for model in &catalog.models {
+            match union
+                .models
+                .iter_mut()
+                .find(|present| present.model == model.model)
+            {
+                Some(present) => {
+                    let mut efforts = present.supported_efforts.clone();
+                    for effort in &model.supported_efforts {
+                        if !efforts.contains(effort) {
+                            efforts.push(*effort);
+                        }
+                    }
+                    // A model any sibling can use stays usable in the union;
+                    // per-account forbidden candidates keep the rest bound.
+                    if !present.available && model.available {
+                        *present = model.clone();
+                    }
+                    present.supported_efforts = efforts;
+                }
+                None => union.models.push(model.clone()),
+            }
+        }
+    }
+    // Judge every sibling's CLI version before the catalogs are combined.
+    let gated: Vec<BTreeSet<String>> = per_account
+        .iter()
+        .map(|(_, catalog)| selection::runtime_model_policy::cli_gated_models(catalog))
+        .collect();
+    if let Some(best) = (0..gated.len()).min_by_key(|index| gated[*index].len()) {
+        union.revision = per_account[best].1.revision.clone();
+    }
+    let mut forbidden = BTreeSet::new();
+    for ((account, catalog), gated_models) in per_account.iter().zip(&gated) {
+        for model in &union.models {
+            let own = catalog
+                .models
+                .iter()
+                .find(|candidate| candidate.model == model.model);
+            for effort in &model.supported_efforts {
+                let supported = own.is_some_and(|own| {
+                    own.available
+                        && own.supported_efforts.contains(effort)
+                        && !gated_models.contains(&model.model)
+                });
+                if !supported {
+                    forbidden.insert(CandidateKey {
+                        runtime: runtime.to_string(),
+                        account_id: Some(account.clone()),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    });
+                }
+            }
+        }
+    }
+    Some((union, forbidden))
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -4016,9 +4798,17 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         let consumption = ctx.quota_consumption.context(
             "quota-aware normal intake requires an authenticated quota consumption ledger",
         )?;
-        let Ok(source) =
-            super::live_quota_pool_for_runtime(quota_context, runtime_name(ctx.candidate_primary))
-        else {
+        let primary_runtime = runtime_name(ctx.candidate_primary);
+        let primary_account = selection_preflight::selected_source_account(
+            input,
+            primary_runtime,
+            ctx.candidate_account.as_deref(),
+        );
+        let Ok(source) = super::live_quota_pool_for_runtime(
+            quota_context,
+            primary_runtime,
+            primary_account.as_deref(),
+        ) else {
             return Ok((false, false));
         };
         let catalog_runtimes: BTreeSet<&str> = input
@@ -4040,8 +4830,16 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
             account: source.account.clone(),
             window: source.window,
         });
-        selection::apply_fail_closed_quota_pools(input, &quota_context.config.pools, consumption)
-            .map_err(|error| anyhow!("quota-aware normal intake failed closed: {error}"))?;
+        // Operator limits and concurrent durable holds bound normal intake just
+        // like every other live path; an unverifiable limit document fails closed.
+        let accounting = live_pool_accounting(&quota_context.config)?;
+        selection::apply_fail_closed_quota_pools_with_accounting(
+            input,
+            &quota_context.config.pools,
+            consumption,
+            &accounting,
+        )
+        .map_err(|error| anyhow!("quota-aware normal intake failed closed: {error}"))?;
         source_exhausted = input
             .quota_source
             .as_ref()
@@ -4051,7 +4849,10 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
                     .iter()
                     .find(|pool| pool.pool_reference.as_ref() == Some(source_ref))
             })
-            .is_some_and(|pool| pool.exhausted);
+            .is_some_and(source_pool_unavailable);
+        // The overlay replaced the pools with every configured account. Only
+        // accounts that are also observed may inherit the runtime's catalog.
+        forbid_out_of_scope_account_candidates(input, &ctx.observed_accounts, ctx.quota_scope);
         input.operational_observations = Some(live_operational_observations(input));
     }
     apply_plan_launch_compatibility_for_role(ctx.plan, role, input, true);
@@ -4061,6 +4862,12 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         decision.status == DecisionStatus::Selected,
         source_exhausted,
     ))
+}
+
+/// A source pool is unavailable when exhausted or closed by an operator limit.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn source_pool_unavailable(pool: &RuntimePoolState) -> bool {
+    pool.exhausted || pool.limit_closed
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -4082,6 +4889,7 @@ fn finalize_normal_intake_feasibility(
     NormalIntakeFeasibility {
         forbidden_primaries: forbidden,
         feasible_primaries,
+        quota_scope: IntakeQuotaScope::default(),
     }
 }
 
@@ -4113,7 +4921,10 @@ pub(super) fn select_normal_account_intake_with_assessment(
                     )?;
             Some(
                 workspace
-                    .quota_consumption_ledger(&context.config, crate::budget_ledger::unix_now()?)
+                    .quota_consumption_ledger_for_current_accounts(
+                        &context.config,
+                        crate::budget_ledger::unix_now()?,
+                    )
                     .context(
                         "failed to project authenticated quota consumption for normal intake",
                     )?,
@@ -4163,6 +4974,13 @@ pub(super) fn select_normal_account_intake_with_assessment_and_context(
         .first()
         .context("normal intake has no assignment")?
         .role;
+    // Rank exactly the accounts that are both configured and observed: an
+    // observed account without a configured pool never joins feasibility,
+    // source resolution or final intake.
+    let observations = &scope_observations_to_configured_accounts(
+        observations,
+        &IntakeQuotaScope::from_quota(quota_context, BTreeSet::new()),
+    );
     let feasibility = evaluate_whole_plan_normal_intake_feasibility(
         plan,
         frozen,
@@ -4186,6 +5004,7 @@ pub(super) fn select_normal_account_intake_with_assessment_and_context(
         role,
         assessment,
         &feasibility.forbidden_primaries,
+        &feasibility.quota_scope,
     )?;
     if selected.is_some() || feasibility.feasible_primaries.is_empty() {
         return Ok((selected, decision));
@@ -4222,6 +5041,7 @@ pub(super) fn select_normal_account_intake_with_assessment_and_context(
                 fallback_role,
                 assessment,
                 &feasibility.forbidden_primaries,
+                &feasibility.quota_scope,
             )?;
         if fallback_selected.is_some() {
             return Ok((fallback_selected, fallback_decision));
@@ -4290,9 +5110,17 @@ fn evaluate_whole_plan_normal_intake_feasibility(
         return Ok(NormalIntakeFeasibility {
             forbidden_primaries: forbidden,
             feasible_primaries: Vec::new(),
+            quota_scope: IntakeQuotaScope::from_quota(quota_context, BTreeSet::new()),
         });
     }
-    validate_normal_intake_quota_projection(quota_context, quota_consumption)?;
+    // Project the configured pools (with durable accounting) before any
+    // account is chosen, so a closed first account never decides the source.
+    let durable_pools = project_normal_intake_quota_pools(quota_context, quota_consumption)?;
+    let final_quota_scope =
+        IntakeQuotaScope::from_quota(quota_context, closed_account_pool_keys(&durable_pools));
+    // Feasibility keeps the source/Degrade semantics of closed pools; it ranks
+    // the same configured-and-observed accounts as final intake does.
+    let feasibility_quota_scope = final_quota_scope.without_closed();
 
     // Selecting a non-Codex primary drops secondary Codex before preflight
     // (`scheduler.rs:8300-8305`), attached operator quota filtering projects
@@ -4362,6 +5190,14 @@ fn evaluate_whole_plan_normal_intake_feasibility(
                     plan,
                     admission,
                     candidate_primary: candidate,
+                    candidate_account: observed_source_account_in_pools(
+                        &surviving,
+                        candidate,
+                        quota_context,
+                        &durable_pools,
+                    ),
+                    observed_accounts: observed_accounts_by_runtime(&surviving),
+                    quota_scope: &feasibility_quota_scope,
                     secondary_executables: &non_cam_secondaries,
                     quota_context,
                     quota_consumption,
@@ -4408,7 +5244,9 @@ fn evaluate_whole_plan_normal_intake_feasibility(
             source_exhausted,
         });
     }
-    Ok(finalize_normal_intake_feasibility(forbidden, feasibility))
+    let mut finalized = finalize_normal_intake_feasibility(forbidden, feasibility);
+    finalized.quota_scope = final_quota_scope;
+    Ok(finalized)
 }
 
 /// Select the required review role before evaluation. The caller must keep its
@@ -4582,6 +5420,7 @@ fn select_account_intake_for_role_with_assessment(
         role,
         assessment,
         &BTreeSet::new(),
+        &IntakeQuotaScope::default(),
     )
 }
 
@@ -4598,8 +5437,11 @@ fn build_account_intake_selection_input(
     frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
 ) -> Result<SelectionInput> {
     let mut combined: Option<SelectionInput> = None;
+    let multi_account_runtimes = multi_account_runtime_names(observations);
+    let mut account_catalogs: BTreeMap<&'static str, Vec<(String, RuntimeCatalog)>> =
+        BTreeMap::new();
     for (runtime, observation) in observations {
-        let input = selection_input_for_role_with_assessment(
+        let mut input = selection_input_for_role_with_assessment(
             SelectionInputForRoleArgs {
                 role,
                 runtime: *runtime,
@@ -4628,15 +5470,57 @@ fn build_account_intake_selection_input(
             Some(&receipt.features),
             Some(frozen),
         )?;
+        let multi_account = multi_account_runtimes.contains(runtime.as_str());
+        if multi_account {
+            // Sibling accounts each contribute their own named pool and keep
+            // their own advertised model/effort menu.
+            let account = account_identity(observation);
+            for pool in &mut input.pools {
+                if pool.runtime == runtime_name(*runtime) {
+                    pool.account_id = Some(account.clone());
+                }
+            }
+            for catalog in &input.catalogs {
+                if catalog.runtime == runtime_name(*runtime) {
+                    account_catalogs
+                        .entry(runtime.as_str())
+                        .or_default()
+                        .push((account.clone(), catalog.clone()));
+                }
+            }
+        }
         if let Some(combined) = &mut combined {
-            combined.catalogs.extend(input.catalogs);
-            combined.pools.extend(input.pools);
+            for catalog in input.catalogs {
+                if !combined
+                    .catalogs
+                    .iter()
+                    .any(|existing| existing.runtime == catalog.runtime)
+                {
+                    combined.catalogs.push(catalog);
+                }
+            }
+            merge_account_pools(&mut combined.pools, input.pools);
             combined
                 .constraints
                 .allowed_runtimes
                 .extend(input.constraints.allowed_runtimes);
         } else {
             combined = Some(input);
+        }
+    }
+    if let Some(combined) = &mut combined {
+        for (runtime, per_account) in &account_catalogs {
+            let Some((union, forbidden)) = bind_account_catalogs(runtime, per_account) else {
+                continue;
+            };
+            if let Some(existing) = combined
+                .catalogs
+                .iter_mut()
+                .find(|existing| existing.runtime == *runtime)
+            {
+                *existing = union;
+            }
+            combined.constraints.forbidden_candidates.extend(forbidden);
         }
     }
     combined.context(
@@ -4656,6 +5540,7 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
     role: AgentRole,
     assessment: Option<&TaskRoutingAssessment>,
     extra_forbidden_runtimes: &BTreeSet<String>,
+    quota_scope: &IntakeQuotaScope,
 ) -> Result<(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
@@ -4689,6 +5574,13 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
             .allowed_runtimes
             .retain(|runtime| !extra_forbidden_runtimes.contains(runtime));
     }
+    // Final and fallback intake rank only exact `(runtime, account_id)` pairs
+    // that are configured and observed, never a closed account.
+    forbid_out_of_scope_account_candidates(
+        &mut input,
+        &observed_accounts_by_runtime(observations),
+        quota_scope,
+    );
     selection::runtime_model_policy::constrain(&mut input);
     let mut decision = selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
     decision.outcome_history = history.map(|snapshot| snapshot.provenance.clone());
@@ -4758,7 +5650,9 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         priors.revision = format!("{}+selector-triple-runner-up-fixture", priors.revision);
         priors.models.push(runner_up);
     }
-    let economics = crate::optimizer::objective::terminal_worker_routing_economics()?;
+    let Some(economics) = terminal_worker_economics_for_priors()? else {
+        return Ok(priors);
+    };
     if priors
         .models
         .iter()
@@ -4821,6 +5715,22 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
     Ok(priors)
 }
 
+/// Production seed evidence names no terminal-worker identity, so no synthetic
+/// prior row is injected; selection relies on operator priors and measured
+/// evidence.
+#[cfg(not(test))]
+fn terminal_worker_economics_for_priors(
+) -> Result<Option<crate::optimizer::objective::TerminalWorkerRoutingEconomics>> {
+    Ok(None)
+}
+
+/// Tests derive a synthetic terminal-worker prior from the staged fixture.
+#[cfg(test)]
+fn terminal_worker_economics_for_priors(
+) -> Result<Option<crate::optimizer::objective::TerminalWorkerRoutingEconomics>> {
+    Ok(crate::optimizer::test_terminal_worker::routing_economics()?)
+}
+
 #[cfg(test)]
 fn selection_input_for_role(args: SelectionInputForRoleArgs<'_>) -> Result<SelectionInput> {
     selection_input_for_role_with_assessment(args, None, None, None)
@@ -4846,6 +5756,9 @@ fn selection_input_for_role_with_assessment(
         debug_override,
         history,
     } = args;
+    if let Some(history) = history {
+        seed_live_switch_cost_from_outcome_history(history);
+    }
     let priors = selector_priors_with_terminal_worker_economics()?;
     let task = task_profile_with_assessment(role, assessment, final_features, frozen)?;
     let outcomes = history
@@ -4869,7 +5782,7 @@ fn selection_input_for_role_with_assessment(
             debug_override.as_ref(),
             &task,
             &priors,
-            advertised.vibe.as_ref(),
+            advertised,
         )?;
         append_deepseek_worker_catalog(
             &mut catalogs,
@@ -4878,14 +5791,13 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
         )?;
-        append_antigravity_catalog(
+        append_advertised_antigravity_catalog(
             &mut catalogs,
             role,
             debug_override.as_ref(),
             &task,
             &priors,
-            advertised.antigravity.as_ref(),
-            advertised.antigravity_usage.as_ref(),
+            advertised,
         )?;
     }
     let profile = priors
@@ -4927,9 +5839,17 @@ fn selection_input_for_role_with_assessment(
         debug_override,
         operational_observations: None,
     };
+    exclude_dropped_runtimes(&mut input, advertised, quota_context);
     if let Some(quota_context) = quota_context {
         ensure_configured_secondary_quota_parity(&mut input, role, Some(quota_context))?;
-        apply_live_quota_selection_input(&mut input, quota_context, quota_ledger, runtime_name)?;
+        let observed_account = account_observation.map(account_identity);
+        apply_live_quota_selection_input(
+            &mut input,
+            quota_context,
+            quota_ledger,
+            runtime_name,
+            observed_account.as_deref(),
+        )?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
     Ok(input)
@@ -5010,6 +5930,8 @@ fn selection_input_for_role_with_assessment_and_accounts(
         )?)
     };
     let multi_account_runtimes = multi_account_runtime_names(&accounts);
+    let mut account_catalogs: BTreeMap<&'static str, Vec<(String, RuntimeCatalog)>> =
+        BTreeMap::new();
     for (runtime, observation) in &accounts {
         if !runtimes.insert((runtime.as_str(), account_identity(observation))) {
             bail!("account catalog set repeats a runtime account selection");
@@ -5036,15 +5958,22 @@ fn selection_input_for_role_with_assessment_and_accounts(
                     pool.account_id = Some(account_identity(observation));
                 }
             }
+            for catalog in &input.catalogs {
+                if catalog.runtime == runtime_name(*runtime) {
+                    account_catalogs
+                        .entry(runtime.as_str())
+                        .or_default()
+                        .push((account_identity(observation), catalog.clone()));
+                }
+            }
         }
         if let Some(combined) = &mut combined {
             // Sibling accounts of one runtime advertise their own model menus;
-            // that runtime's catalog is their union.
-            let (sibling_catalogs, other_catalogs): (Vec<_>, Vec<_>) = input
+            // they are bound per account after the loop, never first-copy wins.
+            let other_catalogs = input
                 .catalogs
                 .into_iter()
-                .partition(|catalog| multi_account_runtimes.contains(catalog.runtime.as_str()));
-            union_runtime_catalogs(&mut combined.catalogs, sibling_catalogs);
+                .filter(|catalog| !multi_account_runtimes.contains(catalog.runtime.as_str()));
             for catalog in other_catalogs {
                 if let Some(existing) = combined
                     .catalogs
@@ -5066,17 +5995,30 @@ fn selection_input_for_role_with_assessment_and_accounts(
         }
     }
     let mut input = combined.context("account catalog set is empty")?;
+    for (runtime, per_account) in &account_catalogs {
+        let Some((union, forbidden)) = bind_account_catalogs(runtime, per_account) else {
+            continue;
+        };
+        match input
+            .catalogs
+            .iter_mut()
+            .find(|existing| existing.runtime == *runtime)
+        {
+            Some(existing) => *existing = union,
+            None => input.catalogs.push(union),
+        }
+        input.constraints.forbidden_candidates.extend(forbidden);
+    }
     close_exhausted_account_pools(&mut input.pools);
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
-    append_antigravity_catalog(
+    append_advertised_antigravity_catalog(
         &mut input.catalogs,
         args.role,
         args.debug_override.as_ref(),
         &input.task,
         &input.priors,
-        args.advertised.antigravity.as_ref(),
-        args.advertised.antigravity_usage.as_ref(),
+        args.advertised,
     )?;
     append_deepseek_worker_catalog(
         &mut input.catalogs,
@@ -5091,7 +6033,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         args.debug_override.as_ref(),
         &input.task,
         &input.priors,
-        args.advertised.vibe.as_ref(),
+        args.advertised,
     )?;
     if input.catalogs.len() != account_catalog_count {
         for catalog in &input.catalogs[account_catalog_count..] {
@@ -5107,13 +6049,17 @@ fn selection_input_for_role_with_assessment_and_accounts(
         }
     }
     apply_live_runtime_usage_pools(&mut input.pools, args.admission, args.advertised);
+    exclude_dropped_runtimes(&mut input, args.advertised, args.quota_context);
     if let Some(quota_context) = args.quota_context {
         ensure_configured_secondary_quota_parity(&mut input, args.role, Some(quota_context))?;
-        apply_live_quota_selection_input(
+        apply_live_quota_selection_input_choosing_account(
             &mut input,
             quota_context,
             args.quota_ledger,
             runtime_name(args.runtime),
+            |pools| {
+                observed_source_account_in_pools(&accounts, args.runtime, args.quota_context, pools)
+            },
         )?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
@@ -5155,7 +6101,26 @@ struct SelectionCatalogRebuild<'a> {
     priors: &'a selection::PriorDataset,
 }
 
-fn rebuild_selection_catalogs(rebuild: SelectionCatalogRebuild<'_>) -> Result<Vec<RuntimeCatalog>> {
+/// Rebuilt runtime catalogs plus the per-account candidates sibling accounts
+/// of one runtime must not win (a model or effort their own menu lacks, or a
+/// model their own CLI version cannot run).
+struct RebuiltSelectionCatalogs {
+    catalogs: Vec<RuntimeCatalog>,
+    account_forbidden: BTreeSet<CandidateKey>,
+}
+
+impl RebuiltSelectionCatalogs {
+    fn unbound(catalogs: Vec<RuntimeCatalog>) -> Self {
+        Self {
+            catalogs,
+            account_forbidden: BTreeSet::new(),
+        }
+    }
+}
+
+fn rebuild_selection_catalogs(
+    rebuild: SelectionCatalogRebuild<'_>,
+) -> Result<RebuiltSelectionCatalogs> {
     if rebuild.account_observations.is_empty() {
         return constructed_selection_catalogs(
             rebuild.role,
@@ -5165,7 +6130,8 @@ fn rebuild_selection_catalogs(rebuild: SelectionCatalogRebuild<'_>) -> Result<Ve
             rebuild.task,
             rebuild.priors,
             rebuild.account_observation,
-        );
+        )
+        .map(RebuiltSelectionCatalogs::unbound);
     }
     if rebuild.account_observation.is_some() {
         return account_selection_catalogs(
@@ -5184,12 +6150,13 @@ fn rebuild_selection_catalogs(rebuild: SelectionCatalogRebuild<'_>) -> Result<Ve
         rebuild.priors,
         None,
     )?;
-    for secondary in account_selection_catalogs(
+    let secondaries = account_selection_catalogs(
         rebuild.role,
         rebuild.account_observations,
         rebuild.task,
         rebuild.priors,
-    )? {
+    )?;
+    for secondary in secondaries.catalogs {
         if let Some(existing) = catalogs
             .iter_mut()
             .find(|existing| existing.runtime == secondary.runtime)
@@ -5199,7 +6166,10 @@ fn rebuild_selection_catalogs(rebuild: SelectionCatalogRebuild<'_>) -> Result<Ve
             catalogs.push(secondary);
         }
     }
-    Ok(catalogs)
+    Ok(RebuiltSelectionCatalogs {
+        catalogs,
+        account_forbidden: secondaries.account_forbidden,
+    })
 }
 
 fn account_selection_catalogs(
@@ -5207,22 +6177,47 @@ fn account_selection_catalogs(
     accounts: &[(SupervisorRuntime, AccountObserveResult)],
     task: &TaskProfile,
     priors: &selection::PriorDataset,
-) -> Result<Vec<RuntimeCatalog>> {
+) -> Result<RebuiltSelectionCatalogs> {
     #[cfg(target_os = "linux")]
     {
         let mut runtimes = BTreeSet::new();
-        let mut catalogs = Vec::new();
+        // Per runtime, each account's own catalog in observation order.
+        let mut per_runtime: Vec<(String, Vec<(String, RuntimeCatalog)>)> = Vec::new();
         for (runtime, observation) in accounts {
             if !runtimes.insert((runtime.as_str(), account_identity(observation))) {
                 bail!("account catalog set repeats a runtime account selection");
             }
-            union_runtime_catalogs(
-                &mut catalogs,
-                catalogs_from_account_observation(observation, *runtime, task, priors)?,
-            );
+            for catalog in catalogs_from_account_observation(observation, *runtime, task, priors)? {
+                let account = account_identity(observation);
+                match per_runtime
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == catalog.runtime)
+                {
+                    Some((_, siblings)) => siblings.push((account, catalog)),
+                    None => per_runtime.push((catalog.runtime.clone(), vec![(account, catalog)])),
+                }
+            }
+        }
+        let mut catalogs = Vec::with_capacity(per_runtime.len());
+        let mut account_forbidden = BTreeSet::new();
+        for (runtime, siblings) in per_runtime {
+            if let [(_, only)] = siblings.as_slice() {
+                catalogs.push(only.clone());
+                continue;
+            }
+            // Sibling accounts keep their own menus: efforts are merged per
+            // model and each account is forbidden what it does not advertise.
+            let Some((bound, forbidden)) = bind_account_catalogs(&runtime, &siblings) else {
+                continue;
+            };
+            catalogs.push(bound);
+            account_forbidden.extend(forbidden);
         }
         append_deepseek_research_catalog(&mut catalogs, role, task, priors)?;
-        Ok(catalogs)
+        Ok(RebuiltSelectionCatalogs {
+            catalogs,
+            account_forbidden,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -5297,30 +6292,94 @@ fn live_operational_observations(input: &SelectionInput) -> LiveOperationalObser
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn live_pool_accounting(
+    config: &crate::optimizer::quota_pools::QuotaConfig,
+) -> Result<
+    std::collections::BTreeMap<
+        crate::optimizer::quota_pools::PoolKey,
+        crate::optimizer::quota_pools::PoolAccounting,
+    >,
+> {
+    crate::account_usage_sink::live_pool_accounting(config, crate::budget_ledger::unix_now()?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn live_pool_accounting(
+    _config: &crate::optimizer::quota_pools::QuotaConfig,
+) -> Result<
+    std::collections::BTreeMap<
+        crate::optimizer::quota_pools::PoolKey,
+        crate::optimizer::quota_pools::PoolAccounting,
+    >,
+> {
+    Ok(std::collections::BTreeMap::new())
+}
+
 fn apply_live_quota_selection_input(
     input: &mut SelectionInput,
     quota_context: &LiveQuotaSelectionContext,
     quota_ledger: Option<&RunBudgetLedger>,
     source_runtime: &str,
+    observed_account: Option<&str>,
 ) -> Result<()> {
-    let source = live_quota_pool_for_runtime(quota_context, source_runtime)?;
-    input.quota_source = Some(crate::optimizer::quota_pools::PoolReference {
-        runtime: source.runtime.clone(),
-        account: source.account.clone(),
-        window: source.window,
-    });
+    apply_live_quota_selection_input_choosing_account(
+        input,
+        quota_context,
+        quota_ledger,
+        source_runtime,
+        |_| observed_account.map(str::to_owned),
+    )
+}
+
+/// Like [`apply_live_quota_selection_input`], but the observed source account
+/// is chosen from the durable-accounting projection of the configured pools,
+/// so an exhausted or limit-closed first account never decides the source
+/// while a healthy sibling remains.
+fn apply_live_quota_selection_input_choosing_account(
+    input: &mut SelectionInput,
+    quota_context: &LiveQuotaSelectionContext,
+    quota_ledger: Option<&RunBudgetLedger>,
+    source_runtime: &str,
+    choose_account: impl FnOnce(&[RuntimePoolState]) -> Option<String>,
+) -> Result<()> {
     let ledger = match quota_ledger {
         Some(quota_ledger) => quota_ledger
             .quota_consumption_ledger(&quota_context.config, crate::budget_ledger::unix_now()?)
             .map_err(|error| {
                 anyhow!("failed to project attached operator quota ledger: {error}")
             })?,
+        // The chooser inspects durably projected pools, so a missing ledger is
+        // refused before any account is chosen; it never sees an empty slice
+        // while configured pools exist.
         None => {
             bail!("operator quota selection requires the scheduler's attached run budget ledger")
         }
     };
-    selection::apply_fail_closed_quota_pools(input, &quota_context.config.pools, &ledger)
+    // Operator soft/hard thresholds, reserve floors and active durable
+    // reservations of registered accounts bound admission to each pool.
+    let accounting = live_pool_accounting(&quota_context.config)?;
+    let projected = project_durable_quota_pools(&quota_context.config, &ledger, &accounting)
         .map_err(|error| anyhow!("live operator quota selection input failed closed: {error}"))?;
+    let observed_account = choose_account(&projected);
+    let account = selection_preflight::selected_source_account(
+        input,
+        source_runtime,
+        observed_account.as_deref(),
+    );
+    let source = live_quota_pool_for_runtime(quota_context, source_runtime, account.as_deref())?;
+    input.quota_source = Some(crate::optimizer::quota_pools::PoolReference {
+        runtime: source.runtime.clone(),
+        account: source.account.clone(),
+        window: source.window,
+    });
+    selection::apply_fail_closed_quota_pools_with_accounting(
+        input,
+        &quota_context.config.pools,
+        &ledger,
+        &accounting,
+    )
+    .map_err(|error| anyhow!("live operator quota selection input failed closed: {error}"))?;
     Ok(())
 }
 
@@ -5562,7 +6621,7 @@ fn append_vibe_catalog(
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
-    observed: Option<&crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation>,
+    advertised: &AdvertisedCatalogSet,
 ) -> Result<()> {
     append_vibe_catalog_with_program(
         catalogs,
@@ -5570,8 +6629,8 @@ fn append_vibe_catalog(
         debug_override,
         task,
         priors,
-        super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe),
-        observed,
+        advertised.bound_catalog_program(SupervisorRuntime::Vibe),
+        advertised.vibe.as_ref(),
     )
 }
 
@@ -5634,6 +6693,7 @@ fn append_vibe_catalog_with_program(
 /// Workers, read-only Researcher, Auditor, GateClassifier, captured-envelope
 /// ChildOrchestrator, and Supervisor) when a bound frozen executable and prior
 /// rows are present.
+#[cfg(all(test, target_os = "linux"))]
 fn append_antigravity_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
@@ -5652,6 +6712,31 @@ fn append_antigravity_catalog(
         super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity),
         observed,
         usage,
+    )
+}
+
+/// Antigravity (`agy`) is exposed across all roles (managed-worktree terminal
+/// Workers, read-only Researcher, Auditor, GateClassifier, captured-envelope
+/// ChildOrchestrator, and Supervisor) when a bound frozen executable and prior
+/// rows are present. A dropped Antigravity gets no catalog from its frozen
+/// executable and priors.
+fn append_advertised_antigravity_catalog(
+    catalogs: &mut Vec<RuntimeCatalog>,
+    role: AgentRole,
+    debug_override: Option<&DebugOverride>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+    advertised: &AdvertisedCatalogSet,
+) -> Result<()> {
+    append_antigravity_catalog_with_program(
+        catalogs,
+        role,
+        debug_override,
+        task,
+        priors,
+        advertised.bound_catalog_program(SupervisorRuntime::Antigravity),
+        advertised.antigravity.as_ref(),
+        advertised.antigravity_usage.as_ref(),
     )
 }
 
@@ -5705,6 +6790,45 @@ fn append_antigravity_catalog_with_program(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+/// Keep every dropped optional runtime out of a constructed selection input,
+/// in initial selection and replay alike: its catalogs and pools are removed
+/// and the runtime is forbidden, so it can never win a role. When the attached
+/// operator quota config declares a pool for it, an empty catalog keeps exact
+/// catalog-to-pool parity without offering a candidate, and also stops
+/// [`ensure_configured_secondary_quota_parity`] from rebuilding a catalog from
+/// the runtime's frozen executable.
+fn exclude_dropped_runtimes(
+    input: &mut SelectionInput,
+    advertised: &AdvertisedCatalogSet,
+    quota_context: Option<&LiveQuotaSelectionContext>,
+) {
+    for name in &advertised.dropped_runtimes {
+        input.catalogs.retain(|catalog| catalog.runtime != *name);
+        input.pools.retain(|pool| pool.runtime != *name);
+        let configured_pool = quota_context.is_some_and(|context| {
+            context
+                .config
+                .pools
+                .iter()
+                .any(|pool| pool.runtime.as_str() == name.as_str())
+        });
+        if configured_pool {
+            input.catalogs.push(RuntimeCatalog {
+                runtime: name.clone(),
+                revision: "dropped-runtime;quota-parity-forbidden".to_string(),
+                advertised_at: "live-membership-observation-undated".to_string(),
+                models: Vec::new(),
+            });
+        }
+        input.constraints.forbidden_runtimes.insert(name.clone());
+        // An empty allow-list admits every runtime, so never empty it here;
+        // the forbid above already excludes the dropped runtime.
+        if input.constraints.allowed_runtimes.len() > 1 {
+            input.constraints.allowed_runtimes.remove(name);
+        }
+    }
 }
 
 /// Preserve exact catalog-to-pool quota parity across every role when an
@@ -6655,6 +7779,7 @@ pub(crate) fn managed_account_pool(
             usage.pressure_basis_points
         },
         reset_remaining_basis_points: usage.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6663,6 +7788,8 @@ pub(crate) fn managed_account_pool(
         observation_revision: usage.observation_revision.clone(),
         observation_source: None,
         admission_provenance: "managed account observation supplies per-account utilization and reset timing as pool pressure only; unit remaining, consumption, and marginal price were not projected".to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     })
 }
@@ -6763,34 +7890,6 @@ pub(crate) fn accounts_for_selection_policy<T>(
     }
 }
 
-/// Fold catalogs into `catalogs` by runtime. Sibling accounts of one runtime
-/// advertise their own model menus; the runtime catalog is their union.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn union_runtime_catalogs(
-    catalogs: &mut Vec<RuntimeCatalog>,
-    incoming: impl IntoIterator<Item = RuntimeCatalog>,
-) {
-    for catalog in incoming {
-        match catalogs
-            .iter_mut()
-            .find(|existing| existing.runtime == catalog.runtime)
-        {
-            Some(existing) => {
-                for model in catalog.models {
-                    if !existing
-                        .models
-                        .iter()
-                        .any(|present| present.model == model.model)
-                    {
-                        existing.models.push(model);
-                    }
-                }
-            }
-            None => catalogs.push(catalog),
-        }
-    }
-}
-
 /// Stable account identity of an observation.
 #[cfg(target_os = "linux")]
 fn account_identity(observation: &AccountObserveResult) -> String {
@@ -6800,6 +7899,95 @@ fn account_identity(observation: &AccountObserveResult) -> String {
 #[cfg(not(target_os = "linux"))]
 fn account_identity(observation: &AccountObserveResult) -> String {
     match *observation {}
+}
+
+/// The one registered account observed for `runtime`. Several observed
+/// accounts (or none) leave the launch account to the selector, so a runtime
+/// with several configured pools stays ambiguous instead of guessing.
+fn sole_observed_account(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    runtime: SupervisorRuntime,
+) -> Option<String> {
+    let mut matching = observations
+        .iter()
+        .filter(|(observed_runtime, _)| *observed_runtime == runtime)
+        .map(|(_, observation)| account_identity(observation));
+    match (matching.next(), matching.next()) {
+        (Some(account), None) => Some(account),
+        _ => None,
+    }
+}
+
+/// The observed account that identifies the quota source of `runtime`.
+///
+/// One observed account is the source. Several observed accounts each resolve
+/// to their own configured pool by exact `(runtime, account_id)`; the first
+/// such account names the source while every pool still takes part in ranking.
+/// Any observed account without exactly one configured pool (none, or two
+/// pools declaring the same `(runtime, account_id)`) leaves the source
+/// unresolved so selection fails closed as ambiguous.
+///
+/// Among several resolvable observed accounts the first whose durably
+/// projected `pools` entry still admits work wins; the first account names the
+/// source only when every sibling pool is closed. Callers project the
+/// configured pools (with durable accounting) before choosing, never passing
+/// an empty slice while configured pools exist.
+fn observed_source_account_in_pools(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    runtime: SupervisorRuntime,
+    quota_context: Option<&LiveQuotaSelectionContext>,
+    pools: &[RuntimePoolState],
+) -> Option<String> {
+    if let Some(account) = sole_observed_account(observations, runtime) {
+        return Some(account);
+    }
+    let config = &quota_context?.config;
+    let accounts: Vec<String> = observations
+        .iter()
+        .filter(|(observed_runtime, _)| *observed_runtime == runtime)
+        .map(|(_, observation)| account_identity(observation))
+        .collect();
+    let first = unique_pool_account(&accounts, runtime.as_str(), config)?;
+    Some(prefer_open_pool_account(&accounts, runtime.as_str(), pools).unwrap_or(first))
+}
+
+/// First of `accounts` whose projected `runtime` pool still admits work.
+fn prefer_open_pool_account(
+    accounts: &[String],
+    runtime: &str,
+    pools: &[RuntimePoolState],
+) -> Option<String> {
+    accounts
+        .iter()
+        .find(|account| {
+            pools.iter().any(|pool| {
+                pool.runtime == runtime
+                    && pool.account_id.as_deref() == Some(account.as_str())
+                    && !account_pool_closed(pool)
+            })
+        })
+        .cloned()
+}
+
+/// First of `accounts` when every one of them owns exactly one pool of
+/// `runtime` in `config`; `None` otherwise.
+fn unique_pool_account(
+    accounts: &[String],
+    runtime: &str,
+    config: &crate::optimizer::quota_pools::QuotaConfig,
+) -> Option<String> {
+    let owns_one_pool = |account: &String| {
+        config
+            .pools
+            .iter()
+            .filter(|pool| pool.runtime.as_str() == runtime && pool.account.as_str() == account)
+            .count()
+            == 1
+    };
+    if accounts.len() < 2 || !accounts.iter().all(owns_one_pool) {
+        return None;
+    }
+    accounts.first().cloned()
 }
 
 /// Runtimes with more than one registered-account observation.
@@ -6814,6 +8002,313 @@ fn multi_account_runtime_names(
         .into_iter()
         .filter(|(_, count)| *count > 1)
         .map(|(runtime, _)| runtime)
+        .collect()
+}
+
+/// Account the run's immutable launch binding names for `runtime`, when the
+/// run already froze one. Local-auth and unbound runtimes name none.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn immutable_bound_account(runtime: SupervisorRuntime, run_id: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::account_authority as authority;
+        match runtime {
+            SupervisorRuntime::Codex => match authority::codex_run_account_binding(run_id) {
+                Some(authority::CodexRunAccountBinding::Selected(binding)) => {
+                    Some(binding.account_id)
+                }
+                _ => None,
+            },
+            SupervisorRuntime::Grok => {
+                authority::grok_run_account_binding(run_id).map(|binding| binding.account_id)
+            }
+            SupervisorRuntime::ClaudeCode => {
+                authority::claude_run_account_binding(run_id).map(|binding| binding.account_id)
+            }
+            SupervisorRuntime::GeminiCli => {
+                authority::gemini_run_account_binding(run_id).map(|binding| binding.account_id)
+            }
+            SupervisorRuntime::Cursor => {
+                authority::cursor_run_account_binding(run_id).map(|binding| binding.account_id)
+            }
+            SupervisorRuntime::Vibe => {
+                authority::managed_home_run_account_binding(authority::VIBE_CLI_PROVIDER_ID, run_id)
+                    .map(|binding| binding.account_id)
+            }
+            SupervisorRuntime::Antigravity => authority::managed_home_run_account_binding(
+                authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                run_id,
+            )
+            .map(|binding| binding.account_id),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (runtime, run_id);
+        None
+    }
+}
+
+/// The ONE account an unbound runtime launches with. A run that already froze
+/// a binding keeps it (see [`immutable_bound_account`]); otherwise the account
+/// the provider selected when it is among the runtime's observations, else its
+/// first observation. Role eligibility, lens preflight and dispatch all use
+/// this single resolution, so no stage can pick a different account.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn resolve_launch_account<T>(
+    observations: &[(SupervisorRuntime, T)],
+    runtime: SupervisorRuntime,
+    identity: impl Fn(&T) -> String,
+    provider_selected: Option<&str>,
+) -> Option<String> {
+    let accounts: Vec<String> = observations
+        .iter()
+        .filter(|(observed_runtime, _)| *observed_runtime == runtime)
+        .map(|(_, observation)| identity(observation))
+        .collect();
+    provider_selected
+        .filter(|selected| accounts.iter().any(|account| account == selected))
+        .map(str::to_string)
+        .or_else(|| accounts.into_iter().next())
+}
+
+/// The ONE account an unbound runtime launches with, resolved ONLY among the
+/// runtime's observations that pass BOTH the operator quota scope (`configured`
+/// names the runtime's configured pool accounts, when it has any) AND launch
+/// eligibility (`eligible`). The provider default wins only when it qualifies
+/// itself; otherwise the first qualifying sibling does, so an ineligible or
+/// unconfigured default can never be frozen while a usable configured sibling
+/// is discarded. `None` when no observation of the runtime qualifies.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn resolve_eligible_launch_account<T>(
+    observations: &[(SupervisorRuntime, T)],
+    runtime: SupervisorRuntime,
+    identity: impl Fn(&T) -> String,
+    configured: Option<&BTreeSet<String>>,
+    eligible: impl Fn(&T) -> bool,
+    provider_selected: Option<&str>,
+) -> Option<String> {
+    let qualified: Vec<(SupervisorRuntime, &T)> = observations
+        .iter()
+        .filter(|(observed_runtime, observation)| {
+            *observed_runtime == runtime
+                && configured.is_none_or(|accounts| accounts.contains(&identity(observation)))
+                && eligible(observation)
+        })
+        .map(|(observed_runtime, observation)| (*observed_runtime, observation))
+        .collect();
+    resolve_launch_account(
+        &qualified,
+        runtime,
+        |observation| identity(observation),
+        provider_selected,
+    )
+}
+
+/// [`resolve_eligible_launch_account`] preferring an account whose projected
+/// durable pool is OPEN (`open`: admission open, neither exhausted nor
+/// limit-closed): the provider default when it is open, else the first open
+/// qualifying account. When every qualifying account's pool is closed (or no
+/// pool is projected) the plain resolution applies unchanged, so the existing
+/// exhaustion routing still sees the closed account.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn resolve_open_eligible_launch_account<T>(
+    observations: &[(SupervisorRuntime, T)],
+    runtime: SupervisorRuntime,
+    identity: impl Fn(&T) -> String,
+    configured: Option<&BTreeSet<String>>,
+    eligible: impl Fn(&T) -> bool,
+    open: impl Fn(&T) -> bool,
+    provider_selected: Option<&str>,
+) -> Option<String> {
+    resolve_eligible_launch_account(
+        observations,
+        runtime,
+        &identity,
+        configured,
+        |observation| eligible(observation) && open(observation),
+        provider_selected,
+    )
+    .or_else(|| {
+        resolve_eligible_launch_account(
+            observations,
+            runtime,
+            &identity,
+            configured,
+            &eligible,
+            provider_selected,
+        )
+    })
+}
+
+/// Whether the projected durable pool of `(runtime, account)` is open for new
+/// work. An account without a projected pool is not open.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn durable_account_pool_open(
+    pools: &[RuntimePoolState],
+    runtime: SupervisorRuntime,
+    account: &str,
+) -> bool {
+    pools.iter().any(|pool| {
+        pool.runtime == runtime_name(runtime)
+            && pool_account_identity(pool) == Some(account)
+            && !account_pool_closed(pool)
+    })
+}
+
+/// Durable projection of the operator quota pools (authenticated consumption
+/// plus durable accounting) for launch-account resolution, evaluated BEFORE an
+/// unbound runtime's account is frozen. Empty without operator quota; an
+/// unverifiable projection fails closed.
+#[cfg(target_os = "linux")]
+pub(super) fn project_launch_quota_pools(
+    quota: &SupervisorQuotaSelectionInput<'_>,
+) -> Result<Vec<RuntimePoolState>> {
+    let ledger = selection_preflight::freeze_quota_ledger(quota.context, quota.ledger)?;
+    project_normal_intake_quota_pools(quota.context, ledger.as_ref())
+}
+
+/// Accounts the operator quota configures a pool for under `runtime`; `None`
+/// when the runtime has no configured pool (no quota scope restriction).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn quota_configured_accounts(
+    quota_context: Option<&LiveQuotaSelectionContext>,
+    runtime: SupervisorRuntime,
+) -> Option<BTreeSet<String>> {
+    IntakeQuotaScope::from_quota(quota_context, BTreeSet::new())
+        .configured
+        .remove(runtime_name(runtime))
+}
+
+/// Provider-neutral launch eligibility of one account observation: its model
+/// catalog was observed with content (a stale, failed or missing catalog never
+/// admits a launch) and its authentication did not fail.
+#[cfg(target_os = "linux")]
+pub(super) fn observation_launch_eligible(observation: &AccountObserveResult) -> bool {
+    observation.models.as_ref().is_some_and(|category| {
+        matches!(category.outcome, ObservationOutcome::Observed) && category.content.is_some()
+    }) && observation
+        .auth
+        .as_ref()
+        .is_none_or(|category| !matches!(category.outcome, ObservationOutcome::Failed { .. }))
+}
+
+/// Runtimes with at least one observed account and no run binding yet: every
+/// one of them (a sole observation included) must pass quota-scope and launch
+/// readiness filtering before its binding is recorded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn unbound_observed_runtimes<T>(
+    observations: &[(SupervisorRuntime, T)],
+    bound: impl Fn(SupervisorRuntime) -> Option<String>,
+) -> Vec<SupervisorRuntime> {
+    let mut runtimes: BTreeMap<&'static str, SupervisorRuntime> = BTreeMap::new();
+    for (runtime, _) in observations {
+        runtimes.entry(runtime_name(*runtime)).or_insert(*runtime);
+    }
+    runtimes
+        .into_values()
+        .filter(|runtime| bound(*runtime).is_none())
+        .collect()
+}
+
+/// Keep only the bound account of every runtime whose launch binding the run
+/// already froze (`bound`), leaving other runtimes untouched.
+fn restrict_to_bound_accounts<T>(
+    observations: Vec<(SupervisorRuntime, T)>,
+    identity: impl Fn(&T) -> String,
+    bound: impl Fn(SupervisorRuntime) -> Option<String>,
+) -> Vec<(SupervisorRuntime, T)> {
+    observations
+        .into_iter()
+        .filter(|(runtime, observation)| {
+            bound(*runtime).is_none_or(|account| identity(observation) == account)
+        })
+        .collect()
+}
+
+/// Role selection for a runtime whose binding is immutable ranks only that
+/// bound account; a role can never win on a sibling's catalog or quota and then
+/// launch with the bound account's credentials.
+pub(super) fn restrict_observations_to_bound_accounts(
+    observations: Vec<(SupervisorRuntime, AccountObserveResult)>,
+    run_id: Option<&str>,
+) -> Vec<(SupervisorRuntime, AccountObserveResult)> {
+    let Some(run_id) = run_id else {
+        return observations;
+    };
+    restrict_to_bound_accounts(observations, account_identity, |runtime| {
+        immutable_bound_account(runtime, run_id)
+    })
+}
+
+/// Observed account identities per runtime.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn observed_accounts_by_runtime(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+) -> ObservedAccounts {
+    let mut observed = ObservedAccounts::new();
+    for (runtime, observation) in observations {
+        observed
+            .entry(runtime_name(*runtime).to_string())
+            .or_default()
+            .insert(account_identity(observation));
+    }
+    observed
+}
+
+/// Which of one runtime's observed `accounts` stay in scope under the operator
+/// quota: exactly the configured ones. A runtime without any configured
+/// observed account keeps them all so the scope check refuses each of them;
+/// the runtime never vanishes from the catalog set.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn configured_account_mask(configured: Option<&BTreeSet<String>>, accounts: &[&str]) -> Vec<bool> {
+    let Some(configured) = configured else {
+        return vec![true; accounts.len()];
+    };
+    let mask: Vec<bool> = accounts
+        .iter()
+        .map(|account| configured.contains(*account))
+        .collect();
+    if mask.iter().any(|keep| *keep) {
+        mask
+    } else {
+        vec![true; accounts.len()]
+    }
+}
+
+/// Observations restricted to accounts the operator quota configures, in their
+/// original order. An observed account without a configured pool never takes
+/// part in catalog union, source resolution or final intake.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn scope_observations_to_configured_accounts(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    scope: &IntakeQuotaScope,
+) -> Vec<(SupervisorRuntime, AccountObserveResult)> {
+    let mut by_runtime: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+    for (index, (runtime, _)) in observations.iter().enumerate() {
+        by_runtime
+            .entry(runtime_name(*runtime))
+            .or_default()
+            .push(index);
+    }
+    let mut keep = vec![true; observations.len()];
+    for (runtime, indices) in by_runtime {
+        let accounts: Vec<String> = indices
+            .iter()
+            .map(|index| account_identity(&observations[*index].1))
+            .collect();
+        let account_refs: Vec<&str> = accounts.iter().map(String::as_str).collect();
+        let mask = configured_account_mask(scope.configured.get(runtime), &account_refs);
+        for (index, keep_account) in indices.into_iter().zip(mask) {
+            keep[index] = keep_account;
+        }
+    }
+    observations
+        .iter()
+        .zip(keep)
+        .filter(|(_, keep_account)| *keep_account)
+        .map(|(observation, _)| observation.clone())
         .collect()
 }
 
@@ -6877,6 +8372,7 @@ fn primary_pool_for_selection(
         entitlement_remaining_units: capacity,
         pool_pressure_basis_points: 0,
         reset_remaining_basis_points: None,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6889,6 +8385,8 @@ fn primary_pool_for_selection(
         observation_source: None,
         admission_provenance: "supervisor admission supplies a bounded active-runtime inflight pool; external account quota and marginal-price observations were unavailable"
             .to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: Some(
             "advertised runtime catalogs participate in selection; launch uses the selected pair"
                 .to_string(),
@@ -6902,43 +8400,54 @@ fn account_observation_primary_pool(
     admission: &SupervisorAdmissionPolicyInput,
     observation: &AccountObserveResult,
 ) -> Result<RuntimePoolState> {
-    let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
+    let observed_quota = observed_account_quota(observation);
+    // Exact fractional utilization for the operator soft/hard limit gate; only
+    // present when the projected quota is fresh (never through rounded basis
+    // points).
+    let verified_utilization = observed_quota
+        .as_ref()
+        .and_then(|_| observed_quota_max_utilization(observation));
+    let provenance = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            match category
-                .content
-                .as_ref()
-                .and_then(observed_quota_pressure_and_reset_basis_points)
-            {
-                Some((pressure, reset_remaining)) => (
-                    pressure,
-                    reset_remaining,
-                    "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
-                ),
-                None => (
-                    0,
-                    None,
-                    "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired",
-                ),
+            if observed_quota.is_some() {
+                "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected"
+            } else {
+                "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired"
             }
         }
-        _ => (
-            0,
-            None,
-            "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
-        ),
+        _ => "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
     };
+    // Operator hard ceiling / reserve floor: closed when reached, and closed
+    // (fail closed) when a ceiling is configured but no verified, unexpired
+    // utilization evidence exists or the limits cannot be read or verified.
+    let gate = crate::account_usage_sink::account_limit_gate(
+        &observation.binding.provider_id,
+        &observation.binding.account_id,
+        &observation.binding.account_incarnation,
+        verified_utilization,
+    );
+    let limit_closed = matches!(
+        gate,
+        Ok(crate::account_usage_sink::AccountLimitGate::Closed) | Err(_)
+    );
+    let soft_reached = matches!(
+        gate,
+        Ok(crate::account_usage_sink::AccountLimitGate::Open { soft_reached: true })
+    );
+    let quota = observed_quota.unwrap_or_default();
     Ok(RuntimePoolState {
         // Named by the multi-account merge when several accounts compete.
         account_id: None,
         runtime: runtime_name.to_string(),
-        admission_open: admission.resolved_bound > 0,
+        admission_open: admission.resolved_bound > 0 && !limit_closed,
         pool_reference: None,
         pool_kind: None,
         entitlement_bounded: false,
         entitlement_capacity_units: 0,
         entitlement_remaining_units: 0,
-        pool_pressure_basis_points: pressure,
-        reset_remaining_basis_points: reset_remaining,
+        pool_pressure_basis_points: quota.pressure_bp,
+        reset_remaining_basis_points: quota.reset_bp,
+        expected_burn_before_reset_basis_points: quota.expected_burn_bp,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6946,7 +8455,15 @@ fn account_observation_primary_pool(
         authorized_alternatives: Vec::new(),
         observation_revision: account_observation_revision(observation)?,
         observation_source: None,
-        admission_provenance: provenance.to_string(),
+        admission_provenance: if limit_closed {
+            format!("{provenance}; admission is closed by an operator account limit")
+        } else {
+            provenance.to_string()
+        },
+        // Ordinary account pools carry no operator pool reference, so they have
+        // no failover authority to narrow: closed admission is the whole signal.
+        limit_closed: false,
+        soft_reached,
         failover_provenance: None,
     })
 }
@@ -6959,18 +8476,71 @@ fn quota_snapshot_is_fresh_at(
     resets_at: Option<&str>,
     captured_at: &str,
     now_unix_secs: i64,
+    passed_manual_reset_secs: Option<i64>,
 ) -> bool {
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at);
+    if passed_manual_reset_secs
+        .filter(|&reset| reset <= now_unix_secs)
+        .is_some_and(|reset| captured_secs.is_none_or(|captured| captured < reset))
+    {
+        return false;
+    }
     if let Some(raw_reset) = resets_at {
         return parse_quota_rfc3339_seconds(raw_reset)
             .is_some_and(|reset_secs| reset_secs > now_unix_secs);
     }
-    let Some(captured_secs) = parse_quota_rfc3339_seconds(captured_at) else {
+    let Some(captured_secs) = captured_secs else {
         return false;
     };
     now_unix_secs.saturating_sub(captured_secs) <= MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS
 }
 
+/// Highest exact fractional utilization among fresh snapshots of the observed
+/// account (soft-threshold evaluation must not go through rounded basis
+/// points). A passed manual reset retires snapshots captured before it, as in
+/// [`observed_account_quota`].
 #[cfg(target_os = "linux")]
+fn observed_quota_max_utilization(observation: &AccountObserveResult) -> Option<f32> {
+    use coding_agent_manager_lib::reset_override::ResetOverrideStore;
+
+    let quota: &QuotaObservation = observation
+        .quota
+        .as_ref()
+        .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))?
+        .content
+        .as_ref()?;
+    let wall_time = SystemTime::now();
+    let now_unix_secs = wall_time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs() as i64);
+    let binding = &observation.binding;
+    let passed_manual_reset_secs = coding_agent_manager_lib::paths::project_dirs()
+        .and_then(|dirs| ResetOverrideStore::load(dirs.data_dir()).ok())
+        .and_then(|store| {
+            store.latest_passed_reset_at(
+                &binding.provider_id,
+                &binding.account_id,
+                wall_time.into(),
+            )
+        })
+        .map(|at| at.unix_timestamp());
+    quota
+        .snapshots
+        .iter()
+        .filter(|snapshot| {
+            quota_snapshot_is_fresh_at(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                now_unix_secs,
+                passed_manual_reset_secs,
+            )
+        })
+        .map(|snapshot| snapshot.utilization)
+        .filter(|value| value.is_finite())
+        .max_by(|left, right| left.total_cmp(right))
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn observed_quota_pressure_and_reset_basis_points(
     quota: &QuotaObservation,
 ) -> Option<(u16, Option<u16>)> {
@@ -6981,30 +8551,123 @@ fn observed_quota_pressure_and_reset_basis_points(
     observed_quota_pressure_and_reset_basis_points_at(quota, now_unix_secs)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn observed_quota_pressure_and_reset_basis_points_at(
     quota: &QuotaObservation,
     now_unix_secs: i64,
 ) -> Option<(u16, Option<u16>)> {
-    struct FreshWindow {
+    let quota = project_observed_quota(&quota.snapshots, now_unix_secs, None, None, |_| None)?;
+    Some((quota.pressure_bp, quota.reset_bp))
+}
+
+#[cfg(target_os = "linux")]
+fn observed_account_quota(observation: &AccountObserveResult) -> Option<ObservedQuotaPressure> {
+    let quota: &QuotaObservation = observation
+        .quota
+        .as_ref()
+        .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))?
+        .content
+        .as_ref()?;
+    let dirs = coding_agent_manager_lib::paths::project_dirs();
+    let binding = &observation.binding;
+    project_persisted_quota(
+        &quota.snapshots,
+        &binding.provider_id,
+        &binding.account_id,
+        dirs.as_ref().map(|dirs| dirs.data_dir()),
+        SystemTime::now(),
+    )
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn project_persisted_quota(
+    snapshots: &[QuotaSnapshot],
+    provider_id: &str,
+    account_id: &str,
+    data_dir: Option<&Path>,
+    wall_time: SystemTime,
+) -> Option<ObservedQuotaPressure> {
+    use coding_agent_manager_lib::{
+        paths, reset_override::ResetOverrideStore, usage_ledger::UsageLedger,
+    };
+
+    let now_secs = wall_time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs() as i64);
+    let now = wall_time.into();
+    let overrides = data_dir.and_then(|dir| ResetOverrideStore::load(dir).ok());
+    let ledger =
+        data_dir.and_then(|dir| UsageLedger::load(&paths::usage_ledger_path(dir), now).ok());
+    let manual = overrides
+        .as_ref()
+        .and_then(|store| store.effective_manual_reset_at(provider_id, account_id, now));
+    let passed = overrides
+        .as_ref()
+        .and_then(|store| store.latest_passed_reset_at(provider_id, account_id, now));
+    project_observed_quota(
+        snapshots,
+        now_secs,
+        manual.map(|at| at.unix_timestamp()),
+        passed.map(|at| at.unix_timestamp()),
+        |label| {
+            ledger
+                .as_ref()?
+                .learned_burn_rate(provider_id, account_id, label)
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ObservedQuotaPressure {
+    pressure_bp: u16,
+    reset_bp: Option<u16>,
+    expected_burn_bp: Option<u16>,
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn project_observed_quota(
+    snapshots: &[QuotaSnapshot],
+    now_unix_secs: i64,
+    active_manual_reset_secs: Option<i64>,
+    passed_manual_reset_secs: Option<i64>,
+    learned_rate: impl Fn(Option<&str>) -> Option<LearnedBurnRate>,
+) -> Option<ObservedQuotaPressure> {
+    struct FreshWindow<'a> {
         raw_bp: u16,
         remaining_bp: u16,
         reset_secs: Option<i64>,
         reset_bp: Option<u16>,
         window_secs: Option<i64>,
+        label: Option<&'a str>,
     }
+    let project = |pressure_bp, window: Option<&FreshWindow<'_>>| {
+        let reset_bp = window.and_then(|window| window.reset_bp);
+        let expected_burn_bp = window.and_then(|window| {
+            expected_burn_before_reset_basis_points(
+                learned_rate(window.label),
+                window.reset_secs?,
+                now_unix_secs,
+                reset_bp?,
+            )
+        });
+        ObservedQuotaPressure {
+            pressure_bp,
+            reset_bp,
+            expected_burn_bp,
+        }
+    };
 
     let mut max_expired_window_secs: Option<i64> = None;
     let mut fresh: Vec<FreshWindow> = Vec::new();
-    for snapshot in &quota.snapshots {
-        let window_secs = snapshot
-            .window_label
-            .as_deref()
-            .and_then(parse_quota_window_seconds);
+    for snapshot in snapshots {
+        let label = snapshot.window_label.as_deref();
+        let window_secs = label.and_then(parse_quota_window_seconds);
         if !quota_snapshot_is_fresh_at(
             snapshot.resets_at.as_deref(),
             &snapshot.captured_at,
             now_unix_secs,
+            passed_manual_reset_secs,
         ) {
             // Any stale window (expired reset or resetless and too old) proves
             // its horizon renewed or is unknown, so it suppresses burn-down
@@ -7021,20 +8684,24 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         } else {
             0
         };
+        let observed_reset = snapshot.resets_at.as_deref();
         fresh.push(FreshWindow {
             raw_bp,
             remaining_bp: 10_000 - raw_bp,
-            reset_secs: snapshot
-                .resets_at
-                .as_deref()
-                .and_then(parse_quota_rfc3339_seconds),
-            reset_bp: snapshot_reset_remaining_basis_points_at(
-                snapshot.resets_at.as_deref(),
-                &snapshot.captured_at,
-                snapshot.window_label.as_deref(),
+            reset_secs: effective_quota_reset_secs(
+                observed_reset,
+                active_manual_reset_secs,
                 now_unix_secs,
             ),
+            reset_bp: snapshot_reset_remaining_basis_points_at(
+                observed_reset,
+                &snapshot.captured_at,
+                label,
+                now_unix_secs,
+                active_manual_reset_secs,
+            ),
             window_secs,
+            label,
         });
     }
     if fresh.is_empty() {
@@ -7045,7 +8712,7 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         .filter(|window| window.raw_bp >= 10_000)
         .max_by_key(|window| window.reset_secs.unwrap_or(i64::MAX))
     {
-        return Some((10_000, latest_exhausted.reset_bp));
+        return Some(project(10_000, Some(latest_exhausted)));
     }
     // Break window-length ties on the most constrained window so a scarce
     // sibling bucket (for example `codex:7d` beside `codex_mini:7d`) is never
@@ -7070,7 +8737,7 @@ fn observed_quota_pressure_and_reset_basis_points_at(
     // masked. Only the reset horizon is anchored to the longest window so an
     // expiring weekly surplus is burned down while an already-renewed longer
     // window never lets a short one trigger it.
-    let reset_bp = if longer_window_expired {
+    let reset_window = if longer_window_expired {
         None
     } else if tightest.remaining_bp < 1_000 {
         // A critically tight short window dominates; its reset horizon is
@@ -7078,11 +8745,36 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         tightest
             .reset_bp
             .zip(longest.reset_bp)
-            .map(|(tight, long)| tight.max(long))
+            .map(|(tight, long)| if tight > long { tightest } else { longest })
     } else {
-        longest.reset_bp
+        Some(longest)
     };
-    Some((10_000 - tightest.remaining_bp, reset_bp))
+    Some(project(10_000 - tightest.remaining_bp, reset_window))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn expected_burn_before_reset_basis_points(
+    learned_burn_rate: Option<LearnedBurnRate>,
+    effective_reset_secs: i64,
+    now_unix_secs: i64,
+    reset_bp: u16,
+) -> Option<u16> {
+    let rate = learned_burn_rate.filter(|rate| {
+        rate.sample_count > 0
+            && rate.utilization_per_hour.is_finite()
+            && rate.utilization_per_hour >= 0.0
+    })?;
+    let remaining_hours =
+        effective_reset_secs.saturating_sub(now_unix_secs).max(0) as f64 / 3_600.0;
+    let learned = (rate.utilization_per_hour * remaining_hours).clamp(0.0, 1.0);
+    let samples = f64::from(rate.sample_count);
+    let weight = samples / (samples + 3.0);
+    let nominal = f64::from(reset_bp) / 10_000.0;
+    Some(
+        (((1.0 - weight) * nominal + weight * learned) * 10_000.0)
+            .round()
+            .clamp(0.0, 10_000.0) as u16,
+    )
 }
 
 #[cfg(test)]
@@ -7100,7 +8792,26 @@ fn snapshot_reset_remaining_basis_points(
     window_label: Option<&str>,
 ) -> Option<u16> {
     let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
-    snapshot_reset_remaining_basis_points_at(resets_at, captured_at, window_label, captured_secs)
+    snapshot_reset_remaining_basis_points_at(
+        resets_at,
+        captured_at,
+        window_label,
+        captured_secs,
+        None,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_quota_reset_secs(
+    observed_resets_at: Option<&str>,
+    active_manual_reset_secs: Option<i64>,
+    now_unix_secs: i64,
+) -> Option<i64> {
+    observed_resets_at
+        .and_then(parse_quota_rfc3339_seconds)
+        .into_iter()
+        .chain(active_manual_reset_secs.filter(|&reset| reset > now_unix_secs))
+        .min()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -7109,16 +8820,30 @@ fn snapshot_reset_remaining_basis_points_at(
     captured_at: &str,
     window_label: Option<&str>,
     now_unix_secs: i64,
+    active_manual_reset_secs: Option<i64>,
 ) -> Option<u16> {
-    let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
-    let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
-    let window_seconds = parse_quota_window_seconds(window_label?)?;
-    if window_seconds <= 0 {
-        return None;
+    let reset_secs =
+        effective_quota_reset_secs(resets_at, active_manual_reset_secs, now_unix_secs)?;
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
+    let effective_now = now_unix_secs.max(captured_secs);
+    let remaining = reset_secs.saturating_sub(effective_now).max(0);
+    let mut window_seconds = window_label.and_then(parse_quota_window_seconds);
+    if window_seconds.is_none()
+        && active_manual_reset_secs.is_some_and(|reset| reset > now_unix_secs)
+    {
+        // Keep the provider's original horizon when it can be inferred. A
+        // reset announced on short notice should not look like a full window.
+        window_seconds = Some(
+            resets_at
+                .and_then(parse_quota_rfc3339_seconds)
+                .filter(|&observed| observed > effective_now)
+                .map_or(7 * 86_400, |observed| {
+                    observed.saturating_sub(captured_secs)
+                })
+                .max(remaining),
+        );
     }
-    let effective_now = now_unix_secs.max(captured_at);
-    let remaining = resets_at.saturating_sub(effective_now).max(0);
-    let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
+    let ratio = (remaining as f64 / window_seconds? as f64) * 10_000.0;
     ratio
         .is_finite()
         .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
@@ -7354,6 +9079,7 @@ fn pools_for_constructed_catalogs(
                     entitlement_remaining_units: 0,
                     pool_pressure_basis_points: 0,
                     reset_remaining_basis_points: None,
+                    expected_burn_before_reset_basis_points: None,
                     observed_consumption_units: 0,
                     marginal_cost_microunits: 0,
                     exhausted: false,
@@ -7367,6 +9093,8 @@ fn pools_for_constructed_catalogs(
                     ),
                     observation_source: None,
                     admission_provenance: "local-auth secondary runtime participates in selection without reusing CAM account observations".to_string(),
+                    limit_closed: false,
+                    soft_reached: false,
                     failover_provenance: Some(
                         "advertised runtime catalogs participate in selection; launch uses the selected pair"
                             .to_string(),
@@ -7380,6 +9108,8 @@ fn pools_for_constructed_catalogs(
                         primary_pool.observation_revision, runtime_catalog.runtime
                     ),
                     pool_pressure_basis_points: 0,
+                    limit_closed: false,
+                    soft_reached: false,
                     failover_provenance: Some(
                         "advertised runtime catalogs participate in selection; launch uses the selected pair"
                             .to_string(),
@@ -7596,6 +9326,7 @@ fn live_usage_pool_state(
             entitlement_remaining_units: 0,
             pool_pressure_basis_points: 10_000,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -7604,6 +9335,8 @@ fn live_usage_pool_state(
             observation_revision,
             observation_source: None,
             admission_provenance: admission_provenance.to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: Some(LIVE_USAGE_FAILOVER_PROVENANCE.to_string()),
         };
     }
@@ -7618,6 +9351,7 @@ fn live_usage_pool_state(
         entitlement_remaining_units: u64::from(summary.remaining_basis_points),
         pool_pressure_basis_points: summary.pressure_basis_points,
         reset_remaining_basis_points: summary.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: summary.exhausted,
@@ -7626,6 +9360,8 @@ fn live_usage_pool_state(
         observation_revision,
         observation_source: None,
         admission_provenance: admission_provenance.to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: Some(LIVE_USAGE_FAILOVER_PROVENANCE.to_string()),
     }
 }
@@ -8292,6 +10028,7 @@ struct LiveSwitchCostSession {
     config: SupervisorRouterConfig,
     model: SwitchCostModel,
     invocations: Vec<InvocationRecord>,
+    authenticated_calibration: super::outcome_history::AuthenticatedTransitionCalibration,
     trajectory: Vec<String>,
     comparison: Option<EscalationComparison>,
     alarms: Vec<OscillationAlarmEvent>,
@@ -8303,6 +10040,8 @@ impl Default for LiveSwitchCostSession {
             config: SupervisorRouterConfig::default(),
             model: SwitchCostModel::new(),
             invocations: Vec::new(),
+            authenticated_calibration:
+                super::outcome_history::AuthenticatedTransitionCalibration::default(),
             trajectory: Vec::new(),
             comparison: None,
             alarms: Vec::new(),
@@ -8313,9 +10052,27 @@ impl Default for LiveSwitchCostSession {
 impl LiveSwitchCostSession {
     fn apply_config(&mut self, config: SupervisorRouterConfig) {
         self.config = config;
-        self.model = self.model.clone().with_hysteresis(SwitchHysteresis {
+        self.rebuild_model();
+    }
+
+    fn set_authenticated_calibration(
+        &mut self,
+        calibration: super::outcome_history::AuthenticatedTransitionCalibration,
+    ) {
+        self.authenticated_calibration = calibration;
+        self.rebuild_model();
+    }
+
+    fn rebuild_model(&mut self) {
+        self.model = SwitchCostModel::new().with_hysteresis(SwitchHysteresis {
             margin_bp: self.config.hysteresis_margin_bp,
         });
+        for sample in &self.authenticated_calibration.samples {
+            if let Ok(cost) = i64::try_from(sample.observed_cost_microunits) {
+                self.model.observe(sample.class, 0, 0, cost, 0);
+            }
+        }
+        self.model.observe_invocations(&self.invocations);
     }
 
     fn observe_record(&mut self, record: InvocationRecord) -> Result<()> {
@@ -8325,10 +10082,7 @@ impl LiveSwitchCostSession {
         self.invocations.push(record);
         // Refit the full history once; appending a row must not count every
         // previous observation again.
-        self.model = SwitchCostModel::new().with_hysteresis(SwitchHysteresis {
-            margin_bp: self.config.hysteresis_margin_bp,
-        });
-        self.model.observe_invocations(&self.invocations);
+        self.rebuild_model();
         Ok(())
     }
 
@@ -8372,6 +10126,10 @@ impl LiveSwitchCostSession {
             invocations: self.invocations.clone(),
             router_comparison: self.comparison.clone(),
             oscillation_alarms: self.alarms.clone(),
+            oscillation_telemetry: self
+                .authenticated_calibration
+                .has_measured_samples()
+                .then(|| self.authenticated_calibration.telemetry.clone()),
         }
     }
 }
@@ -8392,10 +10150,18 @@ pub(super) struct LiveSwitchCostArtifact {
     pub invocations: Vec<InvocationRecord>,
     pub router_comparison: Option<EscalationComparison>,
     pub oscillation_alarms: Vec<OscillationAlarmEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillation_telemetry: Option<super::outcome_history::AuthenticatedOscillationTelemetry>,
 }
 
 fn with_live_switch_cost_session<T>(op: impl FnOnce(&mut LiveSwitchCostSession) -> T) -> T {
     LIVE_SWITCH_COST_SESSION.with(|slot| op(&mut slot.borrow_mut()))
+}
+
+pub(super) fn seed_live_switch_cost_from_outcome_history(history: &FrozenOutcomeHistory) {
+    with_live_switch_cost_session(|session| {
+        session.set_authenticated_calibration(history.transition_calibration().clone());
+    });
 }
 
 pub(crate) fn bind_live_router_config(config: SupervisorRouterConfig) {
@@ -8436,6 +10202,7 @@ fn write_live_switch_cost_evidence(writer: &mut crate::artifacts::ArtifactRunWri
     if snapshot.invocations.is_empty()
         && snapshot.router_comparison.is_none()
         && snapshot.oscillation_alarms.is_empty()
+        && snapshot.oscillation_telemetry.is_none()
     {
         return Ok(());
     }
@@ -9401,6 +11168,17 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
     }
 }
 
+pub(super) fn runtime_from_backend_id(backend_id: &str) -> Option<SupervisorRuntime> {
+    match backend_id {
+        "automatic" => None,
+        BackendId::CODEX_CLI | BackendId::CODEX_APP_SERVER => Some(SupervisorRuntime::Codex),
+        BackendId::CURSOR_AGENT => Some(SupervisorRuntime::Cursor),
+        BackendId::GROK_BUILD_CLI => Some(SupervisorRuntime::Grok),
+        BackendId::FAKE_PROVIDER => Some(SupervisorRuntime::Fake),
+        other => runtime_from_name(other).ok(),
+    }
+}
+
 fn selector_effort_from_str(value: &str) -> Option<SelectorEffort> {
     match value {
         "none" => Some(SelectorEffort::None),
@@ -9914,8 +11692,10 @@ pub(super) mod tests {
         Ok(selection_preflight::FrozenSupervisorSelectionInputs {
             schema_version: 1,
             plan_sha256: selection_preflight::plan_digest(plan)?,
+            contract_revision: false,
             roles,
             unavailable: BTreeMap::new(),
+            launch_accounts: BTreeMap::new(),
         })
     }
 
@@ -10138,7 +11918,7 @@ pub(super) mod tests {
         )
     }
 
-    fn initialize_supervisor_selection(
+    pub(in crate::supervise) fn initialize_supervisor_selection(
         plan: &mut SupervisorPlan,
         runtime: SupervisorRuntime,
         catalog: &RuntimeModelCatalog,
@@ -10209,15 +11989,6 @@ pub(super) mod tests {
                 .contains(&Boundedness::CrossCutting));
             assert!(!model.capabilities.long_context);
         }
-        let terminal = priors
-            .models
-            .iter()
-            .find(|prior| prior.model == "grok-4.6")
-            .context("terminal economics prior")?;
-        assert_eq!(
-            capabilities_from_prior(terminal, &task)?.maximum_risk,
-            RiskLevel::Medium
-        );
         #[cfg(target_os = "linux")]
         {
             let observed = ObservedModel {
@@ -10734,17 +12505,20 @@ pub(super) mod tests {
             .find(|row| row.model == "gpt-5.6-sol")
             .context("bundled Sol prior")?;
 
-        for (model, capability, eligible, expected_error) in [
+        for (model, capability_entry, expected_error) in [
             (
                 "synthetic-weak-researcher",
-                ModelCapabilityClass::WeakMechanical,
-                true,
+                Some((ModelCapabilityClass::WeakMechanical, true)),
                 "below the Researcher planning floor",
             ),
             (
                 "synthetic-ineligible-researcher",
-                ModelCapabilityClass::CriticalJudgment,
-                false,
+                Some((ModelCapabilityClass::CriticalJudgment, false)),
+                "failed closed for role 'researcher'",
+            ),
+            (
+                "synthetic-unclassified-researcher",
+                None,
                 "lost its trusted capability evidence",
             ),
         ] {
@@ -10753,6 +12527,16 @@ pub(super) mod tests {
             prior.observed_on = base.published_on.clone();
             prior.source_id = "test-researcher-pre-seal-floor".to_string();
             prior.prior_scope = "synthetic prior for pre-seal capability check test".to_string();
+            let capability_models = capability_entry
+                .map(|(capability, eligible)| ModelCapabilityEvidence {
+                    model: model.to_string(),
+                    capability,
+                    eligible,
+                    evidence: "synthetic test capability fixture".to_string(),
+                    as_of: base.published_on.clone(),
+                })
+                .into_iter()
+                .collect();
             let snapshot = OperatorPriorSnapshot {
                 schema_version: 1,
                 dataset_id: "test-researcher-pre-seal".to_string(),
@@ -10764,13 +12548,7 @@ pub(super) mod tests {
                     id: "test-researcher-pre-seal-capability".to_string(),
                     version: 1,
                     source: "synthetic test capability fixture".to_string(),
-                    models: vec![ModelCapabilityEvidence {
-                        model: model.to_string(),
-                        capability,
-                        eligible,
-                        evidence: "synthetic test capability fixture".to_string(),
-                        as_of: base.published_on.clone(),
-                    }],
+                    models: capability_models,
                 },
             };
             let _priors = bind_test_operator_prior_snapshot(&snapshot)?;
@@ -10977,7 +12755,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn test_admission() -> SupervisorAdmissionPolicyInput {
+    pub(in crate::supervise) fn test_admission() -> SupervisorAdmissionPolicyInput {
         SupervisorAdmissionPolicyInput {
             entrypoint_bound: 1,
             plan: SupervisorAdmissionConfig::default(),
@@ -11136,7 +12914,7 @@ pub(super) mod tests {
             plan.child_timeout_seconds,
             &mut advertised,
             &mut accounts,
-            |_| panic!("explicit Claude must reach launch-time validation"),
+            |_, _| panic!("explicit Claude must reach launch-time validation"),
         );
         assert!(advertised.claude.is_some());
         let now = crate::execution_backend::unix_millis()?;
@@ -11145,7 +12923,7 @@ pub(super) mod tests {
             plan.child_timeout_seconds,
             &mut advertised,
             &mut accounts,
-            |deadline| {
+            |deadline, _account| {
                 assert!(deadline >= now + plan.child_timeout_seconds * 1_000);
                 false
             },
@@ -11165,6 +12943,60 @@ pub(super) mod tests {
             let choice = decision.provenance.choice.context("selected role")?;
             assert_eq!(choice.candidate.runtime, "codex");
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secondary_claude_readiness_is_evaluated_against_each_exact_account() -> Result<()> {
+        let observation = |account: &str| AccountObserveResult {
+            binding: coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                provider_id: "claude-code".to_string(),
+                account_id: account.to_string(),
+                account_incarnation: format!("{account}-incarnation"),
+                selection_revision: 1,
+            },
+            observed_at: "2026-01-01T00:00:00Z".to_string(),
+            auth: None,
+            models: None,
+            quota: None,
+        };
+        let mut advertised = AdvertisedCatalogSet::default();
+        // The provider default "acct-a" is unready; the resolved sibling
+        // "acct-b" is ready and must survive on its own readiness.
+        let mut accounts = vec![
+            (SupervisorRuntime::ClaudeCode, observation("acct-a")),
+            (SupervisorRuntime::ClaudeCode, observation("acct-b")),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        admit_live_secondary_claude(
+            SupervisorRuntime::Codex,
+            60,
+            &mut advertised,
+            &mut accounts,
+            |_deadline, account| {
+                asked.borrow_mut().push(account.map(str::to_string));
+                account == Some("acct-b")
+            },
+        );
+        assert_eq!(
+            asked.into_inner(),
+            vec![Some("acct-a".to_string()), Some("acct-b".to_string())],
+            "readiness is never read from the provider default for a resolved account"
+        );
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].1.binding.account_id, "acct-b");
+
+        // No account ready: Claude disappears entirely.
+        let mut none_ready = vec![(SupervisorRuntime::ClaudeCode, observation("acct-a"))];
+        admit_live_secondary_claude(
+            SupervisorRuntime::Codex,
+            60,
+            &mut advertised,
+            &mut none_ready,
+            |_, _| false,
+        );
+        assert!(none_ready.is_empty());
         Ok(())
     }
 
@@ -11193,13 +13025,65 @@ pub(super) mod tests {
             .model
             .as_deref()
             .context("selected Auditor model")?;
-        for lens in &plan.review_lenses {
-            assert_eq!(lens.backend.model(), auditor_model);
-            assert_eq!(
-                lens.backend.reasoning_effort(),
-                plan.role_models[&AgentRole::Auditor]
-                    .reasoning_effort
-                    .as_deref()
+        let auditor_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .as_deref();
+        let auditor_decision = resolution
+            .decisions
+            .iter()
+            .find(|decision| decision.role == AgentRole::Auditor)
+            .context("Auditor decision")?;
+        assert!(!plan.review_lenses.is_empty());
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), auditor_model);
+        assert_eq!(
+            plan.review_lenses[0].backend.reasoning_effort(),
+            auditor_effort
+        );
+        for lens in &plan.review_lenses[1..] {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert!(
+                auditor_decision
+                    .provenance
+                    .candidate_set
+                    .iter()
+                    .any(|entry| {
+                        entry.eligible
+                            && entry.candidate.runtime == "codex"
+                            && entry.candidate.model == lens.backend.model()
+                            && Some(selector_effort_as_str(entry.candidate.effort))
+                                == lens.backend.reasoning_effort()
+                    }),
+                "secondary lens '{}' must bind an eligible Auditor candidate",
+                lens.id
+            );
+        }
+        let eligible_distinct_codex_models: BTreeSet<&str> = auditor_decision
+            .provenance
+            .candidate_set
+            .iter()
+            .filter(|entry| entry.eligible && entry.candidate.runtime == "codex")
+            .map(|entry| entry.candidate.model.as_str())
+            .collect();
+        let assigned_lens_models: BTreeSet<&str> = plan
+            .review_lenses
+            .iter()
+            .map(|lens| lens.backend.model())
+            .collect();
+        let expected_distinct = eligible_distinct_codex_models
+            .len()
+            .min(plan.review_lenses.len());
+        assert_eq!(
+            assigned_lens_models.len(),
+            expected_distinct,
+            "secondary lenses must select distinct eligible Auditor models when available (eligible={eligible_distinct_codex_models:?}, assigned={assigned_lens_models:?})"
+        );
+        if eligible_distinct_codex_models.len() > 1 {
+            assert!(
+                plan.review_lenses[1..]
+                    .iter()
+                    .any(|lens| lens.backend.model() != auditor_model),
+                "at least one secondary lens must diverge from primary Auditor model '{auditor_model}' when distinct eligible models exist"
             );
         }
         assert!(resolution.decisions.iter().all(|decision| {
@@ -11304,6 +13188,7 @@ pub(super) mod tests {
             let mut workspace = WorkspaceBudgetLedger::open_or_create(&repo)?;
             workspace.record_completed_pool_consumption(CompletedPoolConsumption {
                 completion_id: "prior-run/session/1/reservation/1".to_string(),
+                account_incarnation: None,
                 pool: config.pools[0].key(),
                 tokens: 10,
                 requests: 1,
@@ -11449,6 +13334,7 @@ pub(super) mod tests {
             let mut workspace = WorkspaceBudgetLedger::open_or_create(&repo)?;
             workspace.record_completed_pool_consumption(CompletedPoolConsumption {
                 completion_id: "available-prior/session/1/reservation/1".to_string(),
+                account_incarnation: None,
                 pool: config.pools[0].key(),
                 tokens: 4,
                 requests: 1,
@@ -11575,6 +13461,7 @@ pub(super) mod tests {
             let mut workspace = WorkspaceBudgetLedger::open_or_create(&repo)?;
             workspace.record_completed_pool_consumption(CompletedPoolConsumption {
                 completion_id: "degraded-prior/session/1/reservation/1".to_string(),
+                account_incarnation: None,
                 pool: config.pools[0].key(),
                 tokens: 10,
                 requests: 1,
@@ -13598,6 +15485,7 @@ pub(super) mod tests {
             for pool in &context.config.pools {
                 workspace.record_completed_pool_consumption(CompletedPoolConsumption {
                     completion_id: format!("weekly-fixture-{}", pool.runtime.as_str()),
+                    account_incarnation: None,
                     pool: pool.key(),
                     tokens: 0,
                     requests: 0,
@@ -13825,6 +15713,336 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn single_observed_account_resolves_one_of_two_configured_pools_at_initial_selection(
+    ) -> Result<()> {
+        use crate::optimizer::quota_pools::{
+            AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+            QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+        };
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let input = baseline_codex_input()?;
+        // The initial single-account input carries an unnamed pool, so its own
+        // pools cannot identify which of the two configured accounts launches.
+        assert!(input
+            .pools
+            .iter()
+            .filter(|pool| pool.runtime == "codex")
+            .all(|pool| pool.account_id.is_none()));
+        let pool_for = |account: &str| -> Result<EntitlementDescriptor> {
+            Ok(EntitlementDescriptor {
+                runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                account: AccountId::new(account)?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(100),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            })
+        };
+        let context = LiveQuotaSelectionContext {
+            repo: PathBuf::from("."),
+            relative_path: PathBuf::from("quota.json"),
+            config: QuotaConfig {
+                version: QUOTA_CONFIG_VERSION,
+                pools: vec![pool_for("work")?, pool_for("second")?],
+            },
+        };
+        // Without the observed account the two configured pools are ambiguous.
+        let unresolved = selection_preflight::selected_source_account(&input, "codex", None);
+        assert_eq!(unresolved, None);
+        let error = super::super::live_quota_pool_for_runtime(&context, "codex", None)
+            .expect_err("no account identity disambiguates two configured pools");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        // The single observed account resolves its own pool cleanly.
+        let account = selection_preflight::selected_source_account(&input, "codex", Some("work"));
+        assert_eq!(account.as_deref(), Some("work"));
+        let resolved =
+            super::super::live_quota_pool_for_runtime(&context, "codex", account.as_deref())?;
+        assert_eq!(resolved.account.as_str(), "work");
+        Ok(())
+    }
+
+    #[test]
+    fn two_observed_accounts_with_two_pools_resolve_without_ambiguity() -> Result<()> {
+        let pool_for =
+            |account: &str| -> Result<crate::optimizer::quota_pools::EntitlementDescriptor> {
+                Ok(crate::optimizer::quota_pools::EntitlementDescriptor {
+                    runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                    account: crate::optimizer::quota_pools::AccountId::new(account)?,
+                    pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
+                    window: crate::optimizer::quota_pools::ResetWindow::None,
+                    nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
+                    rate_limits: crate::optimizer::quota_pools::RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior:
+                        crate::optimizer::quota_pools::ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                })
+            };
+        let config = crate::optimizer::quota_pools::QuotaConfig {
+            version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+            pools: vec![pool_for("acct-a")?, pool_for("acct-b")?],
+        };
+        let accounts = vec!["acct-a".to_string(), "acct-b".to_string()];
+        let resolved = unique_pool_account(&accounts, "codex", &config);
+        assert_eq!(resolved.as_deref(), Some("acct-a"));
+        let context = LiveQuotaSelectionContext {
+            repo: PathBuf::from("."),
+            relative_path: PathBuf::from("quota.json"),
+            config: config.clone(),
+        };
+        let pool =
+            super::super::live_quota_pool_for_runtime(&context, "codex", resolved.as_deref())?;
+        assert_eq!(pool.account.as_str(), "acct-a");
+        // An observed account without its own pool fails closed.
+        let unmatched = vec!["acct-a".to_string(), "acct-z".to_string()];
+        assert_eq!(unique_pool_account(&unmatched, "codex", &config), None);
+        // Two pools declaring the same (runtime, account) stay ambiguous.
+        let duplicate = crate::optimizer::quota_pools::QuotaConfig {
+            version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+            pools: vec![
+                pool_for("acct-a")?,
+                pool_for("acct-a")?,
+                pool_for("acct-b")?,
+            ],
+        };
+        assert_eq!(unique_pool_account(&accounts, "codex", &duplicate), None);
+        Ok(())
+    }
+
+    #[test]
+    fn open_sibling_pool_is_preferred_over_closed_first_account() {
+        let pool = |account: &str, open: bool| RuntimePoolState {
+            runtime: "codex".to_string(),
+            account_id: Some(account.to_string()),
+            admission_open: open,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 100,
+            entitlement_remaining_units: if open { 50 } else { 0 },
+            pool_pressure_basis_points: if open { 5_000 } else { 10_000 },
+            reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: !open,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: format!("{account}-rev"),
+            observation_source: None,
+            admission_provenance: "test".to_string(),
+            limit_closed: false,
+            soft_reached: false,
+            failover_provenance: None,
+        };
+        let accounts = vec!["acct-a".to_string(), "acct-b".to_string()];
+        let mixed = vec![pool("acct-a", false), pool("acct-b", true)];
+        assert_eq!(
+            prefer_open_pool_account(&accounts, "codex", &mixed).as_deref(),
+            Some("acct-b")
+        );
+        let all_closed = vec![pool("acct-a", false), pool("acct-b", false)];
+        assert_eq!(
+            prefer_open_pool_account(&accounts, "codex", &all_closed),
+            None
+        );
+    }
+
+    #[test]
+    fn limit_closed_first_account_is_skipped_even_when_admission_stays_open() {
+        let pool = |account: &str, limit_closed: bool, exhausted: bool| RuntimePoolState {
+            runtime: "codex".to_string(),
+            account_id: Some(account.to_string()),
+            admission_open: true,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 100,
+            entitlement_remaining_units: 50,
+            pool_pressure_basis_points: 5_000,
+            reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: format!("{account}-rev"),
+            observation_source: None,
+            admission_provenance: "test".to_string(),
+            limit_closed,
+            soft_reached: false,
+            failover_provenance: None,
+        };
+        let accounts = vec!["acct-a".to_string(), "acct-b".to_string()];
+        let pools = vec![pool("acct-a", true, false), pool("acct-b", false, false)];
+        assert_eq!(
+            prefer_open_pool_account(&accounts, "codex", &pools).as_deref(),
+            Some("acct-b")
+        );
+        let pools = vec![pool("acct-a", false, true), pool("acct-b", false, false)];
+        assert_eq!(
+            prefer_open_pool_account(&accounts, "codex", &pools).as_deref(),
+            Some("acct-b")
+        );
+        let closed =
+            closed_account_pool_keys(&[pool("acct-a", true, false), pool("acct-b", false, false)]);
+        assert_eq!(
+            closed,
+            BTreeSet::from([("codex".to_string(), "acct-a".to_string())])
+        );
+    }
+
+    /// Splits the baseline Codex catalog into two distinct per-account menus.
+    fn split_codex_account_catalogs(
+        input: &SelectionInput,
+    ) -> Result<(RuntimeCatalog, RuntimeCatalog)> {
+        let catalog = input
+            .catalogs
+            .iter()
+            .find(|catalog| catalog.runtime == "codex")
+            .context("codex catalog")?;
+        assert!(
+            catalog.models.len() >= 2,
+            "fixture needs two distinct models"
+        );
+        let mut first = catalog.clone();
+        first.models = vec![catalog.models[0].clone()];
+        let mut second = catalog.clone();
+        second.models = vec![catalog.models[1].clone()];
+        Ok((first, second))
+    }
+
+    fn bind_two_account_input(
+        usages: &[ManagedAccountUsage],
+    ) -> Result<(SelectionInput, RuntimeCatalog, RuntimeCatalog)> {
+        let mut input = baseline_codex_input()?;
+        let (first, second) = split_codex_account_catalogs(&input)?;
+        apply_managed_account_pools(&mut input.pools, "codex", managed_pools(usages)?)?;
+        let (union, forbidden) = bind_account_catalogs(
+            "codex",
+            &[
+                ("acct-a".to_string(), first.clone()),
+                ("acct-b".to_string(), second.clone()),
+            ],
+        )
+        .context("bound catalogs")?;
+        assert_eq!(union.models.len(), 2);
+        // One union catalog per runtime; no duplicate runtime catalogs.
+        let slot = input
+            .catalogs
+            .iter_mut()
+            .find(|catalog| catalog.runtime == "codex")
+            .context("codex catalog slot")?;
+        *slot = union;
+        input.constraints.forbidden_candidates.extend(forbidden);
+        let scope = IntakeQuotaScope::from_quota(None, closed_account_pool_keys(&input.pools));
+        // Named candidates always need their exact account observed.
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &scope,
+        );
+        Ok((input, first, second))
+    }
+
+    #[test]
+    fn closed_first_account_never_wins_and_healthy_sibling_keeps_its_own_catalog() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        // Account A is exhausted/closed (catalog M1); account B is healthy (M2).
+        let (input, first, second) = bind_two_account_input(&[
+            managed_usage("acct-a", 10_000, Some(500), true),
+            managed_usage("acct-b", 3_000, Some(9_500), false),
+        ])?;
+        let decision = selection::select(&input)?;
+        let choice = decision
+            .choice
+            .context("sibling account must be selected")?;
+        assert_eq!(choice.candidate.account_id.as_deref(), Some("acct-b"));
+        assert_eq!(choice.candidate.model, second.models[0].model);
+        assert_ne!(choice.candidate.model, first.models[0].model);
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_sibling_accounts_stay_bound_to_their_own_catalogs() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        for (pressure_a, pressure_b, expected) in
+            [(3_000, 8_000, "acct-a"), (8_000, 3_000, "acct-b")]
+        {
+            let (input, first, second) = bind_two_account_input(&[
+                managed_usage("acct-a", pressure_a, Some(5_000), false),
+                managed_usage("acct-b", pressure_b, Some(5_000), false),
+            ])?;
+            let decision = selection::select(&input)?;
+            let choice = decision
+                .choice
+                .context("a healthy account must be selected")?;
+            let own = if expected == "acct-a" {
+                &first
+            } else {
+                &second
+            };
+            assert_eq!(choice.candidate.account_id.as_deref(), Some(expected));
+            assert!(
+                own.models
+                    .iter()
+                    .any(|model| model.model == choice.candidate.model),
+                "account {expected} won with a model outside its own catalog"
+            );
+            // Neither account may hold a candidate from the sibling's menu.
+            for evaluation in &decision.candidate_set {
+                let menu = match evaluation.candidate.account_id.as_deref() {
+                    Some("acct-a") => &first,
+                    Some("acct-b") => &second,
+                    _ => continue,
+                };
+                if evaluation.eligible {
+                    assert!(menu
+                        .models
+                        .iter()
+                        .any(|model| model.model == evaluation.candidate.model));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_catalogs_forbid_only_unadvertised_account_candidates() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let input = baseline_codex_input()?;
+        let (first, second) = split_codex_account_catalogs(&input)?;
+        let (union, forbidden) = bind_account_catalogs(
+            "codex",
+            &[
+                ("acct-a".to_string(), first.clone()),
+                ("acct-b".to_string(), second.clone()),
+            ],
+        )
+        .context("bound catalogs")?;
+        assert_eq!(union.models.len(), 2);
+        assert!(forbidden
+            .iter()
+            .all(|key| key.runtime == "codex" && key.account_id.is_some()));
+        let forbids = |account: &str, model: &str| {
+            forbidden
+                .iter()
+                .any(|key| key.account_id.as_deref() == Some(account) && key.model == model)
+        };
+        assert!(forbids("acct-a", &second.models[0].model));
+        assert!(forbids("acct-b", &first.models[0].model));
+        assert!(!forbids("acct-a", &first.models[0].model));
+        assert!(!forbids("acct-b", &second.models[0].model));
+        Ok(())
+    }
+
+    #[test]
     fn ledger_quota_evidence_records_the_winning_second_account_pool() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let catalog = codex_catalog()?;
@@ -14044,6 +16262,42 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn limit_closed_source_pool_counts_as_unavailable() -> Result<()> {
+        let mut pool = managed_account_pool(
+            "codex",
+            &test_admission(),
+            &managed_usage("work", 1_000, None, false),
+        )?;
+        assert!(!source_pool_unavailable(&pool));
+        pool.limit_closed = true;
+        assert!(source_pool_unavailable(&pool));
+        let feasibility = |runtime, source_exhausted| CandidatePrimaryFeasibility {
+            runtime,
+            feasible: true,
+            source_exhausted,
+        };
+        // Directly limit-closed: `limit_closed` set, `exhausted` clear.
+        assert!(pool.limit_closed && !pool.exhausted);
+        let out = finalize_normal_intake_feasibility(
+            BTreeSet::new(),
+            vec![
+                feasibility(
+                    SupervisorRuntime::ClaudeCode,
+                    source_pool_unavailable(&pool),
+                ),
+                feasibility(SupervisorRuntime::GeminiCli, false),
+            ],
+        );
+        assert_eq!(out.feasible_primaries, vec![SupervisorRuntime::GeminiCli]);
+        // Exhaustion alone (no operator limit) is unavailable the same way.
+        pool.limit_closed = false;
+        pool.exhausted = true;
+        assert!(source_pool_unavailable(&pool));
+        Ok(())
+    }
+
     #[test]
     fn merging_sibling_pools_keeps_each_account_and_drops_stale_unnamed_pools() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
@@ -14083,29 +16337,1169 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn sibling_account_catalogs_union_their_model_menus() -> Result<()> {
-        let _fixture_policy = bind_fixture_routing_policy()?;
-        let base = baseline_codex_input()?;
-        let mut first = base
+    fn codex_only_input() -> Result<SelectionInput> {
+        let mut input = baseline_codex_input()?;
+        input.catalogs.retain(|catalog| catalog.runtime == "codex");
+        input.pools.retain(|pool| pool.runtime == "codex");
+        // Start from no inherited exclusions so each test sees only its own.
+        input.constraints.forbidden_candidates.clear();
+        Ok(input)
+    }
+
+    fn codex_account_candidates(input: &SelectionInput) -> Vec<CandidateKey> {
+        input
             .catalogs
             .iter()
-            .find(|catalog| catalog.runtime == "codex")
-            .context("codex catalog")?
-            .clone();
-        let mut second = first.clone();
-        let extra = first.models.pop().context("a model to split")?;
-        second.models = vec![extra.clone()];
-        let kept = first.models.len();
-        let mut catalogs = Vec::new();
-        union_runtime_catalogs(&mut catalogs, [first]);
-        union_runtime_catalogs(&mut catalogs, [second]);
-        assert_eq!(catalogs.len(), 1, "one catalog per runtime");
-        assert_eq!(catalogs[0].models.len(), kept + 1);
-        assert!(catalogs[0]
-            .models
+            .filter(|catalog| catalog.runtime == "codex")
+            .flat_map(|catalog| {
+                catalog.models.iter().flat_map(|model| {
+                    model
+                        .supported_efforts
+                        .iter()
+                        .map(|effort| (model.model.clone(), *effort))
+                })
+            })
+            .map(|(model, effort)| CandidateKey {
+                runtime: "codex".to_string(),
+                account_id: None,
+                model,
+                effort,
+            })
+            .collect()
+    }
+
+    fn observed_codex(accounts: &[&str]) -> ObservedAccounts {
+        ObservedAccounts::from([(
+            "codex".to_string(),
+            accounts
+                .iter()
+                .map(|account| (*account).to_string())
+                .collect(),
+        )])
+    }
+
+    fn configured_codex(accounts: &[&str], closed: &[&str]) -> IntakeQuotaScope {
+        IntakeQuotaScope {
+            configured: BTreeMap::from([(
+                "codex".to_string(),
+                accounts
+                    .iter()
+                    .map(|account| (*account).to_string())
+                    .collect(),
+            )]),
+            closed: closed
+                .iter()
+                .map(|account| ("codex".to_string(), (*account).to_string()))
+                .collect(),
+        }
+    }
+
+    fn forbids_account(input: &SelectionInput, account: Option<&str>) -> bool {
+        let candidates = codex_account_candidates(input);
+        assert!(!candidates.is_empty());
+        candidates.into_iter().all(|candidate| {
+            input
+                .constraints
+                .forbidden_candidates
+                .contains(&CandidateKey {
+                    account_id: account.map(str::to_string),
+                    ..candidate
+                })
+        })
+    }
+
+    fn forbids_no_account_candidate(input: &SelectionInput, account: Option<&str>) -> bool {
+        codex_account_candidates(input)
+            .into_iter()
+            .all(|candidate| {
+                !input
+                    .constraints
+                    .forbidden_candidates
+                    .contains(&CandidateKey {
+                        account_id: account.map(str::to_string),
+                        ..candidate
+                    })
+            })
+    }
+
+    /// Two healthy managed accounts plus `(winner, loser)`: the account the
+    /// selector picks without any scope, and its sibling.
+    fn two_account_input_with_unscoped_winner() -> Result<(SelectionInput, String, String)> {
+        let (input, _, _) = bind_two_account_input(&[
+            managed_usage("acct-a", 8_000, Some(2_000), false),
+            managed_usage("acct-b", 1_000, Some(9_500), false),
+        ])?;
+        let winner = select_account(&input)?.context("unscoped winner is a named account")?;
+        let loser = if winner == "acct-a" {
+            "acct-b"
+        } else {
+            "acct-a"
+        };
+        Ok((input, winner, loser.to_string()))
+    }
+
+    #[test]
+    fn role_scope_never_lets_an_unobserved_configured_sibling_win() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (mut input, winner, loser) = two_account_input_with_unscoped_winner()?;
+        // Both accounts are configured but only the loser is observed.
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &observed_codex(&[&loser]),
+            &configured_codex(&["acct-a", "acct-b"], &[]),
+        );
+        assert_ne!(winner, loser);
+        assert_eq!(select_account(&input)?.as_deref(), Some(loser.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn role_scope_never_lets_an_unconfigured_observed_sibling_win() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (mut input, _winner, loser) = two_account_input_with_unscoped_winner()?;
+        // Both accounts are observed but only the loser is configured: intake
+        // scoped the observations, so the sibling never takes part.
+        let configured = BTreeSet::from([loser.clone()]);
+        assert_eq!(
+            configured_account_mask(Some(&configured), &["acct-a", "acct-b"])
+                .iter()
+                .filter(|keep| **keep)
+                .count(),
+            1
+        );
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_codex(&[&loser], &[]),
+        );
+        assert_eq!(select_account(&input)?.as_deref(), Some(loser.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn role_scope_never_selects_a_closed_account_and_replay_releases_stale_closure() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (mut input, winner, loser) = two_account_input_with_unscoped_winner()?;
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_codex(&["acct-a", "acct-b"], &[&winner]),
+        );
+        assert_eq!(select_account(&input)?.as_deref(), Some(loser.as_str()));
+        // A replay whose previous decision saw the winner's pool closed lifts
+        // that closure; the live overlay re-derives it.
+        release_closed_account_forbids(
+            &mut input,
+            &BTreeSet::from([("codex".to_string(), winner.clone())]),
+        );
+        assert!(!input
+            .constraints
+            .forbidden_candidates
             .iter()
-            .any(|model| model.model == extra.model));
+            .any(|key| key.account_id.as_deref() == Some(winner.as_str())));
+        Ok(())
+    }
+
+    #[test]
+    fn role_scope_skips_a_closed_account_only_while_an_open_sibling_remains() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let mut pools = managed_pools(&[
+            managed_usage("acct-a", 10_000, Some(500), true),
+            managed_usage("acct-b", 1_000, Some(9_500), false),
+        ])?;
+        let observed = observed_codex(&["acct-a", "acct-b"]);
+        let configured = configured_codex(&["acct-a", "acct-b"], &[]).configured;
+        let skipped = skippable_closed_account_keys(&pools, &observed, &configured);
+        assert_eq!(
+            skipped,
+            BTreeSet::from([("codex".to_string(), "acct-a".to_string())])
+        );
+        // With every sibling closed the selector keeps its exhaustion semantics.
+        for pool in &mut pools {
+            pool.admission_open = false;
+        }
+        assert!(skippable_closed_account_keys(&pools, &observed, &configured).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unobserved_or_unconfigured_sibling_never_changes_sole_account_closed_handling() -> Result<()>
+    {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let pools = managed_pools(&[
+            managed_usage("acct-a", 10_000, Some(500), true),
+            managed_usage("acct-b", 1_000, Some(9_500), false),
+        ])?;
+        let configured_both = configured_codex(&["acct-a", "acct-b"], &[]).configured;
+        // The open sibling is not observed: only the closed account is eligible,
+        // so the sole-account exhaustion semantics stay with the selector.
+        assert!(skippable_closed_account_keys(
+            &pools,
+            &observed_codex(&["acct-a"]),
+            &configured_both
+        )
+        .is_empty());
+        // The open sibling is observed but not configured: it does not count.
+        let configured_a = configured_codex(&["acct-a"], &[]).configured;
+        assert!(skippable_closed_account_keys(
+            &pools,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_a
+        )
+        .is_empty());
+        // A runtime with no observation at all has no eligible sibling either.
+        assert!(
+            skippable_closed_account_keys(&pools, &ObservedAccounts::new(), &configured_both)
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn role_scope_rejects_named_candidates_of_a_runtime_without_observations() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (mut input, _winner, _loser) = two_account_input_with_unscoped_winner()?;
+        // Two configured pools, no observation: the ambient catalog must not
+        // admit either named account.
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &ObservedAccounts::new(),
+            &configured_codex(&["acct-a", "acct-b"], &[]),
+        );
+        assert!(forbids_account(&input, Some("acct-a")));
+        assert!(forbids_account(&input, Some("acct-b")));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_vibe_and_antigravity_lenses_use_the_run_managed_binding() -> Result<()> {
+        use crate::account_authority::{
+            admit_managed_home_run_account_binding, FrozenManagedHomeSelectedBinding,
+            ANTIGRAVITY_CLI_PROVIDER_ID, VIBE_CLI_PROVIDER_ID,
+        };
+        for (runtime, provider) in [
+            (SupervisorRuntime::Vibe, VIBE_CLI_PROVIDER_ID),
+            (SupervisorRuntime::Antigravity, ANTIGRAVITY_CLI_PROVIDER_ID),
+        ] {
+            let run = format!("managed-lens-{provider}");
+            admit_managed_home_run_account_binding(
+                provider,
+                &run,
+                Some(FrozenManagedHomeSelectedBinding {
+                    authority_socket: None,
+                    authority_id: Some("authority".to_string()),
+                    provider_id: provider.to_string(),
+                    account_id: "play".to_string(),
+                    account_incarnation: "incarnation".to_string(),
+                    selection_revision: 4,
+                    managed_home: None,
+                }),
+            );
+            // The managed binding is the lens account, sent through exact
+            // re-observation and the full lens binding check.
+            let binding =
+                frozen_review_account_binding(runtime, &run)?.context("managed lens binding")?;
+            assert_eq!(binding.provider_id, provider);
+            assert_eq!(binding.account_id, "play");
+            assert_eq!(binding.account_incarnation, "incarnation");
+            assert_eq!(binding.selection_revision, 4);
+            // The local-auth path is refused while the run has a managed binding.
+            let local = if runtime == SupervisorRuntime::Vibe {
+                require_vibe_local_review(&run)
+            } else {
+                require_antigravity_local_review(&run)
+            };
+            let error = local.expect_err("a managed run never takes the local-auth lens path");
+            assert!(format!("{error:#}").contains("managed"), "{error:#}");
+            admit_managed_home_run_account_binding(provider, &run, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn named_replay_candidates_need_an_exact_observation_even_with_empty_operator_pools(
+    ) -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        // A replay input already carries named pools for the runtime, while
+        // there is neither an observation nor an operator-configured pool: no
+        // runtime-level exemption may admit those named candidates.
+        let (mut replay, _winner, _loser) = two_account_input_with_unscoped_winner()?;
+        forbid_out_of_scope_account_candidates(
+            &mut replay,
+            &ObservedAccounts::new(),
+            &IntakeQuotaScope::default(),
+        );
+        assert!(forbids_account(&replay, Some("acct-a")));
+        assert!(forbids_account(&replay, Some("acct-b")));
+
+        // Only the exactly observed named account stays admissible.
+        let (mut partial, _winner, _loser) = two_account_input_with_unscoped_winner()?;
+        forbid_out_of_scope_account_candidates(
+            &mut partial,
+            &observed_codex(&["acct-b"]),
+            &IntakeQuotaScope::default(),
+        );
+        assert!(forbids_account(&partial, Some("acct-a")));
+        assert_eq!(select_account(&partial)?.as_deref(), Some("acct-b"));
+
+        // An unnamed local-auth candidate of an unobserved, unconfigured
+        // runtime keeps its allowance.
+        let mut local = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut local,
+            &ObservedAccounts::new(),
+            &IntakeQuotaScope::default(),
+        );
+        assert!(local.constraints.forbidden_candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_runtime_freezes_only_an_account_passing_quota_scope_and_launch_eligibility() {
+        let observations = vec![
+            (SupervisorRuntime::ClaudeCode, "acct-a"),
+            (SupervisorRuntime::ClaudeCode, "acct-b"),
+            (SupervisorRuntime::Codex, "codex-1"),
+        ];
+        let identity = |account: &&str| (*account).to_string();
+        let configured_b = BTreeSet::from(["acct-b".to_string()]);
+        // Provider default A has no configured pool; only B does: B is frozen,
+        // never the unconfigured default.
+        assert_eq!(
+            resolve_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some(&configured_b),
+                |_| true,
+                Some("acct-a"),
+            )
+            .as_deref(),
+            Some("acct-b")
+        );
+        // Default A is configured but launch-ineligible (e.g. its exact Claude
+        // grant does not cover the deadline): the usable sibling B wins.
+        let both = BTreeSet::from(["acct-a".to_string(), "acct-b".to_string()]);
+        assert_eq!(
+            resolve_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some(&both),
+                |account| *account != "acct-a",
+                Some("acct-a"),
+            )
+            .as_deref(),
+            Some("acct-b")
+        );
+        // An eligible configured default still wins over its sibling.
+        assert_eq!(
+            resolve_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some(&both),
+                |_| true,
+                Some("acct-a"),
+            )
+            .as_deref(),
+            Some("acct-a")
+        );
+        // No account qualifies: nothing is resolved here.
+        assert_eq!(
+            resolve_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some(&configured_b),
+                |account| *account != "acct-b",
+                Some("acct-a"),
+            ),
+            None
+        );
+        // A runtime without configured pools is not scope-restricted.
+        assert_eq!(
+            resolve_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::Codex,
+                identity,
+                None,
+                |_| true,
+                None,
+            )
+            .as_deref(),
+            Some("codex-1")
+        );
+    }
+
+    #[test]
+    fn unbound_runtime_prefers_an_open_durable_pool_before_freezing() {
+        let pool = |account: &str, open: bool| RuntimePoolState {
+            runtime: "claude-code".to_string(),
+            account_id: Some(account.to_string()),
+            admission_open: open,
+            pool_reference: None,
+            pool_kind: None,
+            entitlement_bounded: true,
+            entitlement_capacity_units: 100,
+            entitlement_remaining_units: if open { 50 } else { 0 },
+            pool_pressure_basis_points: if open { 5_000 } else { 10_000 },
+            reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
+            observed_consumption_units: 0,
+            marginal_cost_microunits: 0,
+            exhausted: !open,
+            exhaustion_behavior: None,
+            authorized_alternatives: Vec::new(),
+            observation_revision: format!("{account}-rev"),
+            observation_source: None,
+            admission_provenance: "test".to_string(),
+            limit_closed: false,
+            soft_reached: false,
+            failover_provenance: None,
+        };
+        let observations = vec![
+            (SupervisorRuntime::ClaudeCode, "acct-a"),
+            (SupervisorRuntime::ClaudeCode, "acct-b"),
+            (SupervisorRuntime::ClaudeCode, "acct-c"),
+        ];
+        let identity = |account: &&str| (*account).to_string();
+        let both = BTreeSet::from(["acct-a".to_string(), "acct-b".to_string()]);
+        let resolve = |pools: &[RuntimePoolState], selected: Option<&str>| {
+            resolve_open_eligible_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some(&both),
+                |_| true,
+                |account: &&str| {
+                    durable_account_pool_open(pools, SupervisorRuntime::ClaudeCode, account)
+                },
+                selected,
+            )
+        };
+        // Configured default A is closed, sibling B is open: B is frozen.
+        let closed_default = [pool("acct-a", false), pool("acct-b", true)];
+        assert_eq!(
+            resolve(&closed_default, Some("acct-a")).as_deref(),
+            Some("acct-b")
+        );
+        // An open default still wins; an unconfigured open account never does.
+        let all_open = [
+            pool("acct-a", true),
+            pool("acct-b", true),
+            pool("acct-c", true),
+        ];
+        assert_eq!(
+            resolve(&all_open, Some("acct-a")).as_deref(),
+            Some("acct-a")
+        );
+        assert_eq!(
+            resolve(&all_open, Some("acct-c")).as_deref(),
+            Some("acct-a")
+        );
+        // Every eligible pool closed (or none projected): the existing
+        // default-or-first resolution keeps exhaustion routing unchanged.
+        let all_closed = [pool("acct-a", false), pool("acct-b", false)];
+        assert_eq!(
+            resolve(&all_closed, Some("acct-b")).as_deref(),
+            Some("acct-b")
+        );
+        assert_eq!(resolve(&[], Some("acct-a")).as_deref(), Some("acct-a"));
+        // A closed pool is identified by its quota reference account too.
+        let mut limit_closed = pool("acct-b", true);
+        limit_closed.limit_closed = true;
+        assert!(!durable_account_pool_open(
+            &[limit_closed],
+            SupervisorRuntime::ClaudeCode,
+            "acct-b"
+        ));
+    }
+
+    #[test]
+    fn unbound_runtime_resolves_one_launch_account_and_bound_runtime_keeps_its_own() {
+        let observations = vec![
+            (SupervisorRuntime::ClaudeCode, "acct-a"),
+            (SupervisorRuntime::ClaudeCode, "acct-b"),
+            (SupervisorRuntime::Codex, "codex-1"),
+            (SupervisorRuntime::Codex, "codex-2"),
+            (SupervisorRuntime::Grok, "grok-1"),
+        ];
+        let identity = |account: &&str| (*account).to_string();
+        let bound = |runtime| (runtime == SupervisorRuntime::Codex).then(|| "codex-2".to_string());
+        // Every unbound runtime with observations needs a resolution, a sole
+        // observation included; the bound runtime never re-resolves.
+        assert_eq!(
+            unbound_observed_runtimes(&observations, bound),
+            vec![SupervisorRuntime::ClaudeCode, SupervisorRuntime::Grok]
+        );
+        // The provider default wins when observed, never "first" by accident...
+        assert_eq!(
+            resolve_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some("acct-b")
+            )
+            .as_deref(),
+            Some("acct-b")
+        );
+        // ...and an unobserved default falls back to the first observation.
+        assert_eq!(
+            resolve_launch_account(
+                &observations,
+                SupervisorRuntime::ClaudeCode,
+                identity,
+                Some("elsewhere")
+            )
+            .as_deref(),
+            Some("acct-a")
+        );
+        assert_eq!(
+            resolve_launch_account(&observations, SupervisorRuntime::Cursor, identity, None),
+            None
+        );
+        // Once frozen, the single resolved account is the only one every later
+        // stage (role eligibility, lens preflight, dispatch) sees; a bound
+        // runtime keeps its own account and is never re-resolved.
+        let frozen_claude = |runtime| match runtime {
+            SupervisorRuntime::ClaudeCode => Some("acct-b".to_string()),
+            other => bound(other),
+        };
+        let kept = restrict_to_bound_accounts(observations, identity, frozen_claude);
+        assert_eq!(
+            kept,
+            vec![
+                (SupervisorRuntime::ClaudeCode, "acct-b"),
+                (SupervisorRuntime::Codex, "codex-2"),
+                (SupervisorRuntime::Grok, "grok-1"),
+            ]
+        );
+        assert_eq!(
+            unbound_observed_runtimes(&kept, frozen_claude),
+            vec![SupervisorRuntime::Grok]
+        );
+    }
+
+    #[test]
+    fn immutable_binding_restricts_role_selection_to_the_bound_account() {
+        let observations = vec![
+            (SupervisorRuntime::Codex, "acct-a"),
+            (SupervisorRuntime::Codex, "acct-b"),
+            (SupervisorRuntime::Grok, "grok-1"),
+            (SupervisorRuntime::Grok, "grok-2"),
+        ];
+        let kept = restrict_to_bound_accounts(
+            observations,
+            |account| (*account).to_string(),
+            |runtime| (runtime == SupervisorRuntime::Codex).then(|| "acct-b".to_string()),
+        );
+        // Only the frozen Codex account ranks; an unbound runtime is untouched.
+        assert_eq!(
+            kept,
+            vec![
+                (SupervisorRuntime::Codex, "acct-b"),
+                (SupervisorRuntime::Grok, "grok-1"),
+                (SupervisorRuntime::Grok, "grok-2"),
+            ]
+        );
+        // A bound account that is not observed leaves its runtime unranked.
+        let none = restrict_to_bound_accounts(
+            vec![(SupervisorRuntime::Codex, "acct-a")],
+            |account| (*account).to_string(),
+            |_| Some("acct-b".to_string()),
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn sibling_catalogs_merge_per_model_efforts_and_bind_each_account() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let base = codex_only_input()?;
+        let catalog = base.catalogs.first().context("codex catalog")?;
+        let mut first = catalog.clone();
+        first.models = vec![catalog.models[0].clone()];
+        first.models[0].available = true;
+        first.models[0].supported_efforts = vec![SelectorEffort::Low, SelectorEffort::Medium];
+        let mut second = first.clone();
+        // The same model, but this sibling only advertises a different effort.
+        second.models[0].supported_efforts = vec![SelectorEffort::High];
+        let (union, forbidden) = bind_account_catalogs(
+            "codex",
+            &[
+                ("acct-a".to_string(), first.clone()),
+                ("acct-b".to_string(), second.clone()),
+            ],
+        )
+        .context("bound catalogs")?;
+        assert_eq!(union.models.len(), 1);
+        let efforts: BTreeSet<_> = union.models[0].supported_efforts.iter().copied().collect();
+        assert_eq!(
+            efforts,
+            BTreeSet::from([
+                SelectorEffort::Low,
+                SelectorEffort::Medium,
+                SelectorEffort::High
+            ]),
+            "efforts advertised by any sibling stay in the runtime menu"
+        );
+        let model = first.models[0].model.clone();
+        let key = |account: &str, effort| CandidateKey {
+            runtime: "codex".to_string(),
+            account_id: Some(account.to_string()),
+            model: model.clone(),
+            effort,
+        };
+        assert!(forbidden.contains(&key("acct-a", SelectorEffort::High)));
+        assert!(forbidden.contains(&key("acct-b", SelectorEffort::Low)));
+        assert!(forbidden.contains(&key("acct-b", SelectorEffort::Medium)));
+        assert!(!forbidden.contains(&key("acct-a", SelectorEffort::Low)));
+        assert!(!forbidden.contains(&key("acct-a", SelectorEffort::Medium)));
+        assert!(!forbidden.contains(&key("acct-b", SelectorEffort::High)));
+
+        // Selection over the bound menu never lets a sibling win with an effort
+        // it does not advertise.
+        let mut input = base.clone();
+        let slot = input.catalogs.first_mut().context("codex slot")?;
+        *slot = union;
+        input.constraints.forbidden_candidates.extend(forbidden);
+        apply_managed_account_pools(
+            &mut input.pools,
+            "codex",
+            managed_pools(&[
+                managed_usage("acct-a", 3_000, Some(5_000), false),
+                managed_usage("acct-b", 3_000, Some(5_000), false),
+            ])?,
+        )?;
+        for evaluation in selection::select(&input)?
+            .candidate_set
+            .iter()
+            .filter(|evaluation| evaluation.eligible)
+        {
+            let own = match evaluation.candidate.account_id.as_deref() {
+                Some("acct-a") => &first,
+                Some("acct-b") => &second,
+                other => panic!("unexpected candidate account {other:?}"),
+            };
+            assert!(
+                own.models[0]
+                    .supported_efforts
+                    .contains(&evaluation.candidate.effort),
+                "{:?} won with an effort its own menu lacks",
+                evaluation.candidate
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_catalogs_judge_each_siblings_cli_version_before_combining() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let base = codex_only_input()?;
+        let catalog = base.catalogs.first().context("codex catalog")?;
+        let mut older = catalog.clone();
+        older.models = vec![catalog.models[0].clone()];
+        older.models[0].model = "gpt-6.3-astra".to_string();
+        older.models[0].available = true;
+        older.models[0].supported_efforts = vec![SelectorEffort::High];
+        older.revision = "codex-0.176.9".to_string();
+        let mut newer = older.clone();
+        newer.revision = "codex-0.180.0".to_string();
+        let key = |account: &str| CandidateKey {
+            runtime: "codex".to_string(),
+            account_id: Some(account.to_string()),
+            model: "gpt-6.3-astra".to_string(),
+            effort: SelectorEffort::High,
+        };
+        let (union, forbidden) = bind_account_catalogs(
+            "codex",
+            &[
+                ("acct-old".to_string(), older.clone()),
+                ("acct-new".to_string(), newer.clone()),
+            ],
+        )
+        .context("bound catalogs")?;
+        assert!(forbidden.contains(&key("acct-old")), "older CLI is gated");
+        assert!(
+            !forbidden.contains(&key("acct-new")),
+            "newer CLI stays open"
+        );
+        assert_eq!(
+            union.revision, newer.revision,
+            "the union carries the most permissive sibling's CLI evidence"
+        );
+        // The later version gate over the combined catalog never launders the
+        // older sibling and never refuses the newer sibling's named candidate.
+        let mut input = base.clone();
+        let slot = input.catalogs.first_mut().context("codex slot")?;
+        *slot = union;
+        input.constraints.forbidden_candidates.extend(forbidden);
+        apply_managed_account_pools(
+            &mut input.pools,
+            "codex",
+            managed_pools(&[
+                managed_usage("acct-old", 3_000, Some(5_000), false),
+                managed_usage("acct-new", 3_000, Some(5_000), false),
+            ])?,
+        )?;
+        selection::runtime_model_policy::constrain_with_trusted_codex_version(&mut input, None);
+        assert!(input
+            .constraints
+            .forbidden_candidates
+            .contains(&key("acct-old")));
+        assert!(!input
+            .constraints
+            .forbidden_candidates
+            .contains(&key("acct-new")));
+
+        // When every sibling is below the floor, the gate covers all accounts.
+        let mut both_old = input.clone();
+        both_old.constraints.forbidden_candidates.clear();
+        let (union, forbidden) = bind_account_catalogs(
+            "codex",
+            &[
+                ("acct-old".to_string(), older.clone()),
+                ("acct-new".to_string(), older),
+            ],
+        )
+        .context("bound catalogs")?;
+        let slot = both_old.catalogs.first_mut().context("codex slot")?;
+        *slot = union;
+        both_old.constraints.forbidden_candidates.extend(forbidden);
+        selection::runtime_model_policy::constrain_with_trusted_codex_version(&mut both_old, None);
+        for account in ["acct-old", "acct-new"] {
+            assert!(both_old
+                .constraints
+                .forbidden_candidates
+                .contains(&key(account)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_single_account_pool_identity_comes_from_its_pool_reference() -> Result<()> {
+        use crate::optimizer::quota_pools::{AccountId, PoolReference, ResetWindow};
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let mut input = codex_only_input()?;
+        let mut projected = input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "codex")
+            .context("codex pool")?
+            .clone();
+        // A sole configured pool stays unnamed on the selector wire form.
+        projected.account_id = None;
+        projected.exhausted = true;
+        projected.admission_open = false;
+        projected.pool_reference = Some(PoolReference {
+            runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+            account: AccountId::new("acct-solo")?,
+            window: ResetWindow::None,
+        });
+        assert_eq!(
+            closed_account_pool_keys(std::slice::from_ref(&projected)),
+            BTreeSet::from([("codex".to_string(), "acct-solo".to_string())])
+        );
+
+        // Final and fallback intake pass the unnamed observation pool: the sole
+        // observed account produces an unnamed candidate that must be excluded.
+        let closed = closed_account_pool_keys(&[projected]);
+        let scope = IntakeQuotaScope::from_quota(None, closed);
+        assert_eq!(
+            input.pools.iter().filter(|p| p.runtime == "codex").count(),
+            1
+        );
+        forbid_out_of_scope_account_candidates(&mut input, &observed_codex(&["acct-solo"]), &scope);
+        assert!(
+            forbids_account(&input, None),
+            "the unnamed candidate of the closed sole account must be forbidden"
+        );
+        assert!(
+            selection::select(&input)?
+                .choice
+                .is_none_or(|choice| choice.candidate.runtime != "codex"),
+            "a closed single-account source never wins intake"
+        );
+
+        // A sibling account that stays open is not affected.
+        let mut open = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut open,
+            &observed_codex(&["acct-solo"]),
+            &IntakeQuotaScope::from_quota(None, BTreeSet::new()),
+        );
+        assert!(forbids_no_account_candidate(&open, None));
+        Ok(())
+    }
+
+    #[test]
+    fn named_closed_account_candidates_are_forbidden_by_name() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let mut input = codex_only_input()?;
+        apply_managed_account_pools(
+            &mut input.pools,
+            "codex",
+            managed_pools(&[
+                managed_usage("acct-a", 3_000, Some(5_000), false),
+                managed_usage("acct-b", 3_000, Some(5_000), false),
+            ])?,
+        )?;
+        forbid_out_of_scope_account_candidates(
+            &mut input,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_codex(&["acct-a", "acct-b"], &["acct-a"]),
+        );
+        assert!(forbids_account(&input, Some("acct-a")));
+        assert!(forbids_no_account_candidate(&input, Some("acct-b")));
+        Ok(())
+    }
+
+    #[test]
+    fn intake_ranks_only_accounts_that_are_both_configured_and_observed() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let pools = |usages: &[ManagedAccountUsage]| -> Result<SelectionInput> {
+            let mut input = codex_only_input()?;
+            apply_managed_account_pools(&mut input.pools, "codex", managed_pools(usages)?)?;
+            Ok(input)
+        };
+        // Two observed accounts, one configured pool: the unconfigured, healthier
+        // sibling can never win final intake.
+        let mut two_observed = pools(&[
+            managed_usage("acct-a", 8_000, Some(5_000), false),
+            managed_usage("acct-b", 1_000, Some(5_000), false),
+        ])?;
+        forbid_out_of_scope_account_candidates(
+            &mut two_observed,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_codex(&["acct-a"], &[]),
+        );
+        assert!(forbids_account(&two_observed, Some("acct-b")));
+        assert!(forbids_no_account_candidate(&two_observed, Some("acct-a")));
+        let choice = selection::select(&two_observed)?
+            .choice
+            .context("the configured account must be selectable")?;
+        assert_eq!(choice.candidate.account_id.as_deref(), Some("acct-a"));
+
+        // One observed account, several configured pools (quota overlay): the
+        // unobserved configured accounts never inherit the observed catalog.
+        let mut one_observed = pools(&[
+            managed_usage("acct-a", 8_000, Some(5_000), false),
+            managed_usage("acct-b", 1_000, Some(5_000), false),
+            managed_usage("acct-c", 1_000, Some(5_000), false),
+        ])?;
+        forbid_out_of_scope_account_candidates(
+            &mut one_observed,
+            &observed_codex(&["acct-a"]),
+            &configured_codex(&["acct-a", "acct-b", "acct-c"], &[]),
+        );
+        assert!(forbids_account(&one_observed, Some("acct-b")));
+        assert!(forbids_account(&one_observed, Some("acct-c")));
+        assert!(forbids_no_account_candidate(&one_observed, Some("acct-a")));
+        let choice = selection::select(&one_observed)?
+            .choice
+            .context("the observed account must stay selectable")?;
+        assert_eq!(choice.candidate.account_id.as_deref(), Some("acct-a"));
+
+        // The valid single-observed case: one observed account matching its
+        // configured pool cleanly keeps its unnamed candidate.
+        let mut sole = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut sole,
+            &observed_codex(&["acct-a"]),
+            &configured_codex(&["acct-a", "acct-b", "acct-c"], &[]),
+        );
+        assert!(forbids_no_account_candidate(&sole, None));
+
+        // A sole observed account without a configured pool is never eligible.
+        let mut unconfigured = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut unconfigured,
+            &observed_codex(&["acct-z"]),
+            &configured_codex(&["acct-a"], &[]),
+        );
+        assert!(forbids_account(&unconfigured, None));
+
+        // An observed runtime whose candidate account is ambiguous fails closed.
+        let mut ambiguous = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut ambiguous,
+            &observed_codex(&["acct-a", "acct-b"]),
+            &configured_codex(&["acct-a", "acct-b"], &[]),
+        );
+        assert!(forbids_account(&ambiguous, None));
+
+        // Runtimes with neither observed nor configured accounts are untouched.
+        let mut untouched = codex_only_input()?;
+        forbid_out_of_scope_account_candidates(
+            &mut untouched,
+            &ObservedAccounts::new(),
+            &IntakeQuotaScope::default(),
+        );
+        assert!(untouched.constraints.forbidden_candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_account_mask_keeps_exactly_the_configured_observed_accounts() {
+        let configured = BTreeSet::from(["acct-a".to_string(), "acct-c".to_string()]);
+        assert_eq!(
+            configured_account_mask(Some(&configured), &["acct-a", "acct-b", "acct-c"]),
+            vec![true, false, true]
+        );
+        // No observed account is configured: all stay so the scope check refuses
+        // each of them, and the runtime never disappears from the catalog set.
+        assert_eq!(
+            configured_account_mask(Some(&configured), &["acct-x", "acct-y"]),
+            vec![true, true]
+        );
+        assert_eq!(configured_account_mask(None, &["acct-x"]), vec![true]);
+    }
+
+    #[test]
+    fn lens_override_binds_to_the_observed_launch_account_not_the_quota_source() -> Result<()> {
+        use crate::optimizer::quota_pools::{AccountId, PoolReference, ResetWindow};
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let mut input = codex_only_input()?;
+        apply_managed_account_pools(
+            &mut input.pools,
+            "codex",
+            managed_pools(&[
+                managed_usage("acct-a", 3_000, Some(5_000), false),
+                managed_usage("acct-b", 3_000, Some(5_000), false),
+            ])?,
+        )?;
+        // The quota source (exhaustion routing) names the other account.
+        input.quota_source = Some(PoolReference {
+            runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+            account: AccountId::new("acct-b")?,
+            window: ResetWindow::None,
+        });
+        let candidate = CandidateKey {
+            runtime: "codex".to_string(),
+            account_id: None,
+            model: "model".to_string(),
+            effort: SelectorEffort::High,
+        };
+        input.debug_override = Some(DebugOverride {
+            candidate,
+            requested_by: "test".to_string(),
+            reason: "lens".to_string(),
+        });
+        let quota_source = input.quota_source.clone();
+        bind_override_to_observed_account(&mut input, "acct-a")?;
+        assert_eq!(
+            input
+                .debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.as_deref()),
+            Some("acct-a")
+        );
+        assert_eq!(
+            input.quota_source, quota_source,
+            "quota source is preserved"
+        );
+        // The legacy resolution rebinds to the quota source: not for a lens.
+        let mut legacy = input.clone();
+        if let Some(request) = legacy.debug_override.as_mut() {
+            request.candidate.account_id = None;
+        }
+        selection_preflight::bind_override_to_resolved_account(&mut legacy);
+        assert_eq!(
+            legacy
+                .debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.as_deref()),
+            Some("acct-b")
+        );
+
+        // An observed account without a pool of its own is refused.
+        let error = bind_override_to_observed_account(&mut input, "acct-ghost")
+            .expect_err("no pool backs the observed account");
+        assert!(error.to_string().contains("acct-ghost"), "{error}");
+
+        // A sole unnamed pool is the observed account's own pool.
+        let mut sole = codex_only_input()?;
+        sole.debug_override = input.debug_override.clone();
+        if let Some(request) = sole.debug_override.as_mut() {
+            request.candidate.account_id = None;
+        }
+        bind_override_to_observed_account(&mut sole, "acct-a")?;
+        assert_eq!(
+            sole.debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.clone()),
+            None
+        );
+
+        // A sole legacy quota pool (unnamed key, operator-labelled reference)
+        // binds the unnamed key only when its label IS the launch account.
+        let mut labelled = sole.clone();
+        let codex_pools = labelled
+            .pools
+            .iter_mut()
+            .filter(|pool| pool.runtime == "codex")
+            .collect::<Vec<_>>();
+        assert_eq!(codex_pools.len(), 1, "fixture has one Codex pool");
+        for pool in codex_pools {
+            pool.account_id = None;
+            pool.pool_reference = Some(PoolReference {
+                runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                account: AccountId::new("acct-a")?,
+                window: ResetWindow::None,
+            });
+        }
+        bind_override_to_observed_account(&mut labelled, "acct-a")?;
+        assert_eq!(
+            labelled
+                .debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.clone()),
+            None
+        );
+        let error = bind_override_to_observed_account(&mut labelled.clone(), "acct-other")
+            .expect_err(
+                "a sole quota pool labelled for another account is not the launch account's",
+            );
+        assert!(error.to_string().contains("acct-other"), "{error}");
+
+        // A sole NAMED pool of another account is still refused.
+        let mut named = labelled.clone();
+        for pool in named
+            .pools
+            .iter_mut()
+            .filter(|pool| pool.runtime == "codex")
+        {
+            pool.account_id = Some("acct-z".to_string());
+        }
+        let error = bind_override_to_observed_account(&mut named, "acct-a")
+            .expect_err("a sole named pool of another account is not the launch account's");
+        assert!(error.to_string().contains("acct-a"), "{error}");
+        Ok(())
+    }
+
+    fn two_account_frozen_quota() -> Result<(
+        LiveQuotaSelectionContext,
+        crate::optimizer::quota_pools::ConsumptionLedger,
+    )> {
+        use crate::optimizer::quota_pools::{
+            AccountId, ConsumptionLedger, EntitlementDescriptor, ExhaustionBehavior, LedgerEntry,
+            NominalCapacity, PoolKind, QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+        };
+        let pool_for = |account: &str| -> Result<EntitlementDescriptor> {
+            Ok(EntitlementDescriptor {
+                runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                account: AccountId::new(account)?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(100),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            })
+        };
+        let first = pool_for("acct-a")?;
+        let second = pool_for("acct-b")?;
+        let mut ledger = ConsumptionLedger::new();
+        // Durable consumption exhausts the first account only.
+        ledger.insert_snapshot(first.key(), LedgerEntry::local(100, 0, "acct-a-obs"))?;
+        ledger.insert_snapshot(second.key(), LedgerEntry::local(10, 0, "acct-b-obs"))?;
+        let context = LiveQuotaSelectionContext {
+            repo: PathBuf::from("."),
+            relative_path: PathBuf::from("quota.json"),
+            config: QuotaConfig {
+                version: QUOTA_CONFIG_VERSION,
+                pools: vec![first, second],
+            },
+        };
+        Ok((context, ledger))
+    }
+
+    #[test]
+    fn frozen_preflight_projects_durable_pools_before_choosing_the_source() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (context, ledger) = two_account_frozen_quota()?;
+        let mut input = codex_only_input()?;
+        let accounts = vec!["acct-a".to_string(), "acct-b".to_string()];
+        let mut seen = Vec::new();
+        selection_preflight::apply_frozen_quota_choosing_account(
+            &mut input,
+            SupervisorRuntime::Codex,
+            Some(&context),
+            Some(&ledger),
+            |durable_pools| {
+                seen = durable_pools.to_vec();
+                prefer_open_pool_account(&accounts, "codex", durable_pools)
+            },
+        )?;
+        // The chooser saw the durable projection of every configured pool,
+        // where the first account is exhausted although it may look open in
+        // its observation.
+        assert_eq!(seen.len(), 2);
+        let first = seen
+            .iter()
+            .find(|pool| pool.account_id.as_deref() == Some("acct-a"))
+            .context("first durable pool")?;
+        assert!(account_pool_closed(first));
+        // The healthy sibling names the source, so preflight does not refuse.
+        assert_eq!(
+            input
+                .quota_source
+                .as_ref()
+                .map(|source| source.account.as_str()),
+            Some("acct-b")
+        );
+        // The overlay applied the same projection.
+        let overlaid = input
+            .pools
+            .iter()
+            .find(|pool| pool.account_id.as_deref() == Some("acct-a"))
+            .context("overlaid first pool")?;
+        assert!(account_pool_closed(overlaid));
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_preflight_requires_its_ledger_before_choosing_an_account() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let (context, _ledger) = two_account_frozen_quota()?;
+        let mut input = codex_only_input()?;
+        let mut chooser_calls = 0;
+        let error = selection_preflight::apply_frozen_quota_choosing_account(
+            &mut input,
+            SupervisorRuntime::Codex,
+            Some(&context),
+            None,
+            |_| {
+                chooser_calls += 1;
+                None
+            },
+        )
+        .expect_err("a missing frozen ledger fails closed");
+        assert!(error.to_string().contains("ledger"), "{error}");
+        assert_eq!(chooser_calls, 0);
+
+        // The live path likewise refuses before the chooser sees an empty slice.
+        let mut input = codex_only_input()?;
+        let error = apply_live_quota_selection_input_choosing_account(
+            &mut input,
+            &context,
+            None,
+            "codex",
+            |pools| {
+                chooser_calls += 1;
+                assert!(!pools.is_empty(), "chooser never receives an empty slice");
+                None
+            },
+        )
+        .expect_err("a missing attached ledger fails closed");
+        assert!(
+            error.to_string().contains("attached run budget ledger"),
+            "{error}"
+        );
+        assert_eq!(chooser_calls, 0);
         Ok(())
     }
 
@@ -14309,6 +17703,47 @@ pub(super) mod tests {
         assert!(!cursor_catalog_optional_unavailability(&anyhow!(
             "Cursor runtime model catalog side-effect confinement was not verified"
         )));
+    }
+
+    #[test]
+    fn clearing_cursor_drops_the_evidence_gap_catalog_too() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let mut advertised = advertised_with_cursor_gap("cursor-agent was not found");
+        let has_cursor_catalog = |advertised: &AdvertisedCatalogSet| -> Result<bool> {
+            let mut plan = test_plan();
+            plan.assignments = vec![worker_assignment()];
+            let resolution = initialize_supervisor_selection(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &test_admission(),
+                advertised,
+            )?;
+            Ok(resolution.decisions.iter().any(|decision| {
+                decision
+                    .provenance
+                    .normalized_input
+                    .catalogs
+                    .iter()
+                    .any(|catalog| catalog.runtime == "cursor")
+            }))
+        };
+        // Evidence gap only: clearing drops the gap-backed Cursor catalog.
+        assert!(advertised.cursor.is_none() && advertised.cursor_evidence_gap.is_some());
+        assert!(has_cursor_catalog(&advertised)?);
+        advertised.clear_cursor();
+        assert!(advertised.cursor.is_none() && advertised.cursor_evidence_gap.is_none());
+        assert!(!has_cursor_catalog(&advertised)?);
+
+        // Observed catalog only: clearing drops the observation-backed one.
+        let mut advertised = advertised_with_cursor(captured_cursor_observation()?);
+        assert!(advertised.cursor.is_some() && advertised.cursor_evidence_gap.is_none());
+        assert!(has_cursor_catalog(&advertised)?);
+        advertised.clear_cursor();
+        assert!(advertised.cursor.is_none() && advertised.cursor_evidence_gap.is_none());
+        assert!(!has_cursor_catalog(&advertised)?);
+        Ok(())
     }
 
     #[test]
@@ -15018,11 +18453,11 @@ pub(super) mod tests {
         let choice = worker.provenance.choice.as_ref().context("worker choice")?;
         assert_eq!(
             choice.candidate.runtime,
-            crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+            crate::optimizer::test_terminal_worker::RUNTIME
         );
         assert_eq!(
             choice.candidate.model,
-            crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+            crate::optimizer::test_terminal_worker::MODEL
         );
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
         assert_eq!(choice.reason, selection::ChoiceReason::LoadedRoutingPolicy);
@@ -15035,7 +18470,7 @@ pub(super) mod tests {
         assert!(evaluation.eligible);
         assert_eq!(
             evaluation.prior_source_id.as_deref(),
-            Some(crate::optimizer::objective::DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID)
+            Some(crate::optimizer::test_terminal_worker::EVIDENCE_SOURCE_ID)
         );
         let selected_score = evaluation.score.as_ref().context("selected worker score")?;
         assert_eq!(selected_score.posterior_quality_basis_points, 9_560);
@@ -15068,12 +18503,12 @@ pub(super) mod tests {
             .catalogs
             .iter()
             .any(|runtime_catalog| {
-                runtime_catalog.runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                runtime_catalog.runtime == crate::optimizer::test_terminal_worker::RUNTIME
                     && runtime_catalog
                         .revision
                         .starts_with("grok-advertised-sha256:")
                     && runtime_catalog.models.iter().any(|model| {
-                        model.model == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                        model.model == crate::optimizer::test_terminal_worker::MODEL
                             && model.supported_efforts == [SelectorEffort::Xhigh]
                     })
             }));
@@ -15110,7 +18545,7 @@ pub(super) mod tests {
             .find(|decision| decision.role == AgentRole::Worker)
             .context("worker decision")?;
         assert!(worker.provenance.candidate_set.iter().all(|evaluation| {
-            evaluation.candidate.model != crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+            evaluation.candidate.model != crate::optimizer::test_terminal_worker::MODEL
         }));
         let choice = worker
             .provenance
@@ -15130,6 +18565,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn production_empty_seed_evidence_injects_no_synthetic_prior_row() -> Result<()> {
+        use crate::optimizer::test_terminal_worker as terminal;
+        let document = crate::optimizer::seed_evidence::load_production_seed_evidence()?;
+        assert!(document.observations.is_empty());
+        assert!(
+            crate::optimizer::objective::terminal_worker_routing_economics_from_document(
+                &document,
+                &terminal::identity(),
+            )?
+            .is_none()
+        );
+        // Fixture evidence still derives a row, proving the absence above is
+        // due to the empty production baseline and not a broken derivation.
+        assert!(terminal::routing_economics()?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn grok_worker_economics_never_grant_delegating_or_judgment_authority() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let priors = selector_priors_with_terminal_worker_economics()?;
@@ -15140,7 +18593,7 @@ pub(super) mod tests {
         ] {
             assert!(matches!(
                 priors.measured_authority_eligibility(
-                    crate::optimizer::objective::DEFAULT_TERMINAL_MODEL,
+                    crate::optimizer::test_terminal_worker::MODEL,
                     authority,
                 ),
                 selection::MeasuredAuthorityEligibility::Ineligible { .. }
@@ -15181,7 +18634,7 @@ pub(super) mod tests {
                 role.as_str()
             );
             assert!(decision.provenance.candidate_set.iter().all(|evaluation| {
-                evaluation.candidate.model != crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                evaluation.candidate.model != crate::optimizer::test_terminal_worker::MODEL
                     || !evaluation.eligible
             }));
         }
@@ -17627,8 +21080,10 @@ pub(super) mod tests {
         let snapshot = selection_preflight::FrozenSupervisorSelectionInputs {
             schema_version: 1,
             plan_sha256: selection_preflight::plan_digest(&plan)?,
+            contract_revision: false,
             roles,
             unavailable: BTreeMap::new(),
+            launch_accounts: BTreeMap::new(),
         };
         let report = selection_preflight::evaluate_supervisor_selection_preflight(
             &plan,
@@ -18779,6 +22234,7 @@ pub(super) mod tests {
             "2026-12-19T00:00:00Z",
             Some("codex:5h"),
             four_hours_later,
+            None,
         );
         assert_eq!(decayed, Some(2_000));
         assert_eq!(
@@ -18805,21 +22261,25 @@ pub(super) mod tests {
             Some("2026-12-19T00:19:59Z"),
             "2026-12-19T00:19:00Z",
             now,
+            None,
         ));
         assert!(quota_snapshot_is_fresh_at(
             Some("2026-12-19T00:20:01Z"),
             "2026-12-19T00:00:00Z",
             now,
+            None,
         ));
         assert!(!quota_snapshot_is_fresh_at(
             None,
             "2026-12-19T00:04:59Z",
             now,
+            None,
         ));
         assert!(quota_snapshot_is_fresh_at(
             None,
             "2026-12-19T00:05:00Z",
             now,
+            None,
         ));
     }
 
@@ -20079,6 +23539,7 @@ pub(super) mod tests {
                     SupervisorRuntime::Codex,
                     Some(&ds_quota_context),
                     Some(&ds_consumption_ledger),
+                    None,
                 )?;
                 let runtimes: BTreeSet<&str> = role_input
                     .catalogs
@@ -20141,6 +23602,7 @@ pub(super) mod tests {
                 SupervisorRuntime::Codex,
                 Some(&ds_quota_context),
                 Some(&ds_consumption_ledger),
+                None,
             )?;
             assert!(
                 !researcher_quota_input
@@ -20285,6 +23747,7 @@ pub(super) mod tests {
                 SupervisorRuntime::Codex,
                 Some(&ds_quota_context),
                 Some(&ds_consumption_ledger),
+                None,
             )?;
             assert!(
                 ds_qual_worker_input
@@ -20406,6 +23869,7 @@ pub(super) mod tests {
                 SupervisorRuntime::Codex,
                 Some(&va_quota_context),
                 Some(&va_ledger),
+                None,
             )?;
             let va_runtimes: BTreeSet<&str> = va_override_input
                 .catalogs
@@ -20435,6 +23899,215 @@ pub(super) mod tests {
                 "explicit Codex override must select Codex cleanly under codex+vibe+antigravity quota"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_runtime_with_frozen_executable_never_reenters_selection() -> Result<()> {
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, ConsumptionLedger, EntitlementDescriptor, ExhaustionBehavior,
+                NominalCapacity, PoolKind, QuotaConfig, RateLimits, ResetWindow,
+                QUOTA_CONFIG_VERSION,
+            },
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let _policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let exec_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(exec_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let canonical_exec_dir = std::fs::canonicalize(exec_dir.path())?;
+        let make_exec = |name: &str| -> Result<PathBuf> {
+            let path = canonical_exec_dir.join(name);
+            std::fs::write(&path, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            Ok(path)
+        };
+        let codex_bin = make_exec("codex")?;
+        let run_id = RunId::new("dropped-runtime-frozen-executable")?;
+        let _exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+            &canonical_exec_dir,
+            &run_id,
+            SupervisorRuntime::Codex,
+            &codex_bin,
+            &[
+                (SupervisorRuntime::Vibe, make_exec("vibe")?),
+                (SupervisorRuntime::Antigravity, make_exec("agy")?),
+            ],
+        )?;
+        let dropped_names = ["vibe", "antigravity"];
+        let offers_dropped = |input: &SelectionInput| {
+            input.catalogs.iter().any(|runtime_catalog| {
+                dropped_names.contains(&runtime_catalog.runtime.as_str())
+                    && !runtime_catalog.models.is_empty()
+            }) || input
+                .pools
+                .iter()
+                .any(|pool| dropped_names.contains(&pool.runtime.as_str()))
+        };
+        let assert_excluded = |provenance: &SelectionProvenance, context: &str| {
+            let input = &provenance.normalized_input;
+            assert!(
+                !offers_dropped(input),
+                "{context}: a dropped runtime is offered"
+            );
+            for name in dropped_names {
+                assert!(
+                    input.constraints.forbidden_runtimes.contains(name),
+                    "{context}: dropped `{name}` is not forbidden"
+                );
+            }
+            assert!(provenance
+                .choice
+                .as_ref()
+                .is_none_or(|choice| !dropped_names.contains(&choice.candidate.runtime.as_str())));
+        };
+
+        // Control: the frozen executables alone back Vibe and Antigravity
+        // catalogs from operator priors.
+        let mut control_plan = test_plan();
+        let control = initialize_supervisor_selection(
+            &mut control_plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        assert!(control.selection_preflight_failure.is_none());
+        for name in dropped_names {
+            assert!(
+                control.decisions.iter().any(|event| event
+                    .provenance
+                    .normalized_input
+                    .catalogs
+                    .iter()
+                    .any(|runtime_catalog| runtime_catalog.runtime == name
+                        && !runtime_catalog.models.is_empty())),
+                "the frozen `{name}` executable must back a catalog without the drop"
+            );
+        }
+
+        // Initial selection with both runtimes dropped: neither re-enters.
+        let mut dropped = AdvertisedCatalogSet::empty();
+        dropped.mark_runtime_dropped(SupervisorRuntime::Vibe);
+        dropped.mark_runtime_dropped(SupervisorRuntime::Antigravity);
+        let mut plan = test_plan();
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &dropped,
+        )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        assert!(!resolution.decisions.is_empty());
+        for event in &resolution.decisions {
+            assert_excluded(&event.provenance, "initial selection");
+        }
+
+        // Replay rebuilds catalogs from the carried state and still excludes
+        // both dropped runtimes.
+        let mut state = resolution
+            .automatic_state
+            .context("automatic state with dropped runtimes")?;
+        let replay_roles = resolution
+            .decisions
+            .iter()
+            .map(|event| event.role)
+            .collect::<Vec<_>>();
+        let replay = reselect_assignment_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &replay_roles,
+            1,
+            BudgetSignal::Continue,
+            &[],
+            None,
+            None,
+        )?;
+        assert!(!replay.decisions.is_empty());
+        for (_, provenance) in &replay.decisions {
+            assert_excluded(provenance, "replay");
+        }
+
+        // Configured quota pools for the dropped runtimes keep exact parity
+        // through empty, forbidden catalogs, never through the frozen
+        // executables, and Codex still wins.
+        let pool = |runtime: &str, account: &str| -> Result<EntitlementDescriptor> {
+            Ok(EntitlementDescriptor {
+                runtime: RuntimeSlug::new(runtime)?,
+                account: AccountId::new(account)?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(100),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            })
+        };
+        let quota_config = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![
+                pool("codex", "primary-codex")?,
+                pool("vibe", "secondary-vibe")?,
+                pool("antigravity", "secondary-agy")?,
+            ],
+        };
+        quota_config.validate()?;
+        let mut ledger = ConsumptionLedger::new();
+        for configured in &quota_config.pools {
+            ledger.record_delta(configured.key(), 0, 0, "dropped-rev-1")?;
+        }
+        let quota_context = LiveQuotaSelectionContext {
+            repo: canonical_exec_dir.clone(),
+            relative_path: PathBuf::from("dropped-quota.json"),
+            config: quota_config,
+        };
+        let mut parity_input = control
+            .decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Worker)
+            .context("control Worker decision")?
+            .provenance
+            .normalized_input
+            .clone();
+        exclude_dropped_runtimes(&mut parity_input, &dropped, Some(&quota_context));
+        ensure_configured_secondary_quota_parity(
+            &mut parity_input,
+            AgentRole::Worker,
+            Some(&quota_context),
+        )?;
+        for name in dropped_names {
+            let runtime_catalog = parity_input
+                .catalogs
+                .iter()
+                .find(|runtime_catalog| runtime_catalog.runtime == name)
+                .with_context(|| format!("quota parity catalog for dropped `{name}`"))?;
+            assert!(runtime_catalog.models.is_empty());
+            assert!(!runtime_catalog.revision.contains("frozen-executable"));
+            assert!(parity_input.constraints.forbidden_runtimes.contains(name));
+        }
+        selection_preflight::apply_frozen_quota(
+            &mut parity_input,
+            SupervisorRuntime::Codex,
+            Some(&quota_context),
+            Some(&ledger),
+            None,
+        )?;
+        let decision = selection::select(&parity_input)?;
+        assert_eq!(
+            decision
+                .choice
+                .as_ref()
+                .map(|choice| choice.candidate.runtime.as_str()),
+            Some("codex")
+        );
         Ok(())
     }
 
@@ -20813,14 +24486,16 @@ pub(super) mod tests {
         // Case 3 (P2-1): Single execution Worker where BOTH Codex and Claude
         // Code offer `low`/`high`/`xhigh` (so economics favor Claude Code), AND
         // an operator quota config declares pools for both `codex` and
-        // `claude-code`. Selecting Claude Code as primary would drop secondary
+        // `claude-code`, each bound to the one observed account (`work`): a
+        // pool naming any other account would not serve the observed launch and
+        // fails closed. Selecting Claude Code as primary would drop secondary
         // Codex before preflight and fail exact quota parity. Codex must win.
         let dual_quota = crate::optimizer::quota_pools::QuotaConfig {
             version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
             pools: vec![
                 crate::optimizer::quota_pools::EntitlementDescriptor {
                     runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
-                    account: crate::optimizer::quota_pools::AccountId::new("primary-codex")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("work")?,
                     pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
                     window: crate::optimizer::quota_pools::ResetWindow::None,
                     nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
@@ -20833,7 +24508,7 @@ pub(super) mod tests {
                 },
                 crate::optimizer::quota_pools::EntitlementDescriptor {
                     runtime: crate::optimizer::ids::RuntimeSlug::new("claude-code")?,
-                    account: crate::optimizer::quota_pools::AccountId::new("secondary-claude")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("work")?,
                     pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
                     window: crate::optimizer::quota_pools::ResetWindow::None,
                     nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
@@ -20888,6 +24563,7 @@ pub(super) mod tests {
             workspace_ledger.record_completed_pool_consumption(
                 crate::budget_ledger::CompletedPoolConsumption {
                     completion_id: "intake-case3b-exhaust-codex".to_string(),
+                    account_incarnation: None,
                     pool: dual_quota.pools[0].key(),
                     tokens: 100,
                     requests: 1,
@@ -20926,7 +24602,8 @@ pub(super) mod tests {
         // Case 3c (P2-2): Two eligible non-Codex CAM primaries (Claude Code and
         // Gemini CLI) under a dual non-Codex quota config where cheaper Claude
         // Code has 100 completed units consumed (FailClosed) while Gemini CLI
-        // remains available. Intake must evaluate each primary's own quota
+        // remains available. Each pool is bound to the one observed account
+        // (`work`). Intake must evaluate each primary's own quota
         // source without sharing a stale non-Codex feasibility cache, forbid
         // exhausted Claude Code, and select Gemini CLI.
         let non_codex_quota = crate::optimizer::quota_pools::QuotaConfig {
@@ -20934,7 +24611,7 @@ pub(super) mod tests {
             pools: vec![
                 crate::optimizer::quota_pools::EntitlementDescriptor {
                     runtime: crate::optimizer::ids::RuntimeSlug::new("claude-code")?,
-                    account: crate::optimizer::quota_pools::AccountId::new("noncodex-claude")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("work")?,
                     pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
                     window: crate::optimizer::quota_pools::ResetWindow::None,
                     nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
@@ -20947,7 +24624,7 @@ pub(super) mod tests {
                 },
                 crate::optimizer::quota_pools::EntitlementDescriptor {
                     runtime: crate::optimizer::ids::RuntimeSlug::new("gemini-cli")?,
-                    account: crate::optimizer::quota_pools::AccountId::new("noncodex-gemini")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("work")?,
                     pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
                     window: crate::optimizer::quota_pools::ResetWindow::None,
                     nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
@@ -20971,6 +24648,7 @@ pub(super) mod tests {
             workspace_ledger.record_completed_pool_consumption(
                 crate::budget_ledger::CompletedPoolConsumption {
                     completion_id: "intake-case3c-exhaust-claude".to_string(),
+                    account_incarnation: None,
                     pool: non_codex_quota.pools[0].key(),
                     tokens: 100,
                     requests: 1,
@@ -21574,9 +25252,12 @@ pub(super) mod tests {
                     authorized_alternatives: Vec::new(),
                     declared_list_price_microunits: None,
                 },
+                // The quota pool names the bound CAM account itself: intake
+                // admits only `(runtime, account)` pairs that are both
+                // configured and observed.
                 EntitlementDescriptor {
                     runtime: RuntimeSlug::new("claude-code")?,
-                    account: AccountId::new("cam-claude")?,
+                    account: AccountId::new(claude_observation.binding.account_id.as_str())?,
                     pool_kind: PoolKind::SubscriptionIncluded,
                     window: ResetWindow::None,
                     nominal_capacity: NominalCapacity::Units(100),
@@ -21891,6 +25572,9 @@ pub(super) mod tests {
                     plan: &worker_plan,
                     admission: &admission,
                     candidate_primary,
+                    candidate_account: None,
+                    observed_accounts: ObservedAccounts::new(),
+                    quota_scope: &IntakeQuotaScope::default(),
                     secondary_executables: secondaries,
                     quota_context,
                     quota_consumption,
@@ -22149,7 +25833,7 @@ pub(super) mod tests {
         let dual_ctx =
             super::super::live_quota_context_for_run(&repo)?.context("dual quota context")?;
         let empty_ledger = build_consumption_ledger(&dual_ctx.config, &[])?;
-        validate_normal_intake_quota_projection(Some(&dual_ctx), Some(&empty_ledger))?;
+        project_normal_intake_quota_pools(Some(&dual_ctx), Some(&empty_ledger))?;
         let codex_healthy = eval_candidate(
             SupervisorRuntime::Codex,
             &[SupervisorRuntime::Codex, SupervisorRuntime::ClaudeCode],
@@ -22418,6 +26102,9 @@ pub(super) mod tests {
             plan: &worker_plan,
             admission: &admission,
             candidate_primary: SupervisorRuntime::ClaudeCode,
+            candidate_account: None,
+            observed_accounts: ObservedAccounts::new(),
+            quota_scope: &IntakeQuotaScope::default(),
             secondary_executables: &[],
             quota_context: None,
             quota_consumption: None,
@@ -22493,6 +26180,9 @@ pub(super) mod tests {
             plan: &worker_plan,
             admission: &admission,
             candidate_primary: SupervisorRuntime::ClaudeCode,
+            candidate_account: None,
+            observed_accounts: ObservedAccounts::new(),
+            quota_scope: &IntakeQuotaScope::default(),
             secondary_executables: &agy_secondary,
             quota_context: None,
             quota_consumption: None,
@@ -23373,6 +27063,162 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reset_test_snapshot(utilization: f32) -> QuotaSnapshot {
+        QuotaSnapshot {
+            account_id: "work".into(),
+            model: None,
+            utilization,
+            window_label: Some("7d".into()),
+            resets_at: Some("2026-12-26T00:00:00Z".into()),
+            captured_at: "2026-12-19T00:00:00Z".into(),
+            source: coding_agent_manager_lib::model::QuotaSource::Api,
+            account_incarnation: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn manual_provider_and_account_resets_shorten_the_observed_horizon() -> Result<()> {
+        use coding_agent_manager_lib::reset_override::{
+            ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
+        };
+        use coding_agent_manager_lib::{paths, usage_ledger::UsageLedger};
+
+        let data = tempfile::tempdir()?;
+        let mut store = ResetOverrideStore::load(data.path())?;
+        let mut snapshot = reset_test_snapshot(0.3);
+        snapshot.account_incarnation = Some("test-incarnation".into());
+        let now_secs =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let wall_time = UNIX_EPOCH + std::time::Duration::from_secs(now_secs.try_into()?);
+        let now = wall_time.into();
+        for (account, resets_at) in [
+            (None, "2026-12-19T05:00:00Z"),
+            (Some("work"), "2026-12-19T01:00:00Z"),
+        ] {
+            store.set_override(
+                ManualResetOverride {
+                    provider_id: "codex-cli".into(),
+                    account_id: account.map(str::to_owned),
+                    resets_at: resets_at.into(),
+                    created_at: snapshot.captured_at.clone(),
+                    source: ResetOverrideSource::Manual,
+                    note: None,
+                },
+                now,
+            )?;
+        }
+
+        let mut ledger = UsageLedger::new();
+        let previous = QuotaSnapshot {
+            captured_at: "2026-12-18T23:00:00Z".into(),
+            utilization: 0.25,
+            ..snapshot.clone()
+        };
+        assert!(ledger.record_snapshot("codex-cli", previous));
+        assert!(ledger.record_snapshot("codex-cli", snapshot.clone()));
+        ledger.save(&paths::usage_ledger_path(data.path()), now)?;
+
+        for (provider, account, expected) in [
+            ("codex-cli", "work", 60),
+            ("codex-cli", "personal", 298),
+            ("claude-code", "work", 10_000),
+        ] {
+            let quota = project_persisted_quota(
+                std::slice::from_ref(&snapshot),
+                provider,
+                account,
+                Some(data.path()),
+                wall_time,
+            )
+            .context("fresh quota")?;
+            assert_eq!(quota.reset_bp, Some(expected), "{provider}/{account}");
+            if account == "work" && provider == "codex-cli" {
+                assert_eq!(quota.expected_burn_bp, Some(170));
+            }
+        }
+
+        let hour = now_secs + 3_600;
+        assert_eq!(
+            effective_quota_reset_secs(Some("2026-12-19T00:30:00Z"), Some(hour), now_secs),
+            Some(now_secs + 1_800)
+        );
+        for observed in [snapshot.resets_at.as_deref(), None] {
+            assert_eq!(
+                snapshot_reset_remaining_basis_points_at(
+                    observed,
+                    &snapshot.captured_at,
+                    None,
+                    now_secs,
+                    Some(hour)
+                ),
+                Some(60)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn passed_manual_reset_releases_pre_reset_exhaustion() -> Result<()> {
+        let mut snapshot = reset_test_snapshot(1.0);
+        let captured =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let boundary = captured + 3_600;
+        let now = boundary + 60;
+        let project = |snapshot: &QuotaSnapshot, passed| {
+            project_observed_quota(std::slice::from_ref(snapshot), now, None, passed, |_| None)
+        };
+        assert_eq!(
+            project(&snapshot, None).context("fresh quota")?.pressure_bp,
+            10_000
+        );
+        assert_eq!(project(&snapshot, Some(boundary)), None);
+        assert!(project(&snapshot, Some(now + 60)).is_some());
+
+        snapshot.captured_at = "2026-12-19T01:00:00Z".into();
+        snapshot.utilization = 0.2;
+        assert_eq!(
+            project(&snapshot, Some(boundary))
+                .context("post-reset quota")?
+                .pressure_bp,
+            2_000
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn learned_burn_forecast_shrinks_slow_and_fast_rates_toward_nominal() -> Result<()> {
+        let mut snapshot = reset_test_snapshot(0.3);
+        snapshot.resets_at = Some("2026-12-19T05:00:00Z".into());
+        snapshot.window_label = Some("5h".into());
+        let captured =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let now = captured + 3 * 3_600;
+        for (rate, samples, expected) in [
+            (0.05, 0, None),
+            (0.05, 1, Some(3_250)),
+            (0.05, 3, Some(2_500)),
+            (0.4, 3, Some(6_000)),
+            (0.8, 3, Some(7_000)),
+        ] {
+            let quota =
+                project_observed_quota(std::slice::from_ref(&snapshot), now, None, None, |label| {
+                    assert_eq!(label, Some("5h"));
+                    Some(LearnedBurnRate {
+                        utilization_per_hour: rate,
+                        sample_count: samples,
+                    })
+                })
+                .context("fresh quota")?;
+            assert_eq!(quota.reset_bp, Some(4_000));
+            assert_eq!(quota.expected_burn_bp, expected);
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn observed_quota_pressure_burns_down_expiring_weekly_and_respects_scarcity() -> Result<()> {
@@ -23490,6 +27336,567 @@ pub(super) mod tests {
         ]);
         assert_eq!(tight_short.map(|(raw_bp, _)| raw_bp), Some(8_900));
         assert_eq!(burndown(tight_short)?, 0);
+        Ok(())
+    }
+
+    fn base_auditor_provenance_fixture() -> Result<(SupervisorPlan, SelectionProvenance)> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let mut plan = test_plan();
+        let admission = test_admission();
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        let provenance = resolution
+            .decisions
+            .into_iter()
+            .find(|event| event.role == AgentRole::Auditor)
+            .context("fixture Auditor decision")?
+            .provenance;
+        plan.review_lenses = default_supervisor_review_lenses();
+        Ok((plan, provenance))
+    }
+
+    fn synthetic_auditor_candidate(
+        template: &selection::CandidateEvaluation,
+        runtime: &str,
+        model: &str,
+        effort: SelectorEffort,
+        eligible: bool,
+        total_score_microunits: u64,
+    ) -> selection::CandidateEvaluation {
+        let mut entry = template.clone();
+        entry.candidate.runtime = runtime.to_string();
+        entry.candidate.model = model.to_string();
+        entry.candidate.effort = effort;
+        entry.eligible = eligible;
+        if let Some(score) = entry.score.as_mut() {
+            score.total_score_microunits = total_score_microunits;
+        }
+        entry
+    }
+
+    #[test]
+    fn automatic_review_lenses_preserve_homogeneous_binding_for_single_runtime_single_model_candidates(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let winner = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible)
+            .cloned()
+            .context("eligible winner candidate")?;
+        provenance.candidate_set = vec![winner.clone()];
+        provenance.normalized_input.constraints.allowed_runtimes =
+            BTreeSet::from(["codex".to_string()]);
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([runtime_name(SupervisorRuntime::Codex)]),
+        )?;
+
+        assert_eq!(plan.review_lenses.len(), 3);
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), winner.candidate.model);
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(selector_effort_as_str(winner.candidate.effort))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_assign_distinct_lowest_score_models_on_single_runtime() -> Result<()>
+    {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        provenance.normalized_input.constraints.allowed_runtimes =
+            BTreeSet::from(["codex".to_string()]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-expensive",
+                SelectorEffort::High,
+                true,
+                1_800,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-budget",
+                SelectorEffort::High,
+                true,
+                900,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-mid",
+                SelectorEffort::Xhigh,
+                true,
+                1_200,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "auditor-model-ineligible-cheap",
+                SelectorEffort::High,
+                false,
+                100,
+            ),
+        ];
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([runtime_name(SupervisorRuntime::Codex)]),
+        )?;
+
+        assert_eq!(plan.review_lenses[0].id, "parent-acceptance");
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+        assert_eq!(
+            plan.review_lenses[0].backend.reasoning_effort(),
+            Some(primary_effort.as_str())
+        );
+
+        assert_eq!(plan.review_lenses[1].id, "output-only");
+        assert_eq!(plan.review_lenses[1].backend.backend_id(), "automatic");
+        assert_eq!(
+            plan.review_lenses[1].backend.model(),
+            "auditor-model-budget"
+        );
+        assert_eq!(
+            plan.review_lenses[1].backend.reasoning_effort(),
+            Some("high")
+        );
+
+        assert_eq!(plan.review_lenses[2].id, "diff-only");
+        assert_eq!(plan.review_lenses[2].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[2].backend.model(), "auditor-model-mid");
+        assert_eq!(
+            plan.review_lenses[2].backend.reasoning_effort(),
+            Some("xhigh")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_assign_cross_runtime_backend_ids_respecting_allowed_runtimes_and_eligibility(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        // Admit codex, claude-code, and cursor; intentionally omit grok from allowed_runtimes.
+        provenance.normalized_input.constraints.allowed_runtimes = BTreeSet::from([
+            "codex".to_string(),
+            "claude-code".to_string(),
+            "cursor".to_string(),
+        ]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            // Disallowed runtime despite lowest score: must never be chosen.
+            synthetic_auditor_candidate(
+                &template,
+                "grok",
+                "grok-4-disallowed",
+                SelectorEffort::High,
+                true,
+                100,
+            ),
+            // Ineligible candidate on allowed runtime: must never be chosen.
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-ineligible-cheap",
+                SelectorEffort::High,
+                false,
+                200,
+            ),
+            // Eligible cross-runtime candidates.
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-opus-4-6",
+                SelectorEffort::High,
+                true,
+                800,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "cursor",
+                "cursor-auditor-model",
+                SelectorEffort::Xhigh,
+                true,
+                1_100,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "codex-secondary-model",
+                SelectorEffort::High,
+                true,
+                700,
+            ),
+        ];
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([
+                runtime_name(SupervisorRuntime::Codex),
+                runtime_name(SupervisorRuntime::ClaudeCode),
+                runtime_name(SupervisorRuntime::Cursor),
+            ]),
+        )?;
+
+        assert_eq!(plan.review_lenses[0].id, "parent-acceptance");
+        assert_eq!(plan.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+
+        // Lens 1 prefers cross-runtime decorrelation over cheaper same-runtime model.
+        assert_eq!(plan.review_lenses[1].id, "output-only");
+        assert_eq!(plan.review_lenses[1].backend.backend_id(), "claude-code");
+        assert_eq!(plan.review_lenses[1].backend.model(), "claude-opus-4-6");
+        assert_eq!(
+            plan.review_lenses[1].backend.reasoning_effort(),
+            Some("high")
+        );
+        assert_eq!(
+            runtime_from_backend_id(plan.review_lenses[1].backend.backend_id()),
+            Some(SupervisorRuntime::ClaudeCode)
+        );
+
+        // Lens 2 prefers a third distinct allowed runtime (cursor -> cursor_agent),
+        // skipping disallowed grok and ineligible claude candidates.
+        assert_eq!(plan.review_lenses[2].id, "diff-only");
+        assert_eq!(
+            plan.review_lenses[2].backend.backend_id(),
+            BackendId::CURSOR_AGENT
+        );
+        assert_eq!(
+            plan.review_lenses[2].backend.model(),
+            "cursor-auditor-model"
+        );
+        assert_eq!(
+            plan.review_lenses[2].backend.reasoning_effort(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            runtime_from_backend_id(plan.review_lenses[2].backend.backend_id()),
+            Some(SupervisorRuntime::Cursor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_review_lenses_refuse_unlaunchable_runtimes_on_local_auth_mixed_catalog(
+    ) -> Result<()> {
+        let (mut plan, mut provenance) = base_auditor_provenance_fixture()?;
+        let template = provenance
+            .candidate_set
+            .iter()
+            .find(|entry| entry.eligible && entry.score.is_some())
+            .cloned()
+            .context("scored eligible Auditor candidate")?;
+        let primary_model = plan.role_models[&AgentRole::Auditor]
+            .model
+            .clone()
+            .context("primary Auditor model")?;
+        let primary_effort = plan.role_models[&AgentRole::Auditor]
+            .reasoning_effort
+            .clone()
+            .context("primary Auditor effort")?;
+
+        // Simulate a mixed-catalog LocalAuth Codex run where Claude, Cursor, Grok,
+        // and DeepSeek appear in allowed_runtimes and candidate_set, but have NO
+        // frozen CAM account observations for this run.
+        provenance.normalized_input.constraints.allowed_runtimes = BTreeSet::from([
+            "codex".to_string(),
+            "claude-code".to_string(),
+            "cursor".to_string(),
+            "grok".to_string(),
+            "deepseek".to_string(),
+        ]);
+        provenance.candidate_set = vec![
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                &primary_model,
+                selector_effort_from_str(&primary_effort).unwrap(),
+                true,
+                2_000,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "claude-code",
+                "claude-opus-4-6",
+                SelectorEffort::High,
+                true,
+                100,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "grok",
+                "grok-4",
+                SelectorEffort::High,
+                true,
+                150,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "deepseek",
+                "deepseek-reasoner",
+                SelectorEffort::High,
+                true,
+                50,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "cursor",
+                "cursor-auditor",
+                SelectorEffort::High,
+                true,
+                200,
+            ),
+            synthetic_auditor_candidate(
+                &template,
+                "codex",
+                "codex-secondary-auditor",
+                SelectorEffort::High,
+                true,
+                900,
+            ),
+        ];
+
+        // With empty account_observations and no bound LocalAuth executables,
+        // only primary Codex is review-launchable.
+        let launchable = review_launchable_runtimes(SupervisorRuntime::Codex, &[]);
+        assert_eq!(
+            launchable,
+            BTreeSet::from([runtime_name(SupervisorRuntime::Codex)])
+        );
+
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &launchable,
+        )?;
+
+        for lens in &plan.review_lenses {
+            assert_eq!(
+                lens.backend.backend_id(),
+                "automatic",
+                "unlaunchable runtimes without frozen account bindings must never be selected for lens '{}'",
+                lens.id
+            );
+            assert!(
+                lens.backend.model() == primary_model
+                    || lens.backend.model() == "codex-secondary-auditor",
+                "unexpected model '{}' on lens '{}'",
+                lens.backend.model(),
+                lens.id
+            );
+        }
+        assert_eq!(plan.review_lenses[0].backend.model(), primary_model);
+        assert_eq!(
+            plan.review_lenses[1].backend.model(),
+            "codex-secondary-auditor"
+        );
+
+        // Even if DeepSeek were passed directly in the launchable set and no
+        // distinct Codex model exists, binder must still reject DeepSeek and
+        // fall back cleanly to the primary Auditor triple.
+        provenance.candidate_set.retain(|entry| {
+            entry.candidate.runtime != "codex" || entry.candidate.model == primary_model
+        });
+        plan.review_lenses = default_supervisor_review_lenses();
+        bind_automatic_review_lenses_to_auditor_selection(
+            &mut plan,
+            Some(&provenance),
+            SupervisorRuntime::Codex,
+            &BTreeSet::from([
+                runtime_name(SupervisorRuntime::Codex),
+                runtime_name(SupervisorRuntime::DeepSeek),
+            ]),
+        )?;
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), primary_model);
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(primary_effort.as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_auditor_override_keeps_default_review_lenses_homogeneous() -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let admission = test_admission();
+
+        // First discover an eligible Auditor model from the catalog.
+        let mut discovery_plan = test_plan();
+        let _ = initialize_supervisor_selection(
+            &mut discovery_plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        let explicit_auditor = discovery_plan.role_models[&AgentRole::Auditor].clone();
+        let explicit_model = explicit_auditor
+            .model
+            .clone()
+            .context("eligible Auditor model")?;
+        let explicit_effort = explicit_auditor
+            .reasoning_effort
+            .clone()
+            .context("eligible Auditor effort")?;
+
+        let mut plan = test_plan();
+        plan.role_models
+            .insert(AgentRole::Auditor, explicit_auditor);
+        plan.review_lenses = default_supervisor_review_lenses();
+
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &admission,
+            &AdvertisedCatalogSet::empty(),
+        )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        assert_eq!(plan.review_lenses.len(), 3);
+        for lens in &plan.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(
+                lens.backend.model(),
+                explicit_model,
+                "explicit Auditor override must keep default lens '{}' homogeneous",
+                lens.id
+            );
+            assert_eq!(
+                lens.backend.reasoning_effort(),
+                Some(explicit_effort.as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_switch_cost_session_calibrates_from_authenticated_outcome_history() -> Result<()> {
+        reset_live_switch_cost_session();
+        let make_sample = |from: &str, to: &str, cost: u64| {
+            super::outcome_history::AuthenticatedTransitionSample {
+                class: TransitionClass::ModelChangeSameRuntime,
+                from_candidate: CandidateKey {
+                    account_id: None,
+                    runtime: "codex".to_string(),
+                    model: from.to_string(),
+                    effort: selection::ReasoningEffort::High,
+                },
+                to_candidate: CandidateKey {
+                    account_id: None,
+                    runtime: "codex".to_string(),
+                    model: to.to_string(),
+                    effort: selection::ReasoningEffort::High,
+                },
+                observed_cost_microunits: cost,
+            }
+        };
+        let calibration = super::outcome_history::AuthenticatedTransitionCalibration {
+            samples: vec![
+                make_sample("gpt-5.6-sol", "gpt-5.6-luna", 3_000),
+                make_sample("gpt-5.6-luna", "gpt-5.6-sol", 3_500),
+                make_sample("gpt-5.6-sol", "gpt-5.6-luna", 2_500),
+            ],
+            telemetry: super::outcome_history::AuthenticatedOscillationTelemetry {
+                calibration_threshold: selection::MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES,
+                observed_attempts: 4,
+                transition_count: 3,
+                switch_count: 3,
+                oscillation_count: 2,
+                model_change_samples: 3,
+                runtime_change_samples: 0,
+                fitted_model_change_microunits: Some(3_000),
+                fitted_runtime_change_microunits: None,
+            },
+        };
+        with_live_switch_cost_session(|session| {
+            session.set_authenticated_calibration(calibration);
+        });
+        let estimate = live_fitted_switch_estimate(TransitionClass::ModelChangeSameRuntime);
+        assert_eq!(
+            estimate.status,
+            crate::optimizer::switch_cost::SwitchEvidenceStatus::Measured
+        );
+        assert_eq!(estimate.sample_count, 3);
+        assert_eq!(estimate.total_cost_micros, 3_000);
+
+        let artifact = live_switch_cost_artifact();
+        let telemetry = artifact
+            .oscillation_telemetry
+            .expect("oscillation telemetry retained on live artifact");
+        assert_eq!(telemetry.oscillation_count, 2);
+        assert_eq!(telemetry.fitted_model_change_microunits, Some(3_000));
+        reset_live_switch_cost_session();
         Ok(())
     }
 }

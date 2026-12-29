@@ -78,22 +78,37 @@ impl GrokServedIdentityEvidence {
     }
 }
 
-// Explicit receipt-backed label equivalences, not a suffix normalization rule.
-// 4.6: CLI 1.0.60 retained terminal digest ef06c217147682fb3e1d8e29bc4c511b8bd401fb29c916cde06c0f6af8d5a3a2.
-// 4.7: https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/616#issuecomment-5827977323
-// See docs/qualification/grok-lower-effort.md for scope and provenance.
-const MODEL_LABELS: [(&str, &str); 2] = [
-    ("grok-4.6", "grok-4.6-build"),
-    ("grok-4.7", "grok-4.7-build"),
-];
+const BUILD_SUFFIX: &str = "-build";
 
-pub(crate) fn served_model_matches(requested: &str, observed: &str) -> bool {
-    MODEL_LABELS.iter().any(|(standard, build)| {
-        [*standard, *build].contains(&requested) && [*standard, *build].contains(&observed)
-    })
+pub(crate) fn valid_model_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= super::GROK_MODEL_SLUG_MAX_BYTES
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-fn canonical_effort(effort: &str) -> bool {
+/// Generation-agnostic served-label match: identical valid slugs, or one side
+/// is exactly the other plus a single `-build` suffix. No model generation is
+/// named here; the base must not itself end in `-build`, so stacked or
+/// unrelated suffixes still fail closed.
+pub(crate) fn served_model_matches(requested: &str, observed: &str) -> bool {
+    if !valid_model_slug(requested) || !valid_model_slug(observed) {
+        return false;
+    }
+    if requested == observed {
+        return true;
+    }
+    let build_of = |base: &str, build: &str| {
+        !base.ends_with(BUILD_SUFFIX)
+            && build
+                .strip_suffix(BUILD_SUFFIX)
+                .is_some_and(|stripped| stripped == base)
+    };
+    build_of(requested, observed) || build_of(observed, requested)
+}
+
+pub(crate) fn canonical_effort(effort: &str) -> bool {
     matches!(
         effort,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -178,19 +193,23 @@ mod tests {
 
     #[test]
     fn receipt_backed_labels_preserve_existing_xhigh_unknown_effort() {
-        for (standard, build) in MODEL_LABELS {
-            for label in [standard, build] {
+        for base in ["grok-4.6", "grok-4.7", "grok-9.9-preview", "fixture_model"] {
+            let standard = base;
+            let build = format!("{base}-build");
+            for label in [standard, build.as_str()] {
                 let observed = identity(json!({label: {}}));
                 assert!(observed
                     .publication_refusal(Some(standard), Some("xhigh"))
                     .is_none());
                 assert_eq!(observed.observed_models, [label]);
                 assert_eq!(observed.observed_effort, None);
-                assert!(served_model_matches(build, standard));
+                assert!(served_model_matches(&build, standard));
+                assert!(served_model_matches(standard, &build));
             }
         }
         for label in [
             "grok-4.7-build",
+            "grok-4.7",
             "grok-4.6-build-fast",
             "grok-4.6-build-build",
             "unknown",
@@ -200,7 +219,14 @@ mod tests {
                 .unwrap()
                 .contains("does not match"));
         }
-        assert!(!served_model_matches("unknown", "unknown"));
+        // Generic equality over valid slugs; invalid, empty and stacked-suffix labels fail closed.
+        assert!(served_model_matches("unknown", "unknown"));
+        assert!(!served_model_matches("", ""));
+        assert!(!served_model_matches("bad label", "bad label"));
+        assert!(!served_model_matches("grok-x-build", "grok-x-build-build"));
+        assert!(!served_model_matches("grok-x", "grok-y-build"));
+        assert!(!served_model_matches("-build", ""));
+        assert!(!served_model_matches(&"a".repeat(257), &"a".repeat(257)));
     }
 
     #[test]

@@ -16,6 +16,9 @@ pub(super) const PREFIX: &str = "mars-preclaim-v1:";
 const KIND: &str = "post_work_verification";
 /// Same bound as the deterministic preclaim scope limit.
 const MAX_PATHS: usize = 16;
+/// Path ceiling for aggregated internal `Planning` `ChildOrchestrator` nodes
+/// whose paths cover their descendant execution leaves.
+pub(super) const MAX_PLANNING_NODE_PATHS: usize = 32;
 const MAX_COMMAND_NESTING: usize = 4;
 
 /// Worker instructions, rendered only for an assignment under this contract.
@@ -49,6 +52,15 @@ pub(super) struct PlannerBinding {
     /// The subset of `paths` that the Worker creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_files: Vec<String>,
+    /// Validated prerequisite assignment IDs (`depends_on`) that must precede
+    /// this assignment in DAG wave order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Complete validated DAG dependency map across all nodes in the planner's
+    /// plan (including internal `Planning` `ChildOrchestrator` stages as well
+    /// as `Execution` `Worker` leaves), authenticated by `tag`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_depends_on: BTreeMap<String, Vec<String>>,
     /// Binds every assignment of the planner's complete plan.
     assignment_set_sha256: String,
     tag: String,
@@ -193,6 +205,30 @@ pub(super) fn bound_execution<'a>(
     Ok(execution)
 }
 
+/// Verify a non-worker node in a planner-backed plan is an uncontracted
+/// internal `Planning` `ChildOrchestrator`.
+pub(super) fn ensure_valid_planner_internal_node(
+    assignment: &OrchestratorAssignment,
+) -> Result<()> {
+    ensure!(
+        assignment.phase == AssignmentPhase::Planning
+            && assignment.role == AgentRole::ChildOrchestrator
+            && assignment.role_category == Some(RoleCategory::DelegatingCoordinator)
+            && !assignment.assigned_paths.is_empty()
+            && assignment.assigned_paths.len() <= MAX_PLANNING_NODE_PATHS
+            && assignment.worker_assignments.is_empty()
+            && assignment.environment_requirements.is_empty()
+            && assignment.licensed_breakage.is_none()
+            && assignment
+                .notes
+                .as_deref()
+                .is_none_or(|notes| !notes.trim().starts_with(PREFIX))
+            && declaration(assignment)?.is_none(),
+        "post-work verification scope or declaration differs"
+    );
+    Ok(())
+}
+
 /// Match one Worker of a planner's plan against the complete requested plan.
 /// This proves consistency only; `authenticate` proves where the plan is from.
 fn planner_execution<'a>(
@@ -221,25 +257,61 @@ fn planner_execution<'a>(
     );
     let mut owned = BTreeSet::new();
     let mut execution = None;
+    let mut declared_deps: BTreeMap<String, Vec<String>> = planner
+        .plan_depends_on
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| (id.clone(), deps.clone()))
+        .collect();
     for assignment in assignments {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            continue;
+        }
         let declared = declaration(assignment)?
             .context("a planner assignment has no post-work verification contract")?;
         ensure!(
-            assignment.phase == AssignmentPhase::Execution
-                && assignment.role == AgentRole::Worker
-                && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
+            assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
                 && assignment.worker_assignments.is_empty()
                 && assignment.environment_requirements.is_empty()
                 && assignment.licensed_breakage.is_none()
+                && declared.planning_assignment.is_none()
+                && !declared.paths.is_empty()
+                && declared.paths.len() <= MAX_PATHS
+                && distinct(&declared.paths)
                 && AssignmentBinding::from_assignment(assignment)? == declared.execution_assignment
                 && assignment.assigned_paths
                     == declared.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
                 && declared.planner.as_ref().is_some_and(|other| {
                     other.run_id == planner.run_id
                         && other.assignment_set_sha256 == planner.assignment_set_sha256
+                        && other.plan_depends_on == planner.plan_depends_on
                 }),
             "post-work verification scope or declaration differs"
         );
+        if let Some(other_planner) = declared.planner.as_ref() {
+            if !other_planner.plan_depends_on.is_empty() {
+                let expected_self_deps = other_planner
+                    .plan_depends_on
+                    .get(&assignment.id)
+                    .cloned()
+                    .unwrap_or_default();
+                ensure!(
+                    other_planner.depends_on == expected_self_deps,
+                    "post-work verification planner depends_on differs from plan_depends_on"
+                );
+            }
+            if !other_planner.depends_on.is_empty() {
+                if let Some(existing) = declared_deps.get(&assignment.id) {
+                    ensure!(
+                        existing == &other_planner.depends_on,
+                        "post-work verification planner depends_on differs from plan_depends_on"
+                    );
+                } else {
+                    declared_deps.insert(assignment.id.clone(), other_planner.depends_on.clone());
+                }
+            }
+        }
         ensure!(
             assignment
                 .assigned_paths
@@ -253,6 +325,19 @@ fn planner_execution<'a>(
                 "post-work verification assignment identity is duplicated"
             );
         }
+    }
+    if !declared_deps.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            &declared_deps,
+            true,
+            "post-work verification planner binding",
+        )?;
     }
     execution.context("post-work verification assignment identity, role or task differs")
 }
@@ -297,8 +382,12 @@ pub(super) fn authenticate(repo: &Path, contract: &Contract) -> Result<()> {
         .context("post-work verification planner binding is not authentic")
 }
 
-/// Bind a validated planner scope. `new_files` maps an assignment id to the
-/// files it creates; every other assigned path must be a clean tracked file.
+/// Bind a validated planner scope (flat or recursive). `new_files` maps an
+/// assignment id to the files it creates; every other assigned path must be a
+/// clean tracked file. `assignment_set_sha256` binds every node in the full plan
+/// (both internal `Planning` nodes and `Execution` `Worker` leaves), while
+/// contracts are attached only to `Execution` `Worker` leaves.
+#[cfg(test)]
 pub(super) fn attach_planner(
     repo: &Path,
     authenticator: &RepositoryAuthenticator,
@@ -306,8 +395,57 @@ pub(super) fn attach_planner(
     new_files: &BTreeMap<String, Vec<PathBuf>>,
     assignments: &mut [OrchestratorAssignment],
 ) -> Result<()> {
+    attach_planner_with_dependencies(
+        repo,
+        authenticator,
+        run_id,
+        new_files,
+        &BTreeMap::new(),
+        assignments,
+    )
+}
+
+/// Bind a validated planner scope (flat or recursive) including authenticated
+/// DAG-ordered `depends_on` edges across both internal `Planning`
+/// `ChildOrchestrator` nodes and `Execution` `Worker` leaves.
+pub(super) fn attach_planner_with_dependencies(
+    repo: &Path,
+    authenticator: &RepositoryAuthenticator,
+    run_id: &str,
+    new_files: &BTreeMap<String, Vec<PathBuf>>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    assignments: &mut [OrchestratorAssignment],
+) -> Result<()> {
     let repository = Repository::open(repo)?;
+    let normalized_dependencies: BTreeMap<String, Vec<String>> = dependencies
+        .iter()
+        .filter(|(_, deps)| !deps.is_empty())
+        .map(|(id, deps)| {
+            (
+                id.trim().to_string(),
+                deps.iter().map(|dep| dep.trim().to_string()).collect(),
+            )
+        })
+        .collect();
+    if !normalized_dependencies.is_empty() {
+        let ordered_ids = assignments
+            .iter()
+            .map(|assignment| assignment.id.clone())
+            .collect::<Vec<_>>();
+        planning::validate_dependency_dag(
+            &ordered_ids,
+            &BTreeMap::new(),
+            &normalized_dependencies,
+            true,
+            "planner attachment",
+        )?;
+    }
     let assignment_set_sha256 = assignment_set_sha256(assignments)?;
+    let all_created = new_files
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let utf8 = |path: &PathBuf| {
         path.to_str()
             .map(str::to_string)
@@ -315,6 +453,21 @@ pub(super) fn attach_planner(
     };
     let mut contracts = Vec::with_capacity(assignments.len());
     for assignment in assignments.iter_mut() {
+        if assignment.phase != AssignmentPhase::Execution || assignment.role != AgentRole::Worker {
+            ensure_valid_planner_internal_node(assignment)?;
+            if let Some(path) = assignment.assigned_paths.iter().find(|path| {
+                !all_created.contains(*path) && !clean_tracked_regular_file(&repository, repo, path)
+            }) {
+                bail!(
+                    "planner scope file '{}' is not a clean tracked regular file",
+                    path.display()
+                );
+            }
+            // Internal Planning ChildOrchestrator nodes remain uncontracted in `notes`;
+            // their validated `depends_on` edges are preserved and authenticated in
+            // `plan_depends_on` on every leaf `PlannerBinding`.
+            continue;
+        }
         let created = new_files
             .get(&assignment.id)
             .map(Vec::as_slice)
@@ -327,6 +480,10 @@ pub(super) fn attach_planner(
                 path.display()
             );
         }
+        let depends_on = normalized_dependencies
+            .get(&assignment.id)
+            .cloned()
+            .unwrap_or_default();
         let mut contract = Contract {
             paths: assignment
                 .assigned_paths
@@ -338,6 +495,8 @@ pub(super) fn attach_planner(
             planner: Some(PlannerBinding {
                 run_id: run_id.to_string(),
                 new_files: created.iter().map(utf8).collect::<Result<_>>()?,
+                depends_on,
+                plan_depends_on: normalized_dependencies.clone(),
                 assignment_set_sha256: assignment_set_sha256.clone(),
                 tag: String::new(),
             }),
@@ -352,6 +511,10 @@ pub(super) fn attach_planner(
         ));
         contracts.push(contract);
     }
+    ensure!(
+        !contracts.is_empty(),
+        "planner plan has no terminal execution Worker"
+    );
     for contract in &contracts {
         bound_execution(assignments, contract)?;
     }
@@ -483,11 +646,6 @@ pub(super) fn check_candidate(
     report: &mut OrchestratorReviewReport,
 ) -> bool {
     let assignment = &preflight.assignment;
-    let contract = match declaration(assignment) {
-        Ok(None) => return true,
-        Ok(Some(contract)) => Ok(contract),
-        Err(error) => Err(error),
-    };
     // A simulation cannot execute or publish. A failed report is already
     // rejected and keeps its own evidence and review handling.
     if context.execution_runtime == SupervisorExecutionRuntime::NonpublishableSimulation
@@ -495,19 +653,28 @@ pub(super) fn check_candidate(
     {
         return true;
     }
+    let worktree = match (&preflight.worktree_write_lease, context.execution_target) {
+        (Some(lease), _) => Some(lease.path()),
+        (None, Some(_)) => Some(context.repo),
+        (None, None) => None,
+    };
+    let contract = match declaration(assignment) {
+        Ok(None) => {
+            return check_candidate_without_contract(worktree, context.repo, candidate, report);
+        }
+        Ok(Some(contract)) => Ok(contract),
+        Err(error) => Err(error),
+    };
     let result = contract.and_then(|contract| {
         let candidate = candidate.context("candidate evidence is missing")?;
         authenticate(context.repo, &contract)?;
-        let worktree = match (&preflight.worktree_write_lease, context.execution_target) {
-            (Some(lease), _) => lease.path(),
-            (None, Some(_)) => context.repo,
-            (None, None) => bail!("candidate has no bound worktree"),
-        };
-        verify_candidate(
+        let worktree = worktree.context("candidate has no bound worktree")?;
+        verify_candidate_with_store_repo(
             &contract,
             &context.requested_plan.assignments,
             assignment,
             worktree,
+            context.repo,
             &candidate.changed_paths,
             journals.get(&assignment.id),
             &report.validation_results,
@@ -516,11 +683,55 @@ pub(super) fn check_candidate(
     enforce(result, &assignment.assigned_paths, report)
 }
 
+fn check_candidate_without_contract(
+    worktree: Option<&Path>,
+    store_repo: &Path,
+    candidate: Option<&SupervisorCandidateInspection>,
+    report: &mut OrchestratorReviewReport,
+) -> bool {
+    let Some(candidate) = candidate else {
+        return true;
+    };
+    if candidate.changed_paths.is_empty() {
+        return true;
+    }
+    let Some(worktree) = worktree else {
+        return true;
+    };
+    let result =
+        verify_candidate_decision_citations(worktree, store_repo, &candidate.changed_paths);
+    enforce(result, &candidate.changed_paths, report)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify_candidate(
     contract: &Contract,
     requested_assignments: &[OrchestratorAssignment],
     assignment: &OrchestratorAssignment,
     worktree: &Path,
+    changed: &[PathBuf],
+    journal: Option<&WorkerExecutionJournalEvidence>,
+    validations: &[ValidationResult],
+) -> Result<()> {
+    verify_candidate_with_store_repo(
+        contract,
+        requested_assignments,
+        assignment,
+        worktree,
+        worktree,
+        changed,
+        journal,
+        validations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_candidate_with_store_repo(
+    contract: &Contract,
+    requested_assignments: &[OrchestratorAssignment],
+    assignment: &OrchestratorAssignment,
+    worktree: &Path,
+    store_repo: &Path,
     changed: &[PathBuf],
     journal: Option<&WorkerExecutionJournalEvidence>,
     validations: &[ValidationResult],
@@ -541,7 +752,45 @@ fn verify_candidate(
         validations,
         journal,
         |path| Ok(observed_path_digest(&binding, path)?.0),
+    )?;
+    verify_candidate_decision_citations(worktree, store_repo, changed)
+}
+
+/// Verifies source-code decision citations across `changed` candidate files
+/// inside `worktree` against `store_repo`'s authenticated [`DecisionStore`].
+pub(super) fn verify_candidate_decision_citations(
+    worktree: &Path,
+    store_repo: &Path,
+    changed: &[PathBuf],
+) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let report = crate::decision_ref::verify_source_decision_citations_in_worktree(
+        worktree,
+        store_repo,
+        Some(changed),
+        crate::decision_ref::ScanFilterPolicy::AllowDeleted,
     )
+    .context("candidate source decision citation verification failed")?;
+    if report.verified {
+        return Ok(());
+    }
+    const MAX_RENDERED_FAILURES: usize = 5;
+    let rendered = report
+        .failures
+        .iter()
+        .take(MAX_RENDERED_FAILURES)
+        .map(|failure| failure.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let remaining = report.failures.len().saturating_sub(MAX_RENDERED_FAILURES);
+    if remaining > 0 {
+        bail!(
+            "candidate introduced or retained invalid/stale decision citations: {rendered} (+{remaining} more)"
+        );
+    }
+    bail!("candidate introduced or retained invalid/stale decision citations: {rendered}");
 }
 
 /// A Worker must create every file that its planner scope adds. The floor below
@@ -1425,6 +1674,11 @@ const REPOSITORY_SCRIPT: ToolOptions = ToolOptions {
     switches: &["--quiet", "--verbose"],
     valued: &[],
 };
+const MARS_DECISION_VERIFY: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["--json"],
+    valued: &["--repo", "--paths", "--path"],
+};
 const NO_OPTIONS: ToolOptions = ToolOptions {
     letters: "",
     switches: &[],
@@ -1473,6 +1727,7 @@ fn tool_runs_check(name: &str, args: &[String], worktree: &Path) -> bool {
     };
     match name {
         "cargo" => cargo_runs_check(args, worktree),
+        "mars" => mars_runs_check(args, worktree),
         "go" => go_runs_check(args, worktree),
         "make" | "gmake" => make_runs_check(args, worktree),
         "npm" | "pnpm" | "yarn" | "bun" => package_script_runs_check(name, args, worktree),
@@ -1523,6 +1778,64 @@ fn is_python(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
     })
+}
+
+fn mars_runs_check(args: &[String], worktree: &Path) -> bool {
+    match args {
+        [group, subcommand, rest @ ..] if group == "decision" && subcommand == "verify" => {
+            let Some(operands) = MARS_DECISION_VERIFY.operands(rest, worktree) else {
+                return false;
+            };
+            let mut explicit_paths: Vec<&str> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(arg) = rest.get(idx) {
+                if arg == "--paths" || arg == "--path" {
+                    let Some(value) = rest.get(idx + 1) else {
+                        return false;
+                    };
+                    explicit_paths.push(value.as_str());
+                    idx += 2;
+                    continue;
+                }
+                if let Some(value) = arg
+                    .strip_prefix("--paths=")
+                    .or_else(|| arg.strip_prefix("--path="))
+                {
+                    explicit_paths.push(value);
+                    idx += 1;
+                    continue;
+                }
+                idx += 1;
+            }
+            for operand in &operands {
+                explicit_paths.push(operand);
+            }
+            for raw_path in explicit_paths {
+                let rel = Path::new(raw_path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return false;
+                }
+                let mut current = worktree.to_path_buf();
+                for component in rel.components() {
+                    if let std::path::Component::Normal(part) = component {
+                        current.push(part);
+                        let Ok(meta) = fs::symlink_metadata(&current) else {
+                            return false;
+                        };
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn cargo_runs_check(args: &[String], worktree: &Path) -> bool {
@@ -2096,6 +2409,95 @@ impl SegmentWords {
         }
         Some(words)
     }
+}
+
+pub(super) fn check_frozen_paths(
+    wave: Option<&contract_first::WaveExecution<'_>>,
+    assignment_id: &str,
+    changed: &[PathBuf],
+) -> Result<()> {
+    if let Some(wave) = wave {
+        contract_first::enforce_read_only(changed, wave.frozen_paths(assignment_id))?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_contract_commands(
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    candidate: Option<&SupervisorCandidateInspection>,
+    report: &mut OrchestratorReviewReport,
+) -> bool {
+    let Some(wave) = context.worktree_creation.contract_wave() else {
+        return true;
+    };
+    if report_failed(report) {
+        return true;
+    }
+    let result = (|| -> Result<()> {
+        let candidate = candidate.context("contract check requires a verified candidate")?;
+        let lease = preflight
+            .worktree_write_lease
+            .as_ref()
+            .context("contract check requires an isolated worktree lease")?;
+        let commands = wave.commands(&preflight.assignment.id)?;
+        let timeout = context.plan.child_timeout_seconds.min(
+            context
+                .budget_ledger
+                .report()?
+                .remaining
+                .max_duration_seconds
+                .unwrap_or(u64::MAX),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout.min(600));
+        let cancellation = preflight.managed_process_cancellation().cancellation();
+        let mut passed = true;
+        for (index, command) in commands.iter().enumerate() {
+            let frozen = wave.frozen_paths(&preflight.assignment.id);
+            if !frozen.is_empty() {
+                contract_first::validate_implementation_check(
+                    command,
+                    frozen,
+                    &preflight.assignment.assigned_paths,
+                    Some(&lease.record().path),
+                )?;
+            }
+            let observation = crate::merge::held_out::run_workspace_contract_check(
+                &lease.record().path,
+                command,
+                deadline,
+                cancellation,
+            );
+            let success =
+                observation.status == crate::merge::held_out::CommandObservationStatus::Passed;
+            passed &= success;
+            report.validation_results.push(ValidationResult {
+                name: format!("contract check {}", index + 1),
+                status: if success {
+                    ReviewStatus::Succeeded
+                } else {
+                    ReviewStatus::Failed
+                },
+                command: command.clone(),
+                message: observation.message,
+            });
+        }
+        ensure!(
+            passed,
+            "one or more contract checks failed or could not be verified"
+        );
+        ensure!(
+            inspect_assignment_candidate(context, preflight)? == *candidate,
+            "candidate changed across contract checks"
+        );
+        Ok(())
+    })();
+    let passed = enforce(result, &preflight.assignment.assigned_paths, report);
+    if !passed {
+        report.next_safe_action =
+            "inspect the failed contract checks or request an approved contract revision".into();
+    }
+    passed
 }
 
 #[cfg(test)]

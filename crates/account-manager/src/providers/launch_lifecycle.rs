@@ -175,7 +175,7 @@ impl LaunchLifecycle {
         if binding.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(binding.provider_id.clone()));
         }
-        let (lease, account) = registry.acquire_selected_use_snapshot(&binding)?;
+        let (lease, account) = registry.acquire_launch_use_snapshot(&binding)?;
         let spec = launch_spec_for(adapter, &account)?;
         {
             let mut view = self.handle.0.lock().expect("launch lifecycle lock");

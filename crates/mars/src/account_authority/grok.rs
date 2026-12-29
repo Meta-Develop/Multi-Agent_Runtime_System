@@ -165,10 +165,11 @@ fn acquire_grok_launch_authority_inner(
         carried.and_then(|frozen| frozen.authority_socket.as_deref()),
     )?;
     let frozen = require_carried_grok_launch_binding(carried, socket_path.is_some())?;
-    // Multi-account `Auto` accepts any complete account of the frozen
-    // incarnation; `Pinned` and single-account providers stay strict.
-    let reconciled = frozen.map(reconcile_frozen_for_launch).transpose()?;
-    let frozen = reconciled.as_ref();
+    // The ORIGINAL frozen binding reaches both the socket and the registry
+    // checks, so a provider revision change after selection is refused.
+    if let Some(frozen) = frozen {
+        validate_frozen_for_launch(frozen)?;
+    }
     if let Some(socket_path) = socket_path.as_ref() {
         let frozen = frozen.ok_or_else(|| {
             anyhow!(
@@ -232,56 +233,37 @@ pub(crate) fn acquire_optional_grok_catalog_authority_with_admission(
     acquire_grok_launch_authority_inner(Some(&frozen), admission).map(Some)
 }
 
-fn reconcile_frozen_for_launch(
-    frozen: &FrozenGrokSelectedBinding,
-) -> Result<FrozenGrokSelectedBinding> {
-    let refresh = |registry: &StoredAccountRegistry| -> Result<FrozenGrokSelectedBinding> {
-        let mut refreshed = frozen.clone();
-        refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+fn validate_frozen_for_launch(frozen: &FrozenGrokSelectedBinding) -> Result<()> {
+    let validate = |registry: &StoredAccountRegistry| {
+        super::auto_selection::validate_frozen_launch(
             registry,
             &frozen.to_selected_binding(),
             frozen.authority_id.as_deref(),
-        )?;
-        Ok(refreshed)
+        )
     };
     #[cfg(test)]
     if let Some(result) = CAM_GROK_TEST_OVERRIDE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|harness| refresh(&harness.registry))
+            .map(|harness| validate(&harness.registry))
     }) {
         return result;
     }
     let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-        return Ok(frozen.clone());
+        return Ok(());
     };
-    refresh(&StoredAccountRegistry::new(stored_accounts_path(&data_dir)))
+    validate(&StoredAccountRegistry::new(stored_accounts_path(&data_dir)))
 }
 
 fn revalidate_frozen_selection_via_socket(
     socket_path: &Path,
     frozen: &FrozenGrokSelectedBinding,
 ) -> Result<()> {
-    let expected_authority = frozen.authority_id.as_deref().ok_or_else(|| {
-        anyhow!("frozen Grok selection is missing authority identity for the configured CAM socket")
-    })?;
-    let live = super::selected_binding_via_authority_socket(socket_path, GROK_CLI_PROVIDER_ID)
-        .context("failed to revalidate Coding Agent Manager Grok selection via authority socket")?;
-    let Some((authority_id, binding)) = live else {
-        return Err(anyhow!(
-            "no complete account is selected for Coding Agent Manager provider `{GROK_CLI_PROVIDER_ID}` via authority socket"
-        ));
-    };
-    if authority_id != expected_authority {
-        return Err(anyhow!(
-            "Coding Agent Manager authority identity does not match the frozen selected authority"
-        ));
-    }
-    let expected = frozen.to_selected_binding();
-    if binding != expected {
-        return Err(map_binding_drift(&expected, &binding));
-    }
-    Ok(())
+    super::socket_client::revalidate_frozen_launch_via_socket(
+        socket_path,
+        &frozen.to_selected_binding(),
+        frozen.authority_id.as_deref(),
+    )
 }
 
 fn acquire_from_execution_registry(
@@ -341,16 +323,18 @@ fn acquire_grok_launch_authority_from_bound(
 ) -> Result<GrokLaunchAuthority> {
     let current = registry
         .selected_binding(GROK_CLI_PROVIDER_ID)
-        .context("failed to read Coding Agent Manager Grok selection")?
-        .ok_or_else(|| {
+        .context("failed to read Coding Agent Manager Grok selection")?;
+    let (binding, authority_id) = if let Some(frozen) = frozen {
+        // A frozen multi-account `Auto` winner leases in place even with no
+        // default selected; the atomic launch lease is authoritative.
+        require_execution_matches_frozen(frozen, registry, current.as_ref())?;
+        (frozen.to_selected_binding(), frozen.authority_id.clone())
+    } else {
+        let current = current.ok_or_else(|| {
             anyhow!(
                 "no complete account is selected for Coding Agent Manager provider `{GROK_CLI_PROVIDER_ID}`"
             )
         })?;
-    let (binding, authority_id) = if let Some(frozen) = frozen {
-        require_execution_matches_frozen(frozen, registry, &current)?;
-        (frozen.to_selected_binding(), frozen.authority_id.clone())
-    } else {
         (current, None)
     };
     finish_grok_launch_authority(
@@ -366,7 +350,7 @@ fn acquire_grok_launch_authority_from_bound(
 fn require_execution_matches_frozen(
     frozen: &FrozenGrokSelectedBinding,
     registry: &StoredAccountRegistry,
-    current: &SelectedAccountBinding,
+    current: Option<&SelectedAccountBinding>,
 ) -> Result<()> {
     if let Some(expected_authority) = &frozen.authority_id {
         let actual = authority_id_for(registry.metadata_path());
@@ -376,8 +360,11 @@ fn require_execution_matches_frozen(
             ));
         }
     }
-    if !frozen.matches_selected_binding(current) {
-        return Err(map_binding_drift(&frozen.to_selected_binding(), current));
+    let expected = frozen.to_selected_binding();
+    if let Some(current) = current {
+        if !super::auto_selection::launch_admits_current_selection(Some(current), &expected) {
+            return Err(map_binding_drift(&expected, current));
+        }
     }
     Ok(())
 }
@@ -391,7 +378,7 @@ fn finish_grok_launch_authority(
     admission: Option<&mut GrokLaunchAdmission<'_>>,
 ) -> Result<GrokLaunchAuthority> {
     let selected_use_lease = registry
-        .acquire_selected_use(&binding)
+        .acquire_launch_use(&binding)
         .map_err(map_cam_error)?;
     let (managed_grok_home, launch_env_removals, launch_custody, launch_lifecycle) =
         if let Some(admission) = admission {
@@ -1180,6 +1167,71 @@ mod tests {
     }
 
     #[test]
+    fn grok_launch_on_a_non_default_sibling_never_promotes_and_keeps_the_lens_binding() -> Result<()>
+    {
+        let _socket = SocketEnvGuard::unset();
+        let fixture = Fixture::new();
+        add_managed_account(&fixture.registry, &fixture.adapter, "account-a", "A", None)
+            .map_err(map_cam_error)?;
+        add_managed_account(&fixture.registry, &fixture.adapter, "account-b", "B", None)
+            .map_err(map_cam_error)?;
+        select_launch_account(&fixture.registry, &fixture.adapter, "account-a")
+            .map_err(map_cam_error)?;
+        let default = fixture
+            .registry
+            .selected_binding(GROK_CLI_PROVIDER_ID)
+            .map_err(map_cam_error)?
+            .context("provider default")?;
+        let sibling = fixture
+            .registry
+            .complete(GROK_CLI_PROVIDER_ID, "account-b")
+            .map_err(map_cam_error)?;
+        // Intake froze the non-default sibling B at the current revision.
+        let frozen = FrozenGrokSelectedBinding {
+            authority_socket: None,
+            authority_id: Some(authority_id_for(fixture.registry.metadata_path())),
+            provider_id: GROK_CLI_PROVIDER_ID.to_owned(),
+            account_id: sibling.id.clone(),
+            account_incarnation: sibling.account_incarnation.clone(),
+            selection_revision: default.selection_revision,
+        };
+        // The real launch leases exactly B ...
+        let authority = acquire_grok_launch_authority_from_bound(
+            &fixture.registry,
+            &fixture.adapter,
+            Some(&frozen),
+            None,
+            None,
+        )?;
+        assert_eq!(authority.binding().account_id, "account-b");
+        authority.verify_binding_unchanged()?;
+        // ... without promoting it or bumping the provider selection revision,
+        // so the run's later lens re-observation of B still passes its full
+        // binding check against the frozen binding.
+        assert_eq!(
+            fixture
+                .registry
+                .selected_binding(GROK_CLI_PROVIDER_ID)
+                .map_err(map_cam_error)?,
+            Some(default.clone())
+        );
+        let lens_view = fixture
+            .registry
+            .complete(GROK_CLI_PROVIDER_ID, "account-b")
+            .map_err(map_cam_error)?;
+        assert_eq!(lens_view.account_incarnation, frozen.account_incarnation);
+        assert_eq!(
+            fixture
+                .registry
+                .selection_revision(GROK_CLI_PROVIDER_ID)
+                .map_err(map_cam_error)?,
+            frozen.selection_revision
+        );
+        drop(authority);
+        Ok(())
+    }
+
+    #[test]
     fn stale_selected_binding_refuses_use_acquisition() -> Result<()> {
         let fixture = Fixture::new();
         add_managed_account(&fixture.registry, &fixture.adapter, "account-a", "A", None)
@@ -1564,7 +1616,8 @@ mod tests {
         assert!(
             message.contains("is stale")
                 || message.contains("is not the selected account")
-                || message.contains("does not match"),
+                || message.contains("does not match")
+                || message.contains("selection changed after account `account-a` was selected"),
             "unexpected refusal: {message}"
         );
         Ok(())
@@ -1750,7 +1803,9 @@ mod tests {
                     message.contains("is stale")
                         || message.contains("is not the selected account")
                         || message.contains("is not the account pinned")
-                        || message.contains("does not match"),
+                        || message.contains("does not match")
+                        || message
+                            .contains("selection changed after account `account-a` was selected"),
                     "unexpected refusal: {message}"
                 );
                 let missing = acquire_grok_launch_authority(None)

@@ -623,6 +623,33 @@ pub(crate) fn validate_selected_launch(
     Ok(())
 }
 
+/// A selected candidate that names an account must launch on exactly that
+/// account: the command's credential binding has to carry the same account id,
+/// so a role that won on one account's catalog and quota can never spawn with a
+/// sibling's credentials, and a launch that reports no credential binding at
+/// all cannot claim a named account. An unnamed (sole-account or local-auth)
+/// candidate claims no account and admits any binding.
+pub(crate) fn validate_selected_launch_account(
+    role: &str,
+    runtime: &str,
+    bound_account: Option<&str>,
+) -> Result<()> {
+    let authorized = SELECTED_AUTHORIZATIONS.with(|slot| slot.borrow().get(role).cloned());
+    let Some(candidate) = authorized.filter(|candidate| candidate.runtime == runtime) else {
+        bail!("launch runtime has no current selector authorization");
+    };
+    match (candidate.account_id.as_deref(), bound_account) {
+        (None, _) => Ok(()),
+        (Some(selected), Some(bound)) if selected == bound => Ok(()),
+        (Some(selected), Some(bound)) => bail!(
+            "selected account '{selected}' differs from the launch credential binding '{bound}'"
+        ),
+        (Some(selected), None) => bail!(
+            "selected account '{selected}' has no launch credential binding to verify against"
+        ),
+    }
+}
+
 impl LoadedRoutingPolicy {
     pub fn role(&self, role: &str) -> &RoleRoutingPreference {
         self.role_preferences
@@ -789,6 +816,24 @@ pub struct SelectedLaunchRequest {
     pub access_uncertainty: Vec<String>,
 }
 
+/// A named candidate belongs to its own account; it can never be paired with
+/// another account's observation. An unnamed (legacy single-account) candidate
+/// carries no account and is bound by the observation alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ensure_candidate_account_matches_observation(
+    candidate: &CandidateKey,
+    observed_account: &str,
+) -> Result<()> {
+    if candidate
+        .account_id
+        .as_deref()
+        .is_some_and(|account| account != observed_account)
+    {
+        bail!("selected candidate account differs from the observed account");
+    }
+    Ok(())
+}
+
 impl SelectedLaunchRequest {
     pub fn candidate(&self) -> &CandidateKey {
         &self.candidate
@@ -832,6 +877,7 @@ impl SelectedLaunchRequest {
         if candidate.runtime != runtime {
             bail!("selected runtime differs from the observed account protocol");
         }
+        ensure_candidate_account_matches_observation(&candidate, &observation.binding.account_id)?;
         let models = observation
             .models
             .as_ref()
@@ -897,6 +943,66 @@ impl SelectedLaunchRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_candidate_must_match_the_observed_account() {
+        let candidate = |account: Option<&str>| CandidateKey {
+            account_id: account.map(str::to_string),
+            runtime: "codex".to_string(),
+            model: "model".to_string(),
+            effort: crate::selection::ReasoningEffort::High,
+        };
+        assert!(ensure_candidate_account_matches_observation(&candidate(None), "acct-a").is_ok());
+        assert!(
+            ensure_candidate_account_matches_observation(&candidate(Some("acct-a")), "acct-a")
+                .is_ok()
+        );
+        let error =
+            ensure_candidate_account_matches_observation(&candidate(Some("acct-b")), "acct-a")
+                .expect_err("a sibling's candidate must not pair with this observation");
+        assert!(error
+            .to_string()
+            .contains("differs from the observed account"));
+    }
+
+    #[test]
+    fn launch_account_must_match_the_selected_candidate_account() -> Result<()> {
+        let candidate = |account: Option<&str>| CandidateKey {
+            account_id: account.map(str::to_string),
+            runtime: "codex".to_string(),
+            model: "model".to_string(),
+            effort: crate::selection::ReasoningEffort::High,
+        };
+        let previous = captured_selected_authorizations();
+        let authorize = |account: Option<&str>| {
+            install_selected_authorizations(BTreeMap::from([(
+                "worker".to_string(),
+                candidate(account),
+            )]));
+        };
+        // A role that won on account B must not launch with account A's credentials.
+        authorize(Some("acct-b"));
+        let error = validate_selected_launch_account("worker", "codex", Some("acct-a"))
+            .expect_err("sibling credentials must be refused");
+        assert!(error
+            .to_string()
+            .contains("differs from the launch credential binding"));
+        validate_selected_launch_account("worker", "codex", Some("acct-b"))?;
+        // A named candidate with no reported credential binding is refused.
+        let error = validate_selected_launch_account("worker", "codex", None)
+            .expect_err("a named candidate needs a verifiable credential binding");
+        assert!(error.to_string().contains("no launch credential binding"));
+        // An unnamed (sole-account) candidate claims no account.
+        authorize(None);
+        validate_selected_launch_account("worker", "codex", Some("acct-a"))?;
+        validate_selected_launch_account("worker", "codex", None)?;
+        // An authorization for another runtime or role never admits the launch.
+        authorize(Some("acct-a"));
+        assert!(validate_selected_launch_account("worker", "grok", Some("acct-a")).is_err());
+        assert!(validate_selected_launch_account("auditor", "codex", Some("acct-a")).is_err());
+        install_selected_authorizations(previous);
+        Ok(())
+    }
 
     #[test]
     fn task_estimation_missing_field_preserves_legacy_json_and_digest() -> Result<()> {

@@ -199,6 +199,30 @@
       ]
     },
     {
+      "schema": "contract-first-v1.schema.json",
+      "valid": [
+        "contract-first-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "contract-first-v1.invalid.json",
+          "expected_error": "$.parallel_impl_wave: minProperties"
+        }
+      ]
+    },
+    {
+      "schema": "contract-freeze-v1.schema.json",
+      "valid": [
+        "contract-freeze-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "contract-freeze-v1.invalid.json",
+          "expected_error": "$.frozen_base: pattern"
+        }
+      ]
+    },
+    {
       "schema": "operator-pricing-plan-v1.schema.json",
       "valid": [
         "operator-pricing-plan-v1.valid.json",
@@ -225,6 +249,106 @@
         {
           "path": "beta-feedback-report-v1.invalid.json",
           "expected_error": "$.created: type"
+        }
+      ]
+    },
+    {
+      "schema": "account-usage-v1.schema.json",
+      "valid": [
+        "account-usage-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "account-usage-v1.invalid.json",
+          "expected_error": "$.consumption[2]: oneOf"
+        },
+        {
+          "path": "account-usage-secret-identifier-v1.invalid.json",
+          "expected_error": "$.consumption[0].accountId: pattern"
+        },
+        {
+          "path": "account-usage-unauthenticated-v1.invalid.json",
+          "expected_error": "$.integrity: required"
+        },
+        {
+          "path": "account-usage-credential-label-v1.invalid.json",
+          "expected_error": "$.consumption[0].windowLabel: not"
+        },
+        {
+          "path": "account-usage-credential-account-v1.invalid.json",
+          "expected_error": "$.consumption[0].accountId: not"
+        },
+        {
+          "path": "account-usage-settled-receipt-v1.invalid.json",
+          "expected_error": "$.settledReceipts[0].receipt: pattern"
+        }
+      ]
+    },
+    {
+      "schema": "account-limits-v1.schema.json",
+      "valid": [
+        "account-limits-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "account-limits-v1.invalid.json",
+          "expected_error": "$.limits[0].reserveFloor: exclusiveMaximum"
+        },
+        {
+          "path": "account-limits-secret-identifier-v1.invalid.json",
+          "expected_error": "$.limits[0].accountIncarnation: pattern"
+        },
+        {
+          "path": "account-limits-credential-account-v1.invalid.json",
+          "expected_error": "$.limits[0].accountId: not"
+        }
+      ]
+    },
+    {
+      "schema": "sharded-exploration-goal-v1.schema.json",
+      "valid": [
+        "sharded-exploration-goal-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "sharded-exploration-goal-v1.invalid.json",
+          "expected_error": "$.max_shards: maximum"
+        }
+      ]
+    },
+    {
+      "schema": "shard-manifest-v1.schema.json",
+      "valid": [
+        "shard-manifest-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "shard-manifest-v1.invalid.json",
+          "expected_error": "$.sha256: pattern"
+        }
+      ]
+    },
+    {
+      "schema": "run-topology-v1.schema.json",
+      "valid": [
+        "run-topology-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "run-topology-v1.invalid.json",
+          "expected_error": "$.root_task_summary: type"
+        }
+      ]
+    },
+    {
+      "schema": "authenticated-shard-manifest-v1.schema.json",
+      "valid": [
+        "authenticated-shard-manifest-v1.valid.json"
+      ],
+      "invalid": [
+        {
+          "path": "authenticated-shard-manifest-v1.invalid.json",
+          "expected_error": "$.hmac_sha256: pattern"
         }
       ]
     }

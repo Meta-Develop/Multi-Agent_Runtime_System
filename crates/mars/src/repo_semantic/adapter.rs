@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    python::PythonAdapter, rust::RustAdapter, SemanticDependency, SemanticImport, SemanticReExport,
-    SemanticScanError, SemanticSymbol,
+    go::GoAdapter, python::PythonAdapter, rust::RustAdapter, typescript::TypeScriptAdapter,
+    SemanticDependency, SemanticImport, SemanticReExport, SemanticScanError, SemanticSymbol,
 };
 
 /// Language adapters emit into the same typed semantic map as the Rust parser.
@@ -28,12 +28,12 @@ pub(super) struct AdapterOutput<'a> {
 }
 
 const UNADAPTED_SOURCE_EXTENSIONS: &[&str] = &[
-    "c", "cc", "cpp", "cxx", "cjs", "cs", "go", "h", "hpp", "hxx", "java", "js", "jsx", "kt",
-    "mjs", "php", "rb", "scala", "swift", "ts", "tsx",
+    "c", "cc", "cpp", "cxx", "cs", "h", "hpp", "hxx", "java", "kt", "php", "rb", "scala", "swift",
 ];
 
 pub(super) fn builtin_adapters() -> &'static [&'static dyn LanguageAdapter] {
-    static ADAPTERS: [&dyn LanguageAdapter; 2] = [&RustAdapter, &PythonAdapter];
+    static ADAPTERS: [&dyn LanguageAdapter; 4] =
+        [&RustAdapter, &PythonAdapter, &TypeScriptAdapter, &GoAdapter];
     &ADAPTERS
 }
 

@@ -16,7 +16,9 @@ use crate::supervise::AssignmentPhase;
 use crate::{
     artifacts::state_auth::{sha256_hex, AuthenticationDomain, RepositoryAuthenticator},
     decision_claim::DecisionRegistry,
-    decision_ref::check_decision_ref,
+    decision_ref::{
+        check_decision_ref, DecisionInvalidationReport, DecisionRef, StaleDecisionCitationSite,
+    },
     decision_store::DecisionStore,
     external_agent::EnvironmentFailure,
     gate_denial::{ExternalSideEffectState, GateDenial},
@@ -25,8 +27,8 @@ use crate::{
     state_journal::{AuthenticatedStateJournal, JournalRecord, JournalSpec, MigratedJournalRecord},
     supervise::{
         validate_generated_follow_up_plan_document_in_repo, AuthenticatedGeneratedFollowUpTerminal,
-        GeneratedFollowUpDispatchStatus, GeneratedFollowUpTaskRecord, SupervisorPlan,
-        LICENSED_BREAKAGE_CASCADE_DEPTH, MAX_LICENSED_BREAKAGE_DEPENDENTS,
+        GeneratedFollowUpDispatchStatus, GeneratedFollowUpTaskRecord, LicensedBreakageDeclaration,
+        SupervisorPlan, LICENSED_BREAKAGE_CASCADE_DEPTH, MAX_LICENSED_BREAKAGE_DEPENDENTS,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -38,7 +40,7 @@ use lease::{LeaseEvent, LeaseIdentity, LeasePhase, LeaseProof, LeaseState, Worke
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) const GENERATED_FOLLOW_UP_QUEUE_ROOT_NAME: &str =
@@ -67,6 +69,236 @@ const QUEUE_SLOT_ID_DOMAIN: &[u8] = b"MACO\0generated-follow-up-queue-slot\0v2\0
 const BATCH_ID_DOMAIN: &[u8] = b"MACO\0generated-follow-up-queue-batch\0v1\0";
 const SUBORDINATE_RUN_GRAPH_VISIT_DOMAIN: &[u8] =
     b"MACO\0generated-follow-up-subordinate-run\0v1\0";
+const DECISION_FOLLOW_UP_CANDIDATE_DOMAIN: &[u8] =
+    b"MACO\0decision-invalidation-follow-up-candidate\0v1\0";
+
+/// Maximum bounded follow-up candidates emitted for one decision invalidation.
+pub const MAX_DECISION_FOLLOW_UP_CANDIDATES: usize = 16;
+/// Maximum repository-relative paths assigned to one decision follow-up candidate.
+pub const MAX_DECISION_FOLLOW_UP_PATHS_PER_CANDIDATE: usize = 16;
+/// Maximum stale citation sites embedded in one decision follow-up candidate.
+pub const MAX_DECISION_FOLLOW_UP_SITES_PER_CANDIDATE: usize = 64;
+
+/// Bounded, deterministic follow-up work candidate generated when a reconciled
+/// or superseded design decision invalidates source-code citations.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionFollowUpCandidate {
+    pub candidate_id: String,
+    pub question_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_resolution: Option<String>,
+    pub deciding_assignment: String,
+    pub assigned_paths: Vec<PathBuf>,
+    pub stale_sites: Vec<StaleDecisionCitationSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_decision_ref: Option<DecisionRef>,
+    pub task_summary: String,
+    pub cascade_depth: u8,
+}
+
+impl DecisionFollowUpCandidate {
+    pub fn validate(&self) -> Result<()> {
+        if self.candidate_id.trim().is_empty() {
+            bail!("decision follow-up candidate_id must not be empty");
+        }
+        let _ = DecisionRef::new(&self.question_key)
+            .context("decision follow-up candidate question_key is invalid")?;
+        if self.deciding_assignment.trim().is_empty() {
+            bail!("decision follow-up candidate deciding_assignment must not be empty");
+        }
+        if self.assigned_paths.is_empty()
+            || self.assigned_paths.len() > MAX_DECISION_FOLLOW_UP_PATHS_PER_CANDIDATE
+        {
+            bail!(
+                "decision follow-up candidate must assign between 1 and {} paths",
+                MAX_DECISION_FOLLOW_UP_PATHS_PER_CANDIDATE
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for path in &self.assigned_paths {
+            let normalized = crate::sync::normalize_repo_relative_path(path)?;
+            if !seen.insert(normalized) {
+                bail!("decision follow-up candidate repeats an assigned path");
+            }
+        }
+        if self.stale_sites.len() > MAX_DECISION_FOLLOW_UP_SITES_PER_CANDIDATE {
+            bail!(
+                "decision follow-up candidate exceeds {} stale citation sites",
+                MAX_DECISION_FOLLOW_UP_SITES_PER_CANDIDATE
+            );
+        }
+        if self.task_summary.trim().is_empty() {
+            bail!("decision follow-up candidate task_summary must not be empty");
+        }
+        if self.cascade_depth != LICENSED_BREAKAGE_CASCADE_DEPTH {
+            bail!(
+                "decision follow-up candidate cascade_depth must equal {}",
+                LICENSED_BREAKAGE_CASCADE_DEPTH
+            );
+        }
+        if let Some(reference) = &self.required_decision_ref {
+            if reference.question_key() != self.question_key {
+                bail!("decision follow-up candidate required_decision_ref does not match question_key");
+            }
+            if reference.expected_resolution() != self.new_resolution.as_deref() {
+                bail!("decision follow-up candidate required_decision_ref does not match new_resolution");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`DecisionFollowUpCandidate`] records grouped by repository directory prefix.
+pub fn decision_invalidation_follow_up_candidates(
+    report: &DecisionInvalidationReport,
+) -> Result<Vec<DecisionFollowUpCandidate>> {
+    Ok(decision_invalidation_follow_up_candidates_with_truncation(report)?.0)
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`DecisionFollowUpCandidate`] records together with a `truncated` flag that
+/// is `true` whenever input truncation, the [`MAX_DECISION_FOLLOW_UP_CANDIDATES`]
+/// cap, or the per-candidate stale-site cap drops items.
+pub fn decision_invalidation_follow_up_candidates_with_truncation(
+    report: &DecisionInvalidationReport,
+) -> Result<(Vec<DecisionFollowUpCandidate>, bool)> {
+    if report.targets.is_empty() {
+        return Ok((Vec::new(), report.truncated));
+    }
+    let _ = DecisionRef::new(&report.question_key)
+        .context("decision invalidation report carries an invalid question_key")?;
+    if report.deciding_assignment.trim().is_empty() {
+        bail!("decision invalidation report deciding_assignment must not be empty");
+    }
+
+    let required_decision_ref = match report.new_resolution.as_deref() {
+        Some(resolution) => {
+            Some(DecisionRef::new(&report.question_key)?.with_expected_resolution(resolution)?)
+        }
+        None => None,
+    };
+
+    let mut sites_by_path: BTreeMap<String, Vec<StaleDecisionCitationSite>> = BTreeMap::new();
+    for site in &report.stale_sites {
+        sites_by_path
+            .entry(site.path.clone())
+            .or_default()
+            .push(site.clone());
+    }
+
+    let mut grouped_paths: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for target in &report.targets {
+        let normalized = crate::sync::normalize_repo_relative_path(Path::new(&target.path))?;
+        let group_key = decision_invalidation_group_key(&normalized);
+        grouped_paths.entry(group_key).or_default().push(normalized);
+    }
+
+    let mut candidates = Vec::new();
+    let mut truncated = report.truncated;
+    for (_group, mut paths) in grouped_paths {
+        paths.sort();
+        paths.dedup();
+        for chunk in paths.chunks(MAX_DECISION_FOLLOW_UP_PATHS_PER_CANDIDATE) {
+            if candidates.len() >= MAX_DECISION_FOLLOW_UP_CANDIDATES {
+                truncated = true;
+                break;
+            }
+            let mut hash_inputs: Vec<&[u8]> = vec![
+                report.question_key.as_bytes(),
+                report
+                    .new_resolution
+                    .as_deref()
+                    .unwrap_or("<superseded>")
+                    .as_bytes(),
+                report.deciding_assignment.as_bytes(),
+            ];
+            let path_strings: Vec<String> = chunk
+                .iter()
+                .map(|path| {
+                    path.components()
+                        .filter_map(|component| match component {
+                            std::path::Component::Normal(part) => {
+                                Some(part.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .collect();
+            for path_str in &path_strings {
+                hash_inputs.push(path_str.as_bytes());
+            }
+            let digest =
+                domain_separated_sha256(DECISION_FOLLOW_UP_CANDIDATE_DOMAIN, &hash_inputs)?;
+            let short_digest: String = digest.chars().take(16).collect();
+            let candidate_id = format!("decision-followup-{short_digest}");
+
+            let mut stale_sites = Vec::new();
+            for path_str in &path_strings {
+                if let Some(sites) = sites_by_path.get(path_str) {
+                    for site in sites {
+                        if stale_sites.len() >= MAX_DECISION_FOLLOW_UP_SITES_PER_CANDIDATE {
+                            truncated = true;
+                            break;
+                        }
+                        stale_sites.push(site.clone());
+                    }
+                }
+            }
+
+            let transition = match (&report.previous_resolution, &report.new_resolution) {
+                (Some(prev), Some(next)) => format!("from '{prev}' to '{next}'"),
+                (None, Some(next)) => format!("to '{next}'"),
+                (Some(prev), None) => {
+                    format!("superseded from '{prev}' without a replacement resolution")
+                }
+                (None, None) => "superseded without a replacement resolution".to_string(),
+            };
+            let task_summary = format!(
+                "Update {} file(s) citing decision '{}' ({transition}) and run `mars decision verify --repo .`",
+                chunk.len(),
+                report.question_key
+            );
+
+            let candidate = DecisionFollowUpCandidate {
+                candidate_id,
+                question_key: report.question_key.clone(),
+                previous_resolution: report.previous_resolution.clone(),
+                new_resolution: report.new_resolution.clone(),
+                deciding_assignment: report.deciding_assignment.clone(),
+                assigned_paths: chunk.to_vec(),
+                stale_sites,
+                required_decision_ref: required_decision_ref.clone(),
+                task_summary,
+                cascade_depth: LICENSED_BREAKAGE_CASCADE_DEPTH,
+            };
+            candidate.validate()?;
+            candidates.push(candidate);
+        }
+    }
+
+    Ok((candidates, truncated))
+}
+
+fn decision_invalidation_group_key(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        [first, second, _, ..] => format!("{first}/{second}"),
+        [first, _] => first.clone(),
+        _ => ".".to_string(),
+    }
+}
 
 pub(crate) enum GeneratedFollowUpQueueJournalSpec {}
 
@@ -362,6 +594,28 @@ impl GeneratedFollowUpQueueBounds {
         tasks: &[GeneratedFollowUpTaskRecord],
         repo: Option<&Path>,
     ) -> Result<Self> {
+        Self::from_validated_source_plan_and_runtime_declarations_in_repo(
+            source_plan,
+            &BTreeMap::new(),
+            tasks,
+            repo,
+        )
+    }
+
+    /// Derives bounded follow-up queue storage capacity from upfront plan
+    /// `licensed_breakage` declarations combined with O2-approved runtime
+    /// breaking-change declarations discovered during the source run.
+    ///
+    /// Runtime declarations are subject to the exact same per-assignment
+    /// `MAX_LICENSED_BREAKAGE_DEPENDENTS` cap, non-duplicate assignment ID
+    /// checks, exact dependent scope matching, and `MAX_STORED_QUEUE_ITEMS`
+    /// storage ceiling as upfront plan declarations.
+    pub(crate) fn from_validated_source_plan_and_runtime_declarations_in_repo(
+        source_plan: &SupervisorPlan,
+        runtime_declarations: &BTreeMap<String, LicensedBreakageDeclaration>,
+        tasks: &[GeneratedFollowUpTaskRecord],
+        repo: Option<&Path>,
+    ) -> Result<Self> {
         if tasks.is_empty() {
             bail!("generated follow-up queue requires at least one validated task");
         }
@@ -383,6 +637,32 @@ impl GeneratedFollowUpQueueBounds {
                 .is_some()
             {
                 bail!("generated follow-up source plan repeats an assignment id");
+            }
+        }
+        for (assignment_id, declaration) in runtime_declarations {
+            if !source_plan
+                .assignments
+                .iter()
+                .any(|assignment| assignment.id == *assignment_id)
+            {
+                bail!(
+                    "runtime-approved licensed breakage declaration names unknown assignment '{assignment_id}'"
+                );
+            }
+            if declaration.dependents.is_empty()
+                || declaration.dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+            {
+                bail!(
+                    "runtime-approved licensed breakage assignment '{assignment_id}' exceeds the established licensed-dependent bound"
+                );
+            }
+            if declared_by_assignment
+                .insert(assignment_id.clone(), declaration.dependents.clone())
+                .is_some()
+            {
+                bail!(
+                    "runtime-approved licensed breakage duplicates declaration for assignment '{assignment_id}'"
+                );
             }
         }
         if declared_by_assignment.is_empty() {
@@ -8212,5 +8492,197 @@ mod tests {
             hashed_graph_occurrence_subordinate_run_id(&item_id, 3).expect("hashed visit 3");
         assert_eq!(visit_3_run_id, expected_visit_3);
         assert_ne!(visit_3_run_id, legacy_run_id);
+    }
+
+    #[test]
+    fn decision_invalidation_generates_bounded_deterministic_follow_up_candidates() {
+        use crate::decision_ref::{build_decision_invalidation_report, SourceDecisionCitation};
+
+        let empty = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "planner-reconcile",
+            &[],
+        );
+        assert!(decision_invalidation_follow_up_candidates(&empty)
+            .expect("empty invalidation")
+            .is_empty());
+
+        let citations = vec![
+            SourceDecisionCitation {
+                path: "crates/api/src/client.rs".to_string(),
+                line: 12,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+            SourceDecisionCitation {
+                path: "crates/api/src/server.rs".to_string(),
+                line: 20,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+            SourceDecisionCitation {
+                path: "crates/cli/src/main.rs".to_string(),
+                line: 5,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+            SourceDecisionCitation {
+                path: "crates/api/src/current.rs".to_string(),
+                line: 8,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v2".to_string(),
+            },
+        ];
+
+        let report = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "planner-reconcile",
+            &citations,
+        );
+        assert_eq!(report.total_stale_citations, 3);
+        assert_eq!(report.targets.len(), 3);
+
+        let first =
+            decision_invalidation_follow_up_candidates(&report).expect("generate candidates");
+        let second =
+            decision_invalidation_follow_up_candidates(&report).expect("deterministic replay");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first[0].assigned_paths,
+            vec![
+                PathBuf::from("crates/api/src/client.rs"),
+                PathBuf::from("crates/api/src/server.rs"),
+            ]
+        );
+        assert_eq!(
+            first[1].assigned_paths,
+            vec![PathBuf::from("crates/cli/src/main.rs")]
+        );
+        assert_eq!(
+            first[0]
+                .required_decision_ref
+                .as_ref()
+                .and_then(DecisionRef::expected_resolution),
+            Some("http_v2")
+        );
+        assert_eq!(first[0].cascade_depth, LICENSED_BREAKAGE_CASCADE_DEPTH);
+
+        // Bounds enforcement when many distinct files are invalidated.
+        let many: Vec<SourceDecisionCitation> = (0..64)
+            .map(|idx| SourceDecisionCitation {
+                path: format!("src/mod_{idx:02}/file.rs"),
+                line: 1,
+                column: 1,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            })
+            .collect();
+        let big_report = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "planner-reconcile",
+            &many,
+        );
+        let (bounded, truncated) =
+            decision_invalidation_follow_up_candidates_with_truncation(&big_report)
+                .expect("bounded follow-up candidates");
+        assert_eq!(bounded.len(), MAX_DECISION_FOLLOW_UP_CANDIDATES);
+        assert!(truncated, "truncation above 16 candidates must be signaled");
+        assert!(
+            !decision_invalidation_follow_up_candidates_with_truncation(&report)
+                .expect("small report")
+                .1
+        );
+    }
+
+    #[test]
+    fn decision_invalidation_follow_up_rejects_non_repo_relative_path() {
+        let mut report = crate::decision_ref::build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "planner-reconcile",
+            &[],
+        );
+        report
+            .targets
+            .push(crate::decision_ref::DecisionInvalidationTarget {
+                path: "../escape.rs".to_string(),
+                lines: vec![1],
+                cited_resolutions: vec!["http_v1".to_string()],
+            });
+        assert!(decision_invalidation_follow_up_candidates(&report).is_err());
+    }
+
+    #[test]
+    fn runtime_approved_breaking_change_declarations_derive_bounded_queue_capacity() {
+        let mut source_plan = licensed_source_plan(1);
+        let runtime_declaration = source_plan.assignments[0]
+            .licensed_breakage
+            .take()
+            .expect("declaration");
+        let tasks = vec![generated_task("01")];
+
+        // Without upfront or runtime declarations, bounds derivation fails closed.
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_tasks(
+                &source_plan,
+                &tasks
+            )
+            .is_err()
+        );
+
+        // With an O2-approved runtime declaration for child-a, bounds derive cleanly.
+        let mut runtime_declarations = BTreeMap::new();
+        runtime_declarations.insert("child-a".to_string(), runtime_declaration.clone());
+        let derived =
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &source_plan,
+                &runtime_declarations,
+                &tasks,
+                None,
+            )
+            .expect("runtime breaking-change declaration should derive bounded capacity");
+        assert_eq!(derived.declared_dependents(), 1);
+        assert_eq!(derived.validated_dependents(), 1);
+        assert_eq!(derived.capacity(), 1);
+
+        // Unknown assignment ID in runtime declarations fails closed.
+        let mut unknown = BTreeMap::new();
+        unknown.insert(
+            "unknown-assignment".to_string(),
+            runtime_declaration.clone(),
+        );
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &source_plan,
+                &unknown,
+                &tasks,
+                None,
+            )
+            .is_err()
+        );
+
+        // Duplicate declaration (both upfront and runtime) fails closed.
+        let upfront_plan = licensed_source_plan(1);
+        assert!(
+            GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+                &upfront_plan,
+                &runtime_declarations,
+                &tasks,
+                None,
+            )
+            .is_err()
+        );
     }
 }

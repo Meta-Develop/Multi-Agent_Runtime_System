@@ -28,6 +28,7 @@ let
   # Static BusyBox for early initrd userspace (verified static ELF at build time),
   # paired with kmod + its complete Nix store closure for compressed .ko loading.
   initrdBusybox = pkgs.pkgsStatic.busybox;
+  staticCC = pkgs.pkgsStatic.stdenv.cc;
   initrdKmodClosure = pkgs.closureInfo { rootPaths = [ pkgs.kmod ]; };
 
   # Phase 5v-a..5v-d guest package set: Linux mars closure + systemd (delegated
@@ -286,6 +287,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         ("CONFIG_VIRTIO_PCI", "virtio_pci", False),
         ("CONFIG_VIRTIO_MMIO", "virtio_mmio", False),
         ("CONFIG_VIRTIO_BLK", "virtio_blk", True),
+        ("CONFIG_VSOCKETS", "vsock", True),
         ("CONFIG_VIRTIO_VSOCKETS", "vmw_vsock_virtio_transport", True),
         ("CONFIG_HW_RANDOM_VIRTIO", "virtio_rng", True),
         ("CONFIG_EXT4_FS", "ext4", True),
@@ -389,6 +391,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/sbin" \
       "$rootfs_dir/usr/bin" \
       "$rootfs_dir/usr/sbin" \
+      "$rootfs_dir/usr/libexec/mars" \
       "$rootfs_dir/etc/mars" \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants" \
       "$rootfs_dir/etc/systemd/system/user@.service.d" \
@@ -570,6 +573,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     Description=MARS Embedded Linux Guest Boot Preflight Probe
     After=mars-guest-firewall.service dbus.service
     Requires=mars-guest-firewall.service
+    AssertFileNotEmpty=/etc/mars/firewall.nft
+    AssertFileNotEmpty=/etc/mars/firewall-policy.json
 
     [Service]
     Type=oneshot
@@ -588,17 +593,106 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     ProtectControlGroups=yes
     RestrictAddressFamilies=AF_UNIX AF_VSOCK
     SystemCallFilter=@system-service
-    ExecStart=/usr/bin/mars doctor --json
+    ExecStart=/usr/bin/mars --version
+    ExecStart=/usr/bin/mars darwin-vm-guest --help
 
     [Install]
     WantedBy=multi-user.target
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service"
 
+    # Phase 5v-e seed-disk discovery. The seed's /dev/vdX letter is not fixed:
+    # Helper.swift attaches it after the optional scratch and credential disks.
+    # Select the one read-only non-root virtio disk carrying the `MARSSEED`
+    # magic and stage it root-only under /run/mars. No seed disk is a clean
+    # no-op; an ambiguous or oversized seed fails closed. Each candidate is
+    # opened once without following links or blocking on a FIFO. The same
+    # descriptor supplies the device identity, magic and bounded payload.
+    # Full framing, digest and schema verification stays with the guest agent.
+    # Static linking keeps the stager independent of the guest store closure.
+    ${staticCC}/bin/${staticCC.targetPrefix}cc -static -O2 -Wall -Wextra -Werror \
+      -o "$rootfs_dir/usr/libexec/mars/stage-seed-disk" \
+      "${imageSrc}/packaging/darwin-vm/stage_seed_disk.c"
+    ${pkgs.coreutils}/bin/chmod 0555 "$rootfs_dir/usr/libexec/mars/stage-seed-disk"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Seed Disk Discovery
+    After=mars-guest-firewall.service
+    Requires=mars-guest-firewall.service
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    RuntimeDirectory=mars
+    RuntimeDirectoryMode=0700
+    CapabilityBoundingSet=
+    AmbientCapabilities=
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    PrivateNetwork=yes
+    DevicePolicy=closed
+    DeviceAllow=block-virtblk r
+    ProtectSystem=strict
+    ProtectHome=yes
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_UNIX
+    ExecStart=/usr/libexec/mars/stage-seed-disk
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-seed.service"
+
+    # Phase 5v-e guest agent unit, enabled but NOT live-qualified. It runs the
+    # registered `mars darwin-vm-guest --seed-disk` subcommand and starts only
+    # when mars-guest-seed.service has staged /run/mars/seed.img; booting without
+    # a seed disk leaves it cleanly skipped. The seed reaches the unprivileged
+    # agent only as a systemd credential.
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Agent
+    After=mars-guest-firewall.service mars-guest-preflight.service user@1000.service mars-guest-seed.service
+    Requires=mars-guest-firewall.service mars-guest-preflight.service mars-guest-seed.service
+    Wants=user@1000.service
+    ConditionPathExists=/run/mars/seed.img
+
+    [Service]
+    Type=exec
+    User=mars
+    Group=mars
+    Environment=XDG_RUNTIME_DIR=/run/user/1000
+    LoadCredential=mars-seed:/run/mars/seed.img
+    CapabilityBoundingSet=
+    AmbientCapabilities=
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    PrivateDevices=yes
+    ProtectSystem=strict
+    ProtectHome=read-only
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_UNIX AF_VSOCK
+    SystemCallFilter=@system-service
+    ExecStart=/usr/bin/mars darwin-vm-guest --seed-disk %d/mars-seed
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-agent.service"
+
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-firewall.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-preflight.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-preflight.service"
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-seed.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-seed.service"
+    # The agent's ConditionPathExists= keeps seedless boots a clean no-op.
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
 
     ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
     ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
@@ -619,6 +713,10 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/mars/firewall-policy.json" \
       "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" \
       "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-seed.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service" \
+      "$rootfs_dir/usr/libexec/mars/stage-seed-disk" \
       "$rootfs_dir/etc/systemd/system.conf" \
       "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \
       "$rootfs_dir/etc/systemd/user.conf" \

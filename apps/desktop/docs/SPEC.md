@@ -33,7 +33,7 @@ files.
 | `Account`       | `id`, `providerId`, `label`, `maskedIdentity`, `authKind`, `isActive`, `expiresAt` | Created on import or login; deleted on user request. |
 | `Credential`    | opaque `SecretRef` into the credential store                                       | Written on login/refresh; deleted with its account.  |
 | `Profile`       | named set of `(provider → account)` bindings                                       | Optional grouping so several tools switch together.  |
-| `QuotaSnapshot` | `accountId`, `model`, `utilization`, `resetsAt`, `capturedAt`, `source`            | Polled or observed; disposable cache.                |
+| `QuotaSnapshot` | `accountId`, `model`, `utilization`, `resetsAt`, `capturedAt`, `source`            | Polled or observed; durable in `usage-ledger.json`.  |
 | `RouteRule`     | `matchModel`, `providerId`, `targetModel`, `maxUtilization`                        | User-authored, ordered list.                         |
 | `RelaySession`  | inbound format, resolved account, upstream format                                  | Per request; never persisted.                        |
 
@@ -64,6 +64,20 @@ changing its identifier scheme cannot orphan local state.
   quota, the rate-limit window, the reset time, and any error state, in both a
   list and a grid view. Where a provider exposes no usable signal, the UI says
   so rather than showing a fabricated number.
+
+- Multi-account usage: each account shows its cumulative window usage, active
+  reservations, optional soft/hard thresholds and reserve floor, and exhaustion
+  warnings naming the account, provider, window and reset time when known.
+  Cross-account totals are grouped by compatible unit, window and quota scope
+  (`tokens`, `allowance_units`, `basis_points`, `usd`, `unknown`), never collapsed
+  into one number, and an account with no signal appears in the `unknown` group.
+  Numbers carry their provenance (`local_observed`, `local_estimated`,
+  `provider_probe`, `relay_header`, `unknown`, `stale`); a conservative or
+  reservation charge is an estimate, never a measured actual, and a provider that
+  publishes no signal shows no number. Usage and limits documents are
+  tamper-evident (HMAC) and fail closed when altered (NFR-1).
+  Persistence and routing rules: `MARS_INTEGRATION.md`, "Durable local
+  consumption and reservations".
 
 ### Relay and routing
 

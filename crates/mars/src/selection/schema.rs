@@ -206,9 +206,27 @@ fn consumption_source() -> Value {
 
 fn runtime_pool_state() -> Value {
     with_optional_property(
-        runtime_pool_state_required(),
-        "account_id",
-        nullable(nonempty_string()),
+        with_optional_property(
+            with_optional_property(
+                with_optional_property(
+                    runtime_pool_state_required(),
+                    "expected_burn_before_reset_basis_points",
+                    nullable(basis_points()),
+                ),
+                "account_id",
+                nullable(nonempty_string()),
+            ),
+            "limit_closed",
+            json!({
+                "description": "Admission is closed by an operator hard threshold or reserve floor rather than by entitlement exhaustion; a limit-closed source never lets ordinary selection route outside its authorized alternatives.",
+                "type": "boolean"
+            }),
+        ),
+        "soft_reached",
+        json!({
+            "description": "The pool crossed its operator soft threshold but remains open; it ranks below an otherwise equal pool within limits.",
+            "type": "boolean"
+        }),
     )
 }
 
@@ -465,6 +483,22 @@ fn outcome_record() -> Value {
     schema["properties"]["pricing"] = array(crate::supervise::outcome_charge_schema_value());
     schema["properties"]["quality_failure_mode"] =
         nullable(enum_schema(&["omission", "reward_hack", "other"]));
+    schema["properties"]["amplification"] = nullable(planner_amplification_telemetry());
+    schema
+}
+
+fn planner_amplification_telemetry() -> Value {
+    let mut schema = strict_object!(
+        "planner_tokens" => nonnegative_integer(),
+        "downstream_worker_tokens" => nonnegative_integer(),
+        "downstream_worker_cost_microunits" => nonnegative_integer(),
+        "retry_count" => nonnegative_integer(),
+        "churn_count" => nonnegative_integer(),
+        "conflict_count" => nonnegative_integer(),
+        "amplification_ratio_bp" => nonnegative_integer(),
+    );
+    schema["properties"]["parent_review_outcome"] =
+        nullable(enum_schema(&["accepted", "rejected", "blocked"]));
     schema
 }
 
@@ -566,7 +600,7 @@ fn selector_calibration_provenance() -> Value {
 }
 
 fn ledger_summary() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "matching_attempts" => nonnegative_integer(),
         "accepted" => nonnegative_integer(),
         "rejected" => nonnegative_integer(),
@@ -579,7 +613,14 @@ fn ledger_summary() -> Value {
         "rereview_cost_microunits" => nonnegative_integer(),
         "environment_cost_microunits" => nonnegative_integer(),
         "total_cycle_cost_microunits" => nonnegative_integer(),
-    )
+    );
+    schema["properties"]["amplification_samples"] = nonnegative_integer();
+    schema["properties"]["downstream_worker_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["downstream_retry_count"] = nonnegative_integer();
+    schema["properties"]["downstream_churn_count"] = nonnegative_integer();
+    schema["properties"]["downstream_conflict_count"] = nonnegative_integer();
+    schema["properties"]["mean_amplification_ratio_bp"] = nullable(nonnegative_integer());
+    schema
 }
 
 fn ineligibility_reason() -> Value {
@@ -702,6 +743,7 @@ fn score_breakdown() -> Value {
         "total_score_microunits" => nonnegative_integer(),
     );
     schema["properties"]["trait_risk_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["downstream_amplification_cost_microunits"] = nonnegative_integer();
     schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
     schema["properties"]["expiring_quota_burndown_discount_microunits"] = nonnegative_integer();
     schema["properties"]["pool_opportunity_cost_microunits"] = nonnegative_integer();
@@ -1065,20 +1107,41 @@ mod tests {
                     } else if path == "$/properties/provenance/properties/normalized_input" {
                         &["assignment_shape_identity"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/outcomes/items" {
-                        &["assignment_shape_identity", "pricing", "quality_failure_mode"][..]
+                        &[
+                            "assignment_shape_identity",
+                            "pricing",
+                            "quality_failure_mode",
+                            "amplification",
+                        ][..]
+                    } else if path == "$/properties/provenance/properties/normalized_input/properties/outcomes/items/properties/amplification/oneOf/0" {
+                        &["parent_review_outcome"][..]
                     } else if path
                         == "$/properties/provenance/properties/normalized_input/properties/catalogs/items/properties/models/items"
                     {
                         &["access"][..]
                     } else if path == "$/properties/provenance/properties/candidate_set/items" {
                         &["loaded_policy_evidence"][..]
+                    } else if path == "$/properties/provenance/properties/candidate_set/items/properties/ledger" {
+                        &[
+                            "amplification_samples",
+                            "downstream_worker_cost_microunits",
+                            "downstream_retry_count",
+                            "downstream_churn_count",
+                            "downstream_conflict_count",
+                            "mean_amplification_ratio_bp",
+                        ][..]
                     } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
                         &[
                             "trait_risk_cost_microunits",
+                            "downstream_amplification_cost_microunits",
                             "cross_family_audit_discount_microunits",
                             "expiring_quota_burndown_discount_microunits",
                             "pool_opportunity_cost_microunits",
                         ][..]
+                    } else if path == "$/properties/provenance/properties/normalized_input/properties/pools/items"
+                        || path == "$/properties/provenance/properties/runtime_operations/items"
+                    {
+                        &["expected_burn_before_reset_basis_points"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
                         &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {
@@ -1111,8 +1174,20 @@ mod tests {
                             .is_some_and(|schema| schema.get("oneOf").is_some());
                         let account_optional =
                             usize::from(nullable_account && !optional.contains(&"account_id"));
+                        // `limit_closed` is an additive optional field on every
+                        // embedded `RuntimePoolState`.
+                        let limit_closed_optional = usize::from(
+                            properties.contains_key("limit_closed")
+                                && !optional.contains(&"limit_closed"),
+                        ) + usize::from(
+                            properties.contains_key("soft_reached")
+                                && !optional.contains(&"soft_reached"),
+                        );
                         assert_eq!(
-                            required.len() + optional.len() + account_optional,
+                            required.len()
+                                + optional.len()
+                                + account_optional
+                                + limit_closed_optional,
                             properties.len(),
                             "{path}"
                         );
@@ -1120,7 +1195,9 @@ mod tests {
                             assert_eq!(
                                 required.iter().any(|required| required == field),
                                 !(optional.contains(&field.as_str())
-                                    || (nullable_account && field == "account_id")),
+                                    || (nullable_account && field == "account_id")
+                                    || field == "limit_closed"
+                                    || field == "soft_reached"),
                                 "{path}/{field}"
                             );
                         }

@@ -2278,6 +2278,7 @@ mod tests {
             entitlement_remaining_units: u64::from(mid_summary.remaining_basis_points),
             pool_pressure_basis_points: mid_summary.pressure_basis_points,
             reset_remaining_basis_points: mid_summary.reset_remaining_basis_points,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -2286,6 +2287,8 @@ mod tests {
             observation_revision: "antigravity-usage-test".to_string(),
             observation_source: None,
             admission_provenance: "test".to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: None,
         };
         assert_eq!(
@@ -2484,6 +2487,7 @@ mod tests {
                 entitlement_remaining_units: u64::from(summary.remaining_basis_points),
                 pool_pressure_basis_points: summary.pressure_basis_points,
                 reset_remaining_basis_points: summary.reset_remaining_basis_points,
+                expected_burn_before_reset_basis_points: None,
                 observed_consumption_units: 0,
                 marginal_cost_microunits: 0,
                 exhausted: summary.exhausted,
@@ -2492,6 +2496,8 @@ mod tests {
                 observation_revision: "antigravity-usage-sha256:test".to_string(),
                 observation_source: None,
                 admission_provenance: "test fixture".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
         };

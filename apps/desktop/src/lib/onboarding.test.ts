@@ -4,10 +4,14 @@ import {
   HOST_SETUP_GUIDES,
   MANUAL_INSTALL_DISCLOSURE,
   detectHostPlatform,
+  findDependency,
   macosGuestCliCommand,
+  missingAutoInstallable,
+  missingHostPrerequisites,
   providerOnboardingGuide,
   supportsGuiOAuth,
 } from '@/lib/onboarding'
+import type { DependencyStatus } from '@/types'
 
 describe('onboarding helpers', () => {
   it('detects macOS, Windows, and Linux platforms with safe Linux fallback', () => {
@@ -110,19 +114,7 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('claude-code')?.cliLoginCommand).toBe(
       'claude auth login',
     )
-    expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe(
-      'gemini',
-    )
-    expect(providerOnboardingGuide('gemini-cli')?.note).toMatch(
-      /Personal Google Account OAuth for Gemini CLI is deprecated/i,
-    )
-    expect(providerOnboardingGuide('antigravity')).toEqual({
-      providerId: 'antigravity',
-      cliInstallCommand:
-        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-      cliLoginCommand: 'agy login --no-browser',
-      note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
-    })
+    expect(providerOnboardingGuide('gemini-cli')).toBeNull()
     expect(providerOnboardingGuide('antigravity-cli')).toMatchObject({
       providerId: 'antigravity-cli',
       cliInstallCommand:
@@ -158,6 +150,87 @@ describe('onboarding helpers', () => {
     expect(macosGuestCliCommand('codex login')).toBe(
       'limactl shell --workdir / mars-linux -- codex login',
     )
+  })
+
+  it('finds dependencies by exact catalog ID, preserves install order, and scopes bulk setup to required host prerequisites only', () => {
+    const git: DependencyStatus = {
+      id: 'git',
+      displayName: 'Git',
+      category: 'hostPrerequisite',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install git',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const node: DependencyStatus = {
+      id: 'node',
+      displayName: 'Node.js & npm',
+      category: 'hostPrerequisite',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install node',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const marsManual: DependencyStatus = {
+      ...node,
+      id: 'mars',
+      displayName: 'MARS CLI',
+      canAutoInstall: false,
+      installCommandDisplay: null,
+      manualNote: 'Install MARS CLI manually.',
+    }
+    const vibe: DependencyStatus = {
+      ...node,
+      id: 'vibe-cli',
+      displayName: 'Mistral Vibe',
+      category: 'providerCli',
+      installCommandDisplay: 'uv tool install mistral-vibe',
+    }
+    const gh: DependencyStatus = {
+      id: 'github-cli',
+      displayName: 'GitHub CLI (gh)',
+      category: 'optionalIntegration',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install gh',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const glab: DependencyStatus = {
+      id: 'gitlab-cli',
+      displayName: 'GitLab CLI (glab)',
+      category: 'optionalIntegration',
+      installed: false,
+      canAutoInstall: true,
+      installCommandDisplay: 'brew install glab',
+      manualNote: null,
+      resolvedPath: null,
+    }
+    const dependencies = [
+      git,
+      node,
+      marsManual,
+      { ...node, id: 'lima', installed: true, resolvedPath: '/bin/limactl' },
+      vibe,
+      gh,
+      glab,
+    ]
+
+    expect(findDependency(dependencies, 'vibe-cli')).toBe(vibe)
+    expect(findDependency(dependencies, 'vibe')).toBeUndefined()
+    expect(findDependency(dependencies, 'gemini-cli')).toBeUndefined()
+    expect(missingHostPrerequisites(dependencies)).toEqual([
+      git,
+      node,
+      marsManual,
+    ])
+    expect(missingHostPrerequisites([vibe, gh, glab])).toEqual([])
+    expect(missingHostPrerequisites([])).toEqual([])
+    expect(missingAutoInstallable(dependencies)).toEqual([git, node])
+    expect(missingAutoInstallable([vibe, gh, glab])).toEqual([])
+    expect(missingAutoInstallable([])).toEqual([])
   })
 
   it('gates GUI OAuth strictly on both add-account capability and oauth authKind', () => {

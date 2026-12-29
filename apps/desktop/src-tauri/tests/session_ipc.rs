@@ -104,6 +104,54 @@ mod tests {
                 "{command}: {error}"
             );
         }
+        let dependencies: Vec<Value> = call("list_dependencies", json!({}))
+            .expect("list_dependencies")
+            .deserialize()
+            .expect("dependency list");
+        for id in [
+            "git",
+            "mars",
+            "vibe-cli",
+            "antigravity-cli",
+            "github-cli",
+            "gitlab-cli",
+        ] {
+            assert!(
+                dependencies.iter().any(|dependency| dependency["id"] == id),
+                "missing dependency {id} in list_dependencies"
+            );
+        }
+        assert_eq!(
+            dependencies.first().and_then(|dep| dep["id"].as_str()),
+            Some("git")
+        );
+        for id in ["github-cli", "gitlab-cli"] {
+            let entry = dependencies
+                .iter()
+                .find(|dependency| dependency["id"] == id)
+                .expect("optional integration entry");
+            assert_eq!(entry["category"], "optionalIntegration");
+        }
+        let providers: Vec<Value> = call("list_providers", json!({}))
+            .expect("list_providers")
+            .deserialize()
+            .expect("provider list");
+        assert!(!providers
+            .iter()
+            .any(|provider| provider["id"] == "gemini-cli"));
+        assert!(providers
+            .iter()
+            .any(|provider| provider["id"] == "codex-cli"));
+        assert_eq!(
+            call("install_dependency", json!({"targetId": "invalid-id"})).unwrap_err(),
+            json!("Unknown dependency id: invalid-id")
+        );
+        let bulk: Vec<Value> = call("install_missing_dependencies", json!({"targetIds": []}))
+            .expect("explicit empty selection")
+            .deserialize()
+            .expect("install results");
+        assert!(bulk.is_empty());
+
         // CLI install commands are registered. Status only inspects the host. The
         // installer is probed with an invalid argument so deserialization fails before
         // any filesystem or PATH change can happen.

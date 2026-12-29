@@ -30,6 +30,7 @@ use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
+use crate::installer;
 use crate::launch_client::{DesktopLaunch, ManagedLaunchService};
 #[path = "login_commands.rs"]
 mod login_commands;
@@ -88,7 +89,38 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
     providers::registry()
         .iter()
         .map(|adapter| adapter.descriptor())
+        .filter(|descriptor| descriptor.id != "gemini-cli")
         .collect()
+}
+
+/// Detect installer dependencies without running any installer.
+#[tauri::command]
+pub async fn list_dependencies() -> std::result::Result<Vec<installer::DependencyStatus>, String> {
+    tauri::async_runtime::spawn_blocking(installer::list_dependencies)
+        .await
+        .map_err(|error| format!("Dependency detection worker failed: {error}"))
+}
+
+/// Install one allowlisted dependency.
+#[tauri::command]
+pub async fn install_dependency(
+    target_id: String,
+) -> std::result::Result<installer::InstallItemResult, String> {
+    tauri::async_runtime::spawn_blocking(move || installer::install_dependency(&target_id))
+        .await
+        .map_err(|error| format!("Installer worker failed: {error}"))?
+}
+
+/// Install explicit dependencies, or every missing auto-installable item when omitted.
+#[tauri::command]
+pub async fn install_missing_dependencies(
+    target_ids: Option<Vec<String>>,
+) -> std::result::Result<Vec<installer::InstallItemResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        installer::install_missing_dependencies(target_ids)
+    })
+    .await
+    .map_err(|error| format!("Installer worker failed: {error}"))?
 }
 
 /// Accounts for one provider, or for every provider when `provider_id` is null.
@@ -627,25 +659,90 @@ fn delete_account_with_authority(
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
 ) -> Result<()> {
+    // The derived-state cleanup (pin, limits, durable ledger invalidation, local
+    // usage and receipts) runs INSIDE the locked registry transaction, after the
+    // lease check and before the registry entry changes: a leased account fails
+    // busy with all of its state intact, and a failing cleanup keeps the entry
+    // so retrying the deletion retries the cleanup.
     delete_account_inner(
         provider_id,
         account_id,
         expected_incarnation,
         adapter,
         authority,
-    )?;
-    // A deleted account must not stay pinned, or the provider would be stuck on
-    // a pin that can never resolve (`mars account remove` does the same).
-    if let AccountAuthority::InProcess(registry) = authority {
-        if let Some(data_dir) = registry
-            .metadata_path()
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            SelectionPolicyStore::load(data_dir)?.clear_pin_if_matches(provider_id, account_id)?;
+    )
+}
+
+/// Drop the removed account's pin, operator limits, durable observed-quota cache
+/// and durable local usage (consumption, holds and settled receipts) so they
+/// neither leak into a later account with the same id nor keep counting against
+/// the usage document's receipt ceiling (`mars account remove` does the same).
+/// Every step is scoped to the removed registered incarnation, so a
+/// concurrently re-enrolled account of the same id keeps its own state. Every
+/// step runs regardless of the others' failures and the failures are reported
+/// together.
+fn cleanup_removed_account(
+    data_dir: &Path,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: &str,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    let mut first_error = None;
+    let mut note = |step: &str, result: Result<()>| {
+        if let Err(error) = result {
+            failures.push(format!("{step}: {error}"));
+            first_error.get_or_insert(error);
         }
+    };
+    // A deleted account must not stay pinned, or the provider would be stuck on
+    // a pin that can never resolve.
+    note(
+        "clearing the provider pin",
+        SelectionPolicyStore::load(data_dir)
+            .and_then(|mut store| store.clear_pin_if_matches(provider_id, account_id))
+            .map(|_| ()),
+    );
+    note(
+        "clearing the account limits",
+        coding_agent_manager_core::account_limits::AccountLimitsStore::load(data_dir).and_then(
+            |mut limits| limits.clear_account_incarnation(provider_id, account_id, incarnation),
+        ),
+    );
+    // The durable observed-quota ledger is shared with other processes (the
+    // relay, the CLI), so its invalidation watermark is persisted at once and a
+    // failed persist fails the cleanup. The watermark is written even when no
+    // ledger file exists yet, so a relay that later merges an older in-flight
+    // observation discards it.
+    let ledger = crate::paths::usage_ledger_path(data_dir);
+    note(
+        "persisting the quota invalidation",
+        quota_cache::shared_persistent_observed_quota_cache(ledger)
+            .try_invalidate_account_incarnation(provider_id, account_id, Some(incarnation)),
+    );
+    if crate::paths::account_usage_path(data_dir).exists() {
+        note(
+            "clearing the local usage",
+            coding_agent_manager_core::account_usage::UsageRecorder::new(data_dir)
+                .invalidate_account(
+                    provider_id,
+                    account_id,
+                    Some(incarnation),
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                ),
+        );
     }
-    Ok(())
+    match (first_error, failures.len()) {
+        (None, _) => Ok(()),
+        (Some(error), 1) => Err(error),
+        (Some(_), _) => Err(Error::ConfigWrite {
+            provider: provider_id.to_owned(),
+            reason: format!(
+                "the account cleanup failed and the account was kept: {}",
+                failures.join("; ")
+            ),
+        }),
+    }
 }
 
 fn delete_account_inner(
@@ -665,17 +762,33 @@ fn delete_account_inner(
         return adapter.delete_account(account_id);
     }
     let registry = authority.in_process_registry()?;
+    let data_dir = registry
+        .metadata_path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+    let cleanup = |account: &crate::model::StoredAccountMetadata| -> Result<()> {
+        match data_dir {
+            Some(data_dir) => cleanup_removed_account(
+                data_dir,
+                provider_id,
+                account_id,
+                &account.account_incarnation,
+            ),
+            None => Ok(()),
+        }
+    };
     if adapter.managed_account_plan().is_some() {
         let Some(expected) = expected_incarnation else {
             return Err(Error::StaleAccount {
                 account_id: account_id.to_owned(),
             });
         };
-        let deleted_incarnation = providers::delete_managed_account_fenced(
+        let deleted_incarnation = providers::delete_managed_account_fenced_with_cleanup(
             registry,
             adapter,
             account_id,
             Some(expected),
+            cleanup,
             storage::default_store,
         )?;
         quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
@@ -737,7 +850,7 @@ fn delete_account_inner(
         // reserved for explicit runtime relay targets and must not be evicted here.
         return Ok(());
     }
-    let deleted_incarnation = registry.delete_hybrid_under_lock(
+    let deleted_incarnation = registry.delete_hybrid_cleanup_then_commit(
         provider_id,
         account_id,
         Some(expected),
@@ -747,6 +860,7 @@ fn delete_account_inner(
             }
             Ok(())
         },
+        cleanup,
         |account| {
             if account.material == crate::model::StoredAccountMaterial::CredentialStore {
                 let store = storage::default_store()?;
@@ -853,13 +967,33 @@ fn quota_listing_for(
 ) -> ProviderQuotaList {
     // Observations persist in the secret-free usage ledger; live relay
     // observations are merged in first so one cache backs the dashboard.
+    let overrides =
+        match usage_commands::apply_desktop_reset_overrides(time::OffsetDateTime::now_utc()) {
+            Ok(overrides) => overrides,
+            Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+        };
     usage_commands::absorb_relay_for_provider(registry, adapter.id());
-    quota_listing_for_with_cache(
-        adapter,
-        registry,
-        usage_commands::desktop_usage_cache().as_ref(),
-        None,
-    )
+    let cache = usage_commands::desktop_usage_cache();
+    let mut listing = quota_listing_for_with_cache(adapter, registry, &cache, None);
+
+    // The probe may straddle a reset boundary or return an older direct observation.
+    let now = time::OffsetDateTime::now_utc();
+    usage_commands::apply_shared_reset_overrides(&cache, &overrides, now);
+    listing.snapshots.retain(|snapshot| {
+        overrides
+            .latest_passed_reset_at(adapter.id(), &snapshot.account_id, now)
+            .is_none_or(|boundary| {
+                time::OffsetDateTime::parse(
+                    &snapshot.captured_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok_and(|captured| captured >= boundary)
+            })
+    });
+    if listing.snapshots.is_empty() && listing.outcome == QuotaListOutcome::Available {
+        listing.outcome = QuotaListOutcome::NoSignal;
+    }
+    listing
 }
 
 fn quota_listing_for_with_cache(
@@ -1493,6 +1627,10 @@ pub async fn start_relay() -> Result<RelayStatus> {
             load_selection_policies,
             &relay::ManagedRelayEndpointPolicy::new(),
         )?;
+        // Operator soft/hard thresholds and reserve floors bound automatic
+        // routing; a malformed limits document fails closed like the policies.
+        let targets =
+            relay::apply_account_limits(targets, &usage_commands::load_account_limits()?)?;
         Ok::<_, Error>((rules, settings, targets))
     })
     .await
@@ -1521,6 +1659,13 @@ pub fn invoke_handler<R: tauri::Runtime>(
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         crate::session_client::session_request,
+        crate::scope_client::scope_open_source,
+        crate::scope_client::scope_list_runs,
+        crate::scope_client::scope_get_topology,
+        crate::scope_client::scope_discover_runs,
+        crate::scope_client::scope_list_projects,
+        crate::scope_client::scope_add_project,
+        crate::scope_client::scope_remove_project,
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
@@ -1529,6 +1674,9 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::cli_install::install_bundled_cli_to_path,
         account_authority_state,
         list_providers,
+        list_dependencies,
+        install_dependency,
+        install_missing_dependencies,
         list_accounts,
         add_account,
         activate_account,
@@ -1552,8 +1700,12 @@ pub fn invoke_handler<R: tauri::Runtime>(
         observe_commands::selected_account_binding,
         usage_commands::list_account_usage,
         usage_commands::refresh_account_usage,
+        usage_commands::list_reset_overrides,
+        usage_commands::set_reset_override,
+        usage_commands::clear_reset_override,
         usage_commands::get_selection_policy,
         usage_commands::set_selection_policy,
+        usage_commands::set_account_limits,
     ]
 }
 
@@ -1561,6 +1713,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
 /// The mock-runtime smoke uses this same setup to guard independent first-run navigation.
 pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(crate::session_routes::SessionState::default());
+    app.manage(crate::scope_client::ScopeSourceRegistry::default());
     app.manage(ManagedLaunchService::lazy());
     app.manage(login_commands::build_lazy_managed_login_service());
 }
@@ -1730,6 +1883,18 @@ mod tests {
         let listing = listing_from_result("codex-cli", Ok(vec![sample_account("codex-cli")]));
         assert_eq!(listing.accounts.len(), 1);
         assert_eq!(listing.outcome, AccountListOutcome::Listed);
+    }
+
+    #[test]
+    fn list_providers_excludes_retired_gemini_cli() {
+        let providers = list_providers();
+        assert!(!providers.is_empty());
+        assert!(
+            providers
+                .iter()
+                .all(|descriptor| descriptor.id != "gemini-cli"),
+            "retired gemini-cli must be excluded from desktop provider list"
+        );
     }
 
     #[test]
@@ -2481,6 +2646,249 @@ mod tests {
         let policy = cleared.policy_for("codex-cli");
         assert_eq!(policy.mode, AccountSelectionMode::Auto);
         assert_eq!(policy.pinned_account_id, None);
+    }
+
+    #[test]
+    fn delete_account_clears_the_removed_accounts_limits_usage_and_settled_receipts() {
+        use coding_agent_manager_core::account_limits::{AccountLimits, AccountLimitsStore};
+        use coding_agent_manager_core::account_usage::{
+            AccountUsageLedger, Measurement, UsageRecorder, UsageUnit, WindowRef,
+        };
+
+        let temp = tempfile::tempdir().expect("isolated usage clear");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        for id in ["work", "play"] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    crate::model::StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin codex");
+            let dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&dir).expect("mkdir managed");
+            fs::write(
+                dir.join("auth.json"),
+                br#"{"tokens":{"access_token":"tok"}}"#,
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        let incarnation = |id: &str| {
+            registry
+                .account("codex-cli", id)
+                .expect("account")
+                .account_incarnation
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let recorder = UsageRecorder::new(&data);
+        let mut limits = AccountLimitsStore::load(&data).expect("limits");
+        for id in ["work", "play"] {
+            let inc = incarnation(id);
+            let window = WindowRef {
+                provider_id: "codex-cli",
+                account_id: id,
+                account_incarnation: &inc,
+                window_label: "rolling-5h",
+                resets_at_unix: Some(now + 3_600),
+            };
+            assert_eq!(
+                recorder
+                    .settle(
+                        std::slice::from_ref(&window),
+                        UsageUnit::Tokens,
+                        &format!("res-{id}"),
+                        5.0,
+                        1,
+                        Measurement::Observed,
+                        now,
+                    )
+                    .expect("settle")
+                    .charged(),
+                1
+            );
+            limits
+                .set(
+                    "codex-cli",
+                    id,
+                    &inc,
+                    AccountLimits {
+                        hard_threshold: Some(0.9),
+                        ..AccountLimits::default()
+                    },
+                )
+                .expect("set limits");
+        }
+        let usage_path = crate::paths::account_usage_path(&data);
+        assert!(
+            !crate::paths::usage_ledger_path(&data).exists(),
+            "no observed-quota ledger exists before the deletion"
+        );
+        let before = AccountUsageLedger::load(
+            &usage_path,
+            time::OffsetDateTime::from_unix_timestamp(now).expect("now"),
+        )
+        .expect("usage before");
+        assert_eq!(before.settled_receipt_count(), 2);
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+        let work_incarnation = incarnation("work");
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&work_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect("delete work");
+
+        let after = AccountUsageLedger::load(
+            &usage_path,
+            time::OffsetDateTime::from_unix_timestamp(now).expect("now"),
+        )
+        .expect("usage after");
+        assert_eq!(
+            after.settled_receipt_count(),
+            1,
+            "only the surviving account's receipt keeps counting"
+        );
+        assert_eq!(after.consumption_count(), 1);
+        let observed = coding_agent_manager_core::usage_ledger::UsageLedger::load(
+            &crate::paths::usage_ledger_path(&data),
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect("observed ledger after deletion");
+        assert!(
+            observed
+                .invalidated_at("codex-cli", "work", &work_incarnation)
+                .is_some(),
+            "the invalidation watermark is durable even without a prior ledger file"
+        );
+        let reloaded = AccountLimitsStore::load(&data).expect("limits reload");
+        assert!(reloaded
+            .limits_for("codex-cli", "work", &work_incarnation)
+            .is_empty());
+        assert_eq!(
+            reloaded
+                .limits_for("codex-cli", "play", &incarnation("play"))
+                .hard_threshold,
+            Some(0.9)
+        );
+    }
+
+    #[test]
+    fn delete_of_a_leased_account_fails_busy_and_leaves_limits_usage_and_receipts_intact() {
+        use coding_agent_manager_core::account_limits::{AccountLimits, AccountLimitsStore};
+        use coding_agent_manager_core::account_usage::{
+            AccountUsageLedger, Measurement, UsageRecorder, UsageUnit, WindowRef,
+        };
+
+        let temp = tempfile::tempdir().expect("isolated leased delete");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin codex");
+        let dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&dir).expect("mkdir managed");
+        fs::write(
+            dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok"}}"#,
+        )
+        .expect("write auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+        let binding = registry
+            .selected_binding("codex-cli")
+            .expect("binding")
+            .expect("selected");
+        let inc = binding.account_incarnation.clone();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let window = WindowRef {
+            provider_id: "codex-cli",
+            account_id: "work",
+            account_incarnation: &inc,
+            window_label: "rolling-5h",
+            resets_at_unix: Some(now + 3_600),
+        };
+        UsageRecorder::new(&data)
+            .settle(
+                std::slice::from_ref(&window),
+                UsageUnit::Tokens,
+                "res-work",
+                5.0,
+                1,
+                Measurement::Observed,
+                now,
+            )
+            .expect("settle");
+        AccountLimitsStore::load(&data)
+            .expect("limits")
+            .set(
+                "codex-cli",
+                "work",
+                &inc,
+                AccountLimits {
+                    hard_threshold: Some(0.9),
+                    ..AccountLimits::default()
+                },
+            )
+            .expect("set limits");
+        let _lease = registry
+            .acquire_selected_use(&binding)
+            .expect("acquire lease");
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+        let busy =
+            delete_account_with_authority("codex-cli", "work", Some(&inc), &adapter, &authority)
+                .expect_err("leased account must not be deleted");
+        assert!(
+            matches!(busy, Error::AccountAuthorityBusy { .. }),
+            "expected AccountAuthorityBusy, got {busy:?}"
+        );
+
+        let usage = AccountUsageLedger::load(
+            &crate::paths::account_usage_path(&data),
+            time::OffsetDateTime::from_unix_timestamp(now).expect("now"),
+        )
+        .expect("usage after busy delete");
+        assert_eq!(usage.settled_receipt_count(), 1);
+        assert_eq!(usage.consumption_count(), 1);
+        assert_eq!(
+            AccountLimitsStore::load(&data)
+                .expect("limits reload")
+                .limits_for("codex-cli", "work", &inc)
+                .hard_threshold,
+            Some(0.9)
+        );
+        assert!(
+            !crate::paths::usage_ledger_path(&data).exists(),
+            "no invalidation watermark is written for a refused deletion"
+        );
+        assert!(registry.account("codex-cli", "work").is_ok());
     }
 
     #[test]

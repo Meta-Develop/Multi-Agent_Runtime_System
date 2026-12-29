@@ -420,6 +420,9 @@ pub struct ExternalAgentCommand {
     /// Ephemeral assignment messaging IPC capability for this launch only. Never serialized into
     /// task artifacts or argv.
     assignment_messaging_launch: Option<AssignmentMessagingLaunch>,
+    /// Distinguishes scoped peer-advisory loopback endpoints from generic assignment messaging
+    /// endpoints so prompt verification enforces the exact bound protocol surface.
+    assignment_messaging_scoped_peer_advisory: bool,
     /// Pinned headless CAM authority socket for nested MARS supervise/agent launches only.
     cam_authority_socket_pin: Option<String>,
     /// Explicit initialized Codex selection, including a missing-selection refusal.
@@ -515,6 +518,7 @@ fn selected_merge_command_snapshot(command: &ExternalAgentCommand) -> ExternalAg
     snapshot.live_budget_stop = None;
     snapshot.claude_reservation_binding = None;
     snapshot.assignment_messaging_launch = None;
+    snapshot.assignment_messaging_scoped_peer_advisory = false;
     snapshot.worktree_writable_confinement = None;
     snapshot.writable_runtime_selection = None;
     snapshot
@@ -621,6 +625,44 @@ fn selected_merge_account_matches(
                 )
             }),
         _ => false,
+    }
+}
+
+impl ExternalAgentCommand {
+    /// Account id of the CAM credential binding this command launches with,
+    /// including the managed-home binding Vibe and Antigravity launch from.
+    /// `None` for local-auth, unmanaged and non-CAM runtimes, which carry no
+    /// account claim for a selected candidate to contradict.
+    pub(crate) fn credential_account_id(&self) -> Option<&str> {
+        match self.invocation {
+            ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+                match &self.codex_run_account_binding {
+                    Some(CodexRunAccountBinding::Selected(binding)) => Some(&binding.account_id),
+                    _ => None,
+                }
+            }
+            ExternalAgentInvocation::Grok => self
+                .grok_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::Cursor => self
+                .cursor_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::ClaudeCode => self
+                .claude_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::GeminiCli => self
+                .gemini_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+                .managed_home_run_account_binding
+                .as_ref()
+                .map(|binding| binding.account_id.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -2410,6 +2452,104 @@ impl ExternalAgentCommand {
         Ok(Some(&bound.grant))
     }
 
+    /// The managed account this launch runs under, whatever its runtime: the
+    /// account the launch itself froze, never an account inferred from a quota
+    /// pool. A launch without a selected managed account is `LocalAuth`
+    /// (explicitly unmanaged) or `Unspecified`.
+    pub(crate) fn budget_account_identity(&self) -> crate::supervise_budget::BudgetAccountIdentity {
+        use crate::supervise_budget::BudgetAccountIdentity as Identity;
+        let selected = |authority: Option<&str>,
+                        provider: &str,
+                        account: &str,
+                        incarnation: &str,
+                        revision: u64| Identity::Selected {
+            authority_id: authority.unwrap_or_default().to_owned(),
+            provider_id: provider.to_owned(),
+            account_id: account.to_owned(),
+            account_incarnation: incarnation.to_owned(),
+            selection_revision: revision,
+        };
+        match self.invocation {
+            ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+                match &self.codex_run_account_binding {
+                    Some(CodexRunAccountBinding::Selected(binding)) => selected(
+                        Some(&binding.authority_id),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    ),
+                    Some(CodexRunAccountBinding::LocalAuth) => Identity::LocalAuth,
+                    Some(CodexRunAccountBinding::Missing) | None => Identity::Unspecified,
+                }
+            }
+            ExternalAgentInvocation::Grok => {
+                self.grok_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::Cursor => {
+                self.cursor_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::ClaudeCode | ExternalAgentInvocation::ClaudeConsultant => self
+                .claude_run_account_binding
+                .as_ref()
+                .map_or(Identity::Unspecified, |binding| {
+                    selected(
+                        binding.authority_id.as_deref(),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    )
+                }),
+            ExternalAgentInvocation::GeminiCli => {
+                self.gemini_run_account_binding
+                    .as_ref()
+                    .map_or(Identity::Unspecified, |binding| {
+                        selected(
+                            binding.authority_id.as_deref(),
+                            &binding.provider_id,
+                            &binding.account_id,
+                            &binding.account_incarnation,
+                            binding.selection_revision,
+                        )
+                    })
+            }
+            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+                .managed_home_run_account_binding
+                .as_ref()
+                .map_or(Identity::Unspecified, |binding| {
+                    selected(
+                        binding.authority_id.as_deref(),
+                        &binding.provider_id,
+                        &binding.account_id,
+                        &binding.account_incarnation,
+                        binding.selection_revision,
+                    )
+                }),
+            ExternalAgentInvocation::DeepSeek => Identity::Unspecified,
+        }
+    }
+
     pub(crate) fn live_budget_invocation(
         &self,
     ) -> Result<Option<crate::supervise_budget::BudgetDispatchInvocation>, String> {
@@ -3729,6 +3869,77 @@ fn prompt_includes_assignment_messaging_protocol_appendix(prompt: &[u8]) -> bool
     prompt.ends_with(ASSIGNMENT_MESSAGING_PROTOCOL_PROMPT_APPENDIX.as_bytes())
 }
 
+const SCOPED_PEER_ADVISORY_PROTOCOL_PROMPT_APPENDIX: &str = r#"
+
+## Scoped peer-advisory messaging (loopback IPC)
+
+This launch exposes private environment variables MARS_MESSAGE_ENDPOINT and MARS_MESSAGE_TOKEN.
+Connect to MARS_MESSAGE_ENDPOINT on loopback only. Send exactly one NDJSON request line per TCP
+connection, then read exactly one NDJSON response line.
+
+Request shape:
+{"bearer":"<value from MARS_MESSAGE_TOKEN>","request":{"operation":"<name>", ...}}
+
+Response shape:
+{"ok":true,"result":<value>} or {"ok":false,"error":"<message>"}
+
+The inner `request` object rejects unknown fields and must not include run_id, task_id, artifact
+paths, sender identity, or any attempt to override MARS_MESSAGE_TOKEN or MARS_MESSAGE_ENDPOINT.
+Only these three scoped operations are supported on the bound peer-advisory channel (`channel` is
+optional and defaults to the bound channel):
+- `message`: publish an `advisory` with required `kind` (`finding`, `dead_end`, `coverage_update`,
+  or `question`), required `body`, and optional `version` (default `1`), `paths`, `symbols`, and
+  `evidence_refs`.
+- `read_messages`: read unread peer advisories with optional `max_messages` and `max_bytes`.
+- `acknowledge`: acknowledge a delivered advisory by `message_id`. Delivery is at-least-once until
+  `acknowledge` succeeds; duplicates may arrive until then.
+
+Exact request examples:
+{"bearer":"<value from MARS_MESSAGE_TOKEN>","request":{"operation":"message","advisory":{"kind":"finding","body":"Concise repo-relative observation","paths":["src/lib.rs"],"symbols":["entry_point"],"evidence_refs":["src/lib.rs:42"]}}}
+{"bearer":"<value from MARS_MESSAGE_TOKEN>","request":{"operation":"read_messages","max_messages":4,"max_bytes":4096}}
+{"bearer":"<value from MARS_MESSAGE_TOKEN>","request":{"operation":"acknowledge","message_id":"msg-1"}}
+
+"#;
+
+pub(crate) fn render_prompt_with_scoped_peer_advisory_protocol_appendix(
+    prompt: String,
+) -> Result<String> {
+    let combined_len = prompt
+        .len()
+        .saturating_add(SCOPED_PEER_ADVISORY_PROTOCOL_PROMPT_APPENDIX.len());
+    if combined_len > MAX_PROMPT_BYTES {
+        bail!(
+            "scoped peer-advisory protocol appendix would exceed the bounded prompt size ({} bytes)",
+            combined_len
+        );
+    }
+    let mut rendered = prompt;
+    rendered.push_str(SCOPED_PEER_ADVISORY_PROTOCOL_PROMPT_APPENDIX);
+    Ok(rendered)
+}
+
+fn prompt_includes_scoped_peer_advisory_protocol_appendix(prompt: &[u8]) -> bool {
+    prompt.ends_with(SCOPED_PEER_ADVISORY_PROTOCOL_PROMPT_APPENDIX.as_bytes())
+}
+
+fn prompt_contains_bytes(prompt: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && prompt.windows(needle.len()).any(|window| window == needle)
+}
+
+fn prompt_contains_assignment_messaging_protocol_appendix(prompt: &[u8]) -> bool {
+    prompt_contains_bytes(
+        prompt,
+        ASSIGNMENT_MESSAGING_PROTOCOL_PROMPT_APPENDIX.as_bytes(),
+    )
+}
+
+fn prompt_contains_scoped_peer_advisory_protocol_appendix(prompt: &[u8]) -> bool {
+    prompt_contains_bytes(
+        prompt,
+        SCOPED_PEER_ADVISORY_PROTOCOL_PROMPT_APPENDIX.as_bytes(),
+    )
+}
+
 const MANAGED_WORKER_REQUEST_TOOL_APPENDIX: &str = r#"
 
 ## Managed worker requests (parent dynamic tool)
@@ -4028,6 +4239,7 @@ struct WorktreeConfinementSnapshot {
     assignment_process_launch_duty: Option<String>,
     assignment_mechanical_executor_duty: Option<SealedMechanicalExecutorDuty>,
     assignment_messaging_launch: Option<AssignmentMessagingLaunch>,
+    assignment_messaging_scoped_peer_advisory: bool,
     cam_authority_socket_pin: Option<String>,
     codex_run_account_binding: Option<CodexRunAccountBinding>,
     grok_run_account_binding: Option<FrozenGrokSelectedBinding>,
@@ -4086,6 +4298,8 @@ impl WorktreeConfinementSnapshot {
                 None
             },
             assignment_messaging_launch: command.assignment_messaging_launch.clone(),
+            assignment_messaging_scoped_peer_advisory: command
+                .assignment_messaging_scoped_peer_advisory,
             cam_authority_socket_pin: command.cam_authority_socket_pin.clone(),
             codex_run_account_binding: command.codex_run_account_binding.clone(),
             grok_run_account_binding: command.grok_run_account_binding.clone(),
@@ -4865,6 +5079,7 @@ impl ExternalAgentCommand {
             assignment_process_launch_duty: None,
             assignment_mechanical_executor_duty: None,
             assignment_messaging_launch: None,
+            assignment_messaging_scoped_peer_advisory: false,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
             #[cfg(target_os = "linux")]
@@ -4941,6 +5156,7 @@ impl ExternalAgentCommand {
             assignment_process_launch_duty: None,
             assignment_mechanical_executor_duty: None,
             assignment_messaging_launch: None,
+            assignment_messaging_scoped_peer_advisory: false,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
             #[cfg(target_os = "linux")]
@@ -5015,6 +5231,7 @@ impl ExternalAgentCommand {
             assignment_process_launch_duty: None,
             assignment_mechanical_executor_duty: None,
             assignment_messaging_launch: None,
+            assignment_messaging_scoped_peer_advisory: false,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
             #[cfg(target_os = "linux")]
@@ -6280,6 +6497,16 @@ impl ExternalAgentCommand {
 
     pub(crate) fn with_assignment_messaging(mut self, launch: AssignmentMessagingLaunch) -> Self {
         self.assignment_messaging_launch = Some(launch);
+        self.assignment_messaging_scoped_peer_advisory = false;
+        self
+    }
+
+    pub(crate) fn with_scoped_peer_advisory_messaging(
+        mut self,
+        launch: AssignmentMessagingLaunch,
+    ) -> Self {
+        self.assignment_messaging_launch = Some(launch);
+        self.assignment_messaging_scoped_peer_advisory = true;
         self
     }
 
@@ -6354,11 +6581,10 @@ impl ExternalAgentCommand {
                         );
                     }
                     let existing = self.read_manifested_launch_prompt()?;
-                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                    if prompt_contains_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_contains_scoped_peer_advisory_protocol_appendix(&existing)
                         || prompt_includes_managed_worker_request_tool_appendix(&existing)
-                        || existing
-                            .windows(CAPTURED_ENVELOPE_MARKER.len())
-                            .any(|window| window == CAPTURED_ENVELOPE_MARKER)
+                        || prompt_contains_bytes(&existing, CAPTURED_ENVELOPE_MARKER)
                     {
                         bail!(
                             "captured-envelope continuation prompt must not grant worker-request or loopback messaging instructions at {}",
@@ -6372,7 +6598,14 @@ impl ExternalAgentCommand {
                 }
                 let existing = self.read_manifested_launch_prompt()?;
                 if self.is_captured_envelope_managed_parent() {
-                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                    if self.assignment_messaging_scoped_peer_advisory {
+                        bail!(
+                            "captured-envelope managed parent must not bind a scoped peer-advisory endpoint at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    if prompt_contains_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_contains_scoped_peer_advisory_protocol_appendix(&existing)
                         || prompt_includes_managed_worker_request_tool_appendix(&existing)
                     {
                         bail!(
@@ -6380,14 +6613,32 @@ impl ExternalAgentCommand {
                             self.prompt.display()
                         );
                     }
-                    if existing
-                        .windows(CAPTURED_ENVELOPE_MARKER.len())
-                        .any(|window| window == CAPTURED_ENVELOPE_MARKER)
-                    {
+                    if prompt_contains_bytes(&existing, CAPTURED_ENVELOPE_MARKER) {
                         return Ok(());
                     }
                     bail!(
                         "captured-envelope managed parent prompt is missing its captured-envelope contract at {}",
+                        self.prompt.display()
+                    );
+                }
+                if self.assignment_messaging_scoped_peer_advisory {
+                    if prompt_contains_assignment_messaging_protocol_appendix(&existing) {
+                        bail!(
+                            "scoped peer-advisory prompt must use the scoped peer-advisory protocol appendix, not generic assignment messaging, at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    if prompt_includes_scoped_peer_advisory_protocol_appendix(&existing) {
+                        return Ok(());
+                    }
+                    bail!(
+                        "manifested launch prompt is missing scoped peer-advisory protocol appendix at {}",
+                        self.prompt.display()
+                    );
+                }
+                if prompt_contains_scoped_peer_advisory_protocol_appendix(&existing) {
+                    bail!(
+                        "generic assignment messaging prompt must not use the scoped peer-advisory protocol appendix at {}",
                         self.prompt.display()
                     );
                 }
@@ -6406,8 +6657,16 @@ impl ExternalAgentCommand {
                         self.prompt.display()
                     );
                 }
+                if self.assignment_messaging_scoped_peer_advisory {
+                    bail!(
+                        "managed initial Codex parent must not bind a scoped peer-advisory endpoint at {}",
+                        self.prompt.display()
+                    );
+                }
                 let existing = self.read_manifested_launch_prompt()?;
-                if prompt_includes_assignment_messaging_protocol_appendix(&existing) {
+                if prompt_contains_assignment_messaging_protocol_appendix(&existing)
+                    || prompt_contains_scoped_peer_advisory_protocol_appendix(&existing)
+                {
                     bail!(
                         "managed initial Codex parent prompt must use the dynamic worker-request tool appendix, not loopback IPC, at {}",
                         self.prompt.display()
@@ -6424,7 +6683,8 @@ impl ExternalAgentCommand {
             CodexManagedReadonlyRoute::Continuation => {
                 let existing = self.read_manifested_launch_prompt()?;
                 if prompt_includes_managed_worker_request_tool_appendix(&existing)
-                    || prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                    || prompt_contains_assignment_messaging_protocol_appendix(&existing)
+                    || prompt_contains_scoped_peer_advisory_protocol_appendix(&existing)
                 {
                     bail!(
                         "managed continuation prompt must not grant worker-request or loopback messaging instructions at {}",
@@ -11883,13 +12143,33 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         }
+        let Some(selected_model) = target_spec.model.as_deref() else {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_external_error(
+                &mut report,
+                "managed Claude execution requires an explicit selected model".to_string(),
+            );
+            return report;
+        };
+        // The auxiliary model is catalog-designated only; no model id is pinned
+        // here. It is covered by the launch digest so the binding is sealed.
+        let auxiliary_model = session
+            .authority
+            .auxiliary_model()
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::macos_vm_cam::active_catalog()
+                    .and_then(|catalog| catalog.auxiliary_model_id().map(str::to_owned))
+            });
         let launch_digest = sha256_hex(
             format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}",
                 program_identity.display(),
                 argv_digest,
                 target_spec.cwd.display(),
-                reservation_id
+                reservation_id,
+                selected_model,
+                auxiliary_model.as_deref().unwrap_or("")
             )
             .as_bytes(),
         );
@@ -11915,17 +12195,24 @@ fn run_external_agent_runtime_inner(
                 return report;
             }
         };
-        let binding = if let Some(model) = target_spec.model.as_deref() {
-            match binding.with_requested_model(model) {
+        let binding = match binding.with_requested_model(selected_model) {
+            Ok(bound) => bound,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(&mut report, error);
+                return report;
+            }
+        };
+        let binding = match auxiliary_model.as_deref() {
+            Some(auxiliary) => match binding.with_auxiliary_model(auxiliary) {
                 Ok(bound) => bound,
                 Err(error) => {
                     report.duration_ms = duration_millis(started.elapsed());
                     record_external_error(&mut report, error);
                     return report;
                 }
-            }
-        } else {
-            binding
+            },
+            None => binding,
         };
         let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
             binding.with_read_only_tools()
@@ -17820,6 +18107,97 @@ mod preflight_quiescence_regression {
         unverified_report.side_effects = None;
         assert!(!unverified_report.scratch_quiescence_verified());
         assert!(!unverified_report.environment_preflight_quiescence_verified());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_peer_advisory_protocol_verifier_enforces_exact_appendix_match() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let scoped_prompt = temp.path().join("scoped.md");
+        let generic_prompt = temp.path().join("generic.md");
+        let plain_prompt = temp.path().join("plain.md");
+        let combined_prompt = temp.path().join("combined.md");
+
+        fs::write(
+            &scoped_prompt,
+            render_prompt_with_scoped_peer_advisory_protocol_appendix(
+                "researcher shard prompt".to_string(),
+            )?,
+        )?;
+        fs::write(
+            &generic_prompt,
+            render_prompt_with_assignment_messaging_protocol_appendix(
+                "ordinary assignment prompt".to_string(),
+            )?,
+        )?;
+        fs::write(&plain_prompt, "plain prompt without messaging appendix\n")?;
+        let generic_then_scoped = render_prompt_with_scoped_peer_advisory_protocol_appendix(
+            render_prompt_with_assignment_messaging_protocol_appendix(
+                "leaked generic appendix".to_string(),
+            )?,
+        )?;
+        fs::write(&combined_prompt, generic_then_scoped)?;
+
+        let server = crate::messaging::transport::AssignmentMessagingServer::start(
+            "run-1",
+            "explore-01",
+            |_| Ok(serde_json::json!({})),
+        )?;
+
+        let command_for = |prompt: &Path| {
+            ExternalAgentCommand::codex(
+                "codex",
+                "/workspace",
+                prompt,
+                "/run/events.jsonl",
+                "/run/report.json",
+                Duration::from_secs(5),
+            )
+            .with_agent_lifecycle("/registry", "researcher", "run-1", "explore-01")
+        };
+
+        // Scoped peer-advisory binding accepts ONLY the scoped appendix.
+        command_for(&scoped_prompt)
+            .with_scoped_peer_advisory_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()?;
+        assert!(command_for(&generic_prompt)
+            .with_scoped_peer_advisory_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+        assert!(command_for(&plain_prompt)
+            .with_scoped_peer_advisory_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+        assert!(command_for(&combined_prompt)
+            .with_scoped_peer_advisory_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+
+        // Generic assignment binding accepts ONLY the generic appendix and rejects the scoped one.
+        command_for(&generic_prompt)
+            .with_assignment_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()?;
+        assert!(command_for(&scoped_prompt)
+            .with_assignment_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+
+        // Managed continuations and captured-envelope continuations reject the scoped appendix.
+        assert!(command_for(&scoped_prompt)
+            .with_codex_managed_readonly_continuation()
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+        assert!(command_for(&scoped_prompt)
+            .with_captured_envelope_continuation()
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+        assert!(command_for(&scoped_prompt)
+            .with_codex_managed_worker_requests()
+            .with_scoped_peer_advisory_messaging(server.launch())
+            .verify_assignment_messaging_protocol_instructions()
+            .is_err());
+
+        drop(server);
         Ok(())
     }
 }

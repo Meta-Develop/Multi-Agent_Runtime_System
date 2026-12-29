@@ -476,21 +476,13 @@ pub struct PreferenceCandidate {
     pub uncertainty_bp: u16,
 }
 
-pub const DEFAULT_TERMINAL_RUNTIME: &str = "grok";
-pub const DEFAULT_TERMINAL_MODEL: &str = "grok-4.6";
-pub const DEFAULT_TERMINAL_EFFORT: &str = "xhigh";
-pub const DEFAULT_TERMINAL_PROVIDER: &str = "xai";
-pub const DEFAULT_TERMINAL_EVIDENCE_OBSERVED_ON: &str = "2026-08-22";
-pub const DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID: &str =
-    "optimizer-seed-grok-4-6-cost-quality-2026-08";
-
 // Selector class-fit costs use the same 100,000-microunit-per-USD scale as
 // the shipped dated priors. Keeping the scale explicit prevents a measured
 // dollar value from silently becoming a model preference table.
 const SELECTOR_COST_MICROUNITS_PER_USD: f64 = 100_000.0;
 
-/// Objective evidence used to admit, score, and explain the default terminal
-/// worker candidate. Runtime membership remains a separate live hard gate.
+/// Objective evidence derived for one explicitly identified terminal worker
+/// candidate. Runtime membership remains a separate live hard gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalWorkerRoutingEconomics {
     pub runtime: String,
@@ -505,21 +497,42 @@ pub struct TerminalWorkerRoutingEconomics {
     pub execution_cost_microunits: u64,
 }
 
-/// Evaluate the tracked Grok observations into selector-compatible economics.
+/// Caller-supplied identity of the candidate whose seed observations are
+/// evaluated. No model, runtime, or effort is pinned by this module.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalWorkerEvidenceIdentity<'a> {
+    pub runtime: &'a str,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub observed_on: &'a str,
+    pub source_id: &'a str,
+}
+
+/// Evaluate tracked seed observations for `identity` into selector-compatible
+/// economics.
 ///
-/// This function does not select a role or bypass catalog membership. It
-/// converts the exact shipped cost and software-engineering quality axes into
-/// a bounded class-fit prior; the selector still applies availability,
-/// authority, operator, quality, and pool gates before ranking it.
-pub fn terminal_worker_routing_economics() -> Result<TerminalWorkerRoutingEconomics, OptimizerError>
-{
-    let document = super::seed_evidence::load_shipped_seed_evidence()?;
-    let measured_cost = exact_seed_observation(
-        &document,
-        DEFAULT_TERMINAL_MODEL,
-        "measured_cost_per_task_usd",
-    )?;
-    let software_quality = exact_seed_observation(&document, DEFAULT_TERMINAL_MODEL, "swe_bench")?;
+/// Returns `Ok(None)` when the document has no cost or quality observation for
+/// the identified model (including the empty shipped baseline). It does not
+/// select a role or bypass catalog membership: it converts the exact cost and
+/// software-engineering quality axes into a bounded class-fit prior; the
+/// selector still applies availability, authority, operator, quality, and pool
+/// gates before ranking it.
+pub fn terminal_worker_routing_economics_from_document(
+    document: &super::seed_evidence::SeedEvidenceDocument,
+    identity: &TerminalWorkerEvidenceIdentity<'_>,
+) -> Result<Option<TerminalWorkerRoutingEconomics>, OptimizerError> {
+    let model = identity.model;
+    let has_axis = |axis: &str| {
+        document
+            .observations
+            .iter()
+            .any(|observation| observation.model == model && observation.axis == axis)
+    };
+    if !has_axis("measured_cost_per_task_usd") && !has_axis("swe_bench") {
+        return Ok(None);
+    }
+    let measured_cost = exact_seed_observation(document, model, "measured_cost_per_task_usd")?;
+    let software_quality = exact_seed_observation(document, model, "swe_bench")?;
     let execution_cost_microunits = scaled_observation_value(
         measured_cost,
         SELECTOR_COST_MICROUNITS_PER_USD,
@@ -530,20 +543,18 @@ pub fn terminal_worker_routing_economics() -> Result<TerminalWorkerRoutingEconom
         10_000.0,
         "swe_bench",
     )?)
-    .map_err(|_| {
-        OptimizerError::invalid("grok-4.6 SWE-bench seed observation exceeds basis-point range")
-    })?;
+    .map_err(|_| OptimizerError::invalid("SWE-bench seed observation exceeds basis-point range"))?;
     if quality_basis_points > 10_000 {
         return Err(OptimizerError::invalid(
-            "grok-4.6 SWE-bench seed observation exceeds 10000 basis points",
+            "SWE-bench seed observation exceeds 10000 basis points",
         ));
     }
-    Ok(TerminalWorkerRoutingEconomics {
-        runtime: DEFAULT_TERMINAL_RUNTIME.to_string(),
-        model: DEFAULT_TERMINAL_MODEL.to_string(),
-        effort: DEFAULT_TERMINAL_EFFORT.to_string(),
-        observed_on: DEFAULT_TERMINAL_EVIDENCE_OBSERVED_ON.to_string(),
-        source_id: DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID.to_string(),
+    Ok(Some(TerminalWorkerRoutingEconomics {
+        runtime: identity.runtime.to_string(),
+        model: model.to_string(),
+        effort: identity.effort.to_string(),
+        observed_on: identity.observed_on.to_string(),
+        source_id: identity.source_id.to_string(),
         prior_scope: "tracked cost and software-engineering quality observations evaluated for bounded terminal implementation work"
             .to_string(),
         limitations: vec![
@@ -561,7 +572,7 @@ pub fn terminal_worker_routing_economics() -> Result<TerminalWorkerRoutingEconom
         quality_basis_points,
         sample_size: 1,
         execution_cost_microunits,
-    })
+    }))
 }
 
 fn exact_seed_observation<'a>(
@@ -676,15 +687,6 @@ impl PreferenceCandidate {
         Ok(())
     }
 
-    fn is_default_terminal_preference(&self) -> bool {
-        self.effective_admission()
-            && self.authority_refusals.is_empty()
-            && self.provider.as_str() == DEFAULT_TERMINAL_PROVIDER
-            && self.runtime.as_deref() == Some(DEFAULT_TERMINAL_RUNTIME)
-            && self.model.as_deref() == Some(DEFAULT_TERMINAL_MODEL)
-            && self.effort.as_deref() == Some(DEFAULT_TERMINAL_EFFORT)
-    }
-
     fn effective_admission(&self) -> bool {
         match self.admitted {
             Some(admitted) => admitted,
@@ -703,7 +705,6 @@ pub struct PreferenceCandidateScore {
     pub admitted: Option<bool>,
     pub effective_admission: bool,
     pub eligible: bool,
-    pub default_terminal_preference: bool,
     pub rejection_reasons: Vec<String>,
 }
 
@@ -887,7 +888,6 @@ pub fn decide_with_profile(
             admitted: candidate.admitted,
             effective_admission,
             eligible: rejection_reasons.is_empty(),
-            default_terminal_preference: candidate.is_default_terminal_preference(),
             rejection_reasons,
         });
     }
@@ -901,13 +901,7 @@ pub fn decide_with_profile(
     ranked.sort_by(|left, right| {
         left.score_micros
             .cmp(&right.score_micros)
-            // The explicit terminal default is only a tie-break after the
-            // resolved profile score and only exists for an admitted candidate.
-            .then_with(|| {
-                right
-                    .default_terminal_preference
-                    .cmp(&left.default_terminal_preference)
-            })
+            // Ties break by stable candidate identity, never by a model pin.
             .then_with(|| left.identity.cmp(&right.identity))
     });
     let selected = ranked.first().map(|candidate| candidate.identity.clone());
@@ -1376,11 +1370,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_worker_economics_are_derived_from_exact_shipped_observations() {
-        let evidence = terminal_worker_routing_economics().expect("terminal worker economics");
-        assert_eq!(evidence.runtime, DEFAULT_TERMINAL_RUNTIME);
-        assert_eq!(evidence.model, DEFAULT_TERMINAL_MODEL);
-        assert_eq!(evidence.effort, DEFAULT_TERMINAL_EFFORT);
+    fn terminal_worker_economics_are_derived_from_exact_observations() {
+        use crate::optimizer::test_terminal_worker as fixture;
+        let evidence = fixture::routing_economics()
+            .expect("terminal worker economics")
+            .expect("fixture observations present");
+        assert_eq!(evidence.runtime, fixture::RUNTIME);
+        assert_eq!(evidence.model, fixture::MODEL);
+        assert_eq!(evidence.effort, fixture::EFFORT);
         assert_eq!(evidence.quality_basis_points, 9_560);
         assert_eq!(evidence.execution_cost_microunits, 83_700);
         assert_eq!(evidence.sample_size, 1);
@@ -1388,6 +1385,17 @@ mod tests {
             .limitations
             .iter()
             .any(|limitation| limitation.contains("no delegation")));
+    }
+
+    #[test]
+    fn production_empty_seed_evidence_yields_no_terminal_worker_economics() {
+        use crate::optimizer::test_terminal_worker as fixture;
+        let document = super::super::seed_evidence::load_production_seed_evidence()
+            .expect("production seed evidence");
+        let economics =
+            terminal_worker_routing_economics_from_document(&document, &fixture::identity())
+                .expect("economics");
+        assert!(economics.is_none());
     }
 
     #[test]

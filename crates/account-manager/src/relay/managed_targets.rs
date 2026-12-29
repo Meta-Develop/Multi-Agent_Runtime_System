@@ -276,6 +276,31 @@ pub fn resolve_managed_account_relay_targets_with_policy(
     Ok(targets)
 }
 
+/// Bind each incarnation-bound target to its operator-configured soft/hard
+/// thresholds and reserve floor so automatic routing never spends past them.
+/// Targets without a configured limit, or without an incarnation binding
+/// (limits are incarnation-scoped), are returned unchanged.
+pub fn apply_account_limits(
+    targets: Vec<RoutedRelayTarget>,
+    limits: &crate::account_limits::AccountLimitsStore,
+) -> Result<Vec<RoutedRelayTarget>> {
+    targets
+        .into_iter()
+        .map(|target| {
+            let configured = target.account_incarnation().map(|incarnation| {
+                limits.limits_for(target.provider_id(), target.account_id(), incarnation)
+            });
+            let target = target.with_limits_source(limits.path());
+            match configured {
+                Some(configured) if !configured.is_empty() => {
+                    target.with_account_limits(configured)
+                }
+                _ => Ok(target),
+            }
+        })
+        .collect()
+}
+
 /// Resolve routed relay targets preferring explicit
 /// `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` environment groups when
 /// configured for a provider, and resolving any remaining rule providers via

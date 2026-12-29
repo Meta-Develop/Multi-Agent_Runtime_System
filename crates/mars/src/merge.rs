@@ -20,7 +20,7 @@ use crate::{
     },
     gate_denial::{GateCheckSource, GateDenial},
     llm::Redactor,
-    megafile::{MegafileAssessment, MegafileStore, MegafileThresholds},
+    megafile::{MegafileAssessment, MegafileCoordinationPolicy, MegafileStore, MegafileThresholds},
     merge_semantic::{classify_semantic_candidate_pair, classify_semantic_conflicts},
     orchestration_event::{
         ArbitrationOutcome, ArbitrationOutcomeDetails, ArbitrationSide, OrchestrationEventJournal,
@@ -272,6 +272,1011 @@ pub struct MegafileMergePolicy {
     pub thresholds: MegafileThresholds,
 }
 
+impl MegafileMergePolicy {
+    /// Builds a merge-time megafile policy from an opt-in run-scoped
+    /// [`MegafileCoordinationPolicy`], preserving default warn-only behavior
+    /// unless explicitly configured for blocking or auto-decomposition.
+    pub fn from_coordination_policy(policy: &MegafileCoordinationPolicy) -> Result<Self> {
+        policy.validate()?;
+        Ok(Self {
+            block: policy.blocks_flagged_admissions(),
+            decomposition_target: None,
+            decomposition_run_id: None,
+            thresholds: policy.thresholds.clone(),
+        })
+    }
+}
+
+/// Default maximum arbitration attempts per conflicting sibling pair inside a run.
+pub const DEFAULT_MAX_ARBITRATION_ATTEMPTS_PER_PAIR: u32 = 2;
+/// Hard ceiling on arbitration attempts per conflicting sibling pair.
+pub const MAX_ARBITRATION_ATTEMPTS_CEILING: u32 = 8;
+/// Default maximum conflicting sibling pairs queued for in-run arbitration.
+pub const DEFAULT_MAX_ARBITRATION_PAIRS: usize = 8;
+/// Hard ceiling on conflicting sibling pairs queued for in-run arbitration.
+pub const MAX_ARBITRATION_PAIRS_CEILING: usize = 32;
+/// Run-relative artifact path for the verified unified arbitration candidate patch.
+pub const IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH: &str =
+    "reports/unified-arbitration-candidate.patch";
+/// Run-relative artifact path for the structured in-run merge arbitration queue report.
+pub const IN_RUN_ARBITRATION_QUEUE_REPORT_PATH: &str = "reports/merge-arbitration-queue.json";
+
+const fn default_max_arbitration_attempts_per_pair() -> u32 {
+    DEFAULT_MAX_ARBITRATION_ATTEMPTS_PER_PAIR
+}
+
+const fn default_max_arbitration_pairs() -> usize {
+    DEFAULT_MAX_ARBITRATION_PAIRS
+}
+
+/// Opt-in run-scoped neutral merge arbitration queue policy.
+///
+/// Defaults to disabled (`enabled: false`), preserving manual post-run
+/// `mars merge arbitrate` / `mars merge apply` workflows unless opted in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeArbitrationCoordinationPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_arbitration_attempts_per_pair")]
+    pub max_attempts_per_pair: u32,
+    #[serde(default = "default_max_arbitration_pairs")]
+    pub max_pairs_per_run: usize,
+    #[serde(default)]
+    pub validation_commands: Vec<String>,
+    #[serde(default)]
+    pub auto_approve_verified_candidate: bool,
+}
+
+impl Default for MergeArbitrationCoordinationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts_per_pair: DEFAULT_MAX_ARBITRATION_ATTEMPTS_PER_PAIR,
+            max_pairs_per_run: DEFAULT_MAX_ARBITRATION_PAIRS,
+            validation_commands: Vec::new(),
+            auto_approve_verified_candidate: false,
+        }
+    }
+}
+
+impl MergeArbitrationCoordinationPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_attempts_per_pair == 0
+            || self.max_attempts_per_pair > MAX_ARBITRATION_ATTEMPTS_CEILING
+        {
+            bail!(
+                "merge arbitration coordination requires max_attempts_per_pair in 1..={MAX_ARBITRATION_ATTEMPTS_CEILING} (got {})",
+                self.max_attempts_per_pair
+            );
+        }
+        if self.max_pairs_per_run == 0 || self.max_pairs_per_run > MAX_ARBITRATION_PAIRS_CEILING {
+            bail!(
+                "merge arbitration coordination requires max_pairs_per_run in 1..={MAX_ARBITRATION_PAIRS_CEILING} (got {})",
+                self.max_pairs_per_run
+            );
+        }
+        if self.validation_commands.is_empty()
+            || self.validation_commands.len() > MAX_ARBITRATION_VALIDATION_COMMANDS
+        {
+            bail!(
+                "merge arbitration coordination requires 1..={MAX_ARBITRATION_VALIDATION_COMMANDS} non-empty validation commands"
+            );
+        }
+        for command in &self.validation_commands {
+            let trimmed = command.trim();
+            if trimmed.is_empty() || trimmed.len() > 1024 * 1024 || trimmed.contains('\0') {
+                bail!(
+                    "merge arbitration validation command is empty or exceeds its bounded contract"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One completed sibling candidate eligible for conflict detection in an
+/// opt-in in-run neutral merge arbitration queue.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiblingCandidateEntry {
+    pub agent_id: String,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub claimed_paths: Vec<PathBuf>,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub changed_paths: Vec<PathBuf>,
+}
+
+/// Deterministic conflicting sibling pair queued for isolated neutral merge
+/// arbitration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeArbitrationQueueItem {
+    pub pair_index: usize,
+    pub left_agent_id: String,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub left_claimed_paths: Vec<PathBuf>,
+    pub right_agent_id: String,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub right_claimed_paths: Vec<PathBuf>,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub overlapping_paths: Vec<PathBuf>,
+}
+
+/// Structured audit record for one pair arbitrated inside an isolated neutral
+/// worktree during a supervised run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunMergeArbitrationRecord {
+    pub pair_index: usize,
+    pub left_agent_id: String,
+    pub right_agent_id: String,
+    #[serde(default, serialize_with = "serialize_paths")]
+    pub overlapping_paths: Vec<PathBuf>,
+    pub arbitration_run_id: String,
+    pub arbiter_agent_id: String,
+    pub attempts_used: u32,
+    pub outcome: ArbitrationOutcome,
+    #[serde(default)]
+    pub verified_awaiting_human_approval: bool,
+    pub primary_mutated: bool,
+    pub later_ordinary_merge_apply_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_worktree_branch: Option<String>,
+    pub reason: String,
+}
+
+/// Terminal disposition of the opt-in in-run neutral merge arbitration queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMergeArbitrationQueueStatus {
+    /// Disabled or no conflicting sibling pairs were detected.
+    #[default]
+    NoConflicts,
+    /// All conflicting sibling groups resolved cleanly with auto-approval.
+    Resolved,
+    /// All conflicting sibling groups produced preserved, validated candidates
+    /// combined into one unified patch awaiting explicit human review/apply
+    /// (`auto_approve_verified_candidate: false`).
+    VerifiedAwaitingHumanApproval,
+    /// Arbitration failed closed due to unarbitrable conflict, validation
+    /// failure, cap overflow, circuit breaker, budget exhaustion, or primary
+    /// worktree drift.
+    Failed,
+}
+
+/// Result of running the opt-in in-run neutral merge arbitration queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunMergeArbitrationQueueResult {
+    #[serde(default)]
+    pub status: RunMergeArbitrationQueueStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<RunMergeArbitrationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_candidate_patch_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_candidate_patch_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_candidate_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_arbiter_agent_id: Option<String>,
+    pub all_resolved: bool,
+    pub primary_mutated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// Inputs for executing the opt-in in-run neutral merge arbitration queue.
+pub struct InRunMergeArbitrationContext<'a> {
+    pub repo: &'a Path,
+    pub parent_run_id: &'a RunId,
+    pub policy: &'a MergeArbitrationCoordinationPolicy,
+    pub megafile_policy: Option<&'a MegafileCoordinationPolicy>,
+    pub candidates: &'a [SiblingCandidateEntry],
+    pub budget_allows_arbitration: bool,
+    pub circuit_breaker_open: bool,
+    pub codex_bin: &'a Path,
+    pub timeout: Duration,
+    pub worktree_root: Option<&'a Path>,
+    pub machine_global_config: &'a Path,
+    pub machine_global_runtime_root_id: &'a str,
+}
+
+/// Outcome returned by one invocation of the isolated neutral arbitration
+/// boundary for a queued pair.
+pub(crate) struct InRunPairArbitrationOutput {
+    pub outcome: ArbitrationOutcome,
+    pub verified_awaiting_human_approval: bool,
+    pub primary_mutated: bool,
+    pub later_ordinary_merge_apply_required: bool,
+    pub neutral_worktree_branch: Option<String>,
+    pub candidate_patch: Option<Vec<u8>>,
+    pub candidate_sha256: Option<String>,
+    pub reason: String,
+}
+
+pub(crate) trait InRunArbitrationExecutor {
+    fn verify_clean_primary_and_digest(&self, repo: &Path) -> Result<String>;
+
+    fn arbitrate_pair(
+        &self,
+        options: MergeArbitrationOptions,
+    ) -> Result<InRunPairArbitrationOutput>;
+
+    fn verify_composite_patch(&self, _repo: &Path, _composite_patch: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn cleanup_neutral_worktree(
+        &self,
+        _repo: &Path,
+        _arbiter_agent_id: &str,
+        _delete_branch: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ProductionInRunArbitrationExecutor;
+
+impl InRunArbitrationExecutor for ProductionInRunArbitrationExecutor {
+    fn verify_clean_primary_and_digest(&self, repo: &Path) -> Result<String> {
+        let repo_root = discover_primary_repo_root(repo)?;
+        let manager = WorktreeManager::new(&repo_root);
+        let _cleanliness = manager
+            .acquire_repository_cleanliness()
+            .context("in-run neutral merge arbitration requires a clean primary repository")?;
+        primary_state_sha256(&repo_root)
+    }
+
+    fn arbitrate_pair(
+        &self,
+        options: MergeArbitrationOptions,
+    ) -> Result<InRunPairArbitrationOutput> {
+        let repo = options.repo.clone();
+        let arbitration_run_id = options.run_id.clone();
+        let approve = options.approve;
+        let report = arbitrate_merge(options)?;
+        if report.primary_mutated {
+            bail!("neutral merge arbitration unexpectedly reported primary worktree mutation");
+        }
+        if !report.later_ordinary_merge_apply_required {
+            bail!(
+                "neutral merge arbitration violated later_ordinary_merge_apply_required invariant"
+            );
+        }
+        let candidate_patch = if let Some(artifact_path) = report.candidate_artifact.as_deref() {
+            let reader =
+                ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &arbitration_run_id)
+                    .with_context(|| {
+                    format!(
+                        "failed to open finalized arbitration run '{}' for unified patch capture",
+                        arbitration_run_id.as_str()
+                    )
+                })?;
+            Some(reader.read(artifact_path).with_context(|| {
+                format!(
+                    "failed to read verified arbitration candidate patch '{artifact_path}' from run '{}'",
+                    arbitration_run_id.as_str()
+                )
+            })?)
+        } else {
+            None
+        };
+        let verified_awaiting_human_approval = !approve
+            && report.outcome == ArbitrationOutcome::Escalated
+            && candidate_patch.is_some()
+            && !report.preservation.is_empty()
+            && report.preservation.iter().all(|proof| proof.preserved)
+            && !report.validations.is_empty()
+            && report
+                .validations
+                .iter()
+                .all(|validation| validation.status == ValidationStatus::Passed);
+        Ok(InRunPairArbitrationOutput {
+            outcome: report.outcome,
+            verified_awaiting_human_approval,
+            primary_mutated: report.primary_mutated,
+            later_ordinary_merge_apply_required: report.later_ordinary_merge_apply_required,
+            neutral_worktree_branch: Some(report.neutral_worktree.branch),
+            candidate_patch,
+            candidate_sha256: report.candidate_sha256,
+            reason: report.reason,
+        })
+    }
+
+    fn verify_composite_patch(&self, repo: &Path, composite_patch: &[u8]) -> Result<()> {
+        if composite_patch.is_empty() {
+            bail!("composite unified arbitration candidate patch is empty");
+        }
+        let repo_root = discover_primary_repo_root(repo)?;
+        let git_repo = crate::git_repository::open(&repo_root)
+            .context("failed to open repository for in-memory composite patch verification")?;
+        let head_tree = git_repo
+            .head()
+            .context("repository has no HEAD for composite patch verification")?
+            .peel_to_commit()
+            .context("failed to peel HEAD commit for composite patch verification")?
+            .tree()
+            .context("failed to read HEAD tree for composite patch verification")?;
+        let diff = git2::Diff::from_buffer(composite_patch)
+            .context("composite unified arbitration candidate patch is not a valid git diff")?;
+        let index = git_repo.apply_to_tree(&head_tree, &diff, None).context(
+            "composite unified arbitration candidate patch does not apply cleanly to HEAD",
+        )?;
+        if index.has_conflicts() {
+            bail!("composite unified arbitration candidate patch introduced tree conflicts");
+        }
+        Ok(())
+    }
+
+    fn cleanup_neutral_worktree(
+        &self,
+        repo: &Path,
+        arbiter_agent_id: &str,
+        delete_branch: bool,
+    ) -> Result<()> {
+        let repo_root = discover_primary_repo_root(repo)?;
+        let manager = WorktreeManager::new(&repo_root);
+        manager
+            .remove(arbiter_agent_id, true, delete_branch)
+            .with_context(|| {
+                format!(
+                    "failed to retire temporary neutral arbitration worktree '{arbiter_agent_id}'"
+                )
+            })?;
+        Ok(())
+    }
+}
+
+fn sanitize_neutral_slug(raw: &str, max_len: usize) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "run".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Derives a bounded, run-scoped neutral worktree identifier for an in-run
+/// arbitration pair attempt so sequential runs in the same repository never
+/// collide.
+pub(crate) fn scoped_arbitration_worktree_id(
+    parent_run_id: &RunId,
+    pair_index: usize,
+    attempt: u32,
+) -> Result<String> {
+    let run_slug = sanitize_neutral_slug(parent_run_id.as_str(), 10);
+    let run_hash = sha256_hex(parent_run_id.as_str().as_bytes());
+    let short_hash = &run_hash[..8];
+    normalize_agent_id(&format!(
+        "arbiter-{run_slug}-{short_hash}-p{}-a{}",
+        pair_index + 1,
+        attempt
+    ))
+}
+
+struct ResolvedArbitrationGroup {
+    arbiter_agent_id: String,
+    combined_paths: Vec<PathBuf>,
+    patch_bytes: Vec<u8>,
+    member_agents: BTreeSet<String>,
+}
+
+fn compose_disjoint_group_patches(groups: &[&ResolvedArbitrationGroup]) -> Result<Vec<u8>> {
+    if groups.is_empty() {
+        bail!("cannot compose unified arbitration candidate from zero resolved groups");
+    }
+    for left_idx in 0..groups.len() {
+        for right_idx in (left_idx + 1)..groups.len() {
+            for left_path in &groups[left_idx].combined_paths {
+                for right_path in &groups[right_idx].combined_paths {
+                    if crate::sync::paths_overlap(left_path, right_path) {
+                        bail!(
+                            "resolved arbitration groups still overlap on '{}' and '{}'; refusing unarbitrated composition",
+                            left_path.display(),
+                            right_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut composite = Vec::new();
+    for group in groups {
+        if group.patch_bytes.is_empty() {
+            bail!(
+                "resolved arbitration group '{}' produced an empty candidate patch",
+                group.arbiter_agent_id
+            );
+        }
+        if !composite.is_empty() && !composite.ends_with(b"\n") {
+            composite.push(b'\n');
+        }
+        composite.extend_from_slice(&group.patch_bytes);
+    }
+    Ok(composite)
+}
+
+/// Deterministically identifies conflicting sibling candidate pairs whose
+/// changed (or claimed) paths overlap, failing closed if the count exceeds
+/// `max_pairs`.
+pub fn detect_conflicting_sibling_pairs(
+    candidates: &[SiblingCandidateEntry],
+    max_pairs: usize,
+) -> Result<Vec<MergeArbitrationQueueItem>> {
+    if max_pairs == 0 || max_pairs > MAX_ARBITRATION_PAIRS_CEILING {
+        bail!(
+            "in-run merge arbitration max_pairs must be in 1..={MAX_ARBITRATION_PAIRS_CEILING} (got {max_pairs})"
+        );
+    }
+    let mut normalized = Vec::with_capacity(candidates.len());
+    let mut seen_agents = BTreeSet::new();
+    for entry in candidates {
+        let agent_id = normalize_agent_id(&entry.agent_id)
+            .with_context(|| format!("invalid sibling candidate agent_id '{}'", entry.agent_id))?;
+        if !seen_agents.insert(agent_id.clone()) {
+            bail!("duplicate sibling candidate agent_id '{agent_id}' in merge arbitration queue");
+        }
+        let claimed = normalize_claim_paths(entry.claimed_paths.clone())?;
+        let changed = if entry.changed_paths.is_empty() {
+            claimed.clone()
+        } else {
+            normalize_claim_paths(entry.changed_paths.clone())?
+        };
+        normalized.push((agent_id, claimed, changed));
+    }
+    normalized.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut pairs = Vec::new();
+    for left_idx in 0..normalized.len() {
+        for right_idx in (left_idx + 1)..normalized.len() {
+            let (left_id, left_claimed, left_changed) = &normalized[left_idx];
+            let (right_id, right_claimed, right_changed) = &normalized[right_idx];
+            let mut overlapping = BTreeSet::new();
+            for l in left_changed {
+                for r in right_changed {
+                    if crate::sync::paths_overlap(l, r) {
+                        overlapping.insert(l.clone());
+                        overlapping.insert(r.clone());
+                    }
+                }
+            }
+            if !overlapping.is_empty() {
+                if pairs.len() >= max_pairs {
+                    bail!(
+                        "conflicting sibling pairs exceed in-run merge arbitration cap ({max_pairs}); refusing to silently truncate conflicts"
+                    );
+                }
+                pairs.push(MergeArbitrationQueueItem {
+                    pair_index: pairs.len(),
+                    left_agent_id: left_id.clone(),
+                    left_claimed_paths: left_claimed.clone(),
+                    right_agent_id: right_id.clone(),
+                    right_claimed_paths: right_claimed.clone(),
+                    overlapping_paths: overlapping.into_iter().collect(),
+                });
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Executes the opt-in in-run neutral merge arbitration queue against isolated
+/// neutral worktrees via [`arbitrate_merge`], NEVER mutating the primary
+/// worktree. Produces one verified unified candidate patch + structured queue
+/// artifact when conflicts exist and all pairs resolve.
+pub fn execute_in_run_merge_arbitration_queue(
+    context: &InRunMergeArbitrationContext<'_>,
+    writer: Option<&mut ArtifactRunWriter>,
+) -> Result<RunMergeArbitrationQueueResult> {
+    let executor = ProductionInRunArbitrationExecutor;
+    execute_in_run_merge_arbitration_queue_with_executor(context, writer, &executor)
+}
+
+pub(crate) fn execute_in_run_merge_arbitration_queue_with_executor(
+    context: &InRunMergeArbitrationContext<'_>,
+    mut writer: Option<&mut ArtifactRunWriter>,
+    executor: &dyn InRunArbitrationExecutor,
+) -> Result<RunMergeArbitrationQueueResult> {
+    context.policy.validate()?;
+    if let Some(coord_policy) = context.megafile_policy {
+        // Validate and translate opt-in megafile coordination policy into its
+        // merge-time MegafileMergePolicy on the production arbitration path.
+        let _merge_megafile_policy = MegafileMergePolicy::from_coordination_policy(coord_policy)?;
+    }
+    if !context.policy.enabled {
+        return Ok(RunMergeArbitrationQueueResult {
+            status: RunMergeArbitrationQueueStatus::NoConflicts,
+            all_resolved: true,
+            primary_mutated: false,
+            ..RunMergeArbitrationQueueResult::default()
+        });
+    }
+    let pairs =
+        detect_conflicting_sibling_pairs(context.candidates, context.policy.max_pairs_per_run)?;
+    if pairs.is_empty() {
+        return Ok(RunMergeArbitrationQueueResult {
+            status: RunMergeArbitrationQueueStatus::NoConflicts,
+            all_resolved: true,
+            primary_mutated: false,
+            ..RunMergeArbitrationQueueResult::default()
+        });
+    }
+    if context.circuit_breaker_open {
+        return Ok(RunMergeArbitrationQueueResult {
+            status: RunMergeArbitrationQueueStatus::Failed,
+            all_resolved: false,
+            primary_mutated: false,
+            failure_reason: Some(
+                "swarm-health circuit breaker is open; refusing in-run neutral merge arbitration"
+                    .to_string(),
+            ),
+            ..RunMergeArbitrationQueueResult::default()
+        });
+    }
+    if !context.budget_allows_arbitration {
+        return Ok(RunMergeArbitrationQueueResult {
+            status: RunMergeArbitrationQueueStatus::Failed,
+            all_resolved: false,
+            primary_mutated: false,
+            failure_reason: Some(
+                "run budget does not allow new dispatch; refusing in-run neutral merge arbitration"
+                    .to_string(),
+            ),
+            ..RunMergeArbitrationQueueResult::default()
+        });
+    }
+
+    let primary_before = match executor.verify_clean_primary_and_digest(context.repo) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Ok(RunMergeArbitrationQueueResult {
+                status: RunMergeArbitrationQueueStatus::Failed,
+                all_resolved: false,
+                primary_mutated: false,
+                failure_reason: Some(format!(
+                    "unsafe primary worktree state before in-run neutral merge arbitration: {error:#}"
+                )),
+                ..RunMergeArbitrationQueueResult::default()
+            });
+        }
+    };
+
+    let validation_commands: Vec<CandidateValidationCommand> = context
+        .policy
+        .validation_commands
+        .iter()
+        .map(|command| CandidateValidationCommand {
+            command: command.trim().to_string(),
+        })
+        .collect();
+
+    let mut records = Vec::with_capacity(pairs.len());
+    let mut agent_to_group: BTreeMap<String, usize> = BTreeMap::new();
+    let mut groups: BTreeMap<usize, ResolvedArbitrationGroup> = BTreeMap::new();
+    let mut next_group_id: usize = 1;
+    let mut created_arbiter_ids: Vec<String> = Vec::new();
+    let mut any_awaiting_human_approval = false;
+    let mut all_resolved = true;
+    let mut primary_mutated = false;
+    let mut failure_reason = None;
+
+    for pair in pairs {
+        let left_group = agent_to_group.get(&pair.left_agent_id).copied();
+        let right_group = agent_to_group.get(&pair.right_agent_id).copied();
+        if left_group.is_some() && left_group == right_group {
+            // Both sides were already integrated into the same conflict group.
+            continue;
+        }
+        let (left_id, left_paths) = match left_group.and_then(|gid| groups.get(&gid)) {
+            Some(group) => (group.arbiter_agent_id.clone(), group.combined_paths.clone()),
+            None => (pair.left_agent_id.clone(), pair.left_claimed_paths.clone()),
+        };
+        let (right_id, right_paths) = match right_group.and_then(|gid| groups.get(&gid)) {
+            Some(group) => (group.arbiter_agent_id.clone(), group.combined_paths.clone()),
+            None => (
+                pair.right_agent_id.clone(),
+                pair.right_claimed_paths.clone(),
+            ),
+        };
+
+        let mut last_record: Option<RunMergeArbitrationRecord> = None;
+        let mut pair_succeeded = false;
+        let mut pair_patch: Option<Vec<u8>> = None;
+        let mut pair_arbiter_id: Option<String> = None;
+
+        for attempt in 1..=context.policy.max_attempts_per_pair {
+            let arbiter_agent_id =
+                scoped_arbitration_worktree_id(context.parent_run_id, pair.pair_index, attempt)?;
+            let arbitration_run_id_raw = format!(
+                "{}-arb-p{}-a{}",
+                context.parent_run_id.as_str(),
+                pair.pair_index + 1,
+                attempt
+            );
+            let arbitration_run_id = RunId::new(arbitration_run_id_raw)
+                .context("failed to construct bounded in-run merge arbitration run id")?;
+            let options = MergeArbitrationOptions {
+                repo: context.repo.to_path_buf(),
+                run_id: arbitration_run_id.clone(),
+                arbiter_agent_id: arbiter_agent_id.clone(),
+                sides: [
+                    ArbitrationSideSpec::Agent {
+                        agent_id: left_id.clone(),
+                        claimed_paths: left_paths.clone(),
+                    },
+                    ArbitrationSideSpec::Agent {
+                        agent_id: right_id.clone(),
+                        claimed_paths: right_paths.clone(),
+                    },
+                ],
+                validation_commands: validation_commands.clone(),
+                approve: context.policy.auto_approve_verified_candidate,
+                codex_bin: context.codex_bin.to_path_buf(),
+                timeout: context.timeout,
+                worktree_root: context.worktree_root.map(Path::to_path_buf),
+                machine_global_config: context.machine_global_config.to_path_buf(),
+                machine_global_runtime_root_id: context.machine_global_runtime_root_id.to_string(),
+                decision_refs: Vec::new(),
+                source_run_id: None,
+            };
+
+            let outcome = executor.arbitrate_pair(options);
+            created_arbiter_ids.push(arbiter_agent_id.clone());
+            let primary_after = executor.verify_clean_primary_and_digest(context.repo);
+            let drifted = match primary_after {
+                Ok(after) => after != primary_before,
+                Err(_) => true,
+            };
+            if drifted {
+                let reason = format!(
+                    "primary worktree state changed or became unsafe during neutral arbitration pair {} attempt {}; aborting fail-closed",
+                    pair.pair_index, attempt
+                );
+                records.push(RunMergeArbitrationRecord {
+                    pair_index: pair.pair_index,
+                    left_agent_id: left_id.clone(),
+                    right_agent_id: right_id.clone(),
+                    overlapping_paths: pair.overlapping_paths.clone(),
+                    arbitration_run_id: arbitration_run_id.as_str().to_string(),
+                    arbiter_agent_id,
+                    attempts_used: attempt,
+                    outcome: ArbitrationOutcome::Rejected,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: true,
+                    later_ordinary_merge_apply_required: true,
+                    candidate_artifact: None,
+                    candidate_sha256: None,
+                    neutral_worktree_branch: None,
+                    reason: reason.clone(),
+                });
+                for id in &created_arbiter_ids {
+                    let _ = executor.cleanup_neutral_worktree(context.repo, id, true);
+                }
+                return Ok(RunMergeArbitrationQueueResult {
+                    status: RunMergeArbitrationQueueStatus::Failed,
+                    records,
+                    group_candidate_patch_artifacts: Vec::new(),
+                    unified_candidate_patch_artifact: None,
+                    unified_candidate_sha256: None,
+                    unified_arbiter_agent_id: None,
+                    all_resolved: false,
+                    primary_mutated: true,
+                    failure_reason: Some(reason),
+                });
+            }
+
+            match outcome {
+                Ok(output) => {
+                    if output.primary_mutated || !output.later_ordinary_merge_apply_required {
+                        primary_mutated |= output.primary_mutated;
+                        all_resolved = false;
+                        let reason = "neutral arbitration violated primary-isolation or ordinary-merge-apply invariant".to_string();
+                        last_record = Some(RunMergeArbitrationRecord {
+                            pair_index: pair.pair_index,
+                            left_agent_id: left_id.clone(),
+                            right_agent_id: right_id.clone(),
+                            overlapping_paths: pair.overlapping_paths.clone(),
+                            arbitration_run_id: arbitration_run_id.as_str().to_string(),
+                            arbiter_agent_id,
+                            attempts_used: attempt,
+                            outcome: ArbitrationOutcome::Rejected,
+                            verified_awaiting_human_approval: false,
+                            primary_mutated: output.primary_mutated,
+                            later_ordinary_merge_apply_required: true,
+                            candidate_artifact: None,
+                            candidate_sha256: None,
+                            neutral_worktree_branch: output.neutral_worktree_branch,
+                            reason: reason.clone(),
+                        });
+                        failure_reason = Some(reason);
+                        break;
+                    }
+                    let computed_sha = output
+                        .candidate_sha256
+                        .clone()
+                        .or_else(|| output.candidate_patch.as_deref().map(sha256_hex));
+                    let awaiting_human = !context.policy.auto_approve_verified_candidate
+                        && output.outcome == ArbitrationOutcome::Escalated
+                        && output.verified_awaiting_human_approval
+                        && output.candidate_patch.is_some();
+                    let record = RunMergeArbitrationRecord {
+                        pair_index: pair.pair_index,
+                        left_agent_id: left_id.clone(),
+                        right_agent_id: right_id.clone(),
+                        overlapping_paths: pair.overlapping_paths.clone(),
+                        arbitration_run_id: arbitration_run_id.as_str().to_string(),
+                        arbiter_agent_id: arbiter_agent_id.clone(),
+                        attempts_used: attempt,
+                        outcome: output.outcome,
+                        verified_awaiting_human_approval: awaiting_human,
+                        primary_mutated: false,
+                        later_ordinary_merge_apply_required: true,
+                        candidate_artifact: None,
+                        candidate_sha256: computed_sha,
+                        neutral_worktree_branch: output.neutral_worktree_branch,
+                        reason: output.reason.clone(),
+                    };
+                    match output.outcome {
+                        ArbitrationOutcome::Accepted => {
+                            if output.candidate_patch.is_none() {
+                                last_record = Some(record);
+                                failure_reason = Some(format!(
+                                    "neutral arbitration accepted pair ({left_id}, {right_id}) without a candidate patch"
+                                ));
+                                break;
+                            }
+                            pair_succeeded = true;
+                            pair_patch = output.candidate_patch;
+                            pair_arbiter_id = Some(arbiter_agent_id);
+                            last_record = Some(record);
+                            break;
+                        }
+                        ArbitrationOutcome::Escalated if awaiting_human => {
+                            // Candidate was preserved and validated, awaiting explicit human
+                            // approval because `auto_approve_verified_candidate` is false.
+                            pair_succeeded = true;
+                            any_awaiting_human_approval = true;
+                            pair_patch = output.candidate_patch;
+                            pair_arbiter_id = Some(arbiter_agent_id);
+                            last_record = Some(record);
+                            break;
+                        }
+                        ArbitrationOutcome::Escalated => {
+                            // Unarbitrable conflict or unverified candidate: fail closed without retrying blindly.
+                            last_record = Some(record);
+                            failure_reason = Some(format!(
+                                "neutral arbitration escalated for pair ({left_id}, {right_id}): {}",
+                                output.reason
+                            ));
+                            break;
+                        }
+                        ArbitrationOutcome::Rejected => {
+                            last_record = Some(record);
+                            if attempt == context.policy.max_attempts_per_pair {
+                                failure_reason = Some(format!(
+                                    "neutral arbitration exhausted {} attempt(s) for pair ({left_id}, {right_id}): {}",
+                                    context.policy.max_attempts_per_pair, output.reason
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let reason = format!(
+                        "neutral arbitration failed on pair ({left_id}, {right_id}) attempt {attempt}: {error:#}"
+                    );
+                    last_record = Some(RunMergeArbitrationRecord {
+                        pair_index: pair.pair_index,
+                        left_agent_id: left_id.clone(),
+                        right_agent_id: right_id.clone(),
+                        overlapping_paths: pair.overlapping_paths.clone(),
+                        arbitration_run_id: arbitration_run_id.as_str().to_string(),
+                        arbiter_agent_id,
+                        attempts_used: attempt,
+                        outcome: ArbitrationOutcome::Rejected,
+                        verified_awaiting_human_approval: false,
+                        primary_mutated: false,
+                        later_ordinary_merge_apply_required: true,
+                        candidate_artifact: None,
+                        candidate_sha256: None,
+                        neutral_worktree_branch: None,
+                        reason: reason.clone(),
+                    });
+                    if attempt == context.policy.max_attempts_per_pair {
+                        failure_reason = Some(reason);
+                    }
+                }
+            }
+        }
+
+        if let Some(record) = last_record {
+            records.push(record);
+        }
+        if pair_succeeded {
+            if let (Some(arbiter_id), Some(patch_bytes)) = (pair_arbiter_id, pair_patch) {
+                let mut combined_paths = left_paths;
+                combined_paths.extend(right_paths);
+                let normalized_combined = normalize_claim_paths(combined_paths)?;
+                let target_group_id = match (left_group, right_group) {
+                    (Some(lg), _) => lg,
+                    (None, Some(rg)) => rg,
+                    (None, None) => {
+                        let gid = next_group_id;
+                        next_group_id = next_group_id.saturating_add(1);
+                        gid
+                    }
+                };
+                let mut members = BTreeSet::new();
+                if let Some(lg) = left_group {
+                    if let Some(existing) = groups.remove(&lg) {
+                        members.extend(existing.member_agents);
+                    }
+                }
+                if let Some(rg) = right_group {
+                    if let Some(existing) = groups.remove(&rg) {
+                        members.extend(existing.member_agents);
+                    }
+                }
+                members.insert(pair.left_agent_id);
+                members.insert(pair.right_agent_id);
+                members.insert(arbiter_id.clone());
+                for member in &members {
+                    agent_to_group.insert(member.clone(), target_group_id);
+                }
+                groups.insert(
+                    target_group_id,
+                    ResolvedArbitrationGroup {
+                        arbiter_agent_id: arbiter_id,
+                        combined_paths: normalized_combined,
+                        patch_bytes,
+                        member_agents: members,
+                    },
+                );
+            } else {
+                all_resolved = false;
+                failure_reason = Some(
+                    "neutral arbitration succeeded without returning a candidate patch".to_string(),
+                );
+                break;
+            }
+        } else {
+            all_resolved = false;
+            break;
+        }
+    }
+
+    let mut group_candidate_patch_artifacts = Vec::new();
+    let mut unified_candidate_patch_artifact = None;
+    let mut unified_candidate_sha256 = None;
+    let mut unified_arbiter_agent_id = None;
+
+    // Publish per-group and composite unified candidate patches ONLY when every
+    // conflicting group succeeded cleanly without primary mutation.
+    if all_resolved && !primary_mutated && !groups.is_empty() {
+        let ordered_groups: Vec<&ResolvedArbitrationGroup> = groups.values().collect();
+        match compose_disjoint_group_patches(&ordered_groups).and_then(|composite| {
+            executor
+                .verify_composite_patch(context.repo, &composite)
+                .map(|()| composite)
+        }) {
+            Ok(composite_bytes) => {
+                if ordered_groups.len() > 1 {
+                    for (idx, group) in ordered_groups.iter().enumerate() {
+                        let group_path =
+                            format!("reports/arbitration-group-{}-candidate.patch", idx + 1);
+                        if let Some(active_writer) = writer.as_deref_mut() {
+                            active_writer.write_bytes(
+                                &group_path,
+                                &group.patch_bytes,
+                                ArtifactFileDisposition::PrivateEvidence,
+                            )?;
+                        }
+                        if let Some(rec) = records
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.arbiter_agent_id == group.arbiter_agent_id)
+                        {
+                            rec.candidate_artifact = Some(group_path.clone());
+                        }
+                        group_candidate_patch_artifacts.push(group_path);
+                    }
+                } else if let Some(only_group) = ordered_groups.first() {
+                    if let Some(rec) = records
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.arbiter_agent_id == only_group.arbiter_agent_id)
+                    {
+                        rec.candidate_artifact =
+                            Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH.to_string());
+                    }
+                }
+                let computed = sha256_hex(&composite_bytes);
+                if let Some(active_writer) = writer.as_deref_mut() {
+                    let record = active_writer.write_bytes(
+                        IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH,
+                        &composite_bytes,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                    unified_candidate_patch_artifact =
+                        Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH.to_string());
+                    unified_candidate_sha256 = Some(record.sha256);
+                } else {
+                    unified_candidate_patch_artifact =
+                        Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH.to_string());
+                    unified_candidate_sha256 = Some(computed);
+                }
+                unified_arbiter_agent_id = ordered_groups
+                    .last()
+                    .map(|group| group.arbiter_agent_id.clone());
+            }
+            Err(err) => {
+                all_resolved = false;
+                failure_reason = Some(format!(
+                    "composite unified arbitration candidate verification failed: {err:#}"
+                ));
+            }
+        }
+    }
+
+    // Retire completed temporary neutral arbitration worktrees cleanly so
+    // sequential runs in the same repository never accumulate or collide.
+    for arbiter_id in &created_arbiter_ids {
+        let _ = executor.cleanup_neutral_worktree(context.repo, arbiter_id, true);
+    }
+
+    let status = if !all_resolved || primary_mutated {
+        RunMergeArbitrationQueueStatus::Failed
+    } else if any_awaiting_human_approval {
+        RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+    } else {
+        RunMergeArbitrationQueueStatus::Resolved
+    };
+
+    let result = RunMergeArbitrationQueueResult {
+        status,
+        records,
+        group_candidate_patch_artifacts,
+        unified_candidate_patch_artifact,
+        unified_candidate_sha256,
+        unified_arbiter_agent_id,
+        all_resolved,
+        primary_mutated,
+        failure_reason,
+    };
+    if let Some(active_writer) = writer {
+        active_writer.write_json(
+            IN_RUN_ARBITRATION_QUEUE_REPORT_PATH,
+            &result,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+    }
+    Ok(result)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateValidationCommand {
     pub command: String,
@@ -297,6 +1302,13 @@ pub struct MergeArbitrationOptions {
     /// honored. Distinct from `run_id`, which remains the fresh merge
     /// arbitration artifact id. `None` means do not read run artifacts.
     pub source_run_id: Option<RunId>,
+}
+
+/// Computes the primary repository's tamper-evident state digest from any path
+/// inside the repository without mutating repository state.
+pub(crate) fn primary_state_sha256_for_repo(repo: &Path) -> Result<String> {
+    let repo_root = discover_primary_repo_root(repo)?;
+    primary_state_sha256(&repo_root)
 }
 
 /// Fail-closed DecisionRef check used by merge arbitration.
@@ -2876,6 +3888,24 @@ pub(crate) fn capture_exact_base_worktree_with_write_lease(
     write_lease: &ManagedWorktreeWriteLease,
     base: Oid,
 ) -> Result<ExactBaseWorktreeSnapshot> {
+    capture_guarded_exact_base_worktree(
+        repo,
+        agent_id,
+        claimed_paths,
+        write_lease,
+        base,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn capture_guarded_exact_base_worktree(
+    repo: &Path,
+    agent_id: &str,
+    claimed_paths: &[PathBuf],
+    write_lease: &ManagedWorktreeWriteLease,
+    base: Oid,
+    check_paths: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<ExactBaseWorktreeSnapshot> {
     let repo_root = discover_primary_repo_root(repo)?;
     let manager = WorktreeManager::new(&repo_root);
     manager.verify_write_execution_lease(agent_id, write_lease)?;
@@ -2898,6 +3928,7 @@ pub(crate) fn capture_exact_base_worktree_with_write_lease(
         .into_iter()
         .map(|change| change.path)
         .collect::<Vec<_>>();
+    check_paths(&changed_paths)?;
     let claimed = normalize_claim_paths(claimed_paths.to_vec())?;
     let unclaimed = unclaimed_paths(&changed_paths, &claimed);
     if !unclaimed.is_empty() {
@@ -2936,12 +3967,14 @@ fn collect_agent_result_from_verified_record(
         .with_context(|| format!("failed to open agent worktree {}", record.path.display()))?;
 
     let claimed_paths = normalize_claim_paths(options.claimed_paths)?;
+    let frozen_contract = WorktreeManager::new(&repo_root).frozen_contract_base(record)?;
     let snapshot = capture_consistent_candidate_snapshot(
         &primary_repo,
         &agent_repo,
         record,
         repo_root,
         local_git,
+        frozen_contract.as_ref(),
     )?;
     let snapshot_tree = snapshot.snapshot_tree;
     let metadata = snapshot.metadata;
@@ -3456,7 +4489,30 @@ fn recapture_candidate_snapshot_entries(
         .transpose()
         .context("candidate agent head is invalid")?;
     let base = collection_base_oid(&candidate.metadata)?;
+    let worktree = WorktreeRecord {
+        name: candidate.metadata.agent_id.clone(),
+        path: candidate.metadata.worktree_path.clone(),
+        branch: candidate.metadata.branch.clone(),
+    };
+    let frozen_contract = WorktreeManager::new(&candidate.metadata.primary_repo_root)
+        .frozen_contract_base(&worktree)?;
     let captured = capture_matching_decomposition_snapshot(local_git, |local_git| {
+        if let Some(contract) = &frozen_contract {
+            let primary = candidate
+                .metadata
+                .primary_head
+                .as_deref()
+                .context("frozen contract merge target has no HEAD")?;
+            return project_frozen_contract_candidate(
+                &agent_repo,
+                &worktree.path,
+                Oid::from_str(primary)?,
+                agent_head,
+                contract,
+                local_git,
+            )
+            .map(Some);
+        }
         snapshot_worktree_candidate_from_base_with_local_git_options(
             &agent_repo,
             &candidate.metadata.worktree_path,
@@ -4093,6 +5149,7 @@ fn capture_consistent_candidate_snapshot(
     record: &WorktreeRecord,
     primary_repo_root: PathBuf,
     local_git: MergeLocalGitOptions,
+    frozen_contract: Option<&crate::worktree::FrozenContractBase>,
 ) -> Result<CandidateRepositorySnapshot> {
     capture_two_matching(|| {
         capture_candidate_snapshot_once(
@@ -4101,6 +5158,7 @@ fn capture_consistent_candidate_snapshot(
             record,
             primary_repo_root.clone(),
             local_git,
+            frozen_contract,
         )
     })
 }
@@ -4132,23 +5190,41 @@ fn capture_candidate_snapshot_once(
     record: &WorktreeRecord,
     primary_repo_root: PathBuf,
     local_git: MergeLocalGitOptions,
+    frozen_contract: Option<&crate::worktree::FrozenContractBase>,
 ) -> Result<Option<CandidateRepositorySnapshot>> {
     let before = capture_candidate_boundary(primary_repo, agent_repo)?;
-    let metadata = metadata_from_heads(
+    let mut metadata = metadata_from_heads(
         primary_repo,
         record,
         primary_repo_root,
         before.primary_head,
         before.agent_head,
     )?;
-    let base_oid = collection_base_oid(&metadata)?;
-    let mut captured = snapshot_worktree_candidate_from_base_with_local_git_options(
-        agent_repo,
-        &record.path,
-        before.agent_head,
-        base_oid,
-        local_git,
-    )?;
+    let mut captured = if let Some(contract) = frozen_contract {
+        let primary = before
+            .primary_head
+            .context("contract merge target has no HEAD")?;
+        let captured = project_frozen_contract_candidate(
+            agent_repo,
+            &record.path,
+            primary,
+            before.agent_head,
+            contract,
+            local_git,
+        )?;
+        // The projected tree and patch are both evaluated against this HEAD.
+        metadata.merge_base = Some(primary.to_string());
+        metadata.base_matches_primary = Some(true);
+        captured
+    } else {
+        snapshot_worktree_candidate_from_base_with_local_git_options(
+            agent_repo,
+            &record.path,
+            before.agent_head,
+            collection_base_oid(&metadata)?,
+            local_git,
+        )?
+    };
     preserve_untracked_change_kinds(&before.worktree_status, &mut captured.changes)?;
     let after = capture_candidate_boundary(primary_repo, agent_repo)?;
     if before != after {
@@ -4536,7 +5612,617 @@ fn snapshot_worktree_candidate_from_base_with_index_and_local_git_options(
 include!("merge/part2.rs");
 include!("merge/part3.rs");
 
+mod frozen_contract;
+use frozen_contract::project_frozen_contract_candidate;
+pub(crate) use frozen_contract::verify_frozen_checkout;
 pub(crate) mod held_out;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod closed_loop_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct FakeArbitrationExecutor {
+        primary_digests: RefCell<Vec<String>>,
+        outcomes: RefCell<Vec<Result<InRunPairArbitrationOutput>>>,
+        recorded_sides: RefCell<Vec<[String; 2]>>,
+        recorded_arbiter_ids: RefCell<Vec<String>>,
+        verified_composite_patches: RefCell<Vec<Vec<u8>>>,
+        cleaned_up_worktrees: RefCell<Vec<String>>,
+    }
+
+    impl FakeArbitrationExecutor {
+        fn new(
+            primary_digests: Vec<String>,
+            outcomes: Vec<Result<InRunPairArbitrationOutput>>,
+        ) -> Self {
+            Self {
+                primary_digests: RefCell::new(primary_digests),
+                outcomes: RefCell::new(outcomes),
+                recorded_sides: RefCell::new(Vec::new()),
+                recorded_arbiter_ids: RefCell::new(Vec::new()),
+                verified_composite_patches: RefCell::new(Vec::new()),
+                cleaned_up_worktrees: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl InRunArbitrationExecutor for FakeArbitrationExecutor {
+        fn verify_clean_primary_and_digest(&self, _repo: &Path) -> Result<String> {
+            let mut digests = self.primary_digests.borrow_mut();
+            if digests.len() > 1 {
+                Ok(digests.remove(0))
+            } else {
+                Ok(digests.first().cloned().unwrap_or_else(|| "a".repeat(64)))
+            }
+        }
+
+        fn arbitrate_pair(
+            &self,
+            options: MergeArbitrationOptions,
+        ) -> Result<InRunPairArbitrationOutput> {
+            self.recorded_sides.borrow_mut().push([
+                options.sides[0].source_identity(),
+                options.sides[1].source_identity(),
+            ]);
+            self.recorded_arbiter_ids
+                .borrow_mut()
+                .push(options.arbiter_agent_id);
+            let mut outcomes = self.outcomes.borrow_mut();
+            if outcomes.is_empty() {
+                bail!("unexpected extra arbitration call");
+            }
+            outcomes.remove(0)
+        }
+
+        fn verify_composite_patch(&self, _repo: &Path, composite_patch: &[u8]) -> Result<()> {
+            self.verified_composite_patches
+                .borrow_mut()
+                .push(composite_patch.to_vec());
+            Ok(())
+        }
+
+        fn cleanup_neutral_worktree(
+            &self,
+            _repo: &Path,
+            arbiter_agent_id: &str,
+            _delete_branch: bool,
+        ) -> Result<()> {
+            self.cleaned_up_worktrees
+                .borrow_mut()
+                .push(arbiter_agent_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn valid_policy(auto_approve: bool) -> MergeArbitrationCoordinationPolicy {
+        MergeArbitrationCoordinationPolicy {
+            enabled: true,
+            max_attempts_per_pair: 2,
+            max_pairs_per_run: 4,
+            validation_commands: vec!["cargo check".to_string()],
+            auto_approve_verified_candidate: auto_approve,
+        }
+    }
+
+    #[test]
+    fn merge_arbitration_policy_defaults_off_and_validates_bounds() {
+        let default = MergeArbitrationCoordinationPolicy::default();
+        assert!(!default.enabled);
+        default
+            .validate()
+            .expect("default disabled policy is valid");
+
+        let mut empty_cmds = valid_policy(false);
+        empty_cmds.validation_commands.clear();
+        assert!(empty_cmds.validate().is_err());
+
+        let mut zero_attempts = valid_policy(false);
+        zero_attempts.max_attempts_per_pair = 0;
+        assert!(zero_attempts.validate().is_err());
+
+        let mut excessive_pairs = valid_policy(false);
+        excessive_pairs.max_pairs_per_run = MAX_ARBITRATION_PAIRS_CEILING + 1;
+        assert!(excessive_pairs.validate().is_err());
+
+        valid_policy(true).validate().expect("valid policy");
+    }
+
+    #[test]
+    fn in_run_merge_arbitration_queue_folds_conflicts_into_unified_patch_without_mutating_primary(
+    ) -> Result<()> {
+        let run_id = RunId::new("run-arb-fold")?;
+        let candidates = vec![
+            SiblingCandidateEntry {
+                agent_id: "worker-a".to_string(),
+                claimed_paths: vec![PathBuf::from("src/shared.rs")],
+                changed_paths: vec![PathBuf::from("src/shared.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "worker-b".to_string(),
+                claimed_paths: vec![PathBuf::from("src/shared.rs")],
+                changed_paths: vec![PathBuf::from("src/shared.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "worker-c".to_string(),
+                claimed_paths: vec![PathBuf::from("src/shared.rs")],
+                changed_paths: vec![PathBuf::from("src/shared.rs")],
+            },
+        ];
+
+        // Default-off policy is a clean no-op.
+        let disabled = MergeArbitrationCoordinationPolicy::default();
+        let noop_exec = FakeArbitrationExecutor::new(vec!["1".repeat(64)], Vec::new());
+        let noop_ctx = InRunMergeArbitrationContext {
+            repo: Path::new("."),
+            parent_run_id: &run_id,
+            policy: &disabled,
+            megafile_policy: None,
+            candidates: &candidates,
+            budget_allows_arbitration: true,
+            circuit_breaker_open: false,
+            codex_bin: Path::new("codex"),
+            timeout: Duration::from_secs(60),
+            worktree_root: None,
+            machine_global_config: Path::new("config.toml"),
+            machine_global_runtime_root_id: "root-1",
+        };
+        let noop_res =
+            execute_in_run_merge_arbitration_queue_with_executor(&noop_ctx, None, &noop_exec)?;
+        assert_eq!(noop_res.status, RunMergeArbitrationQueueStatus::NoConflicts);
+        assert!(noop_res.all_resolved);
+        assert!(noop_res.records.is_empty());
+
+        // Enabled policy folds (worker-a, worker-b) -> arbiter-<run>-p1-a1, then (arbiter-<run>-p1-a1, worker-c) -> arbiter-<run>-p2-a1.
+        let expected_p1 = scoped_arbitration_worktree_id(&run_id, 0, 1)?;
+        let expected_p2 = scoped_arbitration_worktree_id(&run_id, 1, 1)?;
+        let policy = valid_policy(true);
+        let exec = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Accepted,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-p1".to_string()),
+                    candidate_patch: Some(
+                        b"diff --git a/src/shared.rs b/src/shared.rs\n+ab\n".to_vec(),
+                    ),
+                    candidate_sha256: None,
+                    reason: "preserved both A and B".to_string(),
+                }),
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Accepted,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-p2".to_string()),
+                    candidate_patch: Some(
+                        b"diff --git a/src/shared.rs b/src/shared.rs\n+abc\n".to_vec(),
+                    ),
+                    candidate_sha256: None,
+                    reason: "preserved AB and C".to_string(),
+                }),
+            ],
+        );
+        let ctx = InRunMergeArbitrationContext {
+            repo: Path::new("."),
+            parent_run_id: &run_id,
+            policy: &policy,
+            megafile_policy: None,
+            candidates: &candidates,
+            budget_allows_arbitration: true,
+            circuit_breaker_open: false,
+            codex_bin: Path::new("codex"),
+            timeout: Duration::from_secs(60),
+            worktree_root: None,
+            machine_global_config: Path::new("config.toml"),
+            machine_global_runtime_root_id: "root-1",
+        };
+        let result = execute_in_run_merge_arbitration_queue_with_executor(&ctx, None, &exec)?;
+        assert_eq!(result.status, RunMergeArbitrationQueueStatus::Resolved);
+        assert!(result.all_resolved);
+        assert!(!result.primary_mutated);
+        assert_eq!(result.records.len(), 2);
+        assert_eq!(
+            result.unified_candidate_patch_artifact.as_deref(),
+            Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH)
+        );
+        assert!(result.unified_candidate_sha256.is_some());
+        assert_eq!(
+            result.unified_arbiter_agent_id.as_deref(),
+            Some(expected_p2.as_str())
+        );
+        // Verify second pair folded the unified neutral candidate from pair 1 with worker-c.
+        let sides = exec.recorded_sides.borrow();
+        assert_eq!(sides.len(), 2);
+        assert_eq!(sides[0], ["worker-a", "worker-b"]);
+        assert_eq!(sides[1], [expected_p1.as_str(), "worker-c"]);
+        // Verify temporary neutral worktrees were retired cleanly.
+        assert_eq!(
+            exec.cleaned_up_worktrees.borrow().as_slice(),
+            &[expected_p1, expected_p2]
+        );
+        assert!(result
+            .records
+            .iter()
+            .all(|r| !r.primary_mutated && r.later_ordinary_merge_apply_required));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_in_run_arbitration_preserves_multiple_disjoint_conflict_groups_and_withholds_on_failure(
+    ) -> Result<()> {
+        let run_id = RunId::new("run-arb-multigroup")?;
+        let candidates = vec![
+            SiblingCandidateEntry {
+                agent_id: "lane-a".to_string(),
+                claimed_paths: vec![PathBuf::from("src/foo.rs")],
+                changed_paths: vec![PathBuf::from("src/foo.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "lane-b".to_string(),
+                claimed_paths: vec![PathBuf::from("src/foo.rs")],
+                changed_paths: vec![PathBuf::from("src/foo.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "lane-c".to_string(),
+                claimed_paths: vec![PathBuf::from("src/bar.rs")],
+                changed_paths: vec![PathBuf::from("src/bar.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "lane-d".to_string(),
+                claimed_paths: vec![PathBuf::from("src/bar.rs")],
+                changed_paths: vec![PathBuf::from("src/bar.rs")],
+            },
+        ];
+        let patch_ab = b"diff --git a/src/foo.rs b/src/foo.rs\n+resolved_ab\n".to_vec();
+        let patch_cd = b"diff --git a/src/bar.rs b/src/bar.rs\n+resolved_cd\n".to_vec();
+        let policy = valid_policy(true);
+        let exec = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Accepted,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-ab".to_string()),
+                    candidate_patch: Some(patch_ab.clone()),
+                    candidate_sha256: None,
+                    reason: "preserved A and B".to_string(),
+                }),
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Accepted,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-cd".to_string()),
+                    candidate_patch: Some(patch_cd.clone()),
+                    candidate_sha256: None,
+                    reason: "preserved C and D".to_string(),
+                }),
+            ],
+        );
+        let ctx = InRunMergeArbitrationContext {
+            repo: Path::new("."),
+            parent_run_id: &run_id,
+            policy: &policy,
+            megafile_policy: None,
+            candidates: &candidates,
+            budget_allows_arbitration: true,
+            circuit_breaker_open: false,
+            codex_bin: Path::new("codex"),
+            timeout: Duration::from_secs(60),
+            worktree_root: None,
+            machine_global_config: Path::new("config.toml"),
+            machine_global_runtime_root_id: "root-1",
+        };
+        let result = execute_in_run_merge_arbitration_queue_with_executor(&ctx, None, &exec)?;
+        assert_eq!(result.status, RunMergeArbitrationQueueStatus::Resolved);
+        assert!(result.all_resolved);
+        assert_eq!(result.group_candidate_patch_artifacts.len(), 2);
+        assert_eq!(
+            result.unified_candidate_patch_artifact.as_deref(),
+            Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH)
+        );
+        let composite_patches = exec.verified_composite_patches.borrow();
+        assert_eq!(composite_patches.len(), 1);
+        let composite_text = String::from_utf8_lossy(&composite_patches[0]);
+        assert!(
+            composite_text.contains("src/foo.rs") && composite_text.contains("+resolved_ab"),
+            "composite unified candidate dropped group (A, B): {composite_text}"
+        );
+        assert!(
+            composite_text.contains("src/bar.rs") && composite_text.contains("+resolved_cd"),
+            "composite unified candidate dropped group (C, D): {composite_text}"
+        );
+        assert_eq!(
+            result.unified_candidate_sha256.as_deref(),
+            Some(sha256_hex(&composite_patches[0]).as_str())
+        );
+
+        // If pair 2 fails after pair 1 succeeded, unified-arbitration-candidate.patch MUST NOT be published.
+        let exec_partial_fail = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Accepted,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-ab".to_string()),
+                    candidate_patch: Some(patch_ab),
+                    candidate_sha256: None,
+                    reason: "preserved A and B".to_string(),
+                }),
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Rejected,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-cd-1".to_string()),
+                    candidate_patch: None,
+                    candidate_sha256: None,
+                    reason: "validation failed 1".to_string(),
+                }),
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Rejected,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-cd-2".to_string()),
+                    candidate_patch: None,
+                    candidate_sha256: None,
+                    reason: "validation failed 2".to_string(),
+                }),
+            ],
+        );
+        let partial_res =
+            execute_in_run_merge_arbitration_queue_with_executor(&ctx, None, &exec_partial_fail)?;
+        assert_eq!(partial_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!partial_res.all_resolved);
+        assert!(partial_res.unified_candidate_patch_artifact.is_none());
+        assert!(partial_res.unified_candidate_sha256.is_none());
+        assert!(exec_partial_fail
+            .verified_composite_patches
+            .borrow()
+            .is_empty());
+        assert!(partial_res.records.iter().all(
+            |r| r.candidate_artifact.as_deref() != Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_in_run_arbitration_handles_auto_approve_false_and_distinct_run_ids() -> Result<()>
+    {
+        let run_a = RunId::new("run-2026-12-30-very-long-shared-prefix-alpha")?;
+        let run_b = RunId::new("run-2026-12-30-very-long-shared-prefix-beta")?;
+        let id_a = scoped_arbitration_worktree_id(&run_a, 0, 1)?;
+        let id_b = scoped_arbitration_worktree_id(&run_b, 0, 1)?;
+        assert_ne!(id_a, id_b);
+        assert!(id_a.starts_with("arbiter-"));
+        assert!(id_b.starts_with("arbiter-"));
+
+        let candidates = vec![
+            SiblingCandidateEntry {
+                agent_id: "lane-a".to_string(),
+                claimed_paths: vec![PathBuf::from("src/lib.rs")],
+                changed_paths: vec![PathBuf::from("src/lib.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "lane-b".to_string(),
+                claimed_paths: vec![PathBuf::from("src/lib.rs")],
+                changed_paths: vec![PathBuf::from("src/lib.rs")],
+            },
+        ];
+
+        // auto_approve_verified_candidate = false with a preserved, validated candidate -> VerifiedAwaitingHumanApproval (non-failing!).
+        let manual_policy = valid_policy(false);
+        let exec_awaiting = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![Ok(InRunPairArbitrationOutput {
+                outcome: ArbitrationOutcome::Escalated,
+                verified_awaiting_human_approval: true,
+                primary_mutated: false,
+                later_ordinary_merge_apply_required: true,
+                neutral_worktree_branch: Some("mars/neutral-await".to_string()),
+                candidate_patch: Some(
+                    b"diff --git a/src/lib.rs b/src/lib.rs\n+validated_candidate\n".to_vec(),
+                ),
+                candidate_sha256: None,
+                reason:
+                    "candidate is preserved and validated but awaits explicit arbitration approval"
+                        .to_string(),
+            })],
+        );
+        let ctx_awaiting = InRunMergeArbitrationContext {
+            repo: Path::new("."),
+            parent_run_id: &run_a,
+            policy: &manual_policy,
+            megafile_policy: None,
+            candidates: &candidates,
+            budget_allows_arbitration: true,
+            circuit_breaker_open: false,
+            codex_bin: Path::new("codex"),
+            timeout: Duration::from_secs(60),
+            worktree_root: None,
+            machine_global_config: Path::new("config.toml"),
+            machine_global_runtime_root_id: "root-1",
+        };
+        let awaiting_res = execute_in_run_merge_arbitration_queue_with_executor(
+            &ctx_awaiting,
+            None,
+            &exec_awaiting,
+        )?;
+        assert_eq!(
+            awaiting_res.status,
+            RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+        );
+        assert!(awaiting_res.all_resolved);
+        assert!(awaiting_res.failure_reason.is_none());
+        assert_eq!(
+            awaiting_res.unified_candidate_patch_artifact.as_deref(),
+            Some(IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH)
+        );
+        assert!(awaiting_res.records[0].verified_awaiting_human_approval);
+
+        // Unarbitrable conflict (Escalated without a verified candidate) stays Failed.
+        let exec_unarbitrable = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![Ok(InRunPairArbitrationOutput {
+                outcome: ArbitrationOutcome::Escalated,
+                verified_awaiting_human_approval: false,
+                primary_mutated: false,
+                later_ordinary_merge_apply_required: true,
+                neutral_worktree_branch: Some("mars/neutral-escalated".to_string()),
+                candidate_patch: None,
+                candidate_sha256: None,
+                reason: "semantic conflict is unarbitrable".to_string(),
+            })],
+        );
+        let failed_res = execute_in_run_merge_arbitration_queue_with_executor(
+            &ctx_awaiting,
+            None,
+            &exec_unarbitrable,
+        )?;
+        assert_eq!(failed_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!failed_res.all_resolved);
+        assert!(failed_res.failure_reason.is_some());
+        assert!(failed_res.unified_candidate_patch_artifact.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn in_run_merge_arbitration_queue_fails_closed_on_breaker_budget_retry_and_primary_drift(
+    ) -> Result<()> {
+        let run_id = RunId::new("run-arb-fail")?;
+        let candidates = vec![
+            SiblingCandidateEntry {
+                agent_id: "lane-a".to_string(),
+                claimed_paths: vec![PathBuf::from("src/lib.rs")],
+                changed_paths: vec![PathBuf::from("src/lib.rs")],
+            },
+            SiblingCandidateEntry {
+                agent_id: "lane-b".to_string(),
+                claimed_paths: vec![PathBuf::from("src/lib.rs")],
+                changed_paths: vec![PathBuf::from("src/lib.rs")],
+            },
+        ];
+        let policy = valid_policy(true);
+
+        // Open circuit breaker fails closed before invoking arbitration.
+        let exec_breaker = FakeArbitrationExecutor::new(vec!["a".repeat(64)], Vec::new());
+        let ctx_breaker = InRunMergeArbitrationContext {
+            repo: Path::new("."),
+            parent_run_id: &run_id,
+            policy: &policy,
+            megafile_policy: None,
+            candidates: &candidates,
+            budget_allows_arbitration: true,
+            circuit_breaker_open: true,
+            codex_bin: Path::new("codex"),
+            timeout: Duration::from_secs(60),
+            worktree_root: None,
+            machine_global_config: Path::new("config.toml"),
+            machine_global_runtime_root_id: "root-1",
+        };
+        let breaker_res = execute_in_run_merge_arbitration_queue_with_executor(
+            &ctx_breaker,
+            None,
+            &exec_breaker,
+        )?;
+        assert_eq!(breaker_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!breaker_res.all_resolved);
+        assert!(!breaker_res.primary_mutated);
+        assert!(breaker_res
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("circuit breaker")));
+
+        // Exhausted budget fails closed before invoking arbitration.
+        let exec_budget = FakeArbitrationExecutor::new(vec!["a".repeat(64)], Vec::new());
+        let ctx_budget = InRunMergeArbitrationContext {
+            budget_allows_arbitration: false,
+            circuit_breaker_open: false,
+            ..ctx_breaker
+        };
+        let budget_res =
+            execute_in_run_merge_arbitration_queue_with_executor(&ctx_budget, None, &exec_budget)?;
+        assert_eq!(budget_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!budget_res.all_resolved);
+        assert!(budget_res
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("budget")));
+
+        // Unarbitrable conflict exhausts max_attempts_per_pair (2) and fails closed.
+        let exec_reject = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64)],
+            vec![
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Rejected,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-1".to_string()),
+                    candidate_patch: None,
+                    candidate_sha256: None,
+                    reason: "validation failed attempt 1".to_string(),
+                }),
+                Ok(InRunPairArbitrationOutput {
+                    outcome: ArbitrationOutcome::Rejected,
+                    verified_awaiting_human_approval: false,
+                    primary_mutated: false,
+                    later_ordinary_merge_apply_required: true,
+                    neutral_worktree_branch: Some("mars/neutral-2".to_string()),
+                    candidate_patch: None,
+                    candidate_sha256: None,
+                    reason: "validation failed attempt 2".to_string(),
+                }),
+            ],
+        );
+        let ctx_ok = InRunMergeArbitrationContext {
+            budget_allows_arbitration: true,
+            circuit_breaker_open: false,
+            ..ctx_breaker
+        };
+        let reject_res =
+            execute_in_run_merge_arbitration_queue_with_executor(&ctx_ok, None, &exec_reject)?;
+        assert_eq!(reject_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!reject_res.all_resolved);
+        assert_eq!(reject_res.records.len(), 1);
+        assert_eq!(reject_res.records[0].attempts_used, 2);
+
+        // Primary worktree drift during arbitration immediately aborts fail-closed.
+        let exec_drift = FakeArbitrationExecutor::new(
+            vec!["a".repeat(64), "b".repeat(64)],
+            vec![Ok(InRunPairArbitrationOutput {
+                outcome: ArbitrationOutcome::Accepted,
+                verified_awaiting_human_approval: false,
+                primary_mutated: false,
+                later_ordinary_merge_apply_required: true,
+                neutral_worktree_branch: Some("mars/neutral-drift".to_string()),
+                candidate_patch: Some(b"diff".to_vec()),
+                candidate_sha256: None,
+                reason: "ok".to_string(),
+            })],
+        );
+        let drift_res =
+            execute_in_run_merge_arbitration_queue_with_executor(&ctx_ok, None, &exec_drift)?;
+        assert_eq!(drift_res.status, RunMergeArbitrationQueueStatus::Failed);
+        assert!(!drift_res.all_resolved);
+        assert!(drift_res.primary_mutated);
+        assert!(drift_res.unified_candidate_patch_artifact.is_none());
+        assert!(drift_res
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("primary worktree state changed")));
+        Ok(())
+    }
+}

@@ -7,6 +7,7 @@
 //! reconciliation. First-key consumer registration is a separate compile-time
 //! wiring step outside this module.
 
+pub use crate::follow_up_queue::DecisionFollowUpCandidate;
 use crate::{
     artifacts::{
         repository_auth_writer, repository_authenticator_key_only,
@@ -17,15 +18,62 @@ use crate::{
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
     decision_claim::{
-        detect_decision_contradictions, DecisionClaim, DecisionRecord, DecisionRegistry,
-        DecisionRegistrySnapshot, DecisionScope,
+        detect_decision_contradictions, DecisionClaim, DecisionClaimStatus,
+        DecisionReconciliationOutcome, DecisionRecord, DecisionRegistry, DecisionRegistrySnapshot,
+        DecisionScope, DecisionSupersessionOutcome,
     },
+    decision_ref::{
+        collect_tracked_decision_invalidation_report, DecisionInvalidationReport, DecisionRef,
+    },
+    follow_up_queue::decision_invalidation_follow_up_candidates_with_truncation,
     safe_state::SafeRoot,
     state_journal::JournalSpec,
+    supervise::{
+        escalation::{
+            decision_invalidation_escalation_proposals_with_truncation, EscalationProposal,
+        },
+        AgentRole,
+    },
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Structured downstream invalidation targets produced when a decision changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionPropagationReport {
+    pub invalidation: DecisionInvalidationReport,
+    pub follow_up_candidates: Vec<DecisionFollowUpCandidate>,
+    pub follow_up_candidates_truncated: bool,
+    pub escalation_proposals: Vec<EscalationProposal>,
+    pub escalation_proposals_truncated: bool,
+    pub truncated: bool,
+}
+
+/// Result of resolving an open claim together with downstream invalidation propagation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionResolveWithPropagation {
+    pub record: DecisionRecord,
+    pub propagation: DecisionPropagationReport,
+}
+
+/// Result of reconciling an existing decision together with downstream invalidation propagation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionReconciliationWithPropagation {
+    pub outcome: DecisionReconciliationOutcome,
+    pub propagation: DecisionPropagationReport,
+}
+
+/// Result of superseding a decision together with downstream invalidation propagation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSupersessionWithPropagation {
+    pub outcome: DecisionSupersessionOutcome,
+    pub propagation: DecisionPropagationReport,
+}
 
 /// Direct child of Git-common `maco/state` reserved for decision-registry snapshots.
 pub const DECISION_STORE_STATE_NAMESPACE: &str = "authenticated-decision-registry-v1";
@@ -246,6 +294,211 @@ impl DecisionStore {
                     scope.clone(),
                 )
                 .map_err(Into::into)
+        })
+    }
+
+    /// Resolves an open claim and immediately scans tracked source citations
+    /// for `question_key`, emitting structured invalidation targets, bounded
+    /// follow-up candidates, and escalation proposals for any stale citing files.
+    pub fn resolve_claim_with_propagation(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        resolution: impl AsRef<str>,
+        scope: DecisionScope,
+        origin_role: AgentRole,
+    ) -> Result<DecisionResolveWithPropagation> {
+        let record = self.resolve_claim(question_key, deciding_assignment, resolution, scope)?;
+        let propagation = self.propagate_invalidation_for_decision(
+            record.question_key(),
+            None,
+            Some(record.resolution()),
+            record.deciding_assignment(),
+            origin_role,
+        )?;
+        Ok(DecisionResolveWithPropagation {
+            record,
+            propagation,
+        })
+    }
+
+    /// Reconciles an existing claim or resolved record to a new resolution,
+    /// preserving the previous active record's scope when `scope` is `None`,
+    /// persists the contradiction-checked snapshot, and automatically emits
+    /// downstream invalidation targets, bounded follow-up candidates, and
+    /// escalation proposals for tracked source files carrying stale citations.
+    pub fn reconcile_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: impl AsRef<str>,
+        scope: Option<DecisionScope>,
+        origin_role: AgentRole,
+    ) -> Result<DecisionReconciliationWithPropagation> {
+        let question_key = question_key.as_ref().to_string();
+        let deciding_assignment = deciding_assignment.as_ref().to_string();
+        let new_resolution = new_resolution.as_ref().to_string();
+        let outcome = self.mutate_registry(|registry| {
+            registry
+                .reconcile_decision(
+                    &question_key,
+                    &deciding_assignment,
+                    &new_resolution,
+                    scope.clone(),
+                )
+                .map_err(Into::into)
+        })?;
+        let propagation = self.propagate_invalidation_for_decision(
+            &outcome.question_key,
+            outcome.previous_resolution.as_deref(),
+            Some(outcome.new_resolution.as_str()),
+            outcome.record.deciding_assignment(),
+            origin_role,
+        )?;
+        Ok(DecisionReconciliationWithPropagation {
+            outcome,
+            propagation,
+        })
+    }
+
+    /// Supersedes an existing claim or resolved record (optionally replacing it
+    /// with a reconciled resolution and scope), persists the authenticated
+    /// snapshot, and automatically emits downstream invalidation targets,
+    /// bounded follow-up candidates, and escalation proposals for stale citing files.
+    pub fn supersede_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: Option<&str>,
+        scope: Option<DecisionScope>,
+        origin_role: AgentRole,
+    ) -> Result<DecisionSupersessionWithPropagation> {
+        let question_key = question_key.as_ref().to_string();
+        let deciding_assignment = deciding_assignment.as_ref().to_string();
+        let replacement = new_resolution.map(str::to_string);
+        let outcome = self.mutate_registry(|registry| {
+            registry
+                .supersede_decision(
+                    &question_key,
+                    &deciding_assignment,
+                    replacement.as_deref(),
+                    scope.clone(),
+                )
+                .map_err(Into::into)
+        })?;
+        let propagation = self.propagate_invalidation_for_decision(
+            &outcome.question_key,
+            outcome.previous_resolution.as_deref(),
+            outcome.new_resolution.as_deref(),
+            &deciding_assignment,
+            origin_role,
+        )?;
+        Ok(DecisionSupersessionWithPropagation {
+            outcome,
+            propagation,
+        })
+    }
+
+    /// Read-only propagation recomputation for a persisted decision question.
+    ///
+    /// Inspects the saved `DecisionStore` snapshot without mutating state and
+    /// recomputes the [`DecisionPropagationReport`] for `question_key` so
+    /// operators and supervisors can recover cleanly if a prior propagation
+    /// scan failed after persisting a decision update.
+    pub fn recompute_invalidation_for_question(
+        &self,
+        question_key: impl AsRef<str>,
+        origin_role: AgentRole,
+    ) -> Result<DecisionPropagationReport> {
+        let normalized_key = DecisionRef::new(question_key.as_ref())
+            .context("invalid decision question_key for invalidation recomputation")?
+            .question_key()
+            .to_string();
+        let snapshot = self.load_registry()?.snapshot()?;
+        let claim = snapshot
+            .claims
+            .iter()
+            .find(|claim| claim.question_key() == normalized_key);
+        let record = snapshot
+            .records
+            .iter()
+            .rev()
+            .find(|record| record.question_key() == normalized_key);
+
+        if claim.is_none() && record.is_none() {
+            bail!(
+                "decision question key '{}' is not registered in DecisionStore",
+                normalized_key
+            );
+        }
+
+        let (new_resolution, deciding_assignment) = match (claim, record) {
+            (Some(claim), _)
+                if matches!(
+                    claim.status(),
+                    DecisionClaimStatus::Open | DecisionClaimStatus::Superseded
+                ) =>
+            {
+                (None, claim.owning_assignment().to_string())
+            }
+            (_, Some(record)) => (
+                Some(record.resolution().to_string()),
+                record.deciding_assignment().to_string(),
+            ),
+            (Some(claim), None) => (
+                claim.resolution().map(str::to_string),
+                claim.owning_assignment().to_string(),
+            ),
+            (None, None) => {
+                bail!(
+                    "decision question key '{}' is not registered in DecisionStore",
+                    normalized_key
+                );
+            }
+        };
+
+        self.propagate_invalidation_for_decision(
+            &normalized_key,
+            None,
+            new_resolution.as_deref(),
+            &deciding_assignment,
+            origin_role,
+        )
+    }
+
+    /// Queries tracked source files citing `question_key` whose resolution is
+    /// stale relative to `new_resolution` (or all citing files when
+    /// `new_resolution` is `None`) and constructs bounded downstream
+    /// invalidation targets, follow-up candidates, and escalation proposals.
+    pub fn propagate_invalidation_for_decision(
+        &self,
+        question_key: &str,
+        previous_resolution: Option<&str>,
+        new_resolution: Option<&str>,
+        deciding_assignment: &str,
+        origin_role: AgentRole,
+    ) -> Result<DecisionPropagationReport> {
+        let invalidation = collect_tracked_decision_invalidation_report(
+            &self.repo_path,
+            question_key,
+            previous_resolution,
+            new_resolution,
+            deciding_assignment,
+        )?;
+        let (follow_up_candidates, follow_up_candidates_truncated) =
+            decision_invalidation_follow_up_candidates_with_truncation(&invalidation)?;
+        let (escalation_proposals, escalation_proposals_truncated) =
+            decision_invalidation_escalation_proposals_with_truncation(&invalidation, origin_role)?;
+        let truncated = invalidation.truncated
+            || follow_up_candidates_truncated
+            || escalation_proposals_truncated;
+        Ok(DecisionPropagationReport {
+            invalidation,
+            follow_up_candidates,
+            follow_up_candidates_truncated,
+            escalation_proposals,
+            escalation_proposals_truncated,
+            truncated,
         })
     }
 
@@ -677,5 +930,186 @@ mod tests {
             !state_root.join(DECISION_STORE_STATE_NAMESPACE).exists(),
             "open_existing must not create the decision-registry namespace"
         );
+    }
+
+    #[test]
+    fn tracked_citation_propagation_emits_bounded_follow_ups_and_escalations() {
+        let (_temp, repo) = repository();
+        let git_repo = Repository::open(&repo).expect("open git repo");
+        std::fs::create_dir_all(repo.join("src/api")).expect("mkdir api");
+        std::fs::create_dir_all(repo.join("src/cli")).expect("mkdir cli");
+        std::fs::write(
+            repo.join("src/api/client.rs"),
+            "// MARS_DECISION_REF(api.transport=http_v1)\npub fn send() {}\n",
+        )
+        .expect("write client");
+        std::fs::write(
+            repo.join("src/cli/runner.rs"),
+            "pub fn run() {\n    // MARS_DECISION_REF(api.transport=http_v1)\n}\n",
+        )
+        .expect("write cli");
+        std::fs::write(
+            repo.join("src/api/fresh.rs"),
+            "// MARS_DECISION_REF(api.transport=http_v2)\npub fn fresh() {}\n",
+        )
+        .expect("write fresh");
+
+        let mut index = git_repo.index().expect("open index");
+        for path in ["src/api/client.rs", "src/cli/runner.rs", "src/api/fresh.rs"] {
+            index.add_path(Path::new(path)).expect("stage file");
+        }
+        index.write().expect("write index");
+
+        let store = DecisionStore { repo_path: repo };
+        let propagation = store
+            .propagate_invalidation_for_decision(
+                "api.transport",
+                Some("http_v1"),
+                Some("http_v2"),
+                "planner-reconcile",
+                AgentRole::ChildOrchestrator,
+            )
+            .expect("propagate invalidation");
+        assert_eq!(propagation.invalidation.total_stale_citations, 2);
+        assert_eq!(
+            propagation.invalidation.target_paths,
+            vec![
+                "src/api/client.rs".to_string(),
+                "src/cli/runner.rs".to_string()
+            ]
+        );
+        assert_eq!(propagation.follow_up_candidates.len(), 2);
+        assert_eq!(propagation.escalation_proposals.len(), 2);
+        assert!(propagation
+            .escalation_proposals
+            .iter()
+            .all(|proposal| proposal.blocking));
+
+        let superseded_propagation = store
+            .propagate_invalidation_for_decision(
+                "api.transport",
+                Some("http_v2"),
+                None,
+                "planner-retire",
+                AgentRole::Supervisor,
+            )
+            .expect("propagate supersession");
+        assert_eq!(superseded_propagation.invalidation.total_stale_citations, 3);
+        assert_eq!(superseded_propagation.invalidation.target_paths.len(), 3);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "creating the repository key needs Linux"
+    )]
+    fn reconcile_and_supersede_detect_stale_tracked_citations_and_emit_downstream_work() {
+        let (_temp, repo) = repository();
+        let git_repo = Repository::open(&repo).expect("open git repo");
+        std::fs::create_dir_all(repo.join("src/api")).expect("mkdir api");
+        std::fs::create_dir_all(repo.join("src/cli")).expect("mkdir cli");
+        std::fs::write(
+            repo.join("src/api/client.rs"),
+            "// MARS_DECISION_REF(api.transport=http_v1)\npub fn send() {}\n",
+        )
+        .expect("write client");
+        std::fs::write(
+            repo.join("src/cli/runner.rs"),
+            "pub fn run() {\n    // MARS_DECISION_REF(api.transport=http_v1)\n}\n",
+        )
+        .expect("write cli");
+        std::fs::write(
+            repo.join("src/api/fresh.rs"),
+            "// MARS_DECISION_REF(api.transport=http_v2)\npub fn fresh() {}\n",
+        )
+        .expect("write fresh");
+
+        let mut index = git_repo.index().expect("open index");
+        for path in ["src/api/client.rs", "src/cli/runner.rs", "src/api/fresh.rs"] {
+            index.add_path(Path::new(path)).expect("stage file");
+        }
+        index.write().expect("write index");
+
+        let store = DecisionStore::open(&repo).expect("open decision store");
+        store
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("claim open");
+        store
+            .resolve_claim(
+                "api.transport",
+                "planner-a",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("initial resolve");
+
+        // Reconcile to http_v2 with scope=None (preserving prior scope):
+        // client.rs and runner.rs become stale; fresh.rs already matches.
+        let reconciled = store
+            .reconcile_decision(
+                "api.transport",
+                "planner-reconcile",
+                "http_v2",
+                None,
+                AgentRole::ChildOrchestrator,
+            )
+            .expect("reconcile decision");
+        assert_eq!(
+            reconciled.outcome.record.scope(),
+            &scope(&["api"], &[], &[])
+        );
+
+        // Read-only invalidations recomputation matches reconciled propagation without mutating state.
+        let recomputed = store
+            .recompute_invalidation_for_question("api.transport", AgentRole::ChildOrchestrator)
+            .expect("recompute invalidations");
+        assert_eq!(
+            recomputed.invalidation.target_paths,
+            reconciled.propagation.invalidation.target_paths
+        );
+        assert_eq!(
+            recomputed.follow_up_candidates,
+            reconciled.propagation.follow_up_candidates
+        );
+        assert_eq!(
+            recomputed.escalation_proposals,
+            reconciled.propagation.escalation_proposals
+        );
+        assert_eq!(
+            reconciled.outcome.previous_resolution.as_deref(),
+            Some("http_v1")
+        );
+        assert_eq!(reconciled.outcome.new_resolution, "http_v2");
+        assert_eq!(reconciled.propagation.invalidation.total_stale_citations, 2);
+        assert_eq!(
+            reconciled.propagation.invalidation.target_paths,
+            vec![
+                "src/api/client.rs".to_string(),
+                "src/cli/runner.rs".to_string()
+            ]
+        );
+        assert_eq!(reconciled.propagation.follow_up_candidates.len(), 2);
+        assert_eq!(reconciled.propagation.escalation_proposals.len(), 2);
+        assert!(reconciled
+            .propagation
+            .escalation_proposals
+            .iter()
+            .all(|proposal| proposal.blocking));
+
+        // Supersede without replacement: all 3 tracked citing files become stale.
+        let superseded = store
+            .supersede_decision(
+                "api.transport",
+                "planner-retire",
+                None,
+                None,
+                AgentRole::Supervisor,
+            )
+            .expect("supersede decision");
+        assert_eq!(superseded.outcome.new_resolution, None);
+        assert_eq!(superseded.propagation.invalidation.total_stale_citations, 3);
+        assert_eq!(superseded.propagation.invalidation.target_paths.len(), 3);
+        assert!(!superseded.propagation.follow_up_candidates.is_empty());
+        assert!(!superseded.propagation.escalation_proposals.is_empty());
     }
 }

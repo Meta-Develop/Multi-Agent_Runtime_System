@@ -75,6 +75,7 @@ fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
         entitlement_remaining_units: 100,
         pool_pressure_basis_points: pressure,
         reset_remaining_basis_points: None,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -83,6 +84,8 @@ fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
         observation_revision: format!("{runtime}-pool-r1"),
         observation_source: None,
         admission_provenance: "deterministic fixture".to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     }
 }
@@ -246,6 +249,7 @@ fn outcome_history_and_replay_bind_exact_assignment_shape() -> anyhow::Result<()
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     for (shape, expected) in [
         (None, 0),
@@ -706,6 +710,7 @@ fn loaded_policy_observed_ledger_without_class_fit_applies_review_tradeoffs() ->
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let mut profile = crate::objective_profile::default_objective_profile();
     profile.id = "review-sensitive-observed-ledger-loaded-v1".to_string();
@@ -2064,6 +2069,99 @@ fn codex_policy_ranks_gpt_6_3_astra_low_by_objective_and_enforces_cli_version_fl
     Ok(())
 }
 
+fn forbidden_for_account(input: &SelectionInput, account: Option<&str>, model: &str) -> bool {
+    [ReasoningEffort::High, ReasoningEffort::Xhigh]
+        .into_iter()
+        .all(|effort| {
+            input
+                .constraints
+                .forbidden_candidates
+                .contains(&CandidateKey {
+                    account_id: account.map(str::to_string),
+                    runtime: "codex".into(),
+                    model: model.into(),
+                    effort,
+                })
+        })
+}
+
+#[test]
+fn cli_version_gate_forbids_named_account_candidates_too() -> anyhow::Result<()> {
+    let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[
+        ("gpt-6.3-astra", efforts, true),
+        ("gpt-6.2-sol", efforts, true),
+    ];
+    let mut input =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].revision = "codex-0.176.9".into();
+    let named = |account: &str| {
+        let mut named = pool("codex", 0);
+        named.account_id = Some(account.to_string());
+        named
+    };
+    // Several accounts of one runtime generate named candidate keys.
+    input.pools = vec![named("acct-a"), named("acct-b")];
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut input, None);
+    for account in [None, Some("acct-a"), Some("acct-b")] {
+        assert!(
+            forbidden_for_account(&input, account, "gpt-6.3-astra"),
+            "version gate must name account {account:?}"
+        );
+        assert!(
+            !forbidden_for_account(&input, account, "gpt-6.2-sol"),
+            "compatible model stays eligible for account {account:?}"
+        );
+    }
+    // No named candidate can win with the model below the CLI floor.
+    for evaluation in &select(&input)?.candidate_set {
+        if evaluation.candidate.model == "gpt-6.3-astra" {
+            assert!(
+                !evaluation.eligible,
+                "named candidate {:?} bypassed the gate",
+                evaluation.candidate
+            );
+        }
+    }
+    let choice = select(&input)?.choice.expect("compatible sibling choice");
+    assert_eq!(choice.candidate.model, "gpt-6.2-sol");
+    assert!(choice.candidate.account_id.is_some());
+    // A single named pool (quota overlay of one configured account) is gated too.
+    input.pools = vec![named("acct-a")];
+    input.constraints.forbidden_candidates.clear();
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut input, None);
+    assert!(forbidden_for_account(
+        &input,
+        Some("acct-a"),
+        "gpt-6.3-astra"
+    ));
+    Ok(())
+}
+
+#[test]
+fn cli_gate_is_judged_per_catalog_before_siblings_are_combined() {
+    let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.3-astra", efforts, true)];
+    let mut older =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    older.catalogs[0].revision = "codex-0.176.9".into();
+    let mut newer = older.clone();
+    newer.catalogs[0].revision = "codex-0.180.0".into();
+    let gated = |input: &SelectionInput| {
+        runtime_model_policy::cli_gated_models_with_trusted_codex_version(&input.catalogs[0], None)
+    };
+    assert!(gated(&older).contains("gpt-6.3-astra"));
+    assert!(gated(&newer).is_empty());
+    // The trusted executable version still bounds a newer catalog claim.
+    assert!(
+        runtime_model_policy::cli_gated_models_with_trusted_codex_version(
+            &newer.catalogs[0],
+            Some("0.169.1")
+        )
+        .contains("gpt-6.3-astra")
+    );
+}
+
 #[test]
 fn current_sol_is_the_strongest_approved_no_evidence_judgment_fallback() {
     for authority in ALL_AUTHORITY_ROLES.into_iter().filter(|authority| {
@@ -2883,6 +2981,116 @@ fn fail_closed_exhaustion_refuses_even_with_unrelated_eligible_catalogs() {
         .any(|reason| reason.code == IneligibilityCode::QuotaFailClosed)));
 }
 
+/// The source pool is closed by an operator hard ceiling / reserve floor rather
+/// than by entitlement exhaustion: capacity remains, admission does not.
+fn configure_limit_closed_quota(
+    input: &mut SelectionInput,
+    behavior: ExhaustionBehavior,
+    authorized_runtimes: &[&str],
+) {
+    configure_exhausted_quota(input, behavior, authorized_runtimes);
+    let source = pool_reference("codex");
+    for pool in &mut input.pools {
+        if pool.pool_reference.as_ref() == Some(&source) {
+            pool.exhausted = false;
+            pool.entitlement_remaining_units = 100;
+            pool.admission_open = false;
+            pool.limit_closed = true;
+        }
+    }
+}
+
+#[test]
+fn limit_closed_source_fails_closed_and_never_routes_outside_its_authorization() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::FailClosed, &[]);
+
+    let decision = select(&input).expect("limit closure fail closed");
+    assert_eq!(decision.status, DecisionStatus::FailClosed);
+    assert!(
+        decision.choice.is_none(),
+        "no spend outside the source pool"
+    );
+    let quota = decision.quota.as_ref().expect("quota provenance");
+    assert_eq!(quota.disposition, QuotaDecisionDisposition::FailClosed);
+    assert!(
+        quota.reason.contains("operator limit"),
+        "the refusal names the limit, not an exhausted entitlement: {}",
+        quota.reason
+    );
+    assert!(decision.candidate_set.iter().all(|candidate| candidate
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::QuotaFailClosed)));
+}
+
+#[test]
+fn limit_closed_source_degrades_only_to_an_explicitly_authorized_pool() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &["grok"]);
+
+    let decision = select(&input).expect("authorized limit-closure degrade");
+    let choice = decision.choice.as_ref().expect("authorized alternative");
+    assert_eq!(choice.candidate.runtime, "grok");
+    assert_eq!(choice.reason, ChoiceReason::AuthorizedQuotaDegrade);
+    let quota = decision.quota.as_ref().expect("quota provenance");
+    assert_eq!(quota.disposition, QuotaDecisionDisposition::Degraded);
+    assert!(quota
+        .eligible_alternatives
+        .iter()
+        .all(|candidate| candidate.runtime == "grok"));
+    assert!(decision
+        .candidate_set
+        .iter()
+        .filter(|candidate| candidate.candidate.runtime == "cursor")
+        .all(|candidate| candidate
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::QuotaAlternativeNotAuthorized)));
+}
+
+#[test]
+fn limit_closed_degrade_without_any_authorized_alternative_is_refused_as_input() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &[]);
+
+    // A degrade policy with nothing authorized never reaches ordinary
+    // selection: it is refused outright, exactly like an exhausted source.
+    assert!(select(&input).is_err());
+}
+
+#[test]
+fn a_limit_closed_authorized_alternative_is_not_a_fallback_either() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &["grok"]);
+    let grok = pool_reference("grok");
+    for pool in &mut input.pools {
+        if pool.pool_reference.as_ref() == Some(&grok) {
+            pool.admission_open = false;
+            pool.limit_closed = true;
+        }
+    }
+
+    let decision = select(&input).expect("both pools closed by limits");
+    assert_eq!(decision.status, DecisionStatus::FailClosed);
+    assert!(decision.choice.is_none());
+}
+
+#[test]
+fn limit_closure_without_closed_admission_or_a_configured_pool_is_invalid_input() {
+    let mut open_admission = base_input();
+    configure_limit_closed_quota(&mut open_admission, ExhaustionBehavior::FailClosed, &[]);
+    for pool in &mut open_admission.pools {
+        pool.admission_open = true;
+    }
+    assert!(select(&open_admission).is_err());
+
+    let mut unconfigured = base_input();
+    unconfigured.pools[0].limit_closed = true;
+    unconfigured.pools[0].admission_open = false;
+    assert!(select(&unconfigured).is_err());
+}
+
 #[test]
 fn authorized_degrade_refuses_when_the_authorized_pool_fails_catalog_gate() {
     let mut input = base_input();
@@ -3107,6 +3315,7 @@ fn judgment_fallback_below_xhigh_remains_ineligible_despite_prior_declaration() 
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
 
     let decision = select(&input).expect("low judgment fallback decision");
@@ -3372,6 +3581,7 @@ fn accepted_task_cost_ledger_includes_every_cost_class() {
         environment_cost_microunits: 5,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let decision = select(&input).expect("ledger selection");
     let ledger = &decision
@@ -3440,6 +3650,22 @@ fn reset_remaining_basis_points_out_of_range_is_rejected() {
         select(&input),
         Err(SelectionError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn expected_burn_before_reset_basis_points_out_of_range_is_rejected() -> anyhow::Result<()> {
+    let mut input = base_input();
+    let receipt = loaded_policy_test_receipt()?;
+    input.pools[0].expected_burn_before_reset_basis_points = Some(10_001);
+    for routing in [None, Some(&receipt)] {
+        let result = select_with_loaded_routing_policy(&input, &[], routing);
+        assert!(matches!(
+            result,
+            Err(SelectionError::InvalidInput(message))
+                if message.contains("expected_burn_before_reset_basis_points")
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -3741,6 +3967,7 @@ fn conflicting_duplicate_outcome_attempt_ids_fail_independent_of_order() {
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     let mut rejected = accepted.clone();
     rejected.result = OutcomeResult::Rejected;
@@ -4338,6 +4565,66 @@ fn automatic_policy_and_bridge_contain_no_model_slug_constants() {
 }
 
 #[test]
+fn production_sources_contain_no_pinned_model_generations_or_fixture_paths() {
+    let sources = [
+        include_str!("selector.rs"),
+        include_str!("../supervise/model_policy.rs"),
+        include_str!("../supervise/selection_bridge.rs"),
+        include_str!("../optimizer/seed_evidence.rs"),
+        include_str!("../optimizer/objective.rs"),
+        include_str!("../runtime_adapter/claude.rs"),
+        include_str!("../llm/provider.rs"),
+        include_str!("../runtime_adapter/grok/identity.rs"),
+        include_str!("../supervise/grok_acp_qualification.rs"),
+        include_str!("../../../account-manager/src/providers/claude_code.rs"),
+        include_str!("../../../account-manager/src/account_authority/vm_relay.rs"),
+    ]
+    .into_iter()
+    .map(rust_source_excluding_cfg_test)
+    .collect::<Vec<_>>()
+    .join("\n");
+    for banned in [
+        "grok-4.6",
+        "grok-4.7",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+        "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-6.1-sol",
+        "CLAUDE_MANAGED_AUXILIARY_MODEL",
+        "DEFAULT_TERMINAL_",
+    ] {
+        assert!(
+            !sources.contains(banned),
+            "production source hardcodes pinned model identifier {banned}"
+        );
+    }
+    // Assembled so this guard's own source does not trip the scan.
+    let fixture_dir = ["tests/fixtures/", "model-data"].concat();
+    assert!(
+        !sources.contains(&fixture_dir),
+        "production source references the test-only model-data fixtures"
+    );
+}
+
+#[test]
+fn production_prior_baseline_is_schema_and_objective_profiles_only() {
+    let priors =
+        super::selector::production_built_in_prior_dataset().expect("shipped baseline parses");
+    validate_prior_dataset(&priors).expect("shipped baseline validates");
+    assert!(priors.models.is_empty());
+    assert_eq!(priors.revision, "baseline.1");
+    assert!(priors.public_benchmarks.is_empty());
+    assert_eq!(priors.objective_profiles.len(), 1);
+    assert_eq!(
+        priors.objective_profiles[0].name,
+        "accepted-task-total-cost"
+    );
+    assert_eq!(priors.objective_profiles[0].version, 3);
+}
+
+#[test]
 fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_boundaries() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     validate_prior_dataset(&priors).expect("valid built-in priors");
@@ -4442,6 +4729,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
         entitlement_remaining_units: 0,
         pool_pressure_basis_points: pressure_bp,
         reset_remaining_basis_points: reset_bp,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -4450,6 +4738,8 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
         observation_revision: format!("test-pool-{runtime}"),
         observation_source: None,
         admission_provenance: "test pool".to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     };
 
@@ -4709,6 +4999,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
                 entitlement_remaining_units: 0,
                 pool_pressure_basis_points: 0,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
                 observed_consumption_units: 0,
                 marginal_cost_microunits: 0,
                 exhausted: false,
@@ -4717,6 +5008,8 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
                 observation_revision: format!("trait-pool-{rt}"),
                 observation_source: None,
                 admission_provenance: "trait test pool".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
             .collect();
@@ -4782,6 +5075,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let learned_dec = select(&learned_input).expect("posterior learned selection");
@@ -4826,6 +5120,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     base_dilution_input.outcomes.push(OutcomeRecord {
@@ -4844,6 +5139,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     });
     let base_dilution_dec = select(&base_dilution_input).expect("base dilution selection");
     let base_trait_cost = base_dilution_dec
@@ -4873,6 +5169,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let diluted_dec = select(&diluted_check_input).expect("unclassified rejection check");
@@ -5336,6 +5633,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
                 entitlement_remaining_units: 0,
                 pool_pressure_basis_points: 0,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
                 observed_consumption_units: 0,
                 marginal_cost_microunits: 0,
                 exhausted: false,
@@ -5344,6 +5642,8 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
                 observation_revision: format!("verify-pool-{rt}"),
                 observation_source: None,
                 admission_provenance: "verify".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
             .collect();
@@ -5496,6 +5796,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
             environment_cost_microunits: 0,
             environment_failures: Vec::new(),
             fixed_cause_relaunch: None,
+            amplification: None,
         });
     }
     let d5 = select(&impl_in).unwrap();
@@ -7200,6 +7501,37 @@ fn same_runtime_equal_scores_break_ties_toward_smaller_reset_remaining() -> anyh
 }
 
 #[test]
+fn soft_reached_pool_ranks_below_an_otherwise_equal_within_pool() -> anyhow::Result<()> {
+    let named = |account: &str, reset: u16, soft: bool| {
+        let mut pool = account_pool("codex", account, PoolKind::Metered, false, 0, Some(reset));
+        pool.soft_reached = soft;
+        pool
+    };
+    // `zz-sooner` would win the reset tie-break, but it crossed its soft threshold.
+    let input = same_runtime_accounts_input(
+        vec![
+            named("aa-later", 9_000, false),
+            named("zz-sooner", 1_000, true),
+        ],
+        "aa-later",
+    );
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("aa-later"));
+
+    // Without the soft signal the reset tie-break picks `zz-sooner` again.
+    let input = same_runtime_accounts_input(
+        vec![
+            named("aa-later", 9_000, false),
+            named("zz-sooner", 1_000, false),
+        ],
+        "aa-later",
+    );
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("zz-sooner"));
+    Ok(())
+}
+
+#[test]
 fn same_runtime_skips_exhausted_account_and_picks_healthy_sibling() -> anyhow::Result<()> {
     let mut exhausted = account_pool(
         "codex",
@@ -7408,6 +7740,7 @@ fn legacy_outcomes_still_count_for_multi_account_candidates() -> anyhow::Result<
         environment_cost_microunits: 0,
         environment_failures: Vec::new(),
         fixed_cause_relaunch: None,
+        amplification: None,
     };
     let account = |id: &str| CandidateKey {
         account_id: Some(id.to_string()),
@@ -7493,8 +7826,7 @@ fn subscription_execution_cost_applies_reset_horizon_once_and_fails_safe() -> an
 }
 
 #[test]
-fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher_and_auditor(
-) -> anyhow::Result<()> {
+fn expiring_quota_burndown_prefers_expiring_antigravity_for_leaf_tasks() -> anyhow::Result<()> {
     let make_input = |task_class: &str, authority: AuthorityRole| {
         let mut input = base_input();
         input.task = TaskProfile {
@@ -7564,6 +7896,7 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
         expiring_agy.entitlement_capacity_units = 100;
         expiring_agy.entitlement_remaining_units = 36;
         expiring_agy.reset_remaining_basis_points = Some(92);
+        expiring_agy.expected_burn_before_reset_basis_points = Some(500);
 
         // Codex and Claude: fresh non-expiring subscription pools.
         let mut fresh_codex = pool("codex", 1_000);
@@ -7613,10 +7946,18 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
     let index = compiler
         .compile(schema_id, &mut schemas)
         .expect("compile schema");
-    let worker_wire = serde_json::to_value(&worker_decision)?;
+    let mut worker_wire = serde_json::to_value(&worker_decision)?;
     schemas
         .validate(&worker_wire, index)
         .unwrap_or_else(|error| panic!("burndown provenance rejected by strict schema: {error:#}"));
+    let forecast =
+        &mut worker_wire["runtime_operations"][0]["expected_burn_before_reset_basis_points"];
+    assert_eq!(*forecast, 500);
+    *forecast = serde_json::Value::Null;
+    assert!(schemas.validate(&worker_wire, index).is_ok());
+    worker_wire["runtime_operations"][0]["expected_burn_before_reset_basis_points"] =
+        serde_json::json!(10_001);
+    assert!(schemas.validate(&worker_wire, index).is_err());
 
     let mut receipt = loaded_policy_test_receipt()?;
     receipt.role = "worker".to_string();
@@ -7651,12 +7992,11 @@ fn expiring_quota_burndown_prefers_expiring_antigravity_across_worker_researcher
         auditor_choice.reason,
         ChoiceReason::StrongestNoEvidenceJudgmentFallback
     );
-    assert_eq!(auditor_choice.candidate.runtime, "antigravity");
-    assert_eq!(auditor_choice.candidate.model, "gemini-4-neon-high");
+    assert_eq!(auditor_choice.candidate.runtime, "codex");
+    assert_eq!(auditor_choice.candidate.model, "gpt-6.3-astra");
     assert_eq!(auditor_choice.candidate.effort, ReasoningEffort::Xhigh);
 
-    // When Antigravity only offers a non-frontier model (strength_rank < 45),
-    // it must NOT displace frontier codex/claude in strong_gate_fallback.
+    // Model strength remains decisive for evidence-free auditor selection.
     let mut non_frontier_auditor = auditor_input.clone();
     non_frontier_auditor.catalogs[0]
         .models
@@ -7765,6 +8105,13 @@ fn exhausted_pool_at_zero_reset_has_zero_burndown_and_stays_ineligible() -> anyh
     exhausted.reset_remaining_basis_points = Some(0);
     assert_eq!(super::selector::expiring_quota_burndown_bp(&exhausted)?, 0);
 
+    let empty = RuntimePoolState {
+        exhausted: false,
+        pool_pressure_basis_points: 0,
+        ..exhausted.clone()
+    };
+    assert_eq!(super::selector::expiring_quota_burndown_bp(&empty)?, 0);
+
     // Explicitly exhausted pool with non-zero remaining units also gets 0.
     let mut explicitly_exhausted = exhausted.clone();
     explicitly_exhausted.entitlement_remaining_units = 36;
@@ -7778,6 +8125,19 @@ fn exhausted_pool_at_zero_reset_has_zero_burndown_and_stays_ineligible() -> anyh
     let mut metered = configured_pool("codex", Some(PoolKind::Metered), false);
     metered.reset_remaining_basis_points = Some(92);
     assert_eq!(super::selector::expiring_quota_burndown_bp(&metered)?, 0);
+
+    let mut non_windowed = configured_pool("codex", Some(PoolKind::PrepaidCredits), true);
+    non_windowed
+        .pool_reference
+        .as_mut()
+        .expect("configured pool")
+        .window = ResetWindow::None;
+    non_windowed.reset_remaining_basis_points = Some(0);
+    non_windowed.expected_burn_before_reset_basis_points = Some(0);
+    assert_eq!(
+        super::selector::expiring_quota_burndown_bp(&non_windowed)?,
+        0
+    );
 
     // Invalid entitlement (remaining > capacity) returns InvalidInput.
     let mut invalid_pool = pool("antigravity", 0);
@@ -7878,5 +8238,445 @@ fn on_pace_and_fresh_pools_receive_zero_burndown_discount() -> anyhow::Result<()
             "zero burn-down discount must be omitted from JSON for backward wire compatibility"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn expiring_quota_curve_responds_to_forecast_and_reset_horizon() -> anyhow::Result<()> {
+    use super::selector::expiring_quota_burndown_bp;
+
+    let mut state = configured_pool("codex", Some(PoolKind::SubscriptionIncluded), true);
+    state.pool_pressure_basis_points = 2_000;
+    state.entitlement_remaining_units = 80;
+    state.reset_remaining_basis_points = Some(5_000);
+    let fallback = expiring_quota_burndown_bp(&state)?;
+    assert_eq!(fallback, 5_276);
+
+    for forecast in [8_000, 9_000] {
+        state.expected_burn_before_reset_basis_points = Some(forecast);
+        assert_eq!(expiring_quota_burndown_bp(&state)?, 0);
+    }
+    state.expected_burn_before_reset_basis_points = Some(2_000);
+    let slow_burn = expiring_quota_burndown_bp(&state)?;
+    assert!(slow_burn > fallback);
+
+    state.reset_remaining_basis_points = Some(3_000);
+    let sooner = expiring_quota_burndown_bp(&state)?;
+    assert!(sooner > slow_burn && sooner < 9_950);
+
+    state.reset_remaining_basis_points = Some(60);
+    assert_eq!(expiring_quota_burndown_bp(&state)?, 9_950);
+    state.reset_remaining_basis_points = None;
+    assert_eq!(expiring_quota_burndown_bp(&state)?, 0);
+    Ok(())
+}
+
+#[test]
+fn expiring_quota_preserves_quality_gates_and_penalties_in_both_scoring_paths() -> anyhow::Result<()>
+{
+    let mut input = base_input();
+    input.task.risk = RiskLevel::Critical;
+    let mut objective = crate::objective_profile::default_objective_profile();
+    objective.tradeoffs.monetary_cost_percent = 80;
+    objective.tradeoffs.retry_rework_percent = 10;
+    objective.tradeoffs.human_review_percent = 10;
+    input.resolved_objective_profile.profile = objective.binding()?;
+    let task_class = input.task.task_class.as_str();
+    let worker = input.task.authority_role;
+    let high = &[ReasoningEffort::High];
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            worker,
+            &[("gpt-6.3-astra", high, true)],
+        ),
+        catalog(
+            "antigravity",
+            "agy-1.0.0",
+            task_class,
+            worker,
+            &[
+                ("gemini-4-neon-high", high, true),
+                ("gemini-4-carbon-medium", high, false),
+            ],
+        ),
+    ];
+    let mut expiring = pool("antigravity", 2_000);
+    expiring.entitlement_remaining_units = 80;
+    expiring.reset_remaining_basis_points = Some(5);
+    expiring.expected_burn_before_reset_basis_points = Some(1_000);
+    expiring.marginal_cost_microunits = 50_000;
+    input.pools = vec![pool("codex", 0), expiring];
+    let unreliable = CandidateKey {
+        runtime: "antigravity".into(),
+        account_id: None,
+        model: "gemini-4-neon-high".into(),
+        effort: ReasoningEffort::High,
+    };
+    let prior = input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == unreliable.runtime && prior.model == unreliable.model)
+        .expect("Neon prior");
+    let fit = prior
+        .class_fit
+        .iter_mut()
+        .find(|fit| fit.task_class == input.task.task_class && fit.effort == unreliable.effort)
+        .expect("Neon class fit");
+    fit.sample_size = 20;
+    input.signals.prior_failed_choices = vec![unreliable.clone()];
+    input.signals.retry_count = 10;
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "critical-omission".into(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: unreliable.clone(),
+        result: OutcomeResult::Rejected,
+        failure_class: Some(FailureClass::ModelQuality),
+        quality_failure_mode: Some(QualityFailureMode::Omission),
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 1_000,
+        rework_cost_microunits: 2_000,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+        amplification: None,
+    });
+
+    let mut on_pace = input.clone();
+    on_pace.pools[1].expected_burn_before_reset_basis_points = Some(8_000);
+    let receipt = loaded_policy_test_receipt()?;
+    for routing in [None, Some(&receipt)] {
+        let decision = select_with_loaded_routing_policy(&input, &[], routing)?;
+        assert_eq!(
+            decision
+                .choice
+                .as_ref()
+                .expect("reliable choice")
+                .candidate
+                .model,
+            "gpt-6.3-astra"
+        );
+        let blocked = decision
+            .candidate_set
+            .iter()
+            .find(|candidate| candidate.candidate.model == "gemini-4-carbon-medium")
+            .expect("below-floor model");
+        assert!(!blocked.eligible && blocked.score.is_none());
+        assert!(blocked
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::TaskShapeNotAdvertised));
+
+        let baseline = select_with_loaded_routing_policy(&on_pace, &[], routing)?;
+        let score_for = |decision: &SelectionProvenance| {
+            decision
+                .candidate_set
+                .iter()
+                .find(|entry| entry.candidate == unreliable && entry.eligible)
+                .and_then(|entry| entry.score.clone())
+                .expect("unreliable model still passes hard floors")
+        };
+        let score = score_for(&decision);
+        let before = score_for(&baseline);
+        let cycle_weight = routing.map_or(1, |receipt| {
+            receipt.frozen.policy.objective.accepted_cycle_cost_weight
+        });
+        let quota_cost = cycle_weight * score.expected_total_cost_per_accepted_task_microunits
+            + score.pool_pressure_cost_microunits
+            + score.entitlement_scarcity_cost_microunits
+            + score.observed_consumption_cost_microunits
+            + score.pool_opportunity_cost_microunits
+            + score.marginal_cost_microunits;
+        assert!(score.retry_cost_microunits > 0 && score.trait_risk_cost_microunits > 0);
+        assert!(score.retry_rework_adjustment_microunits > 0);
+        assert!(score.human_review_adjustment_microunits > 0);
+        assert_eq!(
+            score.total_adjustment_microunits,
+            before.total_adjustment_microunits
+        );
+        assert_eq!(before.expiring_quota_burndown_discount_microunits, 0);
+        assert_eq!(
+            score.expiring_quota_burndown_discount_microunits,
+            quota_cost * 9_950 / 10_000
+        );
+        assert_eq!(
+            before.total_score_microunits - score.total_score_microunits,
+            score.expiring_quota_burndown_discount_microunits
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expiring_subscription_upgrades_routine_task_from_cheaper_metered_pool() -> anyhow::Result<()> {
+    let mut input = base_input();
+    input.task.risk = RiskLevel::Low;
+    input.task.boundedness = Boundedness::TightlyBounded;
+    let task_class = input.task.task_class.as_str();
+    let worker = input.task.authority_role;
+    let high = &[ReasoningEffort::High];
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            worker,
+            &[("gpt-6.3-astra", high, true), ("gpt-5.6-luna", high, false)],
+        ),
+        catalog(
+            "deepseek",
+            "deepseek-1.0.0",
+            task_class,
+            worker,
+            &[("deepseek-chat", high, false)],
+        ),
+    ];
+    let mut subscription = configured_pool("codex", Some(PoolKind::SubscriptionIncluded), true);
+    subscription
+        .pool_reference
+        .as_mut()
+        .expect("configured pool")
+        .window = ResetWindow::RollingHours { hours: 168 };
+    subscription.entitlement_remaining_units = 80;
+    subscription.pool_pressure_basis_points = 2_000;
+    subscription.reset_remaining_basis_points = Some(60);
+    subscription.expected_burn_before_reset_basis_points = Some(1_000);
+    subscription.marginal_cost_microunits = 100_000;
+    let mut metered = configured_pool("deepseek", Some(PoolKind::Metered), false);
+    metered.marginal_cost_microunits = 30_000;
+    input.quota_source = subscription.pool_reference.clone();
+    input.pools = vec![subscription, metered];
+
+    let mut on_pace = input.clone();
+    on_pace.pools[0].expected_burn_before_reset_basis_points = Some(8_000);
+    let receipt = loaded_policy_test_receipt()?;
+    for routing in [None, Some(&receipt)] {
+        let control = select_with_loaded_routing_policy(&on_pace, &[], routing)?;
+        assert_eq!(
+            control.choice.expect("on-pace choice").candidate.runtime,
+            "deepseek"
+        );
+        let decision = select_with_loaded_routing_policy(&input, &[], routing)?;
+        let best = decision.choice.expect("expiring subscription choice");
+        assert_eq!(best.candidate.model, "gpt-6.3-astra");
+        let score_for = |model: &str| {
+            decision
+                .candidate_set
+                .iter()
+                .find(|entry| entry.candidate.model == model && entry.eligible)
+                .and_then(|entry| entry.score.as_ref())
+                .expect("eligible model score")
+        };
+        assert!(best.total_score_microunits < score_for("gpt-5.6-luna").total_score_microunits);
+        let metered = score_for("deepseek-chat");
+        assert_eq!(metered.expiring_quota_burndown_discount_microunits, 0);
+        assert!(best.total_score_microunits * 2 < metered.total_score_microunits);
+    }
+    Ok(())
+}
+
+#[test]
+fn amplification_telemetry_penalizes_high_amplification_candidate_and_fails_closed_when_invalid(
+) -> Result<(), SelectionError> {
+    let mut input = base_input();
+    let cheap_planner = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let clean_planner = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+
+    // Without amplification telemetry, establish baseline ranking.
+    let baseline = select(&input)?;
+    let baseline_luna = baseline
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == cheap_planner)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("baseline luna score")
+        .total_score_microunits;
+
+    // Bind authenticated historical attempts with heavy downstream worker amplification,
+    // retries, churn, and conflicts onto `gpt-5.6-luna`, and clean low-amplification
+    // telemetry onto `gpt-5.6-sol`.
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "amp-high-1".to_string(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: cheap_planner.clone(),
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 5_000,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+        amplification: Some(
+            PlannerAmplificationTelemetry::from_observed(
+                1_000,
+                9_000,
+                250_000,
+                2,
+                2,
+                1,
+                Some(OutcomeResult::Accepted),
+            )
+            .expect("valid high amplification"),
+        ),
+    });
+    input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "amp-clean-1".to_string(),
+        task: input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: clean_planner.clone(),
+        result: OutcomeResult::Accepted,
+        failure_class: None,
+        quality_failure_mode: None,
+        execution_cost_microunits: 10_000,
+        review_cost_microunits: 5_000,
+        rework_cost_microunits: 0,
+        rereview_cost_microunits: 0,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+        amplification: Some(
+            PlannerAmplificationTelemetry::from_observed(
+                2_000,
+                2_000,
+                10_000,
+                0,
+                0,
+                0,
+                Some(OutcomeResult::Accepted),
+            )
+            .expect("valid clean amplification"),
+        ),
+    });
+
+    let feedback = select(&input)?;
+    let luna_eval = feedback
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == cheap_planner)
+        .expect("luna evaluation");
+    let sol_eval = feedback
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == clean_planner)
+        .expect("sol evaluation");
+    assert_eq!(luna_eval.ledger.amplification_samples, 1);
+    assert_eq!(luna_eval.ledger.mean_amplification_ratio_bp, Some(90_000));
+    assert_eq!(sol_eval.ledger.mean_amplification_ratio_bp, Some(10_000));
+    let luna_score = luna_eval.score.as_ref().expect("luna score");
+    let sol_score = sol_eval.score.as_ref().expect("sol score");
+    assert!(
+        luna_score.downstream_amplification_cost_microunits
+            > sol_score.downstream_amplification_cost_microunits
+    );
+    assert!(luna_score.total_score_microunits > baseline_luna);
+    assert!(sol_score.total_score_microunits < luna_score.total_score_microunits);
+
+    // Mismatched amplification parent_review_outcome must fail closed.
+    let mut bad_review = input.clone();
+    bad_review.outcomes[0]
+        .amplification
+        .as_mut()
+        .expect("amp")
+        .parent_review_outcome = Some(OutcomeResult::Rejected);
+    assert!(select(&bad_review).is_err());
+
+    // Tampered amplification_ratio_bp must fail closed.
+    let mut bad_ratio = input.clone();
+    bad_ratio.outcomes[0]
+        .amplification
+        .as_mut()
+        .expect("amp")
+        .amplification_ratio_bp = 123;
+    assert!(select(&bad_ratio).is_err());
+    Ok(())
+}
+
+#[test]
+fn measured_switch_calibration_replaces_fixed_constants_at_threshold_and_falls_back_below(
+) -> Result<(), SelectionError> {
+    let input = codex_model_switch_input(10_000);
+    let switch = CandidateKey {
+        account_id: None,
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+
+    // Below MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES (2 < 3): must fall back to
+    // conservative default constant (10_000) even when measured samples average 2_000.
+    let mut below_model = crate::optimizer::switch_cost::SwitchCostModel::new();
+    for _ in 0..(MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES - 1) {
+        below_model.observe(TransitionClass::ModelChangeSameRuntime, 0, 0, 2_000, 0);
+    }
+    let below_est = below_model.estimate(TransitionClass::ModelChangeSameRuntime);
+    assert_eq!(
+        below_est.sample_count,
+        MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES - 1
+    );
+    let below_decision = select_with_switch_cost_estimates(
+        &input,
+        &[CandidateSwitchCostEvidence {
+            candidate: switch.clone(),
+            estimate: below_est,
+        }],
+    )?;
+    let below_score = below_decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == switch)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("below threshold score");
+    assert_eq!(below_score.configured_switch_cost_microunits, 10_000);
+    assert_eq!(below_score.applied_switch_cost_microunits, 10_000);
+
+    // At/above MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES (3 >= 3): fitted measured cost
+    // (2_000) calibrates and replaces the fixed 10_000 inferred constant.
+    let mut calibrated_model = crate::optimizer::switch_cost::SwitchCostModel::new();
+    for _ in 0..MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES {
+        calibrated_model.observe(TransitionClass::ModelChangeSameRuntime, 0, 0, 2_000, 0);
+    }
+    let calibrated_est = calibrated_model.estimate(TransitionClass::ModelChangeSameRuntime);
+    assert_eq!(
+        calibrated_est.sample_count,
+        MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES
+    );
+    let calibrated_decision = select_with_switch_cost_estimates(
+        &input,
+        &[CandidateSwitchCostEvidence {
+            candidate: switch.clone(),
+            estimate: calibrated_est,
+        }],
+    )?;
+    let calibrated_score = calibrated_decision
+        .candidate_set
+        .iter()
+        .find(|entry| entry.candidate == switch)
+        .and_then(|entry| entry.score.as_ref())
+        .expect("calibrated score");
+    assert_eq!(calibrated_score.configured_switch_cost_microunits, 10_000);
+    assert_eq!(calibrated_score.applied_switch_cost_microunits, 2_000);
+    assert!(calibrated_score.switch_cost_microunits < below_score.switch_cost_microunits);
     Ok(())
 }

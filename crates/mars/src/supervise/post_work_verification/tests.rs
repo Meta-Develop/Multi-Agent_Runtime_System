@@ -1298,6 +1298,8 @@ fn planned_scope(repo: &Path) -> (Vec<OrchestratorAssignment>, Contract) {
         planner: Some(PlannerBinding {
             run_id: "planned-floor".to_string(),
             new_files: words(&["tools/test_report.py"]),
+            depends_on: Vec::new(),
+            plan_depends_on: BTreeMap::new(),
             assignment_set_sha256: assignment_set_sha256(std::slice::from_ref(&execution))
                 .expect("assignment set"),
             tag: String::new(),
@@ -1374,4 +1376,715 @@ fn a_planned_new_file_must_exist_as_a_regular_file() {
             "{message}"
         );
     }
+}
+
+/// Build an unsigned recursive planner plan (one internal `Planning`
+/// `ChildOrchestrator` root + two `Execution` `Worker` leaves) whose
+/// `assignment_set_sha256` binds all three nodes.
+fn recursive_planned_scope(repo: &Path) -> (SupervisorPlan, Contract, Contract) {
+    let mut plan = lower(repo, "tools/report.py", "Fix tools/report.py.");
+    let template = plan
+        .assignments
+        .into_iter()
+        .find(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .expect("execution Worker");
+
+    let mut root = template.clone();
+    root.id = "root-plan".to_string();
+    root.phase = AssignmentPhase::Planning;
+    root.role = AgentRole::ChildOrchestrator;
+    root.role_category = Some(RoleCategory::DelegatingCoordinator);
+    root.assigned_paths = paths(&["tools/report.py", "tools/test_report.py", SCRIPT]);
+    root.task = Some("Coordinate report and deploy fixes.".to_string());
+    root.notes = None;
+
+    let mut leaf_report = template.clone();
+    leaf_report.id = "leaf-report".to_string();
+    leaf_report.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+    leaf_report.task = Some("Fix tools/report.py and add its test.".to_string());
+    leaf_report.notes = None;
+
+    let mut leaf_deploy = template;
+    leaf_deploy.id = "leaf-deploy".to_string();
+    leaf_deploy.assigned_paths = paths(&[SCRIPT]);
+    leaf_deploy.task = Some("Fix scripts/deploy.sh.".to_string());
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![root, leaf_report, leaf_deploy];
+    let set_sha = assignment_set_sha256(&assignments).expect("full assignment set sha256");
+
+    let make_contract = |assignment: &OrchestratorAssignment, new_files: &[&str]| Contract {
+        paths: assignment
+            .assigned_paths
+            .iter()
+            .map(|p| p.to_str().expect("utf-8").to_string())
+            .collect(),
+        execution_assignment: AssignmentBinding::from_assignment(assignment).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "recursive-floor".to_string(),
+            new_files: words(new_files),
+            depends_on: Vec::new(),
+            plan_depends_on: BTreeMap::new(),
+            assignment_set_sha256: set_sha.clone(),
+            tag: String::new(),
+        }),
+    };
+
+    let report_contract = make_contract(&assignments[1], &["tools/test_report.py"]);
+    let deploy_contract = make_contract(&assignments[2], &[]);
+    assignments[1].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": report_contract}})
+    ));
+    assignments[2].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": deploy_contract}})
+    ));
+
+    plan.assignments = assignments;
+    (plan, report_contract, deploy_contract)
+}
+
+#[test]
+fn recursive_planner_plan_binds_planning_nodes_and_fails_closed_on_invalid_non_workers() {
+    let fixture = fixture();
+    let (plan, report_contract, deploy_contract) = recursive_planned_scope(&fixture.repo);
+
+    validate_plan(&plan).expect("recursive plan validates");
+    assert_eq!(
+        bound_execution(&plan.assignments, &report_contract)
+            .expect("leaf-report bound")
+            .id,
+        "leaf-report"
+    );
+    assert_eq!(
+        bound_execution(&plan.assignments, &deploy_contract)
+            .expect("leaf-deploy bound")
+            .id,
+        "leaf-deploy"
+    );
+
+    // Tampering with the internal Planning node changes assignment_set_sha256 and fails closed.
+    let mut tampered_task = plan.assignments.clone();
+    tampered_task[0].task = Some("Altered planning task.".to_string());
+    assert!(bound_execution(&tampered_task, &report_contract).is_err());
+
+    let mut tampered_paths = plan.assignments.clone();
+    tampered_paths[0]
+        .assigned_paths
+        .push(PathBuf::from("README.md"));
+    assert!(bound_execution(&tampered_paths, &report_contract).is_err());
+
+    // Any non-worker node violating the Planning ChildOrchestrator invariants must fail closed,
+    // even if assignment_set_sha256 is recomputed over the malformed plan.
+    let rebind_and_check = |mutate: fn(&mut OrchestratorAssignment)| -> Result<()> {
+        let mut mutated = plan.assignments.clone();
+        mutate(&mut mutated[0]);
+        let new_sha = assignment_set_sha256(&mutated)?;
+        let mut updated_contracts = Vec::new();
+        for assignment in &mut mutated[1..] {
+            let mut contract = declaration(assignment)?.expect("leaf contract");
+            if let Some(planner) = &mut contract.planner {
+                planner.assignment_set_sha256 = new_sha.clone();
+            }
+            assignment.notes = Some(format!(
+                "{PREFIX}{}",
+                json!({"verification_contract": {"kind": KIND, "contract": contract}})
+            ));
+            updated_contracts.push(contract);
+        }
+        bound_execution(&mutated, &updated_contracts[0]).map(|_| ())
+    };
+
+    type NodeMutation = (&'static str, fn(&mut OrchestratorAssignment));
+    let cases: [NodeMutation; 7] = [
+        ("execution child orchestrator", |node| {
+            node.phase = AssignmentPhase::Execution;
+        }),
+        ("planning worker", |node| {
+            node.role = AgentRole::Worker;
+            node.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        }),
+        ("wrong role category", |node| {
+            node.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        }),
+        ("non-empty worker_assignments", |node| {
+            node.worker_assignments.push(WorkerAssignment {
+                id: "w1".to_string(),
+                role: AgentRole::Worker,
+                role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+                selection_source: None,
+                assigned_paths: paths(&[SCRIPT]),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: Some("nested".to_string()),
+                environment_requirements: Vec::new(),
+                report_path: None,
+            });
+        }),
+        ("non-empty environment_requirements", |node| {
+            node.environment_requirements.push(
+                serde_json::from_value(json!({
+                    "kind": "network",
+                    "access": "disabled"
+                }))
+                .expect("environment requirement"),
+            );
+        }),
+        ("licensed_breakage present", |node| {
+            node.licensed_breakage = Some(LicensedBreakageDeclaration {
+                migration_rationale: "temporary".to_string(),
+                dependents: vec![LicensedBreakageDependentScope {
+                    dependent_id: "consumer".to_string(),
+                    paths: paths(&[SCRIPT]),
+                    interfaces: vec!["deploy".to_string()],
+                }],
+            });
+        }),
+        ("notes starting with PREFIX", |node| {
+            node.notes = Some(format!("{PREFIX}{{\"operator_override\":{{\"disposition\":\"claim\",\"rationale\":\"x\"}}}}"));
+        }),
+    ];
+    for (label, mutate) in cases {
+        assert!(
+            rebind_and_check(mutate).is_err(),
+            "non-worker node mutation '{label}' must fail closed"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn recursive_planner_plan_passes_attach_validate_bound_execution_and_preclaim() {
+    let fixture = fixture();
+    let (mut plan, _, _) = recursive_planned_scope(&fixture.repo);
+    for assignment in &mut plan.assignments {
+        assignment.notes = None;
+    }
+    let authenticator = crate::artifacts::repository_auth_writer(&fixture.repo)
+        .expect("auth writer")
+        .into_authenticator()
+        .expect("authenticator");
+    let new_files = BTreeMap::from([
+        (
+            "root-plan".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+        (
+            "leaf-report".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+    ]);
+    attach_planner(
+        &fixture.repo,
+        &authenticator,
+        "recursive-floor",
+        &new_files,
+        &mut plan.assignments,
+    )
+    .expect("attach planner contracts to full recursive plan");
+    validate_plan(&plan).expect("validate recursive plan");
+
+    assert!(declaration(&plan.assignments[0])
+        .expect("planning notes")
+        .is_none());
+    for leaf in &plan.assignments[1..] {
+        let contract = declaration(leaf)
+            .expect("leaf declaration")
+            .expect("leaf has contract");
+        authenticate(&fixture.repo, &contract).expect("authentic leaf contract");
+        assert_eq!(
+            bound_execution(&plan.assignments, &contract)
+                .expect("leaf bound in full plan")
+                .id,
+            leaf.id
+        );
+    }
+    let preclaim =
+        scheduler::preclaim_committed_repository_for_test(&fixture.repo, &plan.assignments)
+            .expect("preclaim recursive plan");
+    assert_eq!(preclaim[0], (true, true));
+    assert_eq!(preclaim[1], (true, true));
+    assert_eq!(preclaim[2], (true, true));
+}
+
+#[test]
+fn recursive_planner_preserves_internal_stage_depends_on_in_plan_depends_on() {
+    let fixture = fixture();
+    let (mut plan, _, _) = recursive_planned_scope(&fixture.repo);
+
+    // Add a second Planning stage `stage-work` depending on `root-plan`? No, build
+    // sibling stages: `stage-schema` -> `leaf-report`, `stage-work` (depends_on `stage-schema`) -> `leaf-deploy`.
+    let template_stage = plan.assignments[0].clone();
+    let mut stage_schema = template_stage.clone();
+    stage_schema.id = "stage-schema".to_string();
+    stage_schema.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+
+    let mut stage_work = template_stage;
+    stage_work.id = "stage-work".to_string();
+    stage_work.assigned_paths = paths(&[SCRIPT]);
+
+    let mut leaf_report = plan.assignments[1].clone();
+    leaf_report.notes = None;
+    let mut leaf_deploy = plan.assignments[2].clone();
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![stage_schema, leaf_report, stage_work, leaf_deploy];
+    let set_sha = assignment_set_sha256(&assignments).expect("full assignment set sha256");
+    let expected_plan_deps =
+        BTreeMap::from([("stage-work".to_string(), vec!["stage-schema".to_string()])]);
+
+    let make_contract = |assignment: &OrchestratorAssignment, new_files: &[&str]| Contract {
+        paths: assignment
+            .assigned_paths
+            .iter()
+            .map(|p| p.to_str().expect("utf-8").to_string())
+            .collect(),
+        execution_assignment: AssignmentBinding::from_assignment(assignment).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "recursive-stage-deps".to_string(),
+            new_files: words(new_files),
+            depends_on: Vec::new(),
+            plan_depends_on: expected_plan_deps.clone(),
+            assignment_set_sha256: set_sha.clone(),
+            tag: String::new(),
+        }),
+    };
+    let report_contract = make_contract(&assignments[1], &["tools/test_report.py"]);
+    let deploy_contract = make_contract(&assignments[3], &[]);
+    assignments[1].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": report_contract}})
+    ));
+    assignments[3].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": deploy_contract}})
+    ));
+
+    assert_eq!(
+        bound_execution(&assignments, &report_contract)
+            .expect("leaf-report bound with internal stage depends_on")
+            .id,
+        "leaf-report"
+    );
+    assert_eq!(
+        bound_execution(&assignments, &deploy_contract)
+            .expect("leaf-deploy bound with internal stage depends_on")
+            .id,
+        "leaf-deploy"
+    );
+    let extracted =
+        plan_validation::plan_dependency_map(&assignments).expect("extract plan dependency map");
+    assert_eq!(extracted, expected_plan_deps);
+
+    // Mismatched plan_depends_on across leaves fails closed.
+    let mut mismatched = assignments.clone();
+    let mut altered_contract = deploy_contract.clone();
+    if let Some(planner) = altered_contract.planner.as_mut() {
+        planner.plan_depends_on.clear();
+    }
+    mismatched[3].notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": altered_contract}})
+    ));
+    assert!(bound_execution(&mismatched, &report_contract).is_err());
+
+    // Tampering with JSON depends_on on internal stage `stage-work` (e.g. clearing to `[]`) fails closed.
+    let schedule = vec![
+        AssignmentScheduleEntry {
+            assignment_id: "stage-schema".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "leaf-report".to_string(),
+            parent_assignment_id: Some("stage-schema".to_string()),
+            depth: 2,
+            flattened_index: 1,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "stage-work".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 2,
+        },
+        AssignmentScheduleEntry {
+            assignment_id: "leaf-deploy".to_string(),
+            parent_assignment_id: Some("stage-work".to_string()),
+            depth: 2,
+            flattened_index: 3,
+        },
+    ];
+    let tampered_empty = BTreeMap::from([("stage-work".to_string(), Vec::new())]);
+    assert!(
+        plan_validation::validate_plan_dependency_dag(
+            &assignments,
+            &schedule,
+            Some(&tampered_empty),
+        )
+        .is_err(),
+        "clearing explicit depends_on on a planner-bound internal stage must fail closed"
+    );
+
+    plan.assignments = assignments;
+    validate_plan(&plan).expect("plan validates with internal stage depends_on");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn attach_planner_with_dependencies_binds_and_authenticates_internal_stage_depends_on() {
+    let fixture = fixture();
+    let (plan, _, _) = recursive_planned_scope(&fixture.repo);
+    let template_stage = plan.assignments[0].clone();
+    let mut stage_schema = template_stage.clone();
+    stage_schema.id = "stage-schema".to_string();
+    stage_schema.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+
+    let mut stage_work = template_stage;
+    stage_work.id = "stage-work".to_string();
+    stage_work.assigned_paths = paths(&[SCRIPT]);
+
+    let mut leaf_report = plan.assignments[1].clone();
+    leaf_report.notes = None;
+    let mut leaf_deploy = plan.assignments[2].clone();
+    leaf_deploy.notes = None;
+
+    let mut assignments = vec![stage_schema, leaf_report, stage_work, leaf_deploy];
+    let authenticator = crate::artifacts::repository_auth_writer(&fixture.repo)
+        .expect("auth writer")
+        .into_authenticator()
+        .expect("authenticator");
+    let new_files = BTreeMap::from([
+        (
+            "stage-schema".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+        (
+            "leaf-report".to_string(),
+            vec![PathBuf::from("tools/test_report.py")],
+        ),
+    ]);
+    let dependencies =
+        BTreeMap::from([("stage-work".to_string(), vec!["stage-schema".to_string()])]);
+
+    attach_planner_with_dependencies(
+        &fixture.repo,
+        &authenticator,
+        "recursive-stage-auth",
+        &new_files,
+        &dependencies,
+        &mut assignments,
+    )
+    .expect("attach planner with internal stage depends_on");
+
+    assert!(declaration(&assignments[0])
+        .expect("stage-schema notes")
+        .is_none());
+    assert!(declaration(&assignments[2])
+        .expect("stage-work notes")
+        .is_none());
+    for leaf_idx in [1, 3] {
+        let contract = declaration(&assignments[leaf_idx])
+            .expect("leaf declaration")
+            .expect("leaf contract");
+        authenticate(&fixture.repo, &contract).expect("authentic leaf contract");
+        assert_eq!(
+            contract.planner().expect("planner binding").plan_depends_on,
+            dependencies
+        );
+        assert_eq!(
+            bound_execution(&assignments, &contract)
+                .expect("leaf bound in full plan")
+                .id,
+            assignments[leaf_idx].id
+        );
+    }
+    assert_eq!(
+        plan_validation::plan_dependency_map(&assignments).expect("extracted deps"),
+        dependencies
+    );
+}
+
+#[test]
+fn mars_decision_verify_is_recognized_as_a_deterministic_check() {
+    let fixture = fixture();
+    assert!(is_real_check(
+        &words(&["mars", "decision", "verify", "--repo", "."]),
+        &fixture.repo,
+        0
+    ));
+    assert!(is_real_check(
+        &words(&[
+            "mars",
+            "decision",
+            "verify",
+            "--repo",
+            ".",
+            "--json",
+            "--paths",
+            "tools/report.py",
+            SCRIPT,
+        ]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "verify", "--repo", "../outside"]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "status", "--repo", "."]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "verify", "--unknown-flag"]),
+        &fixture.repo,
+        0
+    ));
+    assert!(
+        !is_real_check(
+            &words(&[
+                "mars",
+                "decision",
+                "verify",
+                "--repo",
+                ".",
+                "--paths",
+                "nonexistent"
+            ]),
+            &fixture.repo,
+            0
+        ),
+        "mars decision verify --paths nonexistent must not pass as a vacuous check"
+    );
+    assert!(
+        !is_real_check(
+            &words(&[
+                "mars",
+                "decision",
+                "verify",
+                "--repo",
+                ".",
+                "--paths=nonexistent"
+            ]),
+            &fixture.repo,
+            0
+        ),
+        "mars decision verify --paths=nonexistent must not pass as a vacuous check"
+    );
+}
+
+#[test]
+fn no_contract_candidate_check_enforces_decision_citations_and_allows_deleted_files() {
+    let fixture = fixture();
+    let plan = lower(&fixture.repo, SCRIPT, "Make scripts/deploy.sh quieter.");
+    let mut execution = plan.assignments.last().expect("execution Worker").clone();
+    execution.notes = None;
+    assert_eq!(declaration(&execution).expect("valid notes"), None);
+
+    let candidate_for = |changed: &[&str]| SupervisorCandidateInspection {
+        binding: CandidateValidationBinding {
+            version: 1,
+            agent_id: execution.id.clone(),
+            primary_head: None,
+            agent_head: None,
+            merge_base: None,
+            diff_oid: "2".repeat(40),
+        },
+        changed_paths: paths(changed),
+    };
+
+    // 1. Clean candidate without citations passes the no-contract branch.
+    let mut clean_report = injected_child_report(&execution);
+    let clean_candidate = candidate_for(&["tools/report.py"]);
+    assert!(check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&clean_candidate),
+        &mut clean_report,
+    ));
+    assert!(!clean_report.rejected);
+
+    // 2. Deleted file in candidate diff passes cleanly under AllowDeleted policy.
+    let mut deleted_report = injected_child_report(&execution);
+    let deleted_candidate = candidate_for(&["tools/removed_in_diff.py"]);
+    assert!(check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&deleted_candidate),
+        &mut deleted_report,
+    ));
+    assert!(!deleted_report.rejected);
+
+    // 3. Malformed citation rejects the candidate and records a blocking finding.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed citation");
+    let mut rejected_report = injected_child_report(&execution);
+    let bad_candidate = candidate_for(&["tools/report.py"]);
+    assert!(!check_candidate_without_contract(
+        Some(&fixture.repo),
+        &fixture.repo,
+        Some(&bad_candidate),
+        &mut rejected_report,
+    ));
+    assert!(rejected_report.rejected && !rejected_report.accepted);
+    assert!(rejected_report
+        .findings
+        .iter()
+        .any(|finding| finding.message.contains("tools/report.py:1")));
+}
+
+#[test]
+fn candidate_decision_citation_verification_rejects_malformed_and_missing_store_citations() {
+    use crate::decision_store::DecisionStore;
+
+    let fixture = fixture();
+
+    // 1. Clean edit without citations passes and creates no store.
+    assert!(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    )
+    .is_ok());
+    assert!(DecisionStore::open_existing(&fixture.repo)
+        .expect("query store")
+        .is_none());
+
+    // 2. Malformed citation fails closed even without a store.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed");
+    let malformed_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        malformed_err.contains("tools/report.py:1") && malformed_err.contains("malformed"),
+        "expected malformed citation error, got: {malformed_err}"
+    );
+    assert!(
+        !malformed_err.contains(&fixture.repo.display().to_string()),
+        "error must not leak absolute host path: {malformed_err}"
+    );
+
+    // 3. Well-formed citation without an authenticated DecisionStore fails closed.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "print('header')\n# MARS_DECISION_REF(api.transport=http_v2)\n",
+    )
+    .expect("write citation");
+    let missing_store_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        missing_store_err.contains("tools/report.py:2")
+            && missing_store_err.contains("api.transport")
+            && missing_store_err.contains("DecisionStore"),
+        "expected missing store error, got: {missing_store_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn candidate_decision_citation_verification_rejects_stale_and_malformed_citations() {
+    use crate::decision_claim::DecisionScope;
+    use crate::decision_store::DecisionStore;
+
+    let fixture = fixture();
+
+    // 1. Clean edit without citations passes and creates no store.
+    assert!(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    )
+    .is_ok());
+    assert!(DecisionStore::open_existing(&fixture.repo)
+        .expect("query store")
+        .is_none());
+
+    // 2. Malformed citation fails closed even without a store.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed");
+    let malformed_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        malformed_err.contains("tools/report.py:1") && malformed_err.contains("malformed"),
+        "expected malformed citation error, got: {malformed_err}"
+    );
+    assert!(
+        !malformed_err.contains(&fixture.repo.display().to_string()),
+        "error must not leak absolute host path: {malformed_err}"
+    );
+
+    // 3. Valid citation with resolved DecisionStore passes.
+    let store = DecisionStore::open(&fixture.repo).expect("open decision store");
+    store
+        .claim_open("api.transport", "Which transport?", "planner-a")
+        .expect("claim open");
+    let scope = DecisionScope::new(
+        ["api".to_string()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    )
+    .expect("scope");
+    store
+        .resolve_claim("api.transport", "planner-a", "http_v2", scope)
+        .expect("resolve");
+
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport=http_v2)\nprint('report')\n",
+    )
+    .expect("write matching citation");
+    verify_candidate_decision_citations(&fixture.repo, &fixture.repo, &paths(&["tools/report.py"]))
+        .expect("matching citation must pass");
+
+    // 4. Stale resolution fails closed with exact repo-relative file, line, and store resolution.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "print('header')\n# MARS_DECISION_REF(api.transport=http_v1)\n",
+    )
+    .expect("write stale citation");
+    let stale_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        stale_err.contains("tools/report.py:2")
+            && stale_err.contains("api.transport")
+            && stale_err.contains("http_v1")
+            && stale_err.contains("http_v2"),
+        "expected stale citation diagnostic, got: {stale_err}"
+    );
 }

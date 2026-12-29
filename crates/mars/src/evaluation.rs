@@ -3747,6 +3747,7 @@ impl fmt::Display for EvaluationEvidenceKind {
     }
 }
 
+mod benchmark_suite;
 mod coordination_tokens;
 mod executed_experiment;
 mod executed_measurements;
@@ -3758,17 +3759,28 @@ pub use crate::merge::held_out::{CommandObservation, CommandObservationStatus};
 pub use crate::supervise::held_out::{
     HeldOutCandidateEvidence, HeldOutCommandEvidence, HeldOutRunBinding,
 };
+pub use benchmark_suite::{
+    build_phase_b_experiment_manifest, compute_empirical_economics_kpis,
+    compute_empirical_economics_kpis_with_effective_budget,
+    default_multi_workstream_benchmark_spec, enforce_benchmark_manifest_budget,
+    enforce_effective_benchmark_budget, generate_multi_workstream_fixture_repo,
+    parse_experiment_manifest_with_budget, serialize_experiment_manifest_with_budget,
+    verify_fixture_language_coverage, write_multi_workstream_fixture_bundle, BenchmarkBudget,
+    BenchmarkRunGovernanceTelemetry, BenchmarkWaveSpec, EffectiveBenchmarkBudget,
+    EmpiricalEconomicsKpis, GeneratedBenchmarkFixture, MultiWorkstreamBenchmarkSpec,
+    ProfileEconomicsKpis, BENCHMARK_SUITE_SCHEMA_VERSION,
+};
 pub use coordination_tokens::{
     coordination_token_observation, summarize_coordination_observations, CoordinationRoleTokens,
     CoordinationTokenObservation, CoordinationTokenStatus, CoordinationTokenSummary,
     COORDINATION_TOKENS_NOT_PROJECTED, SUPERVISOR_AGGREGATE_NOT_OWN_USAGE,
     SUPERVISOR_USAGE_NOT_RETAINED,
 };
-pub(crate) use executed_experiment::run_held_out_real_provider_experiment_with_admission;
+pub(crate) use executed_experiment::run_held_out_real_provider_experiment_with_admission_and_budget;
 pub use executed_experiment::{
     run_experiment_with_held_out, run_experiment_with_held_out_and_source,
-    run_held_out_real_provider_experiment, ExecutedExperimentResults, ObservedExperimentRun,
-    RealProviderExecutionObservation,
+    run_experiment_with_held_out_source_and_budget, run_held_out_real_provider_experiment,
+    ExecutedExperimentResults, ObservedExperimentRun, RealProviderExecutionObservation,
 };
 pub use executed_measurements::{
     observed_run_measurements_from_captured_supervisor_final_report,

@@ -9,6 +9,7 @@ use super::accepted_task_cost::{
 use super::environment_observation::AccountObserveOutcomeKind;
 use super::*;
 use crate::selection::OutcomeResult;
+use anyhow::ensure;
 
 #[cfg(target_os = "linux")]
 use coding_agent_manager_lib::account_authority::{
@@ -46,11 +47,22 @@ use preclaim::{
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_schedule;
 
+/// Calibrated default entrypoint ceiling for `SupervisorConcurrencyPolicy::Auto`.
+///
+/// This is an upper bound (never a fixed minimum): downstream admission
+/// preflight (`SupervisorAdmissionPolicyInput::resolve_with_quota`) composes
+/// it via `min(...)` with `provider_inflight_limit` (conservative default 4
+/// unless configured), live quota bounds, measured host RAM/FD/disk guardrails
+/// (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
+/// breaker.
+pub const DEFAULT_AUTO_CONCURRENCY_CEILING: usize = 8;
+
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Use the conservative network-bound child default before quota and host-resource inputs
-    /// are composed by admission preflight.
+    /// Use the calibrated network-bound entrypoint ceiling (`DEFAULT_AUTO_CONCURRENCY_CEILING`)
+    /// before provider, quota, and host-resource guardrails are composed downward
+    /// via `min(...)` by admission preflight.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
@@ -63,7 +75,21 @@ pub enum SupervisorConcurrencyPolicy {
 impl SupervisorConcurrencyPolicy {
     pub(crate) const fn resolve(self, capacity: HostProcessCapacity) -> usize {
         match self {
-            Self::Auto => capacity.supervisor_children(),
+            Self::Auto => {
+                // Scale the host network-bound baseline (`capacity.supervisor_children()`)
+                // and clamp to `DEFAULT_AUTO_CONCURRENCY_CEILING` so the constant acts
+                // strictly as an upper ceiling (never a fixed floor). Downstream
+                // admission preflight further clamps via `min(...)` against provider,
+                // quota, and measured host RAM/FD/disk guardrails.
+                let candidate = capacity.supervisor_children().saturating_mul(2);
+                if candidate == 0 {
+                    1
+                } else if candidate < DEFAULT_AUTO_CONCURRENCY_CEILING {
+                    candidate
+                } else {
+                    DEFAULT_AUTO_CONCURRENCY_CEILING
+                }
+            }
             Self::Fixed(limit) => limit.get(),
         }
     }
@@ -359,6 +385,18 @@ pub(super) fn release_assignment_resources_after_completion(
         || schedule
             .iter()
             .any(|entry| entry.parent_assignment_id.is_some())
+        || plan_validation::plan_dependency_edges(&plan.assignments)
+            .is_ok_and(|edges| !edges.is_empty())
+}
+
+pub(super) fn release_assignment_resources_after_completion_with_metadata(
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    assignment_metadata: &AssignmentMetadata,
+    max_concurrent_children: usize,
+) -> bool {
+    release_assignment_resources_after_completion(plan, schedule, max_concurrent_children)
+        || !assignment_metadata.depends_on.is_empty()
 }
 
 pub(super) fn semantic_preview_intents_for_assignment(
@@ -532,7 +570,9 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
             coordinators.push(assignment);
         } else if assignment.role == AgentRole::Worker {
             direct_workers.push(assignment);
-        } else if assignment.role == AgentRole::Researcher {
+        } else if assignment.role == AgentRole::Researcher
+            || super::sharded_exploration::is_shard(assignment)
+        {
             researchers.push(assignment);
         }
     }
@@ -561,6 +601,15 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
     };
     for assignment in researchers.into_iter().chain(direct_workers) {
         add(&assignment.id, assignment.role, assignment.id.clone())?;
+        if super::sharded_exploration::is_shard(assignment) {
+            for index in 0..review_lens_count {
+                add(
+                    &assignment.id,
+                    AgentRole::Auditor,
+                    review_lens_auditor_id(assignment, index),
+                )?;
+            }
+        }
     }
     for coordinator in coordinators {
         // The managed source and continuation use the same task identity.
@@ -658,8 +707,34 @@ fn protect_concurrent_coordinator_dispatches(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn protect_concurrent_coordinator_dispatches_with_revisions(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    outcomes: &[Option<AssignmentExecutionOutcome>],
+    pending: BTreeSet<usize>,
+    selected: Vec<usize>,
+    width: usize,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+) -> Result<()> {
+    protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
+        ledger,
+        plan,
+        schedule,
+        outcomes,
+        pending,
+        selected,
+        width,
+        plan_revisions,
+        &[],
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
     ledger: &RunBudgetLedger,
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
@@ -668,18 +743,22 @@ fn protect_concurrent_coordinator_dispatches_with_revisions(
     mut selected: Vec<usize>,
     width: usize,
     plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+    ignore_plan_contract_dependencies: bool,
 ) -> Result<()> {
-    // Follow the actual admission order, revision dependency edges, and
-    // path-conflict check. Only owners that can fill the current slots should
-    // hold headroom against live grants.
+    // Follow the actual admission order, explicit depends_on edges, revision
+    // dependency edges, and path-conflict check. Only owners that can fill the
+    // current slots should hold headroom against live grants.
     while selected.len() < width {
-        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions(
+        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
             &pending,
             schedule,
             outcomes,
             plan,
             selected.iter().copied(),
             plan_revisions,
+            extra_dependency_edges,
+            ignore_plan_contract_dependencies,
         )?
         else {
             break;
@@ -714,7 +793,7 @@ fn refresh_coordinator_dispatch_budget(
                 .is_none_or(|decisions| decisions[*index].allows_path_claim())
         })
         .collect();
-    protect_concurrent_coordinator_dispatches_with_revisions(
+    protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
         context.budget_ledger,
         context.plan,
         context.assignment_schedule,
@@ -723,14 +802,18 @@ fn refresh_coordinator_dispatch_budget(
         selected.collect(),
         progress.budget_degradation.effective_fan_out,
         &progress.plan_revisions,
+        &progress.plan_dependency_edges,
+        context.evidence_only_reaudit.is_some(),
     )
 }
 
-struct SchedulerProgress {
+struct SchedulerProgress<'contract> {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
+    plan_dependency_edges: Vec<(String, String)>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
     prepared_preclaim_evidence: Option<PreclaimRunEvidence>,
+    contract_first: Option<&'contract contract_first::ContractFirst>,
     health_breaker: SwarmHealthCircuitBreaker,
     budget_prevented_dispatch: bool,
     budget_denied_assignment_indices: BTreeSet<usize>,
@@ -738,9 +821,14 @@ struct SchedulerProgress {
     breaker_prevented_admission: bool,
     concurrency: SchedulerConcurrencyTracker,
     budget_degradation: BudgetDegradationController,
+    field_guide_store: Option<FieldGuideStore>,
+    active_field_guide: Option<SupervisorFieldGuidePrompt>,
+    field_guide_propagation: RunFieldGuidePropagationState,
+    field_guide_mutation_failed: bool,
+    field_guide_mutation_errors: Vec<String>,
 }
 
-impl SchedulerProgress {
+impl SchedulerProgress<'_> {
     #[cfg(test)]
     fn new(assignment_count: usize, max_concurrent_children: usize) -> Self {
         Self::new_with_selection_state(
@@ -761,8 +849,10 @@ impl SchedulerProgress {
         Ok(Self {
             indexed_outcomes: (0..assignment_count).map(|_| None).collect(),
             plan_revisions: Vec::new(),
+            plan_dependency_edges: Vec::new(),
             prepared_preclaim_decisions: None,
             prepared_preclaim_evidence: None,
+            contract_first: None,
             health_breaker: SwarmHealthCircuitBreaker::default(),
             budget_prevented_dispatch: false,
             budget_denied_assignment_indices: BTreeSet::new(),
@@ -774,7 +864,60 @@ impl SchedulerProgress {
                 automatic_selection_state,
                 runtime,
             )?,
+            field_guide_store: None,
+            active_field_guide: None,
+            field_guide_propagation: RunFieldGuidePropagationState::default(),
+            field_guide_mutation_failed: false,
+            field_guide_mutation_errors: Vec::new(),
         })
+    }
+
+    fn install_plan_dependency_edges(
+        &mut self,
+        plan: &SupervisorPlan,
+        assignment_metadata: &AssignmentMetadata,
+        plan_metadata: Option<&SupervisorPlanMetadata>,
+        archived_plan: Option<&Value>,
+    ) -> Result<()> {
+        if plan_metadata.is_some_and(|meta| meta.evidence_only_reaudit.is_some()) {
+            self.plan_dependency_edges.clear();
+            return Ok(());
+        }
+        self.plan_dependency_edges = plan_validation::merged_plan_dependency_edges(
+            &plan.assignments,
+            assignment_metadata,
+            archived_plan,
+        )?;
+        Ok(())
+    }
+
+    fn install_field_guide(
+        &mut self,
+        store: Option<FieldGuideStore>,
+        prompt: SupervisorFieldGuidePrompt,
+    ) {
+        self.field_guide_store = store;
+        self.active_field_guide = Some(prompt);
+    }
+
+    fn active_field_guide<'a>(
+        &'a self,
+        fallback: &'a SupervisorFieldGuidePrompt,
+    ) -> &'a SupervisorFieldGuidePrompt {
+        self.active_field_guide.as_ref().unwrap_or(fallback)
+    }
+
+    fn active_field_guide_for_paths(
+        &self,
+        fallback: &SupervisorFieldGuidePrompt,
+        assigned_paths: &[PathBuf],
+    ) -> Result<SupervisorFieldGuidePrompt> {
+        if !assigned_paths.is_empty() {
+            if let Some(store) = &self.field_guide_store {
+                return SupervisorFieldGuidePrompt::from_store_for_paths(store, assigned_paths);
+            }
+        }
+        Ok(self.active_field_guide(fallback).clone())
     }
 
     fn install_preclaim_decisions(&mut self, decisions: Vec<PreclaimDecision>) -> Result<()> {
@@ -819,6 +962,175 @@ impl SchedulerProgress {
     }
 }
 
+fn propagate_completed_assignment_field_guide(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    propagate_completed_assignment_field_guide_core(
+        context.plan,
+        &context.options.run_id,
+        context.artifacts,
+        progress,
+        completed_succeeded,
+        completed_report,
+    );
+}
+
+fn propagate_completed_assignment_field_guide_core(
+    plan: &SupervisorPlan,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    progress: &mut SchedulerProgress<'_>,
+    completed_succeeded: bool,
+    completed_report: Option<&OrchestratorReviewReport>,
+) {
+    if progress.field_guide_mutation_failed {
+        return;
+    }
+    let Some(store) = progress.field_guide_store.clone() else {
+        return;
+    };
+    let Some(report) = completed_report else {
+        return;
+    };
+    if !completed_succeeded
+        || report_failed(report)
+        || !report_has_field_guide_suggestions(report)
+        || progress
+            .field_guide_propagation
+            .contains_assignment(&report.id)
+    {
+        return;
+    }
+    let propagation_result = with_supervisor_artifacts(artifacts, |writer, journal| {
+        let appended = append_accepted_field_guide_drafts_incremental(
+            plan,
+            std::slice::from_ref(report),
+            &mut progress.field_guide_propagation,
+            run_id,
+            Some(&store),
+            journal,
+            writer,
+        )?;
+        if appended == 0 {
+            return Ok(None);
+        }
+        let refreshed = SupervisorFieldGuidePrompt::from_store(&store)
+            .context("failed to refresh authenticated field guide after mid-run append")?;
+        record_field_guide_event_strict(
+            journal,
+            writer,
+            &report.id,
+            Some(run_id.as_str()),
+            OrchestrationRole::Supervisor,
+            json!({
+                "field_guide_event_kind": FieldGuideEventKind::PromptInjectionEvidence,
+                "phase": "intra_run_refresh",
+                "source_assignment_id": report.id,
+                "appended_entry_count": appended,
+                "prompt_sha256": refreshed.prompt_sha256(),
+                "entry_count": refreshed.entry_count,
+                "line_count": refreshed.line_count,
+                "rendered_bytes": refreshed.rendered_bytes,
+                "line_cap": MAX_SUPERVISE_FIELD_GUIDE_LINES,
+                "byte_cap": MAX_SUPERVISE_FIELD_GUIDE_BYTES,
+                "cap_applied": refreshed.cap_applied,
+                "omitted_entry_count": refreshed.omitted_entry_count,
+            }),
+        )?;
+        Ok(Some(refreshed))
+    });
+    match propagation_result {
+        Ok(Some(refreshed)) => {
+            progress.active_field_guide = Some(refreshed);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            progress.field_guide_mutation_failed = true;
+            progress.field_guide_mutation_errors.push(format!(
+                "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+            ));
+        }
+    }
+}
+
+pub(super) fn observe_peer_advisory_chatter_health(
+    run_dir: &Path,
+    run_id: &RunId,
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    breaker: &mut SwarmHealthCircuitBreaker,
+) -> Result<Option<CircuitBreakerTrip>> {
+    let new_chatter_rejections =
+        super::messaging_bridge::drain_peer_advisory_chatter_pressure(run_dir)?;
+    if new_chatter_rejections == 0 {
+        return Ok(None);
+    }
+    let metrics = super::messaging_bridge::snapshot_peer_advisory_metrics(run_dir)?;
+    record_peer_advisory_chatter_health_event(
+        artifacts,
+        run_id,
+        new_chatter_rejections,
+        metrics.as_ref(),
+    )?;
+    let mut opened_trip = None;
+    for _ in 0..new_chatter_rejections {
+        if let Some(CircuitBreakerTransition::Opened(trip)) =
+            breaker.observe(SwarmHealthSignal::ClaimAcquisitionDenied)
+        {
+            if opened_trip.is_none() {
+                opened_trip = Some(trip);
+            }
+        }
+    }
+    Ok(opened_trip)
+}
+
+fn is_default_automatic_review_lens_set(
+    lenses: &[ReviewLensConfig],
+    initial_auditor: &RoleModelSelection,
+) -> bool {
+    let defaults = default_supervisor_review_lenses();
+    if lenses.len() != defaults.len() {
+        return false;
+    }
+    for (index, (lens, default_lens)) in lenses.iter().zip(defaults.iter()).enumerate() {
+        if lens.id != default_lens.id || lens.information_scope != default_lens.information_scope {
+            return false;
+        }
+        let ReviewLensBackendConfig::Model {
+            backend_id,
+            model,
+            model_provider,
+            reasoning_effort,
+        } = &lens.backend
+        else {
+            return false;
+        };
+        if model_provider.is_some() {
+            return false;
+        }
+        if index == 0 {
+            if backend_id != "automatic" {
+                return false;
+            }
+            let unbound_automatic =
+                model.eq_ignore_ascii_case("automatic") && reasoning_effort.is_none();
+            let bound_to_initial_auditor = initial_auditor.model.as_deref() == Some(model.as_str())
+                && initial_auditor.reasoning_effort.as_deref() == reasoning_effort.as_deref();
+            if !unbound_automatic && !bound_to_initial_auditor {
+                return false;
+            }
+        } else if backend_id != "automatic"
+            && super::selection_bridge::runtime_from_backend_id(backend_id).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AssignmentBudgetPolicy {
     /// Inner dispatch inherits the run bound, including provider, quota, host
@@ -830,6 +1142,7 @@ pub(super) struct AssignmentBudgetPolicy {
     selector_state: Option<SupervisorAutomaticSelectionState>,
     selector_overrides: BTreeMap<AgentRole, RoleModelSelection>,
     selector_runtime_overrides: BTreeMap<AgentRole, SupervisorRuntime>,
+    reselected_auditor_provenance: Option<crate::selection::SelectionProvenance>,
     pub(super) selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) initial_selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) active_budget_signal: crate::selection::BudgetSignal,
@@ -882,22 +1195,116 @@ impl AssignmentBudgetPolicy {
             }
         }
         if let Some(auditor) = self.selector_overrides.get(&AgentRole::Auditor) {
-            for lens in &mut effective.review_lenses {
-                if let ReviewLensBackendConfig::Model {
-                    model,
-                    reasoning_effort,
-                    ..
-                } = &mut lens.backend
-                {
-                    if initial_auditor.model.as_deref() == Some(model.as_str())
-                        && initial_auditor.reasoning_effort.as_deref()
-                            == reasoning_effort.as_deref()
-                    {
-                        if let (Some(selected_model), Some(selected_effort)) =
-                            (&auditor.model, &auditor.reasoning_effort)
+            if let (Some(selected_model), Some(selected_effort)) =
+                (&auditor.model, &auditor.reasoning_effort)
+            {
+                let initial_auditor_runtime = self
+                    .initial_selector_decisions
+                    .iter()
+                    .find(|event| event.role == AgentRole::Auditor)
+                    .and_then(|event| event.provenance.choice.as_ref())
+                    .and_then(|choice| {
+                        super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                    });
+                let selected_auditor_runtime = self
+                    .selector_runtime_overrides
+                    .get(&AgentRole::Auditor)
+                    .copied();
+                let is_default_automatic_lenses = self
+                    .selector_state
+                    .as_ref()
+                    .map(|state| state.uses_automatic_default_review_lenses())
+                    .unwrap_or_else(|| {
+                        is_default_automatic_review_lens_set(&plan.review_lenses, &initial_auditor)
+                    });
+                let model_or_effort_changed = initial_auditor.model.as_deref()
+                    != Some(selected_model.as_str())
+                    || initial_auditor.reasoning_effort.as_deref()
+                        != Some(selected_effort.as_str());
+                let runtime_changed = match (initial_auditor_runtime, selected_auditor_runtime) {
+                    (Some(initial), Some(selected)) => initial != selected,
+                    (None, Some(selected)) => plan.review_lenses.iter().any(|lens| {
+                        super::selection_bridge::runtime_from_backend_id(lens.backend.backend_id())
+                            == Some(selected)
+                    }),
+                    _ => false,
+                };
+                let auditor_changed = self.reselected_auditor_provenance.is_some()
+                    || model_or_effort_changed
+                    || runtime_changed;
+
+                if is_default_automatic_lenses {
+                    if auditor_changed {
+                        let rebound_from_provenance = self
+                            .reselected_auditor_provenance
+                            .as_ref()
+                            .is_some_and(|provenance| {
+                                let primary_runtime = selected_auditor_runtime
+                                    .or(initial_auditor_runtime)
+                                    .or_else(|| {
+                                        provenance.choice.as_ref().and_then(|choice| {
+                                            super::selection_bridge::runtime_from_name(
+                                                &choice.candidate.runtime,
+                                            )
+                                            .ok()
+                                        })
+                                    });
+                                let Some(primary_runtime) = primary_runtime else {
+                                    return false;
+                                };
+                                let launchable = self
+                                    .selector_state
+                                    .as_ref()
+                                    .map(|state| state.review_launchable_runtimes(primary_runtime))
+                                    .unwrap_or_else(|| {
+                                        BTreeSet::from([runtime_name(primary_runtime)])
+                                    });
+                                effective.review_lenses = default_supervisor_review_lenses();
+                                super::selection_bridge::bind_automatic_review_lenses_to_auditor_selection(
+                                    &mut effective,
+                                    Some(provenance),
+                                    primary_runtime,
+                                    &launchable,
+                                )
+                                .is_ok()
+                            });
+                        if !rebound_from_provenance {
+                            for lens in &mut effective.review_lenses {
+                                if let ReviewLensBackendConfig::Model {
+                                    backend_id,
+                                    model,
+                                    reasoning_effort,
+                                    ..
+                                } = &mut lens.backend
+                                {
+                                    *backend_id = "automatic".to_string();
+                                    *model = selected_model.clone();
+                                    *reasoning_effort = Some(selected_effort.clone());
+                                }
+                            }
+                        }
+                    }
+                } else if model_or_effort_changed || runtime_changed {
+                    for lens in &mut effective.review_lenses {
+                        if let ReviewLensBackendConfig::Model {
+                            backend_id,
+                            model,
+                            reasoning_effort,
+                            ..
+                        } = &mut lens.backend
                         {
-                            *model = selected_model.clone();
-                            *reasoning_effort = Some(selected_effort.clone());
+                            let explicit_lens_runtime =
+                                super::selection_bridge::runtime_from_backend_id(backend_id);
+                            let targets_other_runtime = explicit_lens_runtime.is_some()
+                                && explicit_lens_runtime != selected_auditor_runtime;
+                            if !targets_other_runtime
+                                && initial_auditor.model.as_deref() == Some(model.as_str())
+                                && initial_auditor.reasoning_effort.as_deref()
+                                    == reasoning_effort.as_deref()
+                            {
+                                *model = selected_model.clone();
+                                *reasoning_effort = Some(selected_effort.clone());
+                            }
                         }
                     }
                 }
@@ -986,6 +1393,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(reselection.overrides);
         self.selector_runtime_overrides
             .extend(reselection.runtime_overrides);
+        if let Some((_, provenance)) = reselection
+            .decisions
+            .iter()
+            .find(|(role, _)| *role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(provenance.clone());
+        }
         Ok(reselection
             .decisions
             .into_iter()
@@ -1028,6 +1442,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(bindings.model_overrides);
         self.selector_runtime_overrides
             .extend(bindings.runtime_overrides);
+        if let Some(event) = events
+            .iter()
+            .rev()
+            .find(|event| event.role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(event.provenance.clone());
+        }
         Ok(())
     }
 
@@ -1070,6 +1491,14 @@ impl AssignmentBudgetPolicy {
     ) {
         self.selector_overrides.insert(role, selection);
         self.selector_runtime_overrides.insert(role, runtime);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_reselected_auditor_provenance_for_test(
+        &mut self,
+        provenance: crate::selection::SelectionProvenance,
+    ) {
+        self.reselected_auditor_provenance = Some(provenance);
     }
 
     #[cfg(test)]
@@ -2027,6 +2456,7 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
+    shard_coverage: Option<Box<super::sharded_exploration::ShardCoverage>>,
     escalation_ledger: super::escalation::RunEscalationLedger,
     plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
@@ -2257,7 +2687,21 @@ fn conservative_role_cost_usd(
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
     {
-        return conservative_model_cost_usd(tokens, explicit, plan, runtime, budget_ledger);
+        let role_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            selector_decisions
+                .iter()
+                .rev()
+                .chain(initial_selector_decisions.iter().rev())
+                .find(|event| event.role == role)
+                .and_then(|event| event.provenance.choice.as_ref())
+                .and_then(|choice| {
+                    super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                })
+                .unwrap_or(runtime)
+        };
+        return conservative_model_cost_usd(tokens, explicit, plan, role_runtime, budget_ledger);
     }
     let mut matched = false;
     let mut max_cost = 0.0_f64;
@@ -2266,16 +2710,20 @@ fn conservative_role_cost_usd(
         .chain(initial_selector_decisions.iter())
         .filter(|event| event.role == role)
     {
-        let Some(model) = event
-            .provenance
-            .choice
-            .as_ref()
-            .map(|choice| choice.candidate.model.trim())
-            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
-        else {
+        let Some(choice) = event.provenance.choice.as_ref() else {
             continue;
         };
-        let cost = conservative_model_cost_usd(tokens, model, plan, runtime, budget_ledger)?;
+        let model = choice.candidate.model.trim();
+        if model.is_empty() || model.eq_ignore_ascii_case("automatic") {
+            continue;
+        }
+        let decision_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            super::selection_bridge::runtime_from_name(&choice.candidate.runtime).unwrap_or(runtime)
+        };
+        let cost =
+            conservative_model_cost_usd(tokens, model, plan, decision_runtime, budget_ledger)?;
         matched = true;
         if cost > max_cost {
             max_cost = cost;
@@ -2330,17 +2778,42 @@ impl DynamicBudgetHeadroom {
                     selector_decisions,
                     initial_selector_decisions,
                 );
+                let default_auditor_runtime = if runtime == SupervisorRuntime::Fake {
+                    SupervisorRuntime::Fake
+                } else {
+                    selector_decisions
+                        .iter()
+                        .rev()
+                        .chain(initial_selector_decisions.iter().rev())
+                        .find(|event| event.role == AgentRole::Auditor)
+                        .and_then(|event| event.provenance.choice.as_ref())
+                        .and_then(|choice| {
+                            super::selection_bridge::runtime_from_name(&choice.candidate.runtime)
+                                .ok()
+                        })
+                        .unwrap_or(runtime)
+                };
                 for lens in &plan.review_lenses {
                     match &lens.backend {
-                        ReviewLensBackendConfig::Model { model, .. } => {
+                        ReviewLensBackendConfig::Model {
+                            backend_id, model, ..
+                        } => {
                             let lens_cost = if !model.trim().is_empty()
                                 && !model.trim().eq_ignore_ascii_case("automatic")
                             {
+                                let lens_runtime = if runtime == SupervisorRuntime::Fake {
+                                    SupervisorRuntime::Fake
+                                } else {
+                                    super::selection_bridge::runtime_from_backend_id(
+                                        backend_id.as_str(),
+                                    )
+                                    .unwrap_or(default_auditor_runtime)
+                                };
                                 conservative_model_cost_usd(
                                     auditor_tokens,
                                     model.as_str(),
                                     plan,
-                                    runtime,
+                                    lens_runtime,
                                     budget_ledger,
                                 )?
                             } else {
@@ -2434,9 +2907,2065 @@ struct DynamicReplanWaveEvaluation {
     admitted_revision: Option<super::dynamic_replan::PlanRevision>,
     admitted_indices: BTreeSet<usize>,
     added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry>,
+    spawned_isolated_base_oids: BTreeMap<String, Oid>,
+    breaking_core_patches: Vec<(String, Vec<u8>, String)>,
     escalation_ingestion_failed: bool,
+    gate_denials: Vec<GateDenial>,
+    findings: Vec<Finding>,
 }
 
+const CLOSED_LOOP_PAUSED_STATE_VERSION: u32 = 1;
+
+pub(super) fn closed_loop_paused_state_path(revisions_count: usize) -> PathBuf {
+    PathBuf::from(format!("pause/closed-loop-state-r{revisions_count}.json"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClosedLoopPausedState {
+    pub(super) schema_version: u32,
+    pub(super) policy: super::dynamic_replan::ClosedLoopCoordinationPolicy,
+    #[serde(default)]
+    pub(super) megafile_wave_state: super::dynamic_replan::MegafileDecompositionWaveState,
+    #[serde(default)]
+    pub(super) runtime_breaking_state: super::dynamic_replan::RuntimeBreakingChangeState,
+}
+
+fn persist_closed_loop_paused_state(
+    writer: &mut ArtifactRunWriter,
+    revisions_count: usize,
+    policy: Option<&super::dynamic_replan::ClosedLoopCoordinationPolicy>,
+    megafile_wave_state: &super::dynamic_replan::MegafileDecompositionWaveState,
+    runtime_breaking_state: &super::dynamic_replan::RuntimeBreakingChangeState,
+) -> Result<()> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    if !policy.any_enabled()
+        && megafile_wave_state.records.is_empty()
+        && runtime_breaking_state.records.is_empty()
+    {
+        return Ok(());
+    }
+    let state = ClosedLoopPausedState {
+        schema_version: CLOSED_LOOP_PAUSED_STATE_VERSION,
+        policy: policy.clone(),
+        megafile_wave_state: megafile_wave_state.clone(),
+        runtime_breaking_state: runtime_breaking_state.clone(),
+    };
+    let rel_path = closed_loop_paused_state_path(revisions_count);
+    let mut bytes = serde_json::to_vec_pretty(&state)
+        .context("failed to serialize closed-loop paused state")?;
+    bytes.push(b'\n');
+    writer.write_bytes(&rel_path, &bytes, ArtifactFileDisposition::PrivateEvidence)?;
+    Ok(())
+}
+
+fn load_closed_loop_paused_state(
+    writer: &ArtifactRunWriter,
+    revisions_count: usize,
+) -> Result<Option<ClosedLoopPausedState>> {
+    let rel_path = closed_loop_paused_state_path(revisions_count);
+    let Some(bytes) = writer.read_optional_authenticated(&rel_path, MAX_SUPERVISOR_REPORT_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let state: ClosedLoopPausedState = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "paused closed-loop state '{}' is invalid",
+            rel_path.display()
+        )
+    })?;
+    if state.schema_version != CLOSED_LOOP_PAUSED_STATE_VERSION {
+        bail!(
+            "unsupported paused closed-loop state schema_version {} (expected {CLOSED_LOOP_PAUSED_STATE_VERSION})",
+            state.schema_version
+        );
+    }
+    state.policy.validate()?;
+    Ok(Some(state))
+}
+
+/// Restores paused closed-loop coordination state on same-run resume, failing
+/// closed if the archived supervisor plan opted into any closed-loop mode but
+/// its authenticated `pause/closed-loop-state-r<N>.json` checkpoint is missing
+/// or disagrees with the archived policy.
+fn restore_closed_loop_paused_state_for_resume(
+    archived_plan: &Value,
+    paused_state: Option<ClosedLoopPausedState>,
+    revisions_count: usize,
+    run_id: &RunId,
+) -> Result<(
+    Option<super::dynamic_replan::ClosedLoopCoordinationPolicy>,
+    super::dynamic_replan::MegafileDecompositionWaveState,
+    super::dynamic_replan::RuntimeBreakingChangeState,
+)> {
+    let archived_policy: Option<super::dynamic_replan::ClosedLoopCoordinationPolicy> =
+        match archived_plan.get("closed_loop_coordination") {
+            Some(value) if !value.is_null() => {
+                let parsed: super::dynamic_replan::ClosedLoopCoordinationPolicy =
+                    serde_json::from_value(value.clone()).context(
+                        "archived supervisor plan contains invalid closed_loop_coordination policy",
+                    )?;
+                parsed.validate()?;
+                Some(parsed)
+            }
+            _ => None,
+        };
+    let opted_in = archived_policy
+        .as_ref()
+        .is_some_and(super::dynamic_replan::ClosedLoopCoordinationPolicy::any_enabled);
+    match (opted_in, paused_state) {
+        (true, None) => {
+            let rel_path = closed_loop_paused_state_path(revisions_count);
+            bail!(
+                "resumed opted-in closed-loop run '{}' is missing its authenticated paused closed-loop state '{}'; refusing to silently disable closed-loop coordination",
+                run_id.as_str(),
+                rel_path.display()
+            );
+        }
+        (true, Some(state)) => {
+            if archived_policy.as_ref() != Some(&state.policy) {
+                bail!(
+                    "paused closed-loop coordination policy for run '{}' does not match archived supervisor plan",
+                    run_id.as_str()
+                );
+            }
+            Ok((
+                Some(state.policy),
+                state.megafile_wave_state,
+                state.runtime_breaking_state,
+            ))
+        }
+        (false, Some(state)) => Ok((
+            Some(state.policy),
+            state.megafile_wave_state,
+            state.runtime_breaking_state,
+        )),
+        (false, None) => Ok((
+            archived_policy,
+            super::dynamic_replan::MegafileDecompositionWaveState::default(),
+            super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )),
+    }
+}
+
+fn repopulate_isolated_base_oids_from_closed_loop_state(
+    assignment_metadata: &mut AssignmentMetadata,
+    megafile_state: &super::dynamic_replan::MegafileDecompositionWaveState,
+    runtime_breaking_state: &super::dynamic_replan::RuntimeBreakingChangeState,
+) -> Result<()> {
+    for record in &megafile_state.records {
+        if record.status
+            == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+        {
+            if let Some(oid_str) = record.decomposed_base_oid.as_deref() {
+                let oid = Oid::from_str(oid_str).with_context(|| {
+                    format!(
+                        "paused megafile decomposition record '{}' has invalid decomposed_base_oid '{oid_str}'",
+                        record.decomposition_assignment_id
+                    )
+                })?;
+                for deferred_id in &record.deferred_assignment_ids {
+                    if !megafile_state
+                        .blocking_targets_by_deferred
+                        .contains_key(deferred_id)
+                    {
+                        assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
+                    }
+                }
+            }
+        }
+    }
+    for (deferred_id, oid_str) in &megafile_state.composed_base_oid_by_deferred {
+        let oid = Oid::from_str(oid_str).with_context(|| {
+            format!(
+                "paused megafile state has invalid composed_base_oid '{oid_str}' for '{deferred_id}'"
+            )
+        })?;
+        assignment_metadata.insert_isolated_base_oid(deferred_id.clone(), oid);
+    }
+    for record in &runtime_breaking_state.records {
+        if let Some(oid_str) = record.isolated_base_oid.as_deref() {
+            let oid = Oid::from_str(oid_str).with_context(|| {
+                format!(
+                    "paused runtime breaking-change record '{}' has invalid isolated_base_oid '{oid_str}'",
+                    record.proposal_id
+                )
+            })?;
+            for spawned_id in &record.spawned_assignment_ids {
+                assignment_metadata.insert_isolated_base_oid(spawned_id.clone(), oid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn runtime_breaking_core_patch_artifact_path(proposal_id: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in proposal_id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 18 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let slug = if trimmed.is_empty() {
+        "proposal"
+    } else {
+        trimmed
+    };
+    let prop_hash = crate::artifacts::state_auth::sha256_hex(proposal_id.as_bytes());
+    let short_hash = &prop_hash[..8];
+    format!("reports/runtime-breaking-{slug}-{short_hash}-core.patch")
+}
+
+fn persist_breaking_change_core_patches(
+    writer: &mut ArtifactRunWriter,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    core_patches: &[(String, Vec<u8>, String)],
+) -> Result<()> {
+    for (proposal_id, patch_bytes, patch_sha256) in core_patches {
+        let rel_path = runtime_breaking_core_patch_artifact_path(proposal_id);
+        let written = writer.write_bytes(
+            &rel_path,
+            patch_bytes,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        if let Some(rec) = runtime_breaking_state
+            .records
+            .iter_mut()
+            .rev()
+            .find(|r| &r.proposal_id == proposal_id)
+        {
+            rec.core_patch_artifact = Some(rel_path);
+            rec.core_patch_sha256 = Some(if written.sha256.is_empty() {
+                patch_sha256.clone()
+            } else {
+                written.sha256
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_and_verify_runtime_breaking_unified_candidate_patch(
+    repo: &Path,
+    ordered_patches: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    if ordered_patches.is_empty() {
+        bail!("runtime breaking-change unified candidate has no verified patches to assemble");
+    }
+    let git_repo = crate::git_repository::open(repo).context(
+        "failed to open repository for runtime breaking-change unified candidate verification",
+    )?;
+    let head_tree = git_repo
+        .head()
+        .context(
+            "repository has no HEAD for runtime breaking-change unified candidate verification",
+        )?
+        .peel_to_commit()
+        .context(
+            "failed to peel HEAD commit for runtime breaking-change unified candidate verification",
+        )?
+        .tree()
+        .context(
+            "failed to read HEAD tree for runtime breaking-change unified candidate verification",
+        )?;
+    let mut current_tree_id = head_tree.id();
+    for (label, patch_bytes) in ordered_patches {
+        let diff = git2::Diff::from_buffer(patch_bytes).with_context(|| {
+            format!("runtime breaking-change patch '{label}' is not a valid git diff")
+        })?;
+        let current_tree = git_repo.find_tree(current_tree_id).with_context(|| {
+            format!("failed to load intermediate candidate tree before applying '{label}'")
+        })?;
+        let mut index = git_repo
+            .apply_to_tree(&current_tree, &diff, None)
+            .with_context(|| {
+                format!(
+                    "runtime breaking-change patch '{label}' does not apply cleanly onto primary HEAD tree"
+                )
+            })?;
+        if index.has_conflicts() {
+            bail!("runtime breaking-change patch '{label}' introduced tree conflicts");
+        }
+        current_tree_id = index
+            .write_tree_to(&git_repo)
+            .with_context(|| format!("failed to write candidate tree after applying '{label}'"))?;
+    }
+    if current_tree_id == head_tree.id() {
+        bail!(
+            "runtime breaking-change unified candidate produced no net tree changes relative to primary HEAD"
+        );
+    }
+    let final_tree = git_repo
+        .find_tree(current_tree_id)
+        .context("failed to load final verified runtime breaking-change candidate tree")?;
+    let composite_diff = git_repo
+        .diff_tree_to_tree(Some(&head_tree), Some(&final_tree), None)
+        .context("failed to render canonical runtime breaking-change unified candidate diff")?;
+    let mut unified_bytes = Vec::new();
+    composite_diff
+        .print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+            match line.origin() {
+                '+' | '-' | ' ' => unified_bytes.push(line.origin() as u8),
+                _ => {}
+            }
+            unified_bytes.extend_from_slice(line.content());
+            true
+        })
+        .context("failed to serialize canonical runtime breaking-change unified candidate patch")?;
+    let parsed_unified = git2::Diff::from_buffer(&unified_bytes).context(
+        "rendered runtime breaking-change unified candidate patch is not a valid git diff",
+    )?;
+    let verified_index = git_repo
+        .apply_to_tree(&head_tree, &parsed_unified, None)
+        .context(
+            "rendered runtime breaking-change unified candidate patch does not apply cleanly to primary HEAD",
+        )?;
+    if verified_index.has_conflicts() {
+        bail!("rendered runtime breaking-change unified candidate patch introduced tree conflicts");
+    }
+    Ok(unified_bytes)
+}
+
+fn finalize_runtime_breaking_change_outputs_and_validate_bounds(
+    repo: &Path,
+    plan: &SupervisorPlan,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    collected: &mut CollectedAssignmentOutcomes,
+    artifact_writer: &mut ArtifactRunWriter,
+    success: &mut bool,
+) -> Result<()> {
+    // Wire approved runtime breaking-change declarations into the real
+    // `follow_up_queue` bounds verifier on the production finalization path
+    // BEFORE deciding whether a unified candidate patch may be published.
+    let generated_tasks: Vec<GeneratedFollowUpTaskRecord> = collected
+        .orchestrator_reports
+        .iter()
+        .flat_map(|report| report.generated_follow_up_tasks.iter().cloned())
+        .collect();
+    if let Err(err) = validate_runtime_breaking_follow_up_bounds(
+        repo,
+        plan,
+        runtime_breaking_state,
+        &generated_tasks,
+    ) {
+        *success = false;
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "{}runtime_breaking_change] follow_up_queue bounds validation failed for runtime breaking-change declarations: {err:#}",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+            ),
+            paths: Vec::new(),
+        });
+    }
+
+    if !runtime_breaking_state.records.is_empty() {
+        for rec in &mut runtime_breaking_state.records {
+            rec.unified_candidate_patch_artifact = None;
+        }
+        let reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = collected
+            .orchestrator_reports
+            .iter()
+            .map(|report| (report.id.as_str(), report))
+            .collect();
+        let mut withhold_reasons = Vec::new();
+        let mut ordered_patches: Vec<(String, Vec<u8>)> = Vec::new();
+
+        for rec in &runtime_breaking_state.records {
+            if let Some(origin_report) = reports_by_id.get(rec.origin_assignment_id.as_str()) {
+                if report_failed(*origin_report) {
+                    withhold_reasons.push(format!(
+                        "origin assignment '{}' for proposal '{}' was not accepted",
+                        rec.origin_assignment_id, rec.proposal_id
+                    ));
+                }
+            }
+            if rec.spawned_assignment_ids.is_empty() {
+                withhold_reasons.push(format!(
+                    "proposal '{}' has no spawned follow-up assignments",
+                    rec.proposal_id
+                ));
+            }
+            match rec.core_patch_artifact.as_deref() {
+                Some(core_rel) => {
+                    match artifact_writer.read_optional_authenticated(
+                        Path::new(core_rel),
+                        MAX_SUPERVISOR_REPORT_BYTES,
+                    )? {
+                        Some(bytes) if !bytes.is_empty() => {
+                            ordered_patches.push((format!("core:{}", rec.proposal_id), bytes));
+                        }
+                        _ => {
+                            withhold_reasons.push(format!(
+                                "core patch artifact '{}' for proposal '{}' is missing or empty",
+                                core_rel, rec.proposal_id
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    withhold_reasons.push(format!(
+                        "proposal '{}' is missing a persisted core patch artifact",
+                        rec.proposal_id
+                    ));
+                }
+            }
+            for spawned_id in &rec.spawned_assignment_ids {
+                match reports_by_id.get(spawned_id.as_str()) {
+                    Some(report) if !report_failed(*report) => {
+                        let candidate_patch_rel =
+                            Path::new("reports").join(format!("{spawned_id}.candidate.patch"));
+                        if let Some(bytes) = artifact_writer.read_optional_authenticated(
+                            &candidate_patch_rel,
+                            MAX_SUPERVISOR_REPORT_BYTES,
+                        )? {
+                            if !bytes.is_empty() {
+                                ordered_patches.push((spawned_id.clone(), bytes));
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        withhold_reasons.push(format!(
+                            "spawned follow-up assignment '{}' for proposal '{}' was rejected or failed",
+                            spawned_id, rec.proposal_id
+                        ));
+                    }
+                    None => {
+                        withhold_reasons.push(format!(
+                            "spawned follow-up assignment '{}' for proposal '{}' has no accepted report",
+                            spawned_id, rec.proposal_id
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !withhold_reasons.is_empty() {
+            *success = false;
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}runtime_breaking_change] withholding unified candidate patch: {}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    withhold_reasons.join("; ")
+                ),
+                paths: Vec::new(),
+            });
+        } else if !*success {
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Warning,
+                message: format!(
+                    "{}runtime_breaking_change] withholding unified candidate patch because the run did not succeed",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                ),
+                paths: Vec::new(),
+            });
+        } else {
+            match build_and_verify_runtime_breaking_unified_candidate_patch(repo, &ordered_patches)
+            {
+                Ok(unified_bytes) => {
+                    let unified_rel = "reports/runtime-breaking-unified-candidate.patch";
+                    let written = artifact_writer.write_bytes(
+                        unified_rel,
+                        &unified_bytes,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                    for rec in &mut runtime_breaking_state.records {
+                        rec.unified_candidate_patch_artifact = Some(unified_rel.to_string());
+                    }
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Info,
+                        message: format!(
+                            "{}runtime_breaking_change] verified and preserved core + accepted follow-up unified candidate patch at '{}' (sha256: {})",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, unified_rel, written.sha256
+                        ),
+                        paths: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    *success = false;
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "{}runtime_breaking_change] withholding unified candidate patch after apply_to_tree verification failed: {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                        ),
+                        paths: Vec::new(),
+                    });
+                }
+            }
+        }
+        artifact_writer.write_json(
+            super::dynamic_replan::RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
+            runtime_breaking_state,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_runtime_breaking_follow_up_bounds(
+    repo: &Path,
+    plan: &SupervisorPlan,
+    runtime_breaking_state: &super::dynamic_replan::RuntimeBreakingChangeState,
+    generated_tasks: &[GeneratedFollowUpTaskRecord],
+) -> Result<()> {
+    if runtime_breaking_state
+        .approved_declarations_by_origin
+        .is_empty()
+    {
+        return Ok(());
+    }
+    if !generated_tasks.is_empty() {
+        crate::follow_up_queue::GeneratedFollowUpQueueBounds::from_validated_source_plan_and_runtime_declarations_in_repo(
+            plan,
+            &runtime_breaking_state.approved_declarations_by_origin,
+            generated_tasks,
+            Some(repo),
+        )?;
+    } else {
+        for (origin_id, declaration) in &runtime_breaking_state.approved_declarations_by_origin {
+            if !plan.assignments.iter().any(|a| &a.id == origin_id) {
+                bail!(
+                    "runtime-approved licensed breakage declaration names unknown origin assignment '{origin_id}'"
+                );
+            }
+            if declaration.dependents.is_empty()
+                || declaration.dependents.len() > MAX_LICENSED_BREAKAGE_DEPENDENTS
+            {
+                bail!(
+                    "runtime-approved licensed breakage declaration for '{origin_id}' exceeds dependent bound"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of checking a pending wave against an opt-in repository megafile
+/// coordination policy (`calibrated_blocking` or `auto_decompose`).
+#[derive(Debug)]
+enum ClosedLoopMegafileGateOutcome {
+    PassThrough,
+    Blocked {
+        runnable_indices: BTreeSet<usize>,
+        blocked_indices: BTreeSet<usize>,
+        gate_denials: Vec<GateDenial>,
+        findings: Vec<Finding>,
+    },
+    ScheduledDecompositionWave {
+        wave_pending_now: BTreeSet<usize>,
+        revision: super::dynamic_replan::PlanRevision,
+        added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry>,
+        added_worker_metadata: Vec<((String, String), WorkerAssignmentMetadata)>,
+        findings: Vec<Finding>,
+    },
+}
+
+/// Evaluates pending assignments against opt-in calibrated megafile blocking
+/// or auto-decomposition policy before wave execution.
+///
+/// Preserves default `bootstrap_provisional` warn-only behavior (returning
+/// `PassThrough`) unless explicitly opted in with calibrated thresholds.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_megafile_wave_admission(
+    repo: &Path,
+    policy: Option<&crate::megafile::MegafileCoordinationPolicy>,
+    wave_pending: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: Option<&mut super::dynamic_replan::DynamicO1ExpansionController>,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    megafile_state: &mut super::dynamic_replan::MegafileDecompositionWaveState,
+    budget_headroom: DynamicBudgetHeadroom,
+    health_breaker_permits: bool,
+    precomputed_assessments: Option<&[crate::megafile::MegafileAssessment]>,
+) -> Result<ClosedLoopMegafileGateOutcome> {
+    let Some(policy) = policy else {
+        return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
+    };
+    let merge_megafile_policy =
+        crate::merge::MegafileMergePolicy::from_coordination_policy(policy)?;
+    if !merge_megafile_policy.block || wave_pending.is_empty() {
+        return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
+    }
+
+    let mut all_candidate_paths = Vec::new();
+    for &idx in wave_pending {
+        if let Some(assignment) = plan.assignments.get(idx) {
+            all_candidate_paths.extend(assignment.assigned_paths.iter().cloned());
+        }
+    }
+    let mut assessments = match precomputed_assessments {
+        Some(items) => {
+            crate::megafile::assess_flagged_paths_from_assessments(items, &all_candidate_paths)?
+        }
+        None => {
+            match crate::megafile::MegafileStore::open_existing_with_thresholds(
+                repo,
+                merge_megafile_policy.thresholds.clone(),
+            )? {
+                Some(store) => store.assess_flagged_paths_for_admission(&all_candidate_paths)?,
+                None => Vec::new(),
+            }
+        }
+    };
+    let live_samples = crate::megafile::sample_workspace_files_for_thresholds(
+        repo,
+        &all_candidate_paths,
+        &merge_megafile_policy.thresholds,
+    )?;
+    for sample in live_samples {
+        if !assessments
+            .iter()
+            .any(|existing| existing.path == sample.path)
+        {
+            assessments.push(sample);
+        }
+    }
+    assessments.retain(|assessment| {
+        assessment.is_megafile
+            && !megafile_state
+                .verified_targets
+                .contains(&serializable_path(&assessment.path))
+    });
+    assessments.sort_by(|left, right| left.path.cmp(&right.path));
+    if assessments.is_empty() {
+        return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
+    }
+
+    // Group pending assignments overlapping each flagged megafile target.
+    let mut deferred_by_target_indices: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    let mut all_deferred_indices = BTreeSet::new();
+    for assessment in &assessments {
+        for &idx in wave_pending {
+            let Some(assignment) = plan.assignments.get(idx) else {
+                continue;
+            };
+            // Do not block an already-scheduled decomposition wave as an ordinary assignment.
+            let target_key = serializable_path(&assessment.path);
+            if megafile_state
+                .active_decomposition_by_target
+                .values()
+                .any(|decomp_id| decomp_id == &assignment.id)
+                || megafile_state
+                    .active_decomposition_by_target
+                    .contains_key(&target_key)
+            {
+                continue;
+            }
+            if assignment
+                .assigned_paths
+                .iter()
+                .any(|p| paths_overlap(p, &assessment.path))
+            {
+                deferred_by_target_indices
+                    .entry(assessment.path.clone())
+                    .or_default()
+                    .push(idx);
+                all_deferred_indices.insert(idx);
+            }
+        }
+    }
+    if deferred_by_target_indices.is_empty() {
+        return Ok(ClosedLoopMegafileGateOutcome::PassThrough);
+    }
+
+    let runnable_indices: BTreeSet<usize> = wave_pending
+        .iter()
+        .copied()
+        .filter(|idx| !all_deferred_indices.contains(idx))
+        .collect();
+
+    // CalibratedBlocking mode: fail closed for ONLY the overlapping assignments,
+    // leaving unrelated non-overlapping pending assignments runnable.
+    if !policy.enables_auto_decompose() {
+        let mut gate_denials = Vec::new();
+        let mut findings = Vec::new();
+        for (target_path, indices) in deferred_by_target_indices {
+            let blocked_ids: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| plan.assignments.get(idx).map(|a| a.id.clone()))
+                .collect();
+            for blocked_id in &blocked_ids {
+                gate_denials.push(
+                    GateDenial::from_claim_conflict(
+                        gate_correlation_id(blocked_id, 1),
+                        blocked_id,
+                        [&target_path],
+                    )
+                    .context("failed to construct calibrated megafile blocking gate denial")?,
+                );
+            }
+            let reason = format!(
+                "{}megafile] calibrated_blocking policy blocked assignment(s) [{}] targeting threshold-crossing megafile '{}'",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                blocked_ids.join(", "),
+                target_path.display()
+            );
+            megafile_state
+                .records
+                .push(super::dynamic_replan::MegafileDecompositionWaveRecord {
+                    wave: megafile_state.waves_dispatched,
+                    target_path: target_path.clone(),
+                    decomposition_assignment_id: String::new(),
+                    deferred_assignment_ids: blocked_ids,
+                    replacement_paths: Vec::new(),
+                    decomposed_base_oid: None,
+                    candidate_patch_artifact: None,
+                    status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
+                    reason: reason.clone(),
+                });
+            findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: reason,
+                paths: vec![target_path],
+            });
+        }
+        return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
+            gate_denials,
+            findings,
+        });
+    }
+
+    // AutoDecompose mode: enforce wave ceiling, replan rounds, capacity, budget, and circuit breaker.
+    let target_count = deferred_by_target_indices.len();
+    let projected_waves = megafile_state
+        .waves_dispatched
+        .saturating_add(u32::try_from(target_count).unwrap_or(u32::MAX));
+    let block_reason = if !health_breaker_permits {
+        Some(
+            "swarm-health circuit breaker is open; refusing automated megafile decomposition wave"
+                .to_string(),
+        )
+    } else if projected_waves > policy.max_decomposition_waves {
+        Some(format!(
+            "automated megafile decomposition wave budget exceeded ({projected_waves} > max_decomposition_waves={})",
+            policy.max_decomposition_waves
+        ))
+    } else if !budget_headroom.allows_wave(target_count) {
+        Some(
+            "run budget headroom is insufficient for automated megafile decomposition wave"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let Some(controller) = controller else {
+        let reason = format!(
+            "{}megafile] auto_decompose requires an active Single-O2 dynamic expansion controller",
+            CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+        );
+        return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
+            gate_denials: Vec::new(),
+            findings: vec![Finding {
+                severity: FindingSeverity::Error,
+                message: reason,
+                paths: deferred_by_target_indices.into_keys().collect(),
+            }],
+        });
+    };
+
+    if let Some(ceiling_reason) = block_reason {
+        let mut gate_denials = Vec::new();
+        let mut findings = Vec::new();
+        for (target_path, indices) in deferred_by_target_indices {
+            let blocked_ids: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| plan.assignments.get(idx).map(|a| a.id.clone()))
+                .collect();
+            for blocked_id in &blocked_ids {
+                gate_denials.push(
+                    GateDenial::from_claim_conflict(
+                        gate_correlation_id(blocked_id, 1),
+                        blocked_id,
+                        [&target_path],
+                    )
+                    .context("failed to construct megafile decomposition ceiling gate denial")?,
+                );
+            }
+            let message = format!(
+                "{}megafile] {ceiling_reason} for target '{}' (deferred: [{}])",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                target_path.display(),
+                blocked_ids.join(", ")
+            );
+            megafile_state
+                .records
+                .push(super::dynamic_replan::MegafileDecompositionWaveRecord {
+                    wave: megafile_state.waves_dispatched,
+                    target_path: target_path.clone(),
+                    decomposition_assignment_id: String::new(),
+                    deferred_assignment_ids: blocked_ids,
+                    replacement_paths: Vec::new(),
+                    decomposed_base_oid: None,
+                    candidate_patch_artifact: None,
+                    status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
+                    reason: message.clone(),
+                });
+            findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![target_path],
+            });
+        }
+        return Ok(ClosedLoopMegafileGateOutcome::Blocked {
+            runnable_indices,
+            blocked_indices: all_deferred_indices,
+            gate_denials,
+            findings,
+        });
+    }
+
+    let next_round = controller.next_revision_number()?;
+    let mut known_ids = controller.tracked_assignment_ids();
+    let mut trigger_proposal_ids = Vec::with_capacity(target_count);
+    let mut synthesized_assignments = Vec::with_capacity(target_count);
+    let mut added_worker_metadata = Vec::with_capacity(target_count);
+    let mut scheduled_entries = Vec::with_capacity(target_count);
+
+    for (offset, (target_path, indices)) in deferred_by_target_indices.iter().enumerate() {
+        let wave_number = megafile_state
+            .waves_dispatched
+            .saturating_add(u32::try_from(offset + 1).unwrap_or(1));
+        let deferred_ids: Vec<String> = indices
+            .iter()
+            .filter_map(|&idx| plan.assignments.get(idx).map(|a| a.id.clone()))
+            .collect();
+        let proposal_id = format!(
+            "megafile-decomp-r{next_round}-w{wave_number}-{}",
+            offset + 1
+        );
+        let proposal = super::escalation::EscalationProposal {
+            proposal_id: proposal_id.clone(),
+            origin_assignment_id: deferred_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "supervisor".to_string()),
+            origin_role: AgentRole::Supervisor,
+            kind: super::escalation::EscalationProposalKind::ScopeExpansion,
+            summary: format!(
+                "Automated calibrated megafile decomposition wave {wave_number} for '{}'",
+                target_path.display()
+            ),
+            evidence: vec![format!("megafile_target:{}", target_path.display())],
+            suggested_paths: vec![target_path.clone()],
+            blocking: true,
+        };
+        ledger.ingest_idempotent(proposal)?;
+        let (assignment, worker_meta) =
+            super::dynamic_replan::synthesize_megafile_decomposition_assignment(
+                next_round,
+                wave_number,
+                target_path,
+                &deferred_ids,
+                &known_ids,
+            )?;
+        if let Some(worker) = assignment.worker_assignments.first() {
+            added_worker_metadata.push(((assignment.id.clone(), worker.id.clone()), worker_meta));
+        }
+        known_ids.insert(assignment.id.clone());
+        scheduled_entries.push((
+            wave_number,
+            target_path.clone(),
+            assignment.id.clone(),
+            deferred_ids,
+        ));
+        trigger_proposal_ids.push(proposal_id);
+        synthesized_assignments.push(assignment);
+    }
+
+    let rationale = format!(
+        "O2 supervisor scheduled {} isolated megafile_decomposition wave(s) in revision {}",
+        synthesized_assignments.len(),
+        next_round
+    );
+    // Note: opt-in `auto_decompose` explicitly authorizes O2 to admit this
+    // bounded decomposition wave within `max_decomposition_waves`,
+    // `max_replan_rounds`, `max_child_assignments`, and `run_budget`.
+    let admission = controller.admit_o1_expansion(
+        AgentRole::Supervisor,
+        trigger_proposal_ids,
+        synthesized_assignments,
+        rationale,
+        ledger,
+        budget_headroom.allows_wave(target_count),
+        None,
+    )?;
+
+    match admission {
+        super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+            revision,
+            admitted_assignments,
+        } => {
+            let start_index = plan.assignments.len();
+            let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> =
+                admitted_assignments
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, assignment)| DynamicAssignmentCheckpointEntry {
+                        assignment_id: assignment.id.clone(),
+                        index: start_index + offset,
+                        claim_paths: assignment.assigned_paths.clone(),
+                    })
+                    .collect();
+            let cloned_for_requested = admitted_assignments.clone();
+            let mut decomp_indices = BTreeSet::new();
+            let applied_revision = apply_admitted_o1_plan_revision(
+                plan,
+                assignment_schedule,
+                progress,
+                &mut decomp_indices,
+                super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+                    revision,
+                    admitted_assignments,
+                },
+            )?
+            .context("admitted megafile decomposition revision missing after apply")?;
+            requested_plan.assignments.extend(cloned_for_requested);
+
+            let mut findings = Vec::new();
+            for (wave_number, target_path, decomp_id, deferred_ids) in scheduled_entries {
+                let target_key = serializable_path(&target_path);
+                megafile_state.waves_dispatched = megafile_state.waves_dispatched.max(wave_number);
+                megafile_state
+                    .deferred_by_target
+                    .insert(target_key.clone(), deferred_ids.clone());
+                for deferred_id in &deferred_ids {
+                    megafile_state
+                        .blocking_targets_by_deferred
+                        .entry(deferred_id.clone())
+                        .or_default()
+                        .insert(target_key.clone());
+                }
+                megafile_state
+                    .active_decomposition_by_target
+                    .insert(target_key, decomp_id.clone());
+                let reason = format!(
+                    "{}megafile] scheduled isolated megafile_decomposition wave {wave_number} ('{decomp_id}') for '{}' and deferred [{}]",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    target_path.display(),
+                    deferred_ids.join(", ")
+                );
+                megafile_state.records.push(
+                    super::dynamic_replan::MegafileDecompositionWaveRecord {
+                        wave: wave_number,
+                        target_path: target_path.clone(),
+                        decomposition_assignment_id: decomp_id,
+                        deferred_assignment_ids: deferred_ids,
+                        replacement_paths: Vec::new(),
+                        decomposed_base_oid: None,
+                        candidate_patch_artifact: None,
+                        status: super::dynamic_replan::MegafileDecompositionWaveStatus::Scheduled,
+                        reason: reason.clone(),
+                    },
+                );
+                findings.push(Finding {
+                    severity: FindingSeverity::Info,
+                    message: reason,
+                    paths: vec![target_path],
+                });
+            }
+
+            let mut wave_pending_now = runnable_indices;
+            wave_pending_now.extend(decomp_indices);
+            Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                wave_pending_now,
+                revision: applied_revision,
+                added_checkpoint_entries,
+                added_worker_metadata,
+                findings,
+            })
+        }
+        super::dynamic_replan::DynamicO1AdmissionOutcome::RequiresHumanApproval { reason } => {
+            let mut gate_denials = Vec::new();
+            let mut findings = Vec::new();
+            for (target_path, indices) in deferred_by_target_indices {
+                let blocked_ids: Vec<String> = indices
+                    .iter()
+                    .filter_map(|&idx| plan.assignments.get(idx).map(|a| a.id.clone()))
+                    .collect();
+                for blocked_id in &blocked_ids {
+                    gate_denials.push(
+                        GateDenial::from_claim_conflict(
+                            gate_correlation_id(blocked_id, 1),
+                            blocked_id,
+                            [&target_path],
+                        )
+                        .context("failed to construct megafile admission gate denial")?,
+                    );
+                }
+                let message = format!(
+                    "{}megafile] automated megafile decomposition for '{}' paused/blocked: {reason}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    target_path.display()
+                );
+                megafile_state.records.push(
+                    super::dynamic_replan::MegafileDecompositionWaveRecord {
+                        wave: megafile_state.waves_dispatched,
+                        target_path: target_path.clone(),
+                        decomposition_assignment_id: String::new(),
+                        deferred_assignment_ids: blocked_ids,
+                        replacement_paths: Vec::new(),
+                        decomposed_base_oid: None,
+                        candidate_patch_artifact: None,
+                        status: super::dynamic_replan::MegafileDecompositionWaveStatus::Blocked,
+                        reason: message.clone(),
+                    },
+                );
+                findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message,
+                    paths: vec![target_path],
+                });
+            }
+            Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                runnable_indices,
+                blocked_indices: all_deferred_indices,
+                gate_denials,
+                findings,
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct MegafileReconcileOutcome {
+    resumed_indices: BTreeSet<usize>,
+    resumed_base_oids: BTreeMap<String, Oid>,
+    candidate_patches: Vec<(u32, String, Vec<u8>)>,
+    findings: Vec<Finding>,
+    verification_failed: bool,
+}
+
+/// Creates (or verifies) an isolated base commit strictly inside the
+/// decomposition worktree (NEVER mutating primary), returning the verified
+/// isolated commit OID and canonical unified diff patch relative to primary HEAD.
+fn materialize_verified_megafile_base_commit(
+    repo: &Path,
+    worktree_path: &Path,
+    target_path: &Path,
+    replacement_paths: &[PathBuf],
+    decomp_id: &str,
+) -> Result<(Oid, Vec<u8>)> {
+    let primary_head = current_head_oid(repo)?;
+    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+
+    let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
+        format!(
+            "failed to open isolated megafile decomposition worktree at {}",
+            worktree_path.display()
+        )
+    })?;
+    let wt_head_commit = wt_repo
+        .head()
+        .context("isolated decomposition worktree has no HEAD")?
+        .peel_to_commit()
+        .context("failed to peel isolated decomposition worktree HEAD")?;
+    let wt_head_oid = wt_head_commit.id();
+
+    let mut status_opts = git2::StatusOptions::new();
+    status_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true);
+    let statuses = wt_repo
+        .statuses(Some(&mut status_opts))
+        .context("failed to inspect isolated decomposition worktree status")?;
+    let mut dirty_paths: Vec<(PathBuf, git2::Status)> = Vec::new();
+    for entry in statuses.iter() {
+        let raw_bytes = entry.path_bytes();
+        let st = entry.status();
+        if st == git2::Status::WT_NEW && is_untracked_runtime_artifact_bytes(raw_bytes) {
+            continue;
+        }
+        let path_str = std::str::from_utf8(raw_bytes)
+            .context("non-UTF-8 path in isolated megafile decomposition worktree")?;
+        dirty_paths.push((PathBuf::from(path_str), st));
+    }
+
+    let decomposed_base_oid = if !dirty_paths.is_empty() {
+        let mut index = wt_repo
+            .index()
+            .context("failed to open isolated decomposition worktree index")?;
+        for (rel_path, st) in &dirty_paths {
+            let full_path = worktree_path.join(rel_path);
+            if st.contains(git2::Status::WT_DELETED) || !full_path.exists() {
+                let _ = index.remove_path(rel_path);
+            } else {
+                index.add_path(rel_path).with_context(|| {
+                    format!(
+                        "failed to stage decomposed path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                })?;
+            }
+        }
+        index
+            .write()
+            .context("failed to write isolated decomposition worktree index")?;
+        let tree_id = index
+            .write_tree()
+            .context("failed to write tree for isolated decomposition base commit")?;
+        let tree = wt_repo
+            .find_tree(tree_id)
+            .context("failed to load isolated decomposition tree")?;
+        let sig = git2::Signature::new(
+            "MARS Megafile Decomposition",
+            "mars-megafile-decomp@localhost",
+            &wt_head_commit.time(),
+        )
+        .context("failed to construct isolated decomposition commit signature")?;
+        wt_repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &format!(
+                    "Verified isolated megafile decomposition '{}' for '{}'",
+                    decomp_id,
+                    target_path.display()
+                ),
+                &tree,
+                &[&wt_head_commit],
+            )
+            .context("failed to create isolated megafile decomposition base commit")?
+    } else if wt_head_oid != primary_head {
+        wt_head_oid
+    } else {
+        bail!(
+            "isolated megafile decomposition worktree '{}' produced no git changes relative to primary HEAD",
+            decomp_id
+        );
+    };
+
+    if decomposed_base_oid == primary_head {
+        bail!("verified isolated megafile decomposition commit unexpectedly matched primary HEAD");
+    }
+
+    // Verify all replacement paths exist in the committed tree and the commit is
+    // reachable in the shared repository ODB for downstream worktree creation.
+    let main_repo = crate::git_repository::open(repo)
+        .context("failed to open repository for isolated decomposition commit verification")?;
+    let committed = main_repo
+        .find_commit(decomposed_base_oid)
+        .with_context(|| {
+            format!(
+                "isolated decomposition commit {decomposed_base_oid} is not reachable in repository ODB"
+            )
+        })?;
+    let committed_tree = committed
+        .tree()
+        .context("failed to read committed tree for isolated decomposition base")?;
+    for replacement in replacement_paths {
+        let normalized = crate::sync::normalize_repo_relative_path(replacement)?;
+        committed_tree.get_path(&normalized).with_context(|| {
+            format!(
+                "verified replacement file '{}' is missing from isolated decomposition base commit {decomposed_base_oid}",
+                normalized.display()
+            )
+        })?;
+    }
+    let primary_tree = main_repo
+        .find_commit(primary_head)
+        .context("failed to load primary HEAD commit")?
+        .tree()
+        .context("failed to load primary HEAD tree")?;
+    let diff = main_repo
+        .diff_tree_to_tree(Some(&primary_tree), Some(&committed_tree), None)
+        .context("failed to capture decomposition candidate patch diff")?;
+    let mut patch_bytes = Vec::new();
+    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+        match line.origin() {
+            '+' | '-' | ' ' => patch_bytes.push(line.origin() as u8),
+            _ => {}
+        }
+        patch_bytes.extend_from_slice(line.content());
+        true
+    })
+    .context("failed to serialize decomposition candidate patch bytes")?;
+
+    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    if primary_after != primary_before {
+        bail!(
+            "primary worktree state changed during isolated megafile base commit creation; aborting fail-closed"
+        );
+    }
+
+    Ok((decomposed_base_oid, patch_bytes))
+}
+
+fn compose_verified_megafile_base_commits_in_odb(
+    repo: &Path,
+    deferred_id: &str,
+    target_oids: &[(String, Oid)],
+    required_replacements: &[PathBuf],
+) -> Result<Oid> {
+    if target_oids.len() < 2 {
+        bail!(
+            "multi-target megafile base composition for '{deferred_id}' requires at least 2 verified targets"
+        );
+    }
+    let primary_head = current_head_oid(repo)?;
+    let main_repo = crate::git_repository::open(repo)
+        .context("failed to open repository for multi-megafile isolated base composition")?;
+    let primary_commit = main_repo
+        .find_commit(primary_head)
+        .context("failed to load primary HEAD commit for multi-megafile composition")?;
+    let primary_tree = primary_commit
+        .tree()
+        .context("failed to load primary HEAD tree for multi-megafile composition")?;
+
+    let mut current_tree_id = primary_tree.id();
+    for (target_key, target_oid) in target_oids {
+        let target_commit = main_repo.find_commit(*target_oid).with_context(|| {
+            format!(
+                "verified megafile decomposition commit {target_oid} for '{target_key}' is missing from repository ODB"
+            )
+        })?;
+        let target_tree = target_commit.tree().with_context(|| {
+            format!(
+                "failed to load tree for verified megafile decomposition commit {target_oid} ('{target_key}')"
+            )
+        })?;
+        let diff = main_repo
+            .diff_tree_to_tree(Some(&primary_tree), Some(&target_tree), None)
+            .with_context(|| {
+                format!("failed to compute verified megafile decomposition diff for '{target_key}'")
+            })?;
+        let current_tree = main_repo.find_tree(current_tree_id).with_context(|| {
+            format!(
+                "failed to load intermediate composed megafile tree before applying '{target_key}'"
+            )
+        })?;
+        let mut index = main_repo
+            .apply_to_tree(&current_tree, &diff, None)
+            .with_context(|| {
+                format!(
+                    "verified megafile decomposition for '{target_key}' conflicts when composing isolated base commit for '{deferred_id}'"
+                )
+            })?;
+        if index.has_conflicts() {
+            bail!(
+                "verified megafile decomposition for '{target_key}' introduced tree conflicts when composing isolated base commit for '{deferred_id}'"
+            );
+        }
+        current_tree_id = index.write_tree_to(&main_repo).with_context(|| {
+            format!(
+                "failed to write composed megafile tree after applying '{target_key}' for '{deferred_id}'"
+            )
+        })?;
+    }
+    if current_tree_id == primary_tree.id() {
+        bail!(
+            "composed isolated megafile base tree for '{deferred_id}' unexpectedly matched primary HEAD"
+        );
+    }
+    let composed_tree = main_repo
+        .find_tree(current_tree_id)
+        .context("failed to load composed isolated megafile tree")?;
+    for replacement in required_replacements {
+        let normalized = crate::sync::normalize_repo_relative_path(replacement)?;
+        composed_tree.get_path(&normalized).with_context(|| {
+            format!(
+                "verified replacement file '{}' is missing from composed isolated megafile base commit for '{deferred_id}'",
+                normalized.display()
+            )
+        })?;
+    }
+    let sig = git2::Signature::new(
+        "MARS Megafile Decomposition",
+        "mars-megafile-decomp@localhost",
+        &primary_commit.time(),
+    )
+    .context("failed to construct composed megafile decomposition commit signature")?;
+    let target_list: Vec<&str> = target_oids.iter().map(|(key, _)| key.as_str()).collect();
+    let composed_oid = main_repo
+        .commit(
+            None,
+            &sig,
+            &sig,
+            &format!(
+                "Composed verified isolated megafile decompositions [{}] for '{}'",
+                target_list.join(", "),
+                deferred_id
+            ),
+            &composed_tree,
+            &[&primary_commit],
+        )
+        .context("failed to create composed isolated megafile decomposition base commit")?;
+    if composed_oid == primary_head {
+        bail!(
+            "composed isolated megafile base commit for '{deferred_id}' unexpectedly matched primary HEAD"
+        );
+    }
+    Ok(composed_oid)
+}
+
+/// Composes multiple verified isolated megafile decomposition commits
+/// sequentially onto primary HEAD purely in-memory via `apply_to_tree` (NEVER
+/// mutating primary), failing closed on any conflict or missing replacement file.
+fn compose_verified_megafile_base_commits(
+    repo: &Path,
+    deferred_id: &str,
+    target_oids: &[(String, Oid)],
+    required_replacements: &[PathBuf],
+) -> Result<Oid> {
+    let primary_before = crate::merge::primary_state_sha256_for_repo(repo)?;
+    let composed_oid = compose_verified_megafile_base_commits_in_odb(
+        repo,
+        deferred_id,
+        target_oids,
+        required_replacements,
+    )?;
+    let primary_after = crate::merge::primary_state_sha256_for_repo(repo)?;
+    if primary_after != primary_before {
+        bail!(
+            "primary worktree state changed during composed isolated megafile base commit creation; aborting fail-closed"
+        );
+    }
+    Ok(composed_oid)
+}
+
+/// Reconciles completed isolated `megafile_decomposition` waves: verifies
+/// replacement files strictly inside the isolated decomposition worktree
+/// (failing closed if the worktree cannot be listed or resolved), creates a
+/// verified isolated base commit without mutating primary, updates durable
+/// state, and returns deferred assignment indices + base OIDs ready to resume.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_completed_megafile_decomposition_wave(
+    repo: &Path,
+    policy: Option<&crate::megafile::MegafileCoordinationPolicy>,
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &SupervisorPlan,
+    progress: &SchedulerProgress,
+    megafile_state: &mut super::dynamic_replan::MegafileDecompositionWaveState,
+) -> Result<MegafileReconcileOutcome> {
+    let Some(policy) = policy else {
+        return Ok(MegafileReconcileOutcome::default());
+    };
+    let merge_megafile_policy =
+        crate::merge::MegafileMergePolicy::from_coordination_policy(policy)?;
+    if megafile_state.active_decomposition_by_target.is_empty() {
+        return Ok(MegafileReconcileOutcome::default());
+    }
+
+    // Backfill blocking_targets_by_deferred from deferred_by_target so even
+    // checkpoints or test fixtures lacking the reverse map enforce full gating.
+    for (target_key, deferred_ids) in &megafile_state.deferred_by_target {
+        for deferred_id in deferred_ids {
+            megafile_state
+                .blocking_targets_by_deferred
+                .entry(deferred_id.clone())
+                .or_default()
+                .insert(target_key.clone());
+        }
+    }
+
+    let mut reconcile = MegafileReconcileOutcome::default();
+    let mut candidate_deferred_ids: BTreeSet<String> = BTreeSet::new();
+    let active_pairs: Vec<(String, String)> = megafile_state
+        .active_decomposition_by_target
+        .iter()
+        .map(|(target, decomp_id)| (target.clone(), decomp_id.clone()))
+        .collect();
+
+    for (target_key, decomp_id) in active_pairs {
+        let Some(decomp_idx) = completed_wave_indices
+            .iter()
+            .copied()
+            .find(|&idx| plan.assignments.get(idx).is_some_and(|a| a.id == decomp_id))
+        else {
+            continue;
+        };
+        let target_path = PathBuf::from(&target_key);
+        let outcome = progress
+            .indexed_outcomes
+            .get(decomp_idx)
+            .and_then(Option::as_ref);
+        let succeeded = outcome.is_some_and(assignment_outcome_succeeded);
+        let completion = outcome.and_then(|o| o.report.as_ref()).and_then(|report| {
+            report
+                .decomposition_completions
+                .iter()
+                .find(|c| serializable_path(&c.target_path) == target_key)
+                .or_else(|| {
+                    report
+                        .worker_reports
+                        .iter()
+                        .filter_map(|w| w.decomposition_completion.as_ref())
+                        .find(|c| serializable_path(&c.target_path) == target_key)
+                })
+        });
+
+        let mark_failed =
+            |megafile_state: &mut super::dynamic_replan::MegafileDecompositionWaveState,
+             reconcile: &mut MegafileReconcileOutcome,
+             message: String| {
+                reconcile.verification_failed = true;
+                megafile_state
+                    .active_decomposition_by_target
+                    .remove(&target_key);
+                if let Some(rec) = megafile_state
+                    .records
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.decomposition_assignment_id == decomp_id)
+                {
+                    rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::Failed;
+                    rec.reason = message.clone();
+                }
+                reconcile.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message,
+                    paths: vec![target_path.clone()],
+                });
+            };
+
+        if !succeeded {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' for '{}' failed; deferred assignments remain blocked",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
+            );
+            continue;
+        }
+
+        let Some(completion) = completion else {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' succeeded without structured decomposition_completion evidence for '{}'; refusing to resume deferred work",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
+            );
+            continue;
+        };
+
+        // Fail closed if managed worktrees cannot be listed or if the isolated
+        // decomposition worktree for `decomp_id` cannot be resolved.
+        let manager = WorktreeManager::new(repo);
+        let worktrees = match manager.list() {
+            Ok(records) => records,
+            Err(err) => {
+                mark_failed(
+                    megafile_state,
+                    &mut reconcile,
+                    format!(
+                        "{}megafile] failed to list managed worktrees to verify decomposition wave '{}': {err:#}; deferred assignments remain blocked",
+                        CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                    ),
+                );
+                continue;
+            }
+        };
+        let Some(wt) = worktrees.into_iter().find(|wt| wt.name == decomp_id) else {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] isolated decomposition worktree '{}' could not be resolved for '{}'; failing closed and keeping deferred assignments blocked",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    decomp_id,
+                    target_path.display()
+                ),
+            );
+            continue;
+        };
+
+        if let Err(err) = crate::megafile::verify_decomposition_replacements(
+            &wt.path,
+            &target_path,
+            &completion.replacement_paths,
+            &merge_megafile_policy.thresholds,
+        ) {
+            mark_failed(
+                megafile_state,
+                &mut reconcile,
+                format!(
+                    "{}megafile] decomposition wave '{}' replacement verification failed in isolated worktree: {err:#}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                ),
+            );
+            continue;
+        }
+
+        let (decomposed_base_oid, candidate_patch_bytes) =
+            match materialize_verified_megafile_base_commit(
+                repo,
+                &wt.path,
+                &target_path,
+                &completion.replacement_paths,
+                &decomp_id,
+            ) {
+                Ok(result) => result,
+                Err(err) => {
+                    mark_failed(
+                        megafile_state,
+                        &mut reconcile,
+                        format!(
+                            "{}megafile] decomposition wave '{}' failed isolated base commit creation: {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, decomp_id
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+        if let Ok(Some(store)) = crate::megafile::MegafileStore::open_existing_with_thresholds(
+            repo,
+            merge_megafile_policy.thresholds.clone(),
+        ) {
+            let _ = store.record_verified_decomposition(
+                &wt.path,
+                &target_path,
+                &completion.replacement_paths,
+            );
+        }
+
+        megafile_state
+            .active_decomposition_by_target
+            .remove(&target_key);
+        megafile_state.verified_targets.insert(target_key.clone());
+        megafile_state
+            .verified_base_oid_by_target
+            .insert(target_key.clone(), decomposed_base_oid.to_string());
+        let deferred_ids = megafile_state
+            .deferred_by_target
+            .remove(&target_key)
+            .unwrap_or_default();
+        candidate_deferred_ids.extend(deferred_ids.iter().cloned());
+
+        let wave_number = megafile_state
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.decomposition_assignment_id == decomp_id)
+            .map(|r| r.wave)
+            .unwrap_or(megafile_state.waves_dispatched.max(1));
+        let patch_artifact_path =
+            format!("reports/megafile-decomposition-w{wave_number}-candidate.patch");
+        reconcile.candidate_patches.push((
+            wave_number,
+            patch_artifact_path.clone(),
+            candidate_patch_bytes,
+        ));
+        let message = format!(
+            "{}megafile] verified decomposition wave '{}' for '{}' ({} replacement file(s), isolated base commit {}, candidate '{}')",
+            CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+            decomp_id,
+            target_path.display(),
+            completion.replacement_paths.len(),
+            decomposed_base_oid,
+            patch_artifact_path,
+        );
+        if let Some(rec) = megafile_state
+            .records
+            .iter_mut()
+            .rev()
+            .find(|r| r.decomposition_assignment_id == decomp_id)
+        {
+            rec.replacement_paths = completion.replacement_paths.clone();
+            rec.decomposed_base_oid = Some(decomposed_base_oid.to_string());
+            rec.candidate_patch_artifact = Some(patch_artifact_path);
+            rec.status = super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed;
+            rec.reason = message.clone();
+        }
+        reconcile.findings.push(Finding {
+            severity: FindingSeverity::Info,
+            message,
+            paths: completion.replacement_paths.clone(),
+        });
+    }
+
+    // Resume each deferred assignment ONLY after ALL of its blocking megafile
+    // targets are verified. When multiple targets blocked one assignment,
+    // compose their verified decompositions sequentially onto primary HEAD into
+    // one verified isolated base commit (failing closed on conflict).
+    for deferred_id in candidate_deferred_ids {
+        let Some(blocking_targets) = megafile_state
+            .blocking_targets_by_deferred
+            .get(&deferred_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let still_unverified: Vec<String> = blocking_targets
+            .iter()
+            .filter(|target| {
+                !megafile_state.verified_targets.contains(*target)
+                    || megafile_state
+                        .deferred_by_target
+                        .get(*target)
+                        .is_some_and(|ids| ids.contains(&deferred_id))
+            })
+            .cloned()
+            .collect();
+        if !still_unverified.is_empty() {
+            reconcile.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}megafile] deferred assignment '{}' remains blocked awaiting verification of remaining megafile target(s): [{}]",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    deferred_id,
+                    still_unverified.join(", ")
+                ),
+                paths: still_unverified.iter().map(PathBuf::from).collect(),
+            });
+            continue;
+        }
+
+        let mut target_oids: Vec<(String, Oid)> = Vec::with_capacity(blocking_targets.len());
+        let mut required_replacements: Vec<PathBuf> = Vec::new();
+        let mut lookup_error: Option<String> = None;
+        for target_key in &blocking_targets {
+            let oid_str = megafile_state
+                .verified_base_oid_by_target
+                .get(target_key)
+                .cloned()
+                .or_else(|| {
+                    megafile_state
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|r| {
+                            serializable_path(&r.target_path) == *target_key
+                                && r.status
+                                    == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+                        })
+                        .and_then(|r| r.decomposed_base_oid.clone())
+                });
+            match oid_str.as_deref().map(Oid::from_str) {
+                Some(Ok(oid)) => {
+                    target_oids.push((target_key.clone(), oid));
+                    if let Some(rec) = megafile_state.records.iter().rev().find(|r| {
+                        serializable_path(&r.target_path) == *target_key
+                            && r.status
+                                == super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed
+                    }) {
+                        required_replacements.extend(rec.replacement_paths.iter().cloned());
+                    }
+                }
+                _ => {
+                    lookup_error = Some(format!(
+                        "missing or invalid verified decomposed_base_oid for target '{target_key}'"
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(err_msg) = lookup_error {
+            reconcile.verification_failed = true;
+            reconcile.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}megafile] refusing to resume deferred assignment '{}': {err_msg}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX, deferred_id
+                ),
+                paths: blocking_targets.iter().map(PathBuf::from).collect(),
+            });
+            continue;
+        }
+
+        let final_base_oid = match target_oids.as_slice() {
+            [(_, single_oid)] => *single_oid,
+            _ => match compose_verified_megafile_base_commits(
+                repo,
+                &deferred_id,
+                &target_oids,
+                &required_replacements,
+            ) {
+                Ok(composed_oid) => composed_oid,
+                Err(err) => {
+                    reconcile.verification_failed = true;
+                    reconcile.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "{}megafile] failed to compose verified isolated megafile base commit for '{}': {err:#}",
+                            CLOSED_LOOP_COORDINATION_FINDING_PREFIX, deferred_id
+                        ),
+                        paths: blocking_targets.iter().map(PathBuf::from).collect(),
+                    });
+                    continue;
+                }
+            },
+        };
+
+        megafile_state
+            .blocking_targets_by_deferred
+            .remove(&deferred_id);
+        megafile_state
+            .composed_base_oid_by_deferred
+            .insert(deferred_id.clone(), final_base_oid.to_string());
+        reconcile
+            .resumed_base_oids
+            .insert(deferred_id.clone(), final_base_oid);
+        if let Some(idx) = plan.assignments.iter().position(|a| a.id == deferred_id) {
+            if progress
+                .indexed_outcomes
+                .get(idx)
+                .is_some_and(Option::is_none)
+            {
+                reconcile.resumed_indices.insert(idx);
+            }
+        }
+        reconcile.findings.push(Finding {
+            severity: FindingSeverity::Info,
+            message: format!(
+                "{}megafile] resumed deferred assignment '{}' on verified isolated base commit {} covering {} megafile target(s)",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                deferred_id,
+                final_base_oid,
+                target_oids.len()
+            ),
+            paths: blocking_targets.iter().map(PathBuf::from).collect(),
+        });
+    }
+
+    Ok(reconcile)
+}
+
+/// Runs the opt-in in-run neutral merge arbitration queue across accepted
+/// sibling candidates inside isolated neutral worktrees (NEVER mutating
+/// primary), producing one verified unified candidate patch artifact for final
+/// human review / `mars merge apply`.
+#[allow(clippy::too_many_arguments)]
+fn run_in_run_merge_arbitration_if_enabled(
+    repo: &Path,
+    run_id: &RunId,
+    policy: Option<&crate::merge::MergeArbitrationCoordinationPolicy>,
+    megafile_policy: Option<&crate::megafile::MegafileCoordinationPolicy>,
+    options: &SupervisorRunOptions,
+    plan: &SupervisorPlan,
+    collected: &mut CollectedAssignmentOutcomes,
+    budget_allows_arbitration: bool,
+    circuit_breaker_open: bool,
+    artifact_writer: &mut ArtifactRunWriter,
+    orchestration_journal: &mut Option<OrchestrationEventJournal>,
+    success: &mut bool,
+) -> Result<()> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    if !policy.enabled || !*success {
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    for report in &collected.orchestrator_reports {
+        if report_failed(report) {
+            continue;
+        }
+        let claimed_paths = if report.assigned_paths.is_empty() {
+            plan.assignments
+                .iter()
+                .find(|a| a.id == report.id)
+                .map(|a| a.assigned_paths.clone())
+                .unwrap_or_default()
+        } else {
+            report.assigned_paths.clone()
+        };
+        let changed_paths = collected
+            .candidate_inspections
+            .get(&report.id)
+            .map(|inspection| inspection.changed_paths.clone())
+            .filter(|paths| !paths.is_empty())
+            .unwrap_or_else(|| report.files_changed.clone());
+        candidates.push(crate::merge::SiblingCandidateEntry {
+            agent_id: report.id.clone(),
+            claimed_paths,
+            changed_paths,
+        });
+    }
+    if candidates.len() < 2 {
+        return Ok(());
+    }
+    let (machine_global_config, machine_global_runtime_root_id) = options
+        .machine_global_retention
+        .as_ref()
+        .map(|binding| (binding.config.clone(), binding.root_id.clone()))
+        .unwrap_or_else(|| (PathBuf::new(), String::new()));
+    let ctx = crate::merge::InRunMergeArbitrationContext {
+        repo,
+        parent_run_id: run_id,
+        policy,
+        megafile_policy,
+        candidates: &candidates,
+        budget_allows_arbitration,
+        circuit_breaker_open,
+        codex_bin: &options.codex_bin,
+        timeout: Duration::from_secs(plan.child_timeout_seconds),
+        worktree_root: None,
+        machine_global_config: &machine_global_config,
+        machine_global_runtime_root_id: &machine_global_runtime_root_id,
+    };
+    let queue_result =
+        crate::merge::execute_in_run_merge_arbitration_queue(&ctx, Some(artifact_writer))?;
+    apply_in_run_merge_arbitration_queue_result(
+        &queue_result,
+        collected,
+        artifact_writer,
+        orchestration_journal,
+        success,
+    );
+    Ok(())
+}
+
+fn apply_in_run_merge_arbitration_queue_result(
+    queue_result: &crate::merge::RunMergeArbitrationQueueResult,
+    collected: &mut CollectedAssignmentOutcomes,
+    artifact_writer: &mut ArtifactRunWriter,
+    orchestration_journal: &mut Option<OrchestrationEventJournal>,
+    success: &mut bool,
+) {
+    if queue_result.status == crate::merge::RunMergeArbitrationQueueStatus::NoConflicts
+        && queue_result.records.is_empty()
+        && queue_result.failure_reason.is_none()
+    {
+        return;
+    }
+    let (event_kind, status_label) = match queue_result.status {
+        crate::merge::RunMergeArbitrationQueueStatus::NoConflicts => (
+            OrchestrationEventKind::Status,
+            "merge_arbitration_no_conflicts",
+        ),
+        crate::merge::RunMergeArbitrationQueueStatus::Resolved if !queue_result.primary_mutated => {
+            (
+                OrchestrationEventKind::Status,
+                "merge_arbitration_queue_completed",
+            )
+        }
+        crate::merge::RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+            if !queue_result.primary_mutated =>
+        {
+            (
+                OrchestrationEventKind::Status,
+                "merge_arbitration_verified_awaiting_human_approval",
+            )
+        }
+        _ => (
+            OrchestrationEventKind::Gate,
+            "merge_arbitration_queue_failed",
+        ),
+    };
+    record_closed_loop_coordination_event(
+        orchestration_journal,
+        artifact_writer,
+        "supervisor",
+        event_kind,
+        "merge_arbitration",
+        status_label,
+        json!({
+            "queue_status": queue_result.status,
+            "pair_count": queue_result.records.len(),
+            "all_resolved": queue_result.all_resolved,
+            "primary_mutated": queue_result.primary_mutated,
+            "group_candidate_patch_artifacts": queue_result.group_candidate_patch_artifacts,
+            "unified_candidate_patch_artifact": queue_result.unified_candidate_patch_artifact,
+            "unified_candidate_sha256": queue_result.unified_candidate_sha256,
+            "unified_arbiter_agent_id": queue_result.unified_arbiter_agent_id,
+            "failure_reason": queue_result.failure_reason,
+        }),
+    );
+    match queue_result.status {
+        crate::merge::RunMergeArbitrationQueueStatus::NoConflicts => {}
+        crate::merge::RunMergeArbitrationQueueStatus::Resolved if !queue_result.primary_mutated => {
+            let patch_ref = queue_result
+                .unified_candidate_patch_artifact
+                .as_deref()
+                .unwrap_or(crate::merge::IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH);
+            let sha_ref = queue_result
+                .unified_candidate_sha256
+                .as_deref()
+                .unwrap_or("<none>");
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}merge_arbitration] arbitrated {} conflicting sibling pair(s) in isolated neutral worktree(s) without mutating primary; unified candidate patch at '{}' (sha256: {}) awaits human review and `mars merge apply`",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    queue_result.records.len(),
+                    patch_ref,
+                    sha_ref
+                ),
+                paths: Vec::new(),
+            });
+        }
+        crate::merge::RunMergeArbitrationQueueStatus::VerifiedAwaitingHumanApproval
+            if !queue_result.primary_mutated =>
+        {
+            let patch_ref = queue_result
+                .unified_candidate_patch_artifact
+                .as_deref()
+                .unwrap_or(crate::merge::IN_RUN_UNIFIED_ARBITRATION_PATCH_PATH);
+            let sha_ref = queue_result
+                .unified_candidate_sha256
+                .as_deref()
+                .unwrap_or("<none>");
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "{}merge_arbitration] verified_awaiting_human_approval: {} conflicting sibling pair(s) produced preserved and validated unified candidate patch at '{}' (sha256: {}) without mutating primary; awaiting explicit human review and `mars merge apply`",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                    queue_result.records.len(),
+                    patch_ref,
+                    sha_ref
+                ),
+                paths: Vec::new(),
+            });
+        }
+        _ => {
+            *success = false;
+            let reason = queue_result
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "in-run neutral merge arbitration failed closed".to_string());
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}merge_arbitration] {reason}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                ),
+                paths: Vec::new(),
+            });
+            let (denial_reason, denial_source) = if queue_result.primary_mutated {
+                (
+                    GateDenialReason::PrimaryIntegrityFailure,
+                    GateCheckSource::PrimaryIntegrity,
+                )
+            } else {
+                (
+                    GateDenialReason::MergeRemediation {
+                        blocker: crate::merge::ApplyBlocker::ApplyCheckFailed,
+                    },
+                    GateCheckSource::GitApplyCheck,
+                )
+            };
+            if let Ok(context) =
+                VerifiedGateContext::new("supervisor", denial_source, std::iter::empty::<&Path>())
+            {
+                if let Ok(denial) = GateDenial::new(
+                    gate_correlation_id("merge-arbitration", 1),
+                    denial_reason,
+                    context,
+                ) {
+                    collected.gate_denials.push(denial);
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_existing_decision_resolutions(repo: &Path) -> Result<BTreeMap<String, Option<String>>> {
+    let Some(store) = crate::decision_store::DecisionStore::open_existing(repo)? else {
+        return Ok(BTreeMap::new());
+    };
+    let snapshot = store.load_registry()?.snapshot()?;
+    Ok(decision_resolution_map(&snapshot))
+}
+
+fn decision_resolution_map(
+    snapshot: &crate::decision_claim::DecisionRegistrySnapshot,
+) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for record in &snapshot.records {
+        map.insert(
+            record.question_key().to_string(),
+            Some(record.resolution().to_string()),
+        );
+    }
+    for claim in &snapshot.claims {
+        match claim.status() {
+            crate::decision_claim::DecisionClaimStatus::Open
+            | crate::decision_claim::DecisionClaimStatus::Superseded => {
+                map.insert(claim.question_key().to_string(), None);
+            }
+            crate::decision_claim::DecisionClaimStatus::Resolved => {
+                if let Some(resolution) = claim.resolution() {
+                    map.insert(
+                        claim.question_key().to_string(),
+                        Some(resolution.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+
+fn ingest_reconciled_decision_invalidations(
+    repo: &Path,
+    observed_resolutions: &mut BTreeMap<String, Option<String>>,
+    ledger: &mut super::escalation::RunEscalationLedger,
+) -> Result<Vec<String>> {
+    let Some(store) = crate::decision_store::DecisionStore::open_existing(repo)? else {
+        return Ok(Vec::new());
+    };
+    let snapshot = store.load_registry()?.snapshot()?;
+    let current = decision_resolution_map(&snapshot);
+    let mut changed_keys = Vec::new();
+    for (key, new_resolution) in &current {
+        match observed_resolutions.get(key) {
+            Some(previous) if previous == new_resolution => {}
+            _ => changed_keys.push(key.clone()),
+        }
+    }
+    let mut ingested_ids = Vec::new();
+    for key in changed_keys {
+        let propagation = store.recompute_invalidation_for_question(&key, AgentRole::Supervisor)?;
+        if !propagation.invalidation.targets.is_empty() {
+            let ids = ledger
+                .ingest_decision_invalidation(&propagation.invalidation, AgentRole::Supervisor)?;
+            ingested_ids.extend(ids);
+        }
+    }
+    *observed_resolutions = current;
+    Ok(ingested_ids)
+}
+
+fn should_pause_for_human(
+    failed: bool,
+    contract: Option<&contract_first::ContractFirst>,
+    contract_pause_safe: bool,
+    ledger: &super::escalation::RunEscalationLedger,
+) -> bool {
+    ledger.has_awaiting_human()
+        && (!failed
+            || (contract_pause_safe
+                && contract.is_some_and(|contract| {
+                    ledger.records().iter().any(|record| {
+                        matches!(
+                            record.state,
+                            super::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                        ) && record.proposal.requests_contract_revision(contract)
+                    })
+                })))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn evaluate_live_o2_dynamic_replan_wave(
     completed_wave_indices: &BTreeSet<usize>,
@@ -2451,6 +4980,102 @@ fn evaluate_live_o2_dynamic_replan_wave(
     remaining_messaging_capacity: Option<usize>,
     primary_worktree_target: bool,
     evidence_only_reaudit: bool,
+) -> Result<DynamicReplanWaveEvaluation> {
+    let mut unused_breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
+    evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
+        completed_wave_indices,
+        plan,
+        requested_plan,
+        assignment_schedule,
+        progress,
+        controller,
+        ledger,
+        allow_new_expansion,
+        budget_headroom,
+        remaining_messaging_capacity,
+        primary_worktree_target,
+        evidence_only_reaudit,
+        None,
+        &mut unused_breaking_state,
+        None,
+        "supervisor",
+        None,
+    )
+}
+
+struct PendingBreakingChangeAdmission {
+    proposal_id: String,
+    origin_assignment_id: String,
+    isolated_base_oid: Oid,
+    core_patch: Vec<u8>,
+    core_patch_sha256: String,
+    declaration: LicensedBreakageDeclaration,
+    record: super::dynamic_replan::RuntimeBreakingChangeRecord,
+    finding: Finding,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: &mut super::dynamic_replan::DynamicO1ExpansionController,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    allow_new_expansion: bool,
+    budget_headroom: DynamicBudgetHeadroom,
+    remaining_messaging_capacity: Option<usize>,
+    primary_worktree_target: bool,
+    evidence_only_reaudit: bool,
+    runtime_breaking_policy: Option<&super::dynamic_replan::RuntimeBreakingChangePolicy>,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    repo: Option<&Path>,
+    run_id: &str,
+    worktree_root: Option<&Path>,
+) -> Result<DynamicReplanWaveEvaluation> {
+    evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+        completed_wave_indices,
+        plan,
+        requested_plan,
+        assignment_schedule,
+        progress,
+        controller,
+        ledger,
+        allow_new_expansion,
+        budget_headroom,
+        remaining_messaging_capacity,
+        primary_worktree_target,
+        evidence_only_reaudit,
+        runtime_breaking_policy,
+        runtime_breaking_state,
+        repo,
+        run_id,
+        worktree_root,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: &mut super::dynamic_replan::DynamicO1ExpansionController,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    allow_new_expansion: bool,
+    budget_headroom: DynamicBudgetHeadroom,
+    remaining_messaging_capacity: Option<usize>,
+    primary_worktree_target: bool,
+    evidence_only_reaudit: bool,
+    runtime_breaking_policy: Option<&super::dynamic_replan::RuntimeBreakingChangePolicy>,
+    runtime_breaking_state: &mut super::dynamic_replan::RuntimeBreakingChangeState,
+    repo: Option<&Path>,
+    run_id: &str,
+    worktree_root: Option<&Path>,
+    diagnostic_runner: Option<&dyn super::dynamic_replan::BreakingChangeDiagnosticRunner>,
 ) -> Result<DynamicReplanWaveEvaluation> {
     let mut evaluation = DynamicReplanWaveEvaluation::default();
     let wave_had_scheduler_abort = completed_wave_indices.iter().any(|idx| {
@@ -2551,9 +5176,24 @@ fn evaluate_live_o2_dynamic_replan_wave(
     let next_round = controller.next_revision_number()?;
     let mut known_ids = controller.tracked_assignment_ids();
     let mut candidates: Vec<(String, OrchestratorAssignment)> = Vec::new();
+    let mut pending_breaking_admissions: Vec<PendingBreakingChangeAdmission> = Vec::new();
     let mut ordinal = 0usize;
     for record in pending_records {
         let proposal = &record.proposal;
+        if let Some(contract) = progress.contract_first {
+            if proposal.requests_contract_revision(contract) && controller.revisions().is_empty() {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    "a frozen contract change requires an authenticated approval and O2 plan revision".into(),
+                )?;
+            } else {
+                ledger.reject(
+                    &proposal.proposal_id,
+                    "contract-first revisions are limited to frozen contract paths requested by implementation lanes; file other follow-up in a fresh run".into(),
+                )?;
+            }
+            continue;
+        }
         if primary_worktree_target {
             ledger.request_human_decision(
                 &proposal.proposal_id,
@@ -2583,6 +5223,191 @@ fn evaluate_live_o2_dynamic_replan_wave(
                     proposal.summary.trim()
                 ),
             )?;
+            continue;
+        }
+        if proposal.kind == super::escalation::EscalationProposalKind::CoreBreakingChange {
+            let spec = match proposal.parse_breaking_change_spec() {
+                Ok(Some(spec)) => spec,
+                Ok(None) | Err(_) => {
+                    ledger.reject(
+                        &proposal.proposal_id,
+                        format!(
+                            "core breaking-change proposal '{}' failed structured spec validation",
+                            proposal.proposal_id
+                        ),
+                    )?;
+                    continue;
+                }
+            };
+            let Some(breaking_policy) = runtime_breaking_policy.filter(|policy| policy.enabled)
+            else {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    format!(
+                        "core breaking-change proposal '{}' requires opt-in runtime_breaking_change policy or explicit human approval",
+                        proposal.proposal_id
+                    ),
+                )?;
+                continue;
+            };
+            if !breaking_policy.autonomous_approval {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    format!(
+                        "core breaking-change proposal '{}' awaits authenticated O2/operator approval before isolated dependent detection ({})",
+                        proposal.proposal_id,
+                        spec.migration_rationale
+                    ),
+                )?;
+                continue;
+            }
+            let Some(repo_path) = repo else {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    format!(
+                        "core breaking-change proposal '{}' cannot run isolated worktree dependent detection without repository context",
+                        proposal.proposal_id
+                    ),
+                )?;
+                continue;
+            };
+            let detection_result = match diagnostic_runner {
+                Some(runner) => {
+                    super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents_with_runner(
+                        repo_path,
+                        run_id,
+                        &proposal.proposal_id,
+                        &spec,
+                        breaking_policy,
+                        worktree_root,
+                        runner,
+                    )
+                }
+                None => {
+                    super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+                        repo_path,
+                        run_id,
+                        &proposal.proposal_id,
+                        &spec,
+                        breaking_policy,
+                        worktree_root,
+                    )
+                }
+            };
+            match detection_result {
+                Ok(detected) if !detected.detected_dependents.is_empty() => {
+                    let parsed_base_oid =
+                        Oid::from_str(&detected.isolated_base_oid).with_context(|| {
+                            format!(
+                            "isolated breaking-change base OID '{}' is invalid for proposal '{}'",
+                            detected.isolated_base_oid, proposal.proposal_id
+                        )
+                        })?;
+                    match super::dynamic_replan::synthesize_breaking_change_follow_up_assignments(
+                        next_round,
+                        proposal,
+                        &spec,
+                        &detected.detected_dependents,
+                        &known_ids,
+                        None,
+                    ) {
+                        Ok(follow_ups) => {
+                            let spawned_ids: Vec<String> =
+                                follow_ups.iter().map(|a| a.id.clone()).collect();
+                            for assignment in follow_ups {
+                                known_ids.insert(assignment.id.clone());
+                                candidates.push((proposal.proposal_id.clone(), assignment));
+                            }
+                            let core_patch_artifact =
+                                runtime_breaking_core_patch_artifact_path(&proposal.proposal_id);
+                            let finding = Finding {
+                                severity: FindingSeverity::Info,
+                                message: format!(
+                                    "{}runtime_breaking_change] approved '{}' in isolated integration branch '{}' (base commit {}); detected {} dependent(s) and queued [{}]",
+                                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                                    proposal.proposal_id,
+                                    detected.isolated_integration_branch,
+                                    detected.isolated_base_oid,
+                                    detected.detected_dependents.len(),
+                                    spawned_ids.join(", ")
+                                ),
+                                paths: spec.target_files.clone(),
+                            };
+                            // Stage record & declaration; commit into `runtime_breaking_state`
+                            // ONLY AFTER O1 admission succeeds.
+                            pending_breaking_admissions.push(PendingBreakingChangeAdmission {
+                                proposal_id: proposal.proposal_id.clone(),
+                                origin_assignment_id: proposal.origin_assignment_id.clone(),
+                                isolated_base_oid: parsed_base_oid,
+                                core_patch: detected.core_patch,
+                                core_patch_sha256: detected.core_patch_sha256.clone(),
+                                declaration: detected.declaration,
+                                record: super::dynamic_replan::RuntimeBreakingChangeRecord {
+                                    proposal_id: proposal.proposal_id.clone(),
+                                    origin_assignment_id: proposal.origin_assignment_id.clone(),
+                                    migration_rationale: spec.migration_rationale.clone(),
+                                    target_files: spec.target_files.clone(),
+                                    interface_symbols: spec.interface_symbols.clone(),
+                                    isolated_integration_branch: Some(
+                                        detected.isolated_integration_branch,
+                                    ),
+                                    isolated_base_oid: Some(detected.isolated_base_oid),
+                                    core_patch_artifact: Some(core_patch_artifact),
+                                    core_patch_sha256: Some(detected.core_patch_sha256),
+                                    unified_candidate_patch_artifact: None,
+                                    primary_mutated: detected.primary_mutated,
+                                    detected_dependents: detected.detected_dependents,
+                                    spawned_assignment_ids: spawned_ids,
+                                    declaration_sha256: detected.declaration_sha256,
+                                },
+                                finding,
+                            });
+                        }
+                        Err(err) => {
+                            ledger.request_human_decision(
+                                &proposal.proposal_id,
+                                format!(
+                                    "core breaking-change follow-up synthesis failed for '{}': {err:#}",
+                                    proposal.proposal_id
+                                ),
+                            )?;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    ledger.request_human_decision(
+                        &proposal.proposal_id,
+                        format!(
+                            "isolated breaking-change diagnostics detected no affected dependents for '{}'; human confirmation is required",
+                            proposal.proposal_id
+                        ),
+                    )?;
+                }
+                Err(err) => {
+                    if let Ok(ctx) = VerifiedGateContext::new(
+                        &proposal.origin_assignment_id,
+                        GateCheckSource::GitApplyCheck,
+                        &spec.target_files,
+                    ) {
+                        if let Ok(denial) = GateDenial::new(
+                            gate_correlation_id(&proposal.proposal_id, 1),
+                            GateDenialReason::MergeRemediation {
+                                blocker: crate::merge::ApplyBlocker::ApplyCheckFailed,
+                            },
+                            ctx,
+                        ) {
+                            evaluation.gate_denials.push(denial);
+                        }
+                    }
+                    ledger.request_human_decision(
+                        &proposal.proposal_id,
+                        format!(
+                            "isolated breaking-change detection for '{}' failed closed: {err:#}",
+                            proposal.proposal_id
+                        ),
+                    )?;
+                }
+            }
             continue;
         }
         if proposal.suggested_paths.is_empty() {
@@ -2699,6 +5524,13 @@ fn evaluate_live_o2_dynamic_replan_wave(
         Vec<String>,
         Vec<OrchestratorAssignment>,
     ) = candidates.into_iter().unzip();
+    let mut unique_trigger_proposal_ids = Vec::new();
+    let mut seen_trigger_ids = BTreeSet::new();
+    for proposal_id in trigger_proposal_ids {
+        if seen_trigger_ids.insert(proposal_id.clone()) {
+            unique_trigger_proposal_ids.push(proposal_id);
+        }
+    }
 
     // 5. Admit through the Single-O2 DynamicO1ExpansionController (enforcing policy,
     //    max_replan_rounds, max_child_assignments, remaining budget headroom for
@@ -2708,11 +5540,11 @@ fn evaluate_live_o2_dynamic_replan_wave(
         "O2 supervisor dynamically expanded {} O1 department(s) in revision {} for escalation proposal(s): {}",
         synthesized_assignments.len(),
         next_round,
-        trigger_proposal_ids.join(", ")
+        unique_trigger_proposal_ids.join(", ")
     );
     let admission = controller.admit_o1_expansion(
         AgentRole::Supervisor,
-        trigger_proposal_ids,
+        unique_trigger_proposal_ids,
         synthesized_assignments,
         rationale,
         ledger,
@@ -2736,6 +5568,10 @@ fn evaluate_live_o2_dynamic_replan_wave(
             })
             .collect();
         let cloned_for_requested = admitted_assignments.clone();
+        let admitted_trigger_set: BTreeSet<String> =
+            revision.trigger_proposal_ids.iter().cloned().collect();
+        let admitted_id_set: BTreeSet<String> =
+            revision.added_o1_assignment_ids.iter().cloned().collect();
         let applied = apply_admitted_o1_plan_revision(
             plan,
             assignment_schedule,
@@ -2747,6 +5583,31 @@ fn evaluate_live_o2_dynamic_replan_wave(
             },
         )?;
         requested_plan.assignments.extend(cloned_for_requested);
+        // Commit staged runtime breaking-change records & declarations ONLY AFTER
+        // O1 admission succeeded, and propagate the real isolated base commit OID
+        // to every admitted follow-up assignment.
+        for pending in pending_breaking_admissions {
+            if !admitted_trigger_set.contains(&pending.proposal_id) {
+                continue;
+            }
+            for spawned_id in &pending.record.spawned_assignment_ids {
+                if admitted_id_set.contains(spawned_id) {
+                    evaluation
+                        .spawned_isolated_base_oids
+                        .insert(spawned_id.clone(), pending.isolated_base_oid);
+                }
+            }
+            evaluation.breaking_core_patches.push((
+                pending.proposal_id,
+                pending.core_patch,
+                pending.core_patch_sha256,
+            ));
+            runtime_breaking_state
+                .approved_declarations_by_origin
+                .insert(pending.origin_assignment_id, pending.declaration);
+            runtime_breaking_state.records.push(pending.record);
+            evaluation.findings.push(pending.finding);
+        }
         evaluation.admitted_revision = applied;
         evaluation.added_checkpoint_entries = added_checkpoint_entries;
     }
@@ -2775,9 +5636,11 @@ where
     )
 }
 
-/// Selects the next ready, non-overlapping assignment while also enforcing
-/// explicit `(dependent_id, prerequisite_id)` serialization edges recorded in
+/// Selects the next ready, non-overlapping assignment while enforcing
+/// assignment `depends_on` prerequisites and explicit
+/// `(dependent_id, prerequisite_id)` serialization edges recorded in
 /// O2-authorized [`super::dynamic_replan::PlanRevision`]s.
+#[cfg(test)]
 pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
     pending: &BTreeSet<usize>,
     assignment_schedule: &[AssignmentScheduleEntry],
@@ -2789,12 +5652,65 @@ pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
 where
     I: Iterator<Item = usize> + Clone,
 {
+    select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        plan_revisions,
+        &[],
+    )
+}
+
+#[cfg(test)]
+pub(super) fn select_ready_nonoverlapping_assignment_with_revisions_and_edges<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
+    select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        plan_revisions,
+        extra_dependency_edges,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+    ignore_plan_contract_dependencies: bool,
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
+    let admission_plan = (!ignore_plan_contract_dependencies).then_some(plan);
     for candidate in pending.iter().copied() {
-        if assignment_admission_state_with_revisions(
+        if assignment_admission_state_with_plan(
             candidate,
+            admission_plan,
             assignment_schedule,
             indexed_outcomes,
             plan_revisions,
+            extra_dependency_edges,
         )? != AssignmentAdmissionState::Ready
         {
             continue;
@@ -2817,6 +5733,19 @@ fn schedule_preclaim_decision(
     fallback_evidence: Option<&PreclaimRunEvidence>,
     index: usize,
 ) -> Result<PreclaimDecision> {
+    if let Some(wave) = context.worktree_creation.contract_wave() {
+        let assignment = &context.plan.assignments[index];
+        wave.commands(&assignment.id)?;
+        ensure!(
+            !context.existing_ids.contains(&assignment.id),
+            "contract wave assignment '{}' requires a fresh managed worktree",
+            assignment.id
+        );
+        contract_first::enforce_read_only(
+            &assignment.assigned_paths,
+            wave.frozen_paths(&assignment.id),
+        )?;
+    }
     if let Some(decision) = progress.prepared_preclaim_decision(index)? {
         if decision.assignment_id != context.plan.assignments[index].id {
             bail!("prepared pre-claim decision assignment binding changed");
@@ -2894,12 +5823,16 @@ fn suppress_failed_schedule_descendants(
     progress: &mut SchedulerProgress,
     pending: &mut BTreeSet<usize>,
 ) -> Result<()> {
-    suppress_failed_descendants_and_retire_dispatch_owners(
+    if context.evidence_only_reaudit.is_some() {
+        return Ok(());
+    }
+    suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
         pending,
         &mut progress.indexed_outcomes,
         context.plan,
         context.assignment_schedule,
         &progress.plan_revisions,
+        &progress.plan_dependency_edges,
         context.budget_ledger,
         |assignment, parent_assignment_id| {
             record_shared_orchestration_event(
@@ -2918,6 +5851,7 @@ fn suppress_failed_schedule_descendants(
     )
 }
 
+#[cfg(test)]
 fn suppress_failed_descendants_and_retire_dispatch_owners(
     pending: &mut BTreeSet<usize>,
     outcomes: &mut [Option<AssignmentExecutionOutcome>],
@@ -2927,13 +5861,37 @@ fn suppress_failed_descendants_and_retire_dispatch_owners(
     ledger: &RunBudgetLedger,
     record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
-    let pending_before_suppress = pending.clone();
-    let mut result = suppress_failed_descendants_with_revisions(
+    suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
         pending,
         outcomes,
         plan,
         schedule,
         plan_revisions,
+        &[],
+        ledger,
+        record_suppression,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
+    pending: &mut BTreeSet<usize>,
+    outcomes: &mut [Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+    ledger: &RunBudgetLedger,
+    record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
+) -> Result<()> {
+    let pending_before_suppress = pending.clone();
+    let mut result = suppress_failed_descendants_with_revisions_and_edges(
+        pending,
+        outcomes,
+        plan,
+        schedule,
+        plan_revisions,
+        extra_dependency_edges,
         record_suppression,
     );
     for &suppressed_index in pending_before_suppress.difference(pending) {
@@ -3030,13 +5988,15 @@ fn run_serial_assignment_schedule_with_gate(
             }
             break;
         }
-        let next = select_ready_nonoverlapping_assignment_with_revisions(
+        let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
             &pending,
             context.assignment_schedule,
             &progress.indexed_outcomes,
             context.plan,
             std::iter::empty(),
             &progress.plan_revisions,
+            &progress.plan_dependency_edges,
+            context.evidence_only_reaudit.is_some(),
         )?;
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
@@ -3074,6 +6034,8 @@ fn run_serial_assignment_schedule_with_gate(
         };
         let worker_gate = active_session.as_ref().map(|gate| gate.coordinator());
         let external_runner = bind_assignment_runner(context.external_runner, worker_gate);
+        let active_field_guide = progress
+            .active_field_guide_for_paths(context.field_guide, &assignment.assigned_paths)?;
         let execution = AssignmentExecutionContext {
             index,
             concurrent_mode: false,
@@ -3101,7 +6063,7 @@ fn run_serial_assignment_schedule_with_gate(
             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                 .assignment_failed,
             assignment_schedule: context.assignment_schedule,
-            field_guide: context.field_guide,
+            field_guide: &active_field_guide,
             serial_semantic_warn_intents: Some(serial_semantic_warn_intents),
             semantic_block_order: None,
             semantic_block_gate: None,
@@ -3149,8 +6111,27 @@ fn run_serial_assignment_schedule_with_gate(
                 progress.circuit_breaker_trip = Some(trip);
             }
         }
+        if let Some(trip) = observe_peer_advisory_chatter_health(
+            context.run_dir,
+            &context.options.run_id,
+            context.artifacts,
+            &mut progress.health_breaker,
+        )? {
+            if progress.circuit_breaker_trip.is_none() {
+                record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                progress.circuit_breaker_trip = Some(trip);
+            }
+        }
         let abort = stored.requires_scheduler_abort();
         let budget_stopped = stored.budget_dispatch_stopped;
+        let completed_succeeded = assignment_outcome_succeeded(stored);
+        let completed_report = stored.report.clone();
+        propagate_completed_assignment_field_guide(
+            context,
+            progress,
+            completed_succeeded,
+            completed_report.as_ref(),
+        );
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
         monitor_result?;
         if abort || budget_stopped {
@@ -3623,14 +6604,17 @@ fn run_concurrent_assignment_schedule_for_pending(
                         stop_scheduling = true;
                         break;
                     }
-                    let next = select_ready_nonoverlapping_assignment_with_revisions(
-                        &pending,
-                        context.assignment_schedule,
-                        &progress.indexed_outcomes,
-                        context.plan,
-                        active.keys().copied(),
-                        &progress.plan_revisions,
-                    )?;
+                    let next =
+                        select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                            &pending,
+                            context.assignment_schedule,
+                            &progress.indexed_outcomes,
+                            context.plan,
+                            active.keys().copied(),
+                            &progress.plan_revisions,
+                            &progress.plan_dependency_edges,
+                            context.evidence_only_reaudit.is_some(),
+                        )?;
                     let Some(index) = next else {
                         break;
                     };
@@ -3719,6 +6703,10 @@ fn run_concurrent_assignment_schedule_for_pending(
                     let worker_gate = active_session
                         .as_ref()
                         .map(SchedulerActiveSessionGate::coordinator);
+                    let assignment_field_guide = progress.active_field_guide_for_paths(
+                        context.field_guide,
+                        &assignment.assigned_paths,
+                    )?;
                     #[cfg(all(test, target_os = "linux"))]
                     let cam_observe_fixture = captured_cam_observe_test_harness();
                     let spawn_result = thread::Builder::new().spawn_scoped(scope, move || {
@@ -3796,7 +6784,7 @@ fn run_concurrent_assignment_schedule_for_pending(
                             prepared_semantic_failed: context.prepared_semantic_assignments[index]
                                 .assignment_failed,
                             assignment_schedule: context.assignment_schedule,
-                            field_guide: context.field_guide,
+                            field_guide: &assignment_field_guide,
                             serial_semantic_warn_intents: None,
                             semantic_block_order,
                             semantic_block_gate: semantic_block_order.map(|_| semantic_block_gate),
@@ -3960,6 +6948,8 @@ fn run_concurrent_assignment_schedule_for_pending(
                 |outcome| record_completed_assignment_checkpoint(context, completed_index, outcome),
                 release_assignment,
             ))?;
+            let completed_succeeded = assignment_outcome_succeeded(outcome);
+            let completed_report = outcome.report.clone();
             let was_scheduling = !stop_scheduling;
             if cancel_aborted_concurrent_assignment(outcome, cancellation) {
                 stop_scheduling = true;
@@ -3973,6 +6963,19 @@ fn run_concurrent_assignment_schedule_for_pending(
                         // A breaker trip is a graceful scheduler stop: pending assignments are not
                         // admitted, while already-active children retain their cancellation tokens
                         // and are drained.
+                        progress.breaker_prevented_admission |= !pending.is_empty();
+                        stop_scheduling = true;
+                    }
+                }
+                if let Some(trip) = observe_peer_advisory_chatter_health(
+                    context.run_dir,
+                    &context.options.run_id,
+                    context.artifacts,
+                    &mut progress.health_breaker,
+                )? {
+                    if progress.circuit_breaker_trip.is_none() {
+                        record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
+                        progress.circuit_breaker_trip = Some(trip);
                         progress.breaker_prevented_admission |= !pending.is_empty();
                         stop_scheduling = true;
                     }
@@ -3993,6 +6996,12 @@ fn run_concurrent_assignment_schedule_for_pending(
                     stop_scheduling = true;
                 }
             }
+            propagate_completed_assignment_field_guide(
+                context,
+                progress,
+                completed_succeeded,
+                completed_report.as_ref(),
+            );
             if was_scheduling && stop_scheduling {
                 retire_pending_dispatch_owners(
                     context.budget_ledger,
@@ -4982,6 +7991,7 @@ fn build_supervisor_final_report(
             accepted: success,
         }),
         primary_base_snapshot: primary_base_snapshot.map(PrimaryBaseSnapshotSummary::from),
+        shard_coverage: collected.shard_coverage,
         assigned_paths: plan
             .assignments
             .iter()
@@ -5633,6 +8643,14 @@ fn write_scheduler_evidence(
     {
         write_researcher_schemas(initialization.artifact_writer)?;
     }
+    if initialization
+        .plan
+        .assignments
+        .iter()
+        .any(|assignment| assignment.role == AgentRole::Auditor)
+    {
+        super::schema_artifacts::write_exploration_auditor_schemas(initialization.artifact_writer)?;
+    }
     write_codex_worker_schema(
         initialization.artifact_writer,
         Path::new("schemas/worker-report.codex-output.schema.json"),
@@ -5708,6 +8726,14 @@ fn write_scheduler_evidence(
         OrchestrationEventKind::Status,
         lifecycle_event_payload("running", None, None),
     );
+    let run_directory = initialization.artifact_writer.run_dir().to_path_buf();
+    super::sharded_exploration::provision_peer_advisory_wave(
+        &run_directory,
+        initialization.plan_metadata,
+        run_id,
+        initialization.orchestration_journal,
+        initialization.artifact_writer,
+    )?;
 
     let baseline = supervisor_primary_worktree_snapshot(
         initialization.repo,
@@ -5951,8 +8977,27 @@ fn prepare_supervisor_run(
         options.runtime,
         plan_metadata.execution_target.as_ref(),
     )?;
+    if plan_metadata.contract_first.is_some() {
+        ensure!(
+            execution_runtime == SupervisorExecutionRuntime::Verified
+                && matches!(worktree_creation, SupervisorWorktreeCreation::Bound(_))
+                && !options.allow_dirty_primary,
+            "contract_first requires a verified clean managed-worktree run"
+        );
+        ensure!(
+            super::owner_checks::captured_binding().is_none()
+                && assignment_metadata.parent_validation.is_none(),
+            "contract_first uses its own candidate-bound checks"
+        );
+    }
     let runtime = options.runtime;
     let repo = discover_repo_root(&options.repo)?;
+    super::sharded_exploration::validate_launch(
+        &repo,
+        &plan_metadata,
+        options,
+        execution_runtime == SupervisorExecutionRuntime::Verified,
+    )?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &options.run_id)?;
     super::runtime_executables::validate_plan(&plan, options)?;
@@ -5979,6 +9024,10 @@ fn prepare_supervisor_run(
         options.run_id.clone(),
         "mars-supervise",
     )?;
+    if plan_metadata.shard_manifest.is_some() && worktree_creation.primary_base_snapshot().is_some()
+    {
+        bail!("sharded exploration cannot use a primary worktree snapshot");
+    }
     if let Some(record) = worktree_creation.primary_base_snapshot() {
         if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
             bail!("primary base snapshot requires its bound run and explicit snapshot admission");
@@ -6121,12 +9170,15 @@ fn prepare_supervisor_run(
     )?;
     let max_concurrent_children = admission_policy_input.resolved_bound;
     resolve_preselection_objective_profile(&repo, &mut plan_metadata)?;
-    let assignment_shapes = AssignmentSelectionShapes::validate(
+    let mut assignment_shapes = AssignmentSelectionShapes::validate(
         &plan,
         &validated_scheduler_assignment_schedule(&plan, &plan_metadata)?,
         plan_metadata.resolved_routing_policy.as_ref(),
     )?
     .with_researcher_source_inputs(&assignment_metadata.source_inputs);
+    // Freeze launch authority for an approved O1 revision alongside the initial Worker roles.
+    assignment_shapes.contract_revision = plan_metadata.contract_first.is_some()
+        && plan.assignments.len() < plan.max_child_assignments;
     let mut selector_plan = plan.clone();
     selector_plan.assignments = selector_plan
         .assignments
@@ -6235,6 +9287,12 @@ fn prepare_supervisor_run(
             budget_ledger.report()?,
         )
         .with_inbox_pr_source_head(worktree_creation.expected_inbox_pr_source_head()),
+    )?;
+    super::sharded_exploration::write_authenticated_manifest(
+        &repo,
+        &mut artifact_writer,
+        &options.run_id,
+        plan_metadata.shard_manifest.as_deref(),
     )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
@@ -8329,7 +11387,7 @@ fn discover_normal_intake_observations(
     discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false, &[])
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn discover_normal_intake_observations_filtered(
     repo: &Path,
     run_id: Option<&str>,
@@ -8337,11 +11395,35 @@ fn discover_normal_intake_observations_filtered(
     exclude_secondary_codex: bool,
     explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let (observations, reasons, _) = discover_normal_intake_observations_with_sources(
+        repo,
+        run_id,
+        codex_bin,
+        exclude_secondary_codex,
+        explicit_additional_runtime_bins,
+    )?;
+    Ok((observations, reasons))
+}
+
+/// Account observations of every discovered runtime.
+#[cfg(target_os = "linux")]
+type DiscoveredRuntimeAccounts = Vec<(SupervisorRuntime, AccountObserveResult)>;
+
+/// [`discover_normal_intake_observations_filtered`] with the source carried by
+/// every unbound observation.
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations_with_sources(
+    repo: &Path,
+    run_id: Option<&str>,
+    codex_bin: Option<&Path>,
+    exclude_secondary_codex: bool,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<(DiscoveredRuntimeAccounts, String, ObservedAccountSources)> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         // An explicit attachment is the entire candidate set. Qualification
         // failure must never reopen discovery of ambient guest accounts.
-        return normal_intake_observations(
+        let (observations, reasons) = normal_intake_observations(
             [runtime],
             |runtime| {
                 if !super::runtime_executables::runtime_allowed(runtime)
@@ -8356,11 +11438,9 @@ fn discover_normal_intake_observations_filtered(
                     explicit_additional_runtime_bins,
                 )
             },
-            |_| {
-                record_observed_vm_cam_selection(&catalog, run_id);
-                Ok(Some(observation.clone()))
-            },
-        );
+            |_| Ok(Some(vm_cam_selection_observation(&catalog, run_id)?.1)),
+        )?;
+        return Ok((observations, reasons, Vec::new()));
     }
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
@@ -8368,7 +11448,10 @@ fn discover_normal_intake_observations_filtered(
         .filter(|runtime| !exclude_secondary_codex || *runtime != SupervisorRuntime::Codex)
         .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
         .collect::<Vec<_>>();
-    normal_intake_account_observations(
+    // Discovery is read-only for every candidate count; each observation keeps
+    // the source it came from so the selected winner freezes against it.
+    let mut sources = Vec::new();
+    let (observations, reasons) = normal_intake_account_observations(
         runtimes,
         |runtime| {
             qualify_normal_intake_runtime_with_explicit(
@@ -8378,8 +11461,21 @@ fn discover_normal_intake_observations_filtered(
                 explicit_additional_runtime_bins,
             )
         },
-        |runtime| account_observations_for_launch_runtime_all(runtime, run_id),
-    )
+        |runtime| {
+            Ok(
+                account_observations_for_launch_runtime_all(runtime, run_id)?
+                    .into_iter()
+                    .map(|(observation, source)| {
+                        if let Some(source) = source {
+                            sources.push((runtime, observation.binding.clone(), source));
+                        }
+                        observation
+                    })
+                    .collect(),
+            )
+        },
+    )?;
+    Ok((observations, reasons, sources))
 }
 
 /// Only launchable device candidates reach account/model scoring. Keep concrete
@@ -8484,7 +11580,10 @@ pub(crate) fn select_normal_intake(
                         "failed to open authenticated workspace budget ledger for quota-aware normal intake",
                     )?;
                 workspace
-                    .quota_consumption_ledger(&context.config, crate::budget_ledger::unix_now()?)
+                    .quota_consumption_ledger_for_current_accounts(
+                        &context.config,
+                        crate::budget_ledger::unix_now()?,
+                    )
                     .context("failed to project authenticated quota consumption for normal intake")
             })
             .transpose()?;
@@ -8539,13 +11638,14 @@ pub(crate) fn select_normal_intake(
             quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let (observations, runtime_reasons) = discover_normal_intake_observations_filtered(
-            repo,
-            Some(run_id.as_str()),
-            Some(config.codex_bin),
-            false,
-            explicit_bins,
-        )?;
+        let (observations, runtime_reasons, observed_sources) =
+            discover_normal_intake_observations_with_sources(
+                repo,
+                Some(run_id.as_str()),
+                Some(config.codex_bin),
+                false,
+                explicit_bins,
+            )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment_and_context(
@@ -8578,36 +11678,20 @@ pub(crate) fn select_normal_intake(
             explicit_bins,
         )
         .context("normal intake executable qualification changed before dispatch")?;
-        // Check the complete live tuple again before handing this binding to the
+        // Check the complete tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
-        let provider = &selected.account_binding().provider_id;
-        let live = if let Some(catalog) = vm_cam_catalog_for_selection()? {
-            Some(catalog.binding)
-        } else if let Some(socket) =
-            crate::account_authority::cam_socket_for_run_selection(run_id.as_str(), provider)?
-        {
-            crate::account_authority::selected_binding_via_authority_socket(&socket, provider)?
-                .map(|(_, binding)| binding)
-        } else {
-            let data_dir = project_dirs().context("account metadata directory is unavailable")?;
-            StoredAccountRegistry::new(stored_accounts_path(data_dir.data_dir()))
-                .selected_binding(provider)
-                .map_err(|error| anyhow!("failed to revalidate normal intake selection: {error}"))?
-        }
-        .context("normal intake selected account disappeared");
-        // A multi-account winner need not be the provider's currently selected
-        // account: re-observe exactly the winning account and freeze it as the
-        // run's launch binding. A legacy single-account route is unchanged.
-        let live = match live {
-            Ok(live)
-                if selected.candidate().account_id.is_none()
-                    && crate::selection::routing_policy::AccountBinding::from(&live)
-                        == *selected.account_binding() =>
-            {
-                live
-            }
-            _ => winning_account_observation(runtime, run_id.as_str(), &selected)?.binding,
-        };
+        // Discovery froze nothing (an attached VM catalog aside): always
+        // re-observe exactly the winning account through the authority this
+        // selection observed it through, and freeze it as the launch binding.
+        // A binding another caller already recorded must match the complete
+        // tuple AND the originally carried authority.
+        let live = winning_account_observation(
+            runtime,
+            run_id.as_str(),
+            &selected,
+            Some(&observed_sources),
+        )?
+        .binding;
         selected.validate_binding(&(&live).into())?;
         Ok((runtime, selected, decision))
     }
@@ -8683,7 +11767,7 @@ fn terminal_publishable(
                 == Some(&inspection.changed_paths)
             && inspection.changed_paths.iter().all(|path| {
                 assignment.phase == AssignmentPhase::Execution
-                    && assignment.role != AgentRole::Researcher
+                    && !matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor)
                     && assignment
                         .assigned_paths
                         .iter()
@@ -8867,18 +11951,23 @@ fn terminal_review_matches(
         == Some(aggregate)
 }
 
+/// Selected-account discovery: each runtime contributes exactly the account
+/// its provider currently selects (or the account the run already froze).
+/// Merge arbitration, reaudit and fixture bootstrap use this route, because
+/// their launch paths revalidate the provider's selected account; only
+/// prepared supervisor selection discovers non-default secondary siblings (see
+/// [`prepared_account_observations_for_selection`]).
 pub(crate) fn account_observations_for_selection(
     primary_runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Vec<(SupervisorRuntime, AccountObserveResult)>> {
     #[cfg(target_os = "linux")]
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         if primary_runtime != runtime || !super::runtime_executables::runtime_allowed(runtime) {
             bail!("selection runtime differs from the attached VM CAM runtime");
         }
-        record_observed_vm_cam_selection(&catalog, run_id);
-        return Ok(vec![(runtime, observation)]);
+        return Ok(vec![vm_cam_selection_observation(&catalog, run_id)?]);
     }
     if primary_runtime == SupervisorRuntime::Fake {
         return Ok(Vec::new());
@@ -8891,26 +11980,140 @@ pub(crate) fn account_observations_for_selection(
     #[cfg(target_os = "linux")]
     {
         let mut observations = Vec::new();
-        for adapter in coding_agent_manager_lib::providers::registry() {
-            let Some(runtime) = super::selection_bridge::runtime_for_account_provider(adapter.id())
-            else {
-                continue;
-            };
-            // Secondary Codex cannot launch under an adapter primary because
-            // `runtime_model_catalog_for_launch` requires an independently
-            // acquired `RuntimeModelCatalog::Codex`.
-            if runtime == SupervisorRuntime::Codex && primary_runtime != SupervisorRuntime::Codex {
-                continue;
-            }
-            if !super::runtime_executables::runtime_allowed(runtime) {
-                continue;
-            }
+        for runtime in selection_discovery_runtimes(primary_runtime) {
             if let Some(observation) = account_observation_for_launch_runtime(runtime, run_id)? {
                 observations.push((runtime, observation));
             }
         }
         Ok(observations)
     }
+}
+
+/// Account runtimes that may compete under `primary_runtime`, in registry order.
+#[cfg(target_os = "linux")]
+fn selection_discovery_runtimes(primary_runtime: SupervisorRuntime) -> Vec<SupervisorRuntime> {
+    coding_agent_manager_lib::providers::registry()
+        .iter()
+        .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        // Secondary Codex cannot launch under an adapter primary because
+        // `runtime_model_catalog_for_launch` requires an independently
+        // acquired `RuntimeModelCatalog::Codex`.
+        .filter(|runtime| {
+            *runtime != SupervisorRuntime::Codex || primary_runtime == SupervisorRuntime::Codex
+        })
+        .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
+        .collect()
+}
+
+/// Prepared supervisor selection discovery, the ONLY route on which a
+/// secondary runtime contributes every eligible account. The primary runtime
+/// contributes its selected-account observation and each secondary runtime
+/// every candidate (whatever its count), all strictly read-only with the source
+/// each observation came from, so [`bind_unbound_launch_accounts`] freezes a winner
+/// only after quota-scope and launch-readiness filtering, against exactly the
+/// authority it was observed through.
+///
+/// A secondary runtime whose every candidate failed with an account-level
+/// availability error (removed or replaced between listing and its observation
+/// lease) is returned as UNAVAILABLE instead of aborting discovery; the caller
+/// refuses it when required and drops it (advertisements and metadata fallback
+/// included) when optional. Authority, policy and every other discovery error
+/// still propagates immediately.
+#[cfg(target_os = "linux")]
+fn prepared_account_observations_for_selection(
+    primary_runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<PreparedAccountDiscovery> {
+    if primary_runtime == SupervisorRuntime::Fake || vm_cam_catalog_for_selection()?.is_some() {
+        return Ok((
+            account_observations_for_selection(primary_runtime, run_id)?,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    let mut observations = Vec::new();
+    let mut sources = Vec::new();
+    let mut unavailable = Vec::new();
+    for runtime in selection_discovery_runtimes(primary_runtime) {
+        if runtime == primary_runtime {
+            // Read-only for a present selected account: its carried source lets
+            // the binding pass freeze it only once it is in quota scope and
+            // launch-ready. An empty selection keeps Codex's admission record.
+            if let Some((observation, source)) =
+                selected_account_observation_for_launch_runtime(runtime, run_id)?
+            {
+                if let Some(source) = source {
+                    sources.push((runtime, observation.binding.clone(), source));
+                }
+                observations.push((runtime, observation));
+            }
+            continue;
+        }
+        let discovered = match account_observations_for_launch_runtime_all(runtime, run_id) {
+            Ok(discovered) => discovered,
+            Err(error) if runtime_accounts_unavailable(&error) => {
+                unavailable.push(runtime);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for (observation, source) in discovered {
+            if let Some(source) = source {
+                sources.push((runtime, observation.binding.clone(), source));
+            }
+            observations.push((runtime, observation));
+        }
+    }
+    Ok((observations, sources, unavailable))
+}
+
+/// Prepared discovery: the observations, the source each unbound observation
+/// carried, and the secondary runtimes whose every account was unavailable.
+#[cfg(target_os = "linux")]
+type PreparedAccountDiscovery = (
+    DiscoveredRuntimeAccounts,
+    ObservedAccountSources,
+    Vec<SupervisorRuntime>,
+);
+
+/// Route the runtimes prepared discovery found without any available account:
+/// a REQUIRED one refuses before any binding is recorded; the optional ones are
+/// returned to be dropped exactly like an optional runtime without an eligible
+/// account (advertisement suppression and metadata fallback refusal).
+#[cfg(target_os = "linux")]
+fn refuse_required_unavailable_runtimes(
+    unavailable: Vec<SupervisorRuntime>,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<Vec<SupervisorRuntime>> {
+    if let Some(runtime) = unavailable
+        .iter()
+        .copied()
+        .find(|runtime| required(*runtime))
+    {
+        bail!(
+            "every `{}` account became unavailable during discovery; refusing a required runtime before recording any binding",
+            runtime_name(runtime)
+        );
+    }
+    Ok(unavailable)
+}
+
+/// Attached VM catalog observation for selection. A run that already froze a
+/// binding for the catalog runtime goes through exact re-observation, which
+/// compares BOTH the recorded execution authority and the complete frozen
+/// binding with the active catalog and refuses on mismatch; only an unbound run
+/// records the catalog binding directly (insert-only, winner-checked).
+#[cfg(target_os = "linux")]
+fn vm_cam_selection_observation(
+    catalog: &crate::macos_vm_cam::VmCamCatalog,
+    run_id: Option<&str>,
+) -> Result<(SupervisorRuntime, AccountObserveResult)> {
+    let (runtime, observation) = vm_cam_observation_from_catalog(catalog)?;
+    if let Some(reobserved) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok((runtime, reobserved));
+    }
+    record_observed_vm_cam_selection(catalog, run_id)?;
+    Ok((runtime, observation))
 }
 
 /// The run attachment supplies an immutable envelope after broker admission.
@@ -8973,14 +12176,16 @@ pub(crate) fn vm_cam_observation_from_catalog(
 fn record_observed_vm_cam_selection(
     catalog: &crate::macos_vm_cam::VmCamCatalog,
     run_id: Option<&str>,
-) {
-    record_observed_managed_selection(
+) -> Result<()> {
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    record_discovered_account_binding(
         run_id,
         &catalog.binding.provider_id,
-        Some(catalog.authority_id.clone()),
-        Some(&catalog.binding),
+        &catalog.authority_id,
+        &catalog.binding,
         None,
-    );
+        data_dir.as_deref(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -9022,156 +12227,89 @@ impl Drop for TestVmCamAttachmentGuard {
     }
 }
 
+/// Selected-account observation for `runtime`, recorded as the run's binding
+/// (insert-only, winner-checked) against exactly the source it was observed
+/// through. Merge arbitration, reaudit, fixture bootstrap and the legacy
+/// single-account route use this; prepared supervisor selection discovers the
+/// primary read-only instead ([`selected_account_observation_for_launch_runtime`]).
 #[cfg(target_os = "linux")]
 pub(super) fn account_observation_for_launch_runtime(
     runtime: SupervisorRuntime,
     run_id: Option<&str>,
 ) -> Result<Option<AccountObserveResult>> {
+    let Some((observation, source)) =
+        selected_account_observation_for_launch_runtime(runtime, run_id)?
+    else {
+        return Ok(None);
+    };
+    if let (Some(source), Some(provider_id)) = (
+        source.as_ref(),
+        cam_provider_id_for_supervisor_runtime(runtime),
+    ) {
+        record_selected_account_from_source(run_id, provider_id, &observation.binding, source)?;
+    }
+    Ok(Some(observation))
+}
+
+/// Insert-only, winner-checked recording of a selected-account observation
+/// against the source it was observed through: a socket observation records
+/// the socket's authority with the project data directory; a registry
+/// observation records the registry's authority with its own data directory.
+#[cfg(target_os = "linux")]
+fn record_selected_account_from_source(
+    run_id: Option<&str>,
+    provider_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    source: &ObservedAccountSource,
+) -> Result<()> {
+    let (authority_socket, data_dir) = match &source.location {
+        ObservedAccountLocation::Socket(socket) => (
+            Some(socket.as_path()),
+            project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+        ),
+        ObservedAccountLocation::Registry(metadata) => {
+            (None, metadata.parent().map(Path::to_path_buf))
+        }
+    };
+    record_discovered_account_binding(
+        run_id,
+        provider_id,
+        &source.authority_id,
+        binding,
+        authority_socket,
+        data_dir.as_deref(),
+    )
+}
+
+/// The provider's currently selected account for `runtime`, observed WITHOUT
+/// recording it as the run's binding: an unbound observation carries the
+/// execution authority source it came through, so the caller freezes it only
+/// after quota-scope and launch-readiness checks. A runtime the run already
+/// bound re-observes exactly its frozen binding (source `None`); an attached VM
+/// catalog keeps its admitted, winner-checked recording (source `None`). An
+/// empty selection still records Codex's explicit admission state (local auth
+/// or missing), which binds no account.
+#[cfg(target_os = "linux")]
+fn selected_account_observation_for_launch_runtime(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Option<(AccountObserveResult, Option<ObservedAccountSource>)>> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        let (bound_runtime, observation) = vm_cam_observation_from_catalog(&catalog)?;
+        let (bound_runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
         return if runtime == bound_runtime {
-            record_observed_vm_cam_selection(&catalog, run_id);
-            Ok(Some(observation))
+            Ok(Some((
+                vm_cam_selection_observation(&catalog, run_id)?.1,
+                None,
+            )))
         } else {
             Ok(None)
         };
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (runtime, run_id);
-        Ok(None)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
-            return Ok(None);
-        };
-        let socket_path = match run_id {
-            Some(run_id) => {
-                crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
-            }
-            None => crate::account_authority::configured_cam_authority_socket(),
-        };
-        #[cfg(test)]
-        {
-            if let Some(result) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| {
-                cell.borrow().as_ref().map(|harness| {
-                    let adapter = harness
-                        .secondary_adapter
-                        .as_deref()
-                        .filter(|adapter| adapter.id() == provider_id)
-                        .unwrap_or(harness.adapter.as_ref());
-                    observe_selected_cam_binding(&harness.registry, adapter, provider_id).inspect(
-                        |observation| {
-                            freeze_observed_managed_selection_from_registry(
-                                run_id,
-                                provider_id,
-                                &harness.registry,
-                                observation.as_ref(),
-                            );
-                        },
-                    )
-                })
-            }) {
-                return result;
-            }
-        }
-        if let Some(socket_path) = socket_path {
-            let observed = crate::account_authority::observe_selected_authority_via_socket(
-                &socket_path,
-                provider_id,
-            )?;
-            return Ok(match observed {
-                Some(observed) => {
-                    record_observed_managed_selection(
-                        run_id,
-                        provider_id,
-                        Some(observed.authority_id.clone()),
-                        Some(&observed.observation.binding),
-                        Some(&socket_path),
-                    );
-                    Some(observed.observation)
-                }
-                None => {
-                    record_observed_managed_selection(
-                        run_id,
-                        provider_id,
-                        None,
-                        None,
-                        Some(&socket_path),
-                    );
-                    None
-                }
-            });
-        }
-        let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-            if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
-                record_observed_managed_selection(run_id, provider_id, None, None, None);
-            }
-            return Ok(None);
-        };
-        let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-        let adapter = coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
-            anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
-        })?;
-        let observation = observe_selected_cam_binding(&registry, adapter.as_ref(), provider_id)?;
-        freeze_observed_managed_selection_from_registry(
-            run_id,
-            provider_id,
-            &registry,
-            observation.as_ref(),
-        );
-        Ok(observation)
-    }
-}
-
-/// Every account of `runtime`'s provider that may compete for this run.
-///
-/// With the default `Auto` policy and at least two complete accounts each
-/// complete account is observed (selected or not, under its own lease) so the
-/// selector can choose the best `(runtime, account)` from live usage and reset
-/// timing. A `Pinned` policy observes only the pinned account and refuses when
-/// it is absent. With fewer than two complete accounts this is exactly the
-/// legacy selected-account observation, ambient fallback included.
-///
-/// A single resulting observation is frozen for the run immediately (the legacy
-/// contract). With several, nothing is frozen here: the winning account is
-/// frozen by [`freeze_winning_account_selection`] once the selector chose it.
-#[cfg(target_os = "linux")]
-fn account_observations_for_launch_runtime_all(
-    runtime: SupervisorRuntime,
-    run_id: Option<&str>,
-) -> Result<Vec<AccountObserveResult>> {
-    use super::selection_bridge::{accounts_for_selection_policy, AccountPolicyScope};
-    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
-
-    let legacy = || -> Result<Vec<AccountObserveResult>> {
-        Ok(account_observation_for_launch_runtime(runtime, run_id)?
-            .into_iter()
-            .collect())
-    };
-    if vm_cam_catalog_for_selection()?.is_some() {
-        return legacy();
-    }
-    #[cfg(test)]
-    if CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().is_some()) {
-        return legacy();
+    if let Some(observation) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok(Some((observation, None)));
     }
     let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
-        return Ok(Vec::new());
-    };
-    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
-        return legacy();
-    };
-    let policy = SelectionPolicyStore::load(&data_dir)
-        .map_err(|error| anyhow!("failed to read account selection policy: {error}"))?
-        .policy_for(provider_id);
-    let scope = match (policy.mode, policy.pinned_account_id.as_deref()) {
-        (AccountSelectionMode::Auto, _) => AccountPolicyScope::Auto,
-        (AccountSelectionMode::Pinned, Some(account)) => AccountPolicyScope::Pinned(account),
-        (AccountSelectionMode::Pinned, None) => {
-            bail!("pinned account policy for `{provider_id}` names no account");
-        }
+        return Ok(None);
     };
     let socket_path = match run_id {
         Some(run_id) => {
@@ -9179,122 +12317,1099 @@ fn account_observations_for_launch_runtime_all(
         }
         None => crate::account_authority::configured_cam_authority_socket(),
     };
-    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-    let (authority_id, complete) = match socket_path.as_deref() {
-        Some(socket) => {
-            crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
-                socket,
-                provider_id,
-            )?
-        }
-        None => (
-            authority_id_for(registry.metadata_path()),
-            registry
-                .list_complete_accounts(provider_id)
-                .map_err(|error| {
-                    anyhow!("failed to list complete `{provider_id}` accounts: {error}")
-                })?,
-        ),
-    };
-    // Managed Vibe launches require an isolated vendor home; an API-key-only
-    // account could win selection and then fail launch admission.
-    let complete: Vec<_> = if provider_id == "vibe-cli" {
-        complete
-            .into_iter()
-            .filter(|account| {
-                account.material
-                    == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
-            })
-            .collect()
-    } else {
-        complete
-    };
-    if complete.len() < 2 && scope == AccountPolicyScope::Auto {
-        return legacy();
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        let observation = observe_selected_cam_binding(&harness.registry, adapter, provider_id)?;
+        return registry_selected_observation(run_id, provider_id, &harness.registry, observation);
     }
-    let candidates = accounts_for_selection_policy(complete, |account| account.id.as_str(), scope)?;
+    if let Some(socket_path) = socket_path {
+        let observed = crate::account_authority::observe_selected_authority_via_socket(
+            &socket_path,
+            provider_id,
+        )?;
+        return Ok(match observed {
+            Some(observed) => Some((
+                observed.observation,
+                Some(ObservedAccountSource {
+                    authority_id: observed.authority_id,
+                    location: ObservedAccountLocation::Socket(socket_path),
+                }),
+            )),
+            None => {
+                record_observed_managed_selection(
+                    run_id,
+                    provider_id,
+                    None,
+                    None,
+                    Some(&socket_path),
+                );
+                None
+            }
+        });
+    }
+    let Some(data_dir) = project_dirs().map(|dirs| dirs.data_dir().to_path_buf()) else {
+        if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
+            record_observed_managed_selection(run_id, provider_id, None, None, None);
+        }
+        return Ok(None);
+    };
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
     let adapter = coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
         anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
     })?;
+    let observation = observe_selected_cam_binding(&registry, adapter.as_ref(), provider_id)?;
+    registry_selected_observation(run_id, provider_id, &registry, observation)
+}
+
+/// A registry's selected observation tagged with the registry as its source;
+/// an empty selection records only Codex's explicit admission state.
+#[cfg(target_os = "linux")]
+fn registry_selected_observation(
+    run_id: Option<&str>,
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    observation: Option<AccountObserveResult>,
+) -> Result<Option<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    let Some(observation) = observation else {
+        freeze_selected_binding_from_registry(run_id, provider_id, registry, None)?;
+        return Ok(None);
+    };
+    let source = ObservedAccountSource {
+        authority_id: authority_id_for(registry.metadata_path()),
+        location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+    };
+    Ok(Some((observation, Some(source))))
+}
+
+/// For a runtime whose run already froze a selected account binding,
+/// re-observe EXACTLY that frozen account (never the provider default or any
+/// other observed account) and validate the full binding: provider, account,
+/// incarnation and selection revision must all still match, otherwise the
+/// discovery refuses instead of substituting another account. `None` when the
+/// runtime has no frozen selected binding for this run.
+#[cfg(target_os = "linux")]
+fn reobserve_frozen_run_binding(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Option<AccountObserveResult>> {
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+        return Ok(None);
+    };
+    let Some(frozen) = crate::account_authority::frozen_run_selected_binding(provider_id, run_id)
+    else {
+        return Ok(None);
+    };
+    let observation = account_observation_for_frozen_binding(runtime, run_id, &frozen)
+        .with_context(|| {
+            format!(
+                "the run's frozen `{provider_id}` account `{}` could not be re-observed",
+                frozen.account_id
+            )
+        })?;
+    validate_frozen_run_reobservation(&frozen, &observation.binding)?;
+    Ok(Some(observation))
+}
+
+/// Full binding check of an exact re-observation against the run's frozen
+/// binding: removal, replacement (incarnation) and selection drift all refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_frozen_run_reobservation(
+    frozen: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    observed: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Result<()> {
+    if observed != frozen {
+        bail!(
+            "the run's frozen `{}` account binding changed on re-observation (account, incarnation or selection revision drift)",
+            frozen.provider_id
+        );
+    }
+    Ok(())
+}
+
+/// Where the execution authority of one read-only discovery observation lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum ObservedAccountLocation {
+    /// A CAM authority socket.
+    Socket(PathBuf),
+    /// A local stored-account registry, by its metadata path.
+    Registry(PathBuf),
+}
+
+/// The execution authority one read-only discovery observation was made
+/// through. It travels with the observation through selection so the winner is
+/// frozen against EXACTLY that authority, never one looked up again at freeze.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) struct ObservedAccountSource {
+    pub(super) authority_id: String,
+    pub(super) location: ObservedAccountLocation,
+}
+
+/// Unbound discovery observations, each with the source it was observed
+/// through, keyed by runtime and the complete observed binding.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) type ObservedAccountSources = Vec<(
+    SupervisorRuntime,
+    coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    ObservedAccountSource,
+)>;
+
+/// The source carried with `runtime`'s observation of exactly `binding`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn carried_account_source<'a>(
+    sources: &'a ObservedAccountSources,
+    runtime: SupervisorRuntime,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Option<&'a ObservedAccountSource> {
+    sources
+        .iter()
+        .find(|(observed_runtime, observed, _)| *observed_runtime == runtime && observed == binding)
+        .map(|(_, _, source)| source)
+}
+
+/// The carried source must still present the authority the observation was
+/// made through; a replacement authority is refused, never adopted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn require_carried_authority(source: &ObservedAccountSource, current: &str) -> Result<()> {
+    if source.authority_id != current {
+        bail!("the account source's execution authority changed between observation and freeze");
+    }
+    Ok(())
+}
+
+/// Full winner check of an insert-only discovery recording: the binding the
+/// run holds after insertion must equal the observation's complete tuple
+/// (provider, account, incarnation, selection revision) AND its authority. A
+/// mismatch means a concurrent discovery froze something else first; the
+/// losing observation is refused, never returned into selection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn require_recorded_winner(
+    recorded: Option<(
+        &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+        Option<&str>,
+    )>,
+    observed: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    authority_id: &str,
+) -> Result<()> {
+    match recorded {
+        Some((winner, winner_authority))
+            if winner == observed && winner_authority == Some(authority_id) =>
+        {
+            Ok(())
+        }
+        _ => bail!(
+            "observed `{}` account `{}` lost the run's insert-only binding to a different provider, account, incarnation, selection revision or execution authority",
+            observed.provider_id,
+            observed.account_id
+        ),
+    }
+}
+
+/// Re-observe exactly the account a run froze (provider, account id and
+/// incarnation), never the provider's currently selected default account.
+/// Observation freezes nothing: the run's first recorded binding stays
+/// immutable, and the caller's full binding check rejects removal and
+/// incarnation or revision drift.
+///
+/// The observation goes through the frozen source only after that source's
+/// execution authority ID matches the one RECORDED with the run's binding
+/// (socket-backed, registry-backed and VM-attached alike, managed Vibe and
+/// Antigravity included); a replacement authority is refused, never adopted.
+#[cfg(target_os = "linux")]
+pub(super) fn account_observation_for_frozen_binding(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    expected: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+) -> Result<AccountObserveResult> {
+    let provider_id = cam_provider_id_for_supervisor_runtime(runtime)
+        .context("runtime has no account provider to re-observe")?;
+    if expected.provider_id != provider_id {
+        bail!("frozen account binding belongs to a different provider than the runtime");
+    }
+    let recorded_authority = crate::account_authority::frozen_run_authority_id(provider_id, run_id)
+        .with_context(|| {
+            format!("the run's frozen `{provider_id}` binding has no recorded execution authority")
+        })?;
+    let require_recorded_authority = |current: &str| -> Result<()> {
+        if current != recorded_authority {
+            bail!(
+                "the `{provider_id}` execution authority differs from the one the run froze its account against"
+            );
+        }
+        Ok(())
+    };
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        require_recorded_authority(&catalog.authority_id)?;
+        // A VM-attached catalog carries exactly the one account the run uses.
+        return account_observation_for_launch_runtime(runtime, None)?
+            .context("frozen account observation disappeared");
+    }
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        require_recorded_authority(&authority_id_for(harness.registry.metadata_path()))?;
+        // Observe the exact frozen account of the harness registry, selected or
+        // not, exactly as production does; an absent account stays an error.
+        let complete = harness
+            .registry
+            .list_complete_accounts(provider_id)
+            .map_err(|error| anyhow!("{error}"))?;
+        if !complete
+            .iter()
+            .any(|account| account.id == expected.account_id)
+        {
+            bail!(
+                "frozen account `{}` is no longer an observable `{provider_id}` account",
+                expected.account_id
+            );
+        }
+        // The same provider-aware adapter resolution as the selected-account
+        // fixture path, so a frozen secondary is observed through its own adapter.
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        return coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+            &harness.registry,
+            adapter,
+            &expected.account_id,
+            &expected.account_incarnation,
+            &[ObserveCategory::Models, ObserveCategory::Quota],
+            None,
+            None,
+        )
+        .map_err(|error| anyhow!("{error}"));
+    }
+    let socket_path = crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?;
     let categories = [ObserveCategory::Models, ObserveCategory::Quota];
-    let mut observations = Vec::new();
-    let mut failures = Vec::new();
-    for account in &candidates {
-        let observed = match socket_path.as_deref() {
-            Some(socket) => {
-                crate::account_authority::socket_client::observe_account_via_authority_socket(
+    match socket_path.as_deref() {
+        Some(socket) => {
+            require_recorded_authority(
+                &crate::account_authority::socket_client::authority_id_via_authority_socket(
                     socket,
-                    &authority_id,
-                    provider_id,
-                    &account.id,
-                    &account.account_incarnation,
-                )
-            }
-            None => coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+                )?,
+            )?;
+            crate::account_authority::socket_client::observe_account_via_authority_socket(
+                socket,
+                &recorded_authority,
+                provider_id,
+                &expected.account_id,
+                &expected.account_incarnation,
+            )
+        }
+        None => {
+            let data_dir = project_dirs()
+                .map(|dirs| dirs.data_dir().to_path_buf())
+                .context("Coding Agent Manager data directory is unavailable")?;
+            let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+            require_recorded_authority(&authority_id_for(registry.metadata_path()))?;
+            let adapter =
+                coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
+                    anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
+                })?;
+            coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
                 &registry,
                 adapter.as_ref(),
-                &account.id,
-                &account.account_incarnation,
+                &expected.account_id,
+                &expected.account_incarnation,
                 &categories,
                 None,
                 None,
             )
-            .map_err(|error| anyhow!("{error}")),
-        };
-        // One account's failure never hides a healthy sibling.
-        match observed {
-            Ok(observation) => observations.push(observation),
-            Err(error) => failures.push(format!("{}: {error:#}", account.id)),
+            .map_err(|error| anyhow!("{error}"))
+        }
+    }
+}
+
+/// Every account of `runtime`'s provider that may compete for this run,
+/// discovered STRICTLY READ-ONLY for every candidate count (zero, one or
+/// several): nothing is recorded here, and each observation carries the
+/// execution authority source it was observed through. The caller freezes a
+/// winner only after quota-scope and launch-readiness filtering, against that
+/// carried source ([`freeze_winning_account_selection`]).
+///
+/// With the default `Auto` policy each complete account is observed (selected
+/// or not, under its own lease) so the selector can choose the best
+/// `(runtime, account)` from live usage and reset timing; a `Pinned` policy
+/// observes only the pinned account and refuses when it is absent. Provider
+/// launch filtering (managed Vibe requires an isolated vendor home) narrows the
+/// candidates WITHOUT ever falling back to the provider's selected account:
+/// a sole eligible sibling stays the only candidate.
+///
+/// A runtime the run already bound (VM-attached included) re-observes exactly
+/// its frozen binding (source `None`); an unbound VM attachment records its
+/// admitted catalog binding directly, winner-checked (source `None`).
+#[cfg(target_os = "linux")]
+fn account_observations_for_launch_runtime_all(
+    runtime: SupervisorRuntime,
+    run_id: Option<&str>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    // A runtime the run already bound competes with exactly its frozen
+    // account, re-observed and fully validated; siblings never re-enter.
+    if let Some(observation) = reobserve_frozen_run_binding(runtime, run_id)? {
+        return Ok(vec![(observation, None)]);
+    }
+    if let Some(catalog) = vm_cam_catalog_for_selection()? {
+        let (bound_runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
+        if runtime != bound_runtime {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![(
+            vm_cam_selection_observation(&catalog, run_id)?.1,
+            None,
+        )]);
+    }
+    let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+        return Ok(Vec::new());
+    };
+    #[cfg(test)]
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let adapter = harness
+            .secondary_adapter
+            .as_deref()
+            .filter(|adapter| adapter.id() == provider_id)
+            .unwrap_or(harness.adapter.as_ref());
+        return discover_registry_accounts(
+            provider_id,
+            &harness.registry,
+            adapter,
+            harness.registry.metadata_path().parent(),
+        );
+    }
+    let socket_path = match run_id {
+        Some(run_id) => {
+            crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+        }
+        None => crate::account_authority::configured_cam_authority_socket(),
+    };
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    match (socket_path, data_dir) {
+        (Some(socket), data_dir) => {
+            let (authority_id, complete) =
+                crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
+                    &socket,
+                    provider_id,
+                )?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id.clone(),
+                location: ObservedAccountLocation::Socket(socket.clone()),
+            };
+            observe_policy_candidates(
+                provider_id,
+                data_dir.as_deref(),
+                complete,
+                &source,
+                |account| {
+                    crate::account_authority::socket_client::observe_account_via_authority_socket(
+                        &socket,
+                        &authority_id,
+                        provider_id,
+                        &account.id,
+                        &account.account_incarnation,
+                    )
+                    .map_err(classify_socket_candidate_observe_error)
+                },
+            )
+        }
+        (None, Some(data_dir)) => {
+            let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
+            let adapter =
+                coding_agent_manager_lib::providers::find(provider_id).ok_or_else(|| {
+                    anyhow!("Coding Agent Manager provider `{provider_id}` is not registered")
+                })?;
+            discover_registry_accounts(provider_id, &registry, adapter.as_ref(), Some(&data_dir))
+        }
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// Read-only discovery of `provider_id`'s policy candidates in one local
+/// stored-account registry, observed through `adapter`.
+#[cfg(target_os = "linux")]
+fn discover_registry_accounts(
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    adapter: &dyn coding_agent_manager_lib::providers::ProviderAdapter,
+    policy_data_dir: Option<&Path>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    let complete = registry
+        .list_complete_accounts(provider_id)
+        .map_err(|error| anyhow!("failed to list complete `{provider_id}` accounts: {error}"))?;
+    let source = ObservedAccountSource {
+        authority_id: authority_id_for(registry.metadata_path()),
+        location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+    };
+    observe_policy_candidates(provider_id, policy_data_dir, complete, &source, |account| {
+        coding_agent_manager_lib::providers::observe::observe_account_with_deadline(
+            registry,
+            adapter,
+            &account.id,
+            &account.account_incarnation,
+            &[ObserveCategory::Models, ObserveCategory::Quota],
+            None,
+            None,
+        )
+        .map_err(classify_registry_candidate_observe_error)
+    })
+}
+
+/// One candidate account vanished or was replaced (unknown account, or a
+/// different incarnation) between listing and its observation lease: an
+/// account-level availability failure, not an authority or policy failure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+struct CandidateAccountUnavailable(String);
+
+impl std::fmt::Display for CandidateAccountUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CandidateAccountUnavailable {}
+
+/// Every policy candidate of one provider failed with an account-level
+/// availability error, so the runtime has no observable account right now.
+/// The prepared selection treats it as an unavailable runtime (dropped when
+/// optional, refused when required) instead of aborting discovery; every other
+/// discovery failure still propagates.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+struct RuntimeAccountsUnavailable(String);
+
+impl std::fmt::Display for RuntimeAccountsUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RuntimeAccountsUnavailable {}
+
+/// Registry observation failure of one candidate, keeping a removed or
+/// replaced account recognizable as an availability failure.
+#[cfg(target_os = "linux")]
+fn classify_registry_candidate_observe_error(
+    error: coding_agent_manager_lib::error::Error,
+) -> anyhow::Error {
+    use coding_agent_manager_lib::error::Error as CamError;
+    match error {
+        CamError::UnknownAccount(_) | CamError::StaleAccount { .. } => {
+            anyhow::Error::new(CandidateAccountUnavailable(error.to_string()))
+        }
+        // Keep the typed cause (for example an I/O permission failure) in
+        // the error chain instead of flattening it to text.
+        other => anyhow::Error::new(other),
+    }
+}
+
+/// Socket observation failure of one candidate: only the authority's own
+/// `unknown-account` and `stale-account` codes are availability failures;
+/// access, authority, transport and every other error stay fatal.
+#[cfg(target_os = "linux")]
+fn classify_socket_candidate_observe_error(error: anyhow::Error) -> anyhow::Error {
+    use coding_agent_manager_lib::account_authority::ErrorCode;
+    match crate::account_authority::socket_client::authority_error_code(&error) {
+        Some(ErrorCode::UnknownAccount | ErrorCode::StaleAccount) => {
+            anyhow::Error::new(CandidateAccountUnavailable(format!("{error:#}")))
+        }
+        _ => error,
+    }
+}
+
+/// Whether `error` reports that every candidate account of a runtime was
+/// unavailable (see [`RuntimeAccountsUnavailable`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn runtime_accounts_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<RuntimeAccountsUnavailable>())
+}
+
+/// Complete accounts of `provider_id` that may launch it: managed Vibe launches
+/// require an isolated vendor home, so an API-key-only account (even the
+/// provider default) never becomes a candidate. Never substitutes an account.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn launchable_complete_accounts(
+    provider_id: &str,
+    complete: Vec<coding_agent_manager_lib::model::StoredAccountMetadata>,
+) -> Vec<coding_agent_manager_lib::model::StoredAccountMetadata> {
+    if provider_id != "vibe-cli" {
+        return complete;
+    }
+    complete
+        .into_iter()
+        .filter(|account| {
+            account.material == coding_agent_manager_lib::model::StoredAccountMaterial::VendorHome
+        })
+        .collect()
+}
+
+/// Observe every policy candidate among `complete` (after launch filtering),
+/// each tagged with `source`. Only a vanished or replaced candidate
+/// ([`CandidateAccountUnavailable`]) is skipped so it never hides a healthy
+/// sibling; every other failure (access, authority, transport, policy or a
+/// provider mismatch) propagates immediately with its original cause, even
+/// after a sibling was observed. No candidate at all is an empty, not failed,
+/// discovery.
+#[cfg(target_os = "linux")]
+fn observe_policy_candidates(
+    provider_id: &str,
+    policy_data_dir: Option<&Path>,
+    complete: Vec<coding_agent_manager_lib::model::StoredAccountMetadata>,
+    source: &ObservedAccountSource,
+    mut observe: impl FnMut(
+        &coding_agent_manager_lib::model::StoredAccountMetadata,
+    ) -> Result<AccountObserveResult>,
+) -> Result<Vec<(AccountObserveResult, Option<ObservedAccountSource>)>> {
+    use super::selection_bridge::{accounts_for_selection_policy, AccountPolicyScope};
+    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
+
+    let policy = match policy_data_dir {
+        Some(data_dir) => Some(
+            SelectionPolicyStore::load(data_dir)
+                .context("failed to read account selection policy")?
+                .policy_for(provider_id),
+        ),
+        None => None,
+    };
+    let scope = match policy
+        .as_ref()
+        .map(|policy| (policy.mode, policy.pinned_account_id.as_deref()))
+    {
+        None | Some((AccountSelectionMode::Auto, _)) => AccountPolicyScope::Auto,
+        Some((AccountSelectionMode::Pinned, Some(account))) => AccountPolicyScope::Pinned(account),
+        Some((AccountSelectionMode::Pinned, None)) => {
+            bail!("pinned account policy for `{provider_id}` names no account");
+        }
+    };
+    let candidates = accounts_for_selection_policy(
+        launchable_complete_accounts(provider_id, complete),
+        |account| account.id.as_str(),
+        scope,
+    )?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut observations = Vec::new();
+    let mut unavailable = Vec::new();
+    for account in &candidates {
+        match observe(account) {
+            Ok(observation) if observation.binding.provider_id == provider_id => {
+                observations.push((observation, Some(source.clone())));
+            }
+            Ok(_) => bail!(
+                "observation of `{provider_id}` account `{}` belongs to a different provider",
+                account.id
+            ),
+            // Only a vanished or replaced candidate is skipped; an access,
+            // authority, transport or policy failure is fatal even when an
+            // earlier sibling was already observed.
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<CandidateAccountUnavailable>()) =>
+            {
+                unavailable.push(format!("{}: {error:#}", account.id));
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "failed to observe complete `{provider_id}` account `{}`",
+                    account.id
+                )));
+            }
         }
     }
     if observations.is_empty() {
-        bail!(
+        return Err(anyhow::Error::new(RuntimeAccountsUnavailable(format!(
             "failed to observe any complete `{provider_id}` account: {}",
-            failures.join("; ")
-        );
-    }
-    if let [only] = observations.as_slice() {
-        record_observed_managed_selection(
-            run_id,
-            provider_id,
-            Some(authority_id),
-            Some(&only.binding),
-            socket_path.as_deref(),
-        );
+            unavailable.join("; ")
+        ))));
     }
     Ok(observations)
 }
 
+/// Account the provider currently selects for `provider_id` (its default),
+/// read from the source the run observed accounts from.
+#[cfg(target_os = "linux")]
+fn provider_selected_account_id(run_id: &str, provider_id: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(selected) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|harness| harness.registry.selected_binding(provider_id))
+    }) {
+        return Ok(selected
+            .map_err(|error| anyhow!("{error}"))?
+            .map(|binding| binding.account_id));
+    }
+    if let Some(socket) =
+        crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+    {
+        return Ok(
+            crate::account_authority::selected_binding_via_authority_socket(&socket, provider_id)?
+                .map(|(_, binding)| binding.account_id),
+        );
+    }
+    let data_dir = project_dirs().context("Coding Agent Manager data directory is unavailable")?;
+    let registry = StoredAccountRegistry::new(stored_accounts_path(data_dir.data_dir()));
+    Ok(registry
+        .selected_binding(provider_id)
+        .context("failed to read the selected Coding Agent Manager account")?
+        .map(|binding| binding.account_id))
+}
+
+/// Resolve ONE launch binding for every runtime that has observed accounts
+/// (one or several) and no run binding yet, freeze it against the source its
+/// observation carried, and keep only that account so role eligibility, lens
+/// preflight and dispatch all see the same account. Runtimes the run already
+/// bound keep their binding, which is never replaced.
+///
+/// The account is resolved ONLY among observations that pass BOTH the operator
+/// quota scope (a configured pool for that exact account) AND launch
+/// eligibility (observed catalog, no failed auth, plus `launch_ready`, which
+/// evaluates provider readiness such as the Claude OAuth grant against that
+/// exact account). An ineligible provider default is therefore never frozen
+/// while a usable configured sibling is discarded. The durable quota pools are
+/// projected BEFORE freezing (`durable_pools`), and a qualifying account whose
+/// pool is open wins over a closed one (the provider default when it is open,
+/// else the first open account); when every qualifying pool is closed the
+/// existing exhaustion routing applies to the default-or-first account. When
+/// no observation of an unbound REQUIRED runtime (`required`: the primary and
+/// every runtime the plan names explicitly) qualifies, the call refuses with an
+/// eligibility error before recording any binding. An unbound OPTIONAL
+/// secondary without a qualifying account is dropped instead: its observations
+/// are removed and it is returned in the dropped list, so the caller suppresses
+/// its advertised candidates and never freezes its provider default. Every
+/// retained observation carrying a discovery source is finally checked against
+/// the run's recorded winner (complete binding and authority), including
+/// runtimes bound concurrently after discovery.
+#[cfg(target_os = "linux")]
+fn bind_unbound_launch_accounts(
+    observations: Vec<(SupervisorRuntime, AccountObserveResult)>,
+    sources: &ObservedAccountSources,
+    run_id: Option<&str>,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    durable_pools: impl FnOnce() -> Result<Vec<crate::selection::RuntimePoolState>>,
+    launch_ready: impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<BoundLaunchObservations> {
+    let Some(run_id) = run_id else {
+        return Ok((observations, Vec::new()));
+    };
+    let unbound = super::selection_bridge::unbound_observed_runtimes(&observations, |runtime| {
+        super::selection_bridge::immutable_bound_account(runtime, run_id)
+    });
+    bind_launch_accounts_from_unbound(
+        observations,
+        sources,
+        run_id,
+        unbound,
+        quota_context,
+        durable_pools,
+        launch_ready,
+        required,
+    )
+}
+
+/// [`bind_unbound_launch_accounts`] after the unbound lookup. `unbound` may be
+/// stale: a runtime another caller bound after that lookup is validated by the
+/// concurrent check and then excluded from winner resolution, so its accepted
+/// binding is kept instead of resolving (and refusing) a different account.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn bind_launch_accounts_from_unbound(
+    observations: Vec<(SupervisorRuntime, AccountObserveResult)>,
+    sources: &ObservedAccountSources,
+    run_id: &str,
+    unbound: Vec<SupervisorRuntime>,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    durable_pools: impl FnOnce() -> Result<Vec<crate::selection::RuntimePoolState>>,
+    launch_ready: impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+    required: impl Fn(SupervisorRuntime) -> bool,
+) -> Result<BoundLaunchObservations> {
+    // A runtime bound concurrently after discovery is never resolved below and
+    // its sibling observations are filtered away afterwards, so its recorded
+    // binding must be proven eligible NOW, before any winner is recorded.
+    let concurrently_bound = require_concurrent_bindings_match_eligible_observations(
+        &observations,
+        sources,
+        run_id,
+        quota_context,
+        &launch_ready,
+    )?;
+    let unbound: Vec<SupervisorRuntime> = unbound
+        .into_iter()
+        .filter(|runtime| !concurrently_bound.contains(runtime))
+        .collect();
+    let durable_pools = if unbound.is_empty() {
+        Vec::new()
+    } else {
+        durable_pools()?
+    };
+    // Resolve every unbound runtime first: an ineligible runtime refuses
+    // before ANY binding of this call is recorded.
+    let mut winners = Vec::new();
+    let mut dropped = Vec::new();
+    for runtime in unbound {
+        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(runtime) else {
+            continue;
+        };
+        let selected = provider_selected_account_id(run_id, provider_id)?;
+        let configured = super::selection_bridge::quota_configured_accounts(quota_context, runtime);
+        let identity = |observation: &AccountObserveResult| observation.binding.account_id.clone();
+        let Some(account) = super::selection_bridge::resolve_open_eligible_launch_account(
+            &observations,
+            runtime,
+            identity,
+            configured.as_ref(),
+            |observation| {
+                super::selection_bridge::observation_launch_eligible(observation)
+                    && launch_ready(runtime, observation)
+            },
+            |observation| {
+                super::selection_bridge::durable_account_pool_open(
+                    &durable_pools,
+                    runtime,
+                    &observation.binding.account_id,
+                )
+            },
+            selected.as_deref(),
+        ) else {
+            if !required(runtime) {
+                dropped.push(runtime);
+                continue;
+            }
+            bail!(
+                "no observed `{provider_id}` account is both in the operator quota scope and launch-ready; refusing to freeze an ineligible account"
+            );
+        };
+        let Some((_, observation)) = observations.iter().find(|(observed_runtime, observation)| {
+            *observed_runtime == runtime && observation.binding.account_id == account
+        }) else {
+            bail!(
+                "resolved `{provider_id}` launch account `{account}` is not among the observations"
+            );
+        };
+        let source = carried_account_source(sources, runtime, &observation.binding)
+            .with_context(|| {
+                format!(
+                    "unbound `{provider_id}` account `{}` has no observed execution authority source",
+                    observation.binding.account_id
+                )
+            })?;
+        winners.push((provider_id, observation, source));
+    }
+    for (provider_id, observation, source) in winners {
+        freeze_winning_account_selection(run_id, provider_id, observation, source)?;
+    }
+    let mut observations = observations;
+    observations.retain(|(runtime, _)| !dropped.contains(runtime));
+    let retained = super::selection_bridge::restrict_observations_to_bound_accounts(
+        observations,
+        Some(run_id),
+    );
+    require_retained_observations_match_recorded_winner(&retained, sources, run_id)?;
+    Ok((retained, dropped))
+}
+
+/// Every runtime that carried a discovery source and now holds a recorded run
+/// binding (inserted concurrently after discovery) must hold EXACTLY one of its
+/// carried observations: the complete binding (provider, account, incarnation,
+/// selection revision) AND the carried execution authority. That observation
+/// must also pass the operator quota scope and launch readiness. Otherwise the
+/// call refuses before recording anything, so the only primary observation is
+/// never filtered away to let selection fall back to a local catalog. Returns
+/// every runtime whose recorded binding was validated and accepted, which the
+/// caller must exclude from winner resolution.
+#[cfg(target_os = "linux")]
+fn require_concurrent_bindings_match_eligible_observations(
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    sources: &ObservedAccountSources,
+    run_id: &str,
+    quota_context: Option<&crate::supervise::LiveQuotaSelectionContext>,
+    launch_ready: &impl Fn(SupervisorRuntime, &AccountObserveResult) -> bool,
+) -> Result<Vec<SupervisorRuntime>> {
+    let mut accepted = Vec::new();
+    let mut checked: Vec<SupervisorRuntime> = Vec::new();
+    for (runtime, _, _) in sources {
+        if checked.contains(runtime) {
+            continue;
+        }
+        checked.push(*runtime);
+        let Some(provider_id) = cam_provider_id_for_supervisor_runtime(*runtime) else {
+            continue;
+        };
+        let Some(recorded) =
+            crate::account_authority::frozen_run_selected_binding(provider_id, run_id)
+        else {
+            continue;
+        };
+        let recorded_authority =
+            crate::account_authority::frozen_run_authority_id(provider_id, run_id);
+        let matching = observations.iter().find(|(observed_runtime, observation)| {
+            *observed_runtime == *runtime
+                && observation.binding == recorded
+                && carried_account_source(sources, *runtime, &observation.binding).is_some_and(
+                    |source| recorded_authority.as_deref() == Some(source.authority_id.as_str()),
+                )
+        });
+        let Some((_, observation)) = matching else {
+            bail!(
+                "the run's recorded launch binding of `{provider_id}` account `{}` matches no observation this selection carried in full (provider, account, incarnation, selection revision and execution authority); refusing before recording any binding",
+                recorded.account_id
+            );
+        };
+        let in_quota_scope =
+            super::selection_bridge::quota_configured_accounts(quota_context, *runtime)
+                .is_none_or(|configured| configured.contains(&observation.binding.account_id));
+        if !in_quota_scope {
+            bail!(
+                "concurrently recorded `{provider_id}` account `{}` is outside the operator quota scope; refusing before recording any binding",
+                recorded.account_id
+            );
+        }
+        if !(super::selection_bridge::observation_launch_eligible(observation)
+            && launch_ready(*runtime, observation))
+        {
+            bail!(
+                "concurrently recorded `{provider_id}` account `{}` is not launch-ready; refusing before recording any binding",
+                recorded.account_id
+            );
+        }
+        accepted.push(*runtime);
+    }
+    Ok(accepted)
+}
+
+/// Launch observations kept by [`bind_unbound_launch_accounts`] and the
+/// optional secondary runtimes it dropped for lack of an eligible account.
+#[cfg(target_os = "linux")]
+type BoundLaunchObservations = (
+    Vec<(SupervisorRuntime, AccountObserveResult)>,
+    Vec<SupervisorRuntime>,
+);
+
+/// Runtimes a prepared selection REQUIRES an eligible launch account for: the
+/// primary runtime and every runtime an assignment names explicitly. Any other
+/// discovered runtime is an optional secondary.
+#[cfg(target_os = "linux")]
+fn prepared_selection_requires_runtime(
+    plan: &SupervisorPlan,
+    primary_runtime: SupervisorRuntime,
+    runtime: SupervisorRuntime,
+) -> bool {
+    runtime == primary_runtime
+        || plan
+            .assignments
+            .iter()
+            .any(|assignment| assignment.runtime == Some(runtime))
+}
+
+/// Remove every advertised (ambient, account-unqualified) catalog and usage
+/// observation of an optional runtime dropped for lack of an eligible account,
+/// and record the drop so initial selection and replay never rebuild its
+/// catalog from a frozen executable and operator priors either. It cannot
+/// re-enter selection without an account.
+#[cfg(target_os = "linux")]
+fn suppress_dropped_runtime_advertisements(
+    advertised: &mut AdvertisedCatalogSet,
+    dropped: &[SupervisorRuntime],
+) {
+    for runtime in dropped {
+        advertised.mark_runtime_dropped(*runtime);
+        match runtime {
+            SupervisorRuntime::ClaudeCode => {
+                advertised.claude = None;
+                advertised.claude_usage = None;
+            }
+            SupervisorRuntime::Cursor => advertised.clear_cursor(),
+            SupervisorRuntime::Grok => advertised.grok = None,
+            SupervisorRuntime::Vibe => {
+                advertised.vibe = None;
+                advertised.vibe_usage = None;
+            }
+            SupervisorRuntime::Antigravity => {
+                advertised.antigravity = None;
+                advertised.antigravity_usage = None;
+            }
+            SupervisorRuntime::Codex => advertised.codex_usage = None,
+            _ => {}
+        }
+    }
+}
+
+/// The metadata-only launch fallbacks freeze a selected runtime's provider
+/// default. A dropped optional runtime has no eligible account, so a selection
+/// or assignment that still resolves to it refuses before any fallback runs.
+#[cfg(target_os = "linux")]
+fn refuse_dropped_runtime_launch(
+    plan: &SupervisorPlan,
+    decisions: &[SupervisorSelectionEvent],
+    dropped: &[SupervisorRuntime],
+) -> Result<()> {
+    for runtime in dropped {
+        let name = runtime_name(*runtime);
+        let assigned = plan
+            .assignments
+            .iter()
+            .any(|assignment| assignment.runtime == Some(*runtime));
+        let selected = decisions.iter().any(|decision| {
+            decision
+                .provenance
+                .choice
+                .as_ref()
+                .is_some_and(|choice| choice.candidate.runtime == name)
+        });
+        if assigned || selected {
+            bail!(
+                "runtime `{name}` has no account that is both in the operator quota scope and launch-ready; refusing to freeze its provider default"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every retained observation that carries a discovery source must be exactly
+/// the run's recorded winner: the complete binding (provider, account,
+/// incarnation, selection revision) AND the carried execution authority. This
+/// also covers a runtime another caller bound concurrently after discovery,
+/// which this call never froze itself; a mismatch or a missing record refuses.
+#[cfg(target_os = "linux")]
+fn require_retained_observations_match_recorded_winner(
+    retained: &[(SupervisorRuntime, AccountObserveResult)],
+    sources: &ObservedAccountSources,
+    run_id: &str,
+) -> Result<()> {
+    for (runtime, observation) in retained {
+        let Some(source) = carried_account_source(sources, *runtime, &observation.binding) else {
+            continue;
+        };
+        let provider_id = cam_provider_id_for_supervisor_runtime(*runtime)
+            .context("observed runtime has no account provider for its recorded binding")?;
+        let recorded = crate::account_authority::frozen_run_selected_binding(provider_id, run_id);
+        let recorded_authority =
+            crate::account_authority::frozen_run_authority_id(provider_id, run_id);
+        require_recorded_winner(
+            recorded
+                .as_ref()
+                .map(|winner| (winner, recorded_authority.as_deref())),
+            &observation.binding,
+            &source.authority_id,
+        )
+        .with_context(|| {
+            format!(
+                "observed `{provider_id}` account `{}` differs from the run's recorded launch binding",
+                observation.binding.account_id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Provider launch readiness of one exact account observation, evaluated
+/// before any account of a multi-account runtime is frozen: a managed-home
+/// provider (Vibe, Antigravity) needs a resolvable isolated managed home for
+/// exactly that account, and Claude needs that exact account's OAuth grant to
+/// cover the child deadline (never the provider default's grant).
+#[cfg(target_os = "linux")]
+fn exact_account_launch_ready(
+    runtime: SupervisorRuntime,
+    observation: &AccountObserveResult,
+    child_timeout_seconds: u64,
+) -> bool {
+    let provider_id = observation.binding.provider_id.as_str();
+    if crate::account_authority::is_managed_home_provider(provider_id)
+        && !project_dirs().is_some_and(|dirs| {
+            crate::account_authority::managed_home::resolve_managed_home(
+                dirs.data_dir(),
+                &observation.binding,
+            )
+            .is_ok()
+        })
+    {
+        return false;
+    }
+    #[cfg(not(test))]
+    if runtime == SupervisorRuntime::ClaudeCode {
+        let deadline = crate::execution_backend::unix_millis()
+            .ok()
+            .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
+        return deadline.is_some_and(|deadline| {
+            crate::account_authority::claude::claude_launch_ready(
+                deadline,
+                Some(&observation.binding.account_id),
+            )
+        });
+    }
+    let _ = (runtime, child_timeout_seconds);
+    true
+}
+
 /// Freeze the account the selector chose for `run_id` as the run's launch
-/// binding. Observation deliberately froze nothing while several accounts of
-/// the provider competed; the first recorded binding of a run is immutable.
+/// binding, against EXACTLY the execution authority `source` its observation
+/// was made through. Observation deliberately froze nothing; the first recorded
+/// binding of a run is immutable.
+///
+/// The source must still present the carried authority ID (a replacement
+/// authority is refused), the insertion uses that carried ID, and the run's
+/// binding after the insert-only recording must equal the observation's
+/// complete binding under that same authority.
 #[cfg(target_os = "linux")]
 fn freeze_winning_account_selection(
     run_id: &str,
     provider_id: &str,
     observation: &AccountObserveResult,
+    source: &ObservedAccountSource,
 ) -> Result<()> {
     if observation.binding.provider_id != provider_id {
         bail!("winning account observation belongs to a different provider");
     }
-    let socket_path = crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?;
-    let authority_id = match socket_path.as_deref() {
-        Some(socket) => {
-            crate::account_authority::socket_client::authority_id_via_authority_socket(socket)?
-        }
-        None => {
-            let data_dir =
-                project_dirs().context("Coding Agent Manager data directory is unavailable")?;
-            authority_id_for(&stored_accounts_path(data_dir.data_dir()))
-        }
+    let (current_authority, authority_socket, data_dir) = match &source.location {
+        ObservedAccountLocation::Socket(socket) => (
+            crate::account_authority::socket_client::authority_id_via_authority_socket(socket)?,
+            Some(socket.as_path()),
+            project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+        ),
+        ObservedAccountLocation::Registry(metadata) => (
+            authority_id_for(metadata),
+            None,
+            metadata.parent().map(Path::to_path_buf),
+        ),
     };
-    record_observed_managed_selection(
+    require_carried_authority(source, &current_authority).with_context(|| {
+        format!(
+            "winning `{provider_id}` account `{}` cannot be frozen",
+            observation.binding.account_id
+        )
+    })?;
+    record_discovered_account_binding(
         Some(run_id),
         provider_id,
-        Some(authority_id),
-        Some(&observation.binding),
-        socket_path.as_deref(),
-    );
+        &source.authority_id,
+        &observation.binding,
+        authority_socket,
+        data_dir.as_deref(),
+    )
+    .with_context(|| {
+        format!(
+            "winning `{provider_id}` account `{}` differs from the run's immutable launch binding",
+            observation.binding.account_id
+        )
+    })?;
     if crate::account_authority::is_managed_home_provider(provider_id)
         && crate::account_authority::managed_home_run_account_binding(provider_id, run_id)
             .is_none_or(|frozen| frozen.managed_home.is_none())
@@ -9310,25 +13425,99 @@ fn freeze_winning_account_selection(
 /// Re-observe exactly the account the selector chose and freeze it as the run's
 /// launch binding. Used when the winner may differ from the provider's
 /// currently selected account (multi-account `Auto`); a winner that is no longer
-/// a complete, observable account refuses rather than falling back to a sibling.
+/// a complete, observable account, or whose complete binding drifted from the
+/// selected one, refuses rather than falling back to a sibling.
+///
+/// `discovered` holds the sources the selection's own discovery observed: when
+/// given, the re-observation must come through the SAME execution authority.
+/// A runtime the run already bound is never frozen again; its exact
+/// re-observation must equal the immutable binding.
 #[cfg(target_os = "linux")]
 fn winning_account_observation(
     runtime: SupervisorRuntime,
     run_id: &str,
     selected: &crate::selection::routing_policy::SelectedLaunchRequest,
+    discovered: Option<&ObservedAccountSources>,
 ) -> Result<AccountObserveResult> {
     let binding = selected.account_binding();
-    let winner = account_observations_for_launch_runtime_all(runtime, Some(run_id))?
+    let (winner, source) = account_observations_for_launch_runtime_all(runtime, Some(run_id))?
         .into_iter()
-        .find(|observation| observation.binding.account_id == binding.account_id)
+        .find(|(observation, _)| observation.binding.account_id == binding.account_id)
         .with_context(|| {
             format!(
                 "winning account `{}` is no longer an observable complete `{}` account",
                 binding.account_id, binding.provider_id
             )
         })?;
-    freeze_winning_account_selection(run_id, &binding.provider_id, &winner)?;
+    if crate::selection::routing_policy::AccountBinding::from(&winner.binding) != *binding {
+        bail!(
+            "winning account `{}` changed (incarnation or selection revision) since `{}` selection",
+            binding.account_id,
+            binding.provider_id
+        );
+    }
+    match source {
+        Some(source) => {
+            if let Some(discovered) = discovered {
+                let expected = carried_account_source(discovered, runtime, &winner.binding)
+                    .with_context(|| {
+                        format!(
+                            "winning `{}` account `{}` was not observed by this selection",
+                            binding.provider_id, binding.account_id
+                        )
+                    })?;
+                if *expected != source {
+                    bail!(
+                        "winning `{}` account `{}` is now observed through a different execution authority than at selection",
+                        binding.provider_id,
+                        binding.account_id
+                    );
+                }
+            }
+            freeze_winning_account_selection(run_id, &binding.provider_id, &winner, &source)?;
+        }
+        None => {
+            if crate::account_authority::frozen_run_selected_binding(&binding.provider_id, run_id)
+                .as_ref()
+                != Some(&winner.binding)
+            {
+                bail!(
+                    "winning `{}` account `{}` differs from the run's immutable launch binding",
+                    binding.provider_id,
+                    binding.account_id
+                );
+            }
+            require_bound_carried_authority(runtime, run_id, &winner.binding, discovered)?;
+        }
+    }
     Ok(winner)
+}
+
+/// An existing run binding (possibly frozen concurrently under another
+/// authority with an identical tuple) must carry exactly the authority this
+/// selection originally observed `binding` through, whenever discovery
+/// carried one.
+#[cfg(target_os = "linux")]
+fn require_bound_carried_authority(
+    runtime: SupervisorRuntime,
+    run_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    discovered: Option<&ObservedAccountSources>,
+) -> Result<()> {
+    let Some(expected) =
+        discovered.and_then(|discovered| carried_account_source(discovered, runtime, binding))
+    else {
+        return Ok(());
+    };
+    let recorded = crate::account_authority::frozen_run_authority_id(&binding.provider_id, run_id);
+    if recorded.as_deref() != Some(expected.authority_id.as_str()) {
+        bail!(
+            "winning `{}` account `{}` is bound under a different execution authority than at selection",
+            binding.provider_id,
+            binding.account_id
+        );
+    }
+    Ok(())
 }
 
 /// Observation backing a frozen selected launch: the provider's selected
@@ -9346,24 +13535,35 @@ fn account_observation_for_selected_launch(
             }
         }
     }
-    winning_account_observation(runtime, run_id, selected)
+    winning_account_observation(runtime, run_id, selected, None)
 }
 
+/// Metadata-only registry recording of the provider's selected binding:
+/// a selected binding is recorded and winner-checked (a concurrent insert of a
+/// different binding or authority refuses); an empty selection records only
+/// Codex's explicit admission state.
 #[cfg(target_os = "linux")]
-fn freeze_observed_managed_selection_from_registry(
+fn freeze_selected_binding_from_registry(
     run_id: Option<&str>,
     provider_id: &str,
     registry: &StoredAccountRegistry,
-    observation: Option<&AccountObserveResult>,
-) {
-    record_observed_managed_selection_in(
-        run_id,
-        provider_id,
-        observation.map(|_| authority_id_for(registry.metadata_path())),
-        observation.map(|observation| &observation.binding),
-        None,
-        registry.metadata_path().parent(),
-    );
+    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
+) -> Result<()> {
+    let data_dir = registry.metadata_path().parent();
+    match binding {
+        Some(binding) => record_discovered_account_binding(
+            run_id,
+            provider_id,
+            &authority_id_for(registry.metadata_path()),
+            binding,
+            None,
+            data_dir,
+        ),
+        None => {
+            record_observed_managed_selection_in(run_id, provider_id, None, None, None, data_dir);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -9379,51 +13579,40 @@ pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Resu
     // Read selection metadata only; never acquire a model catalog or auth here.
     const PROVIDER: &str = crate::account_authority::CODEX_CLI_PROVIDER_ID;
     #[cfg(test)]
-    if CAM_OBSERVE_TEST_OVERRIDE
-        .with(|cell| {
-            cell.borrow().as_ref().map(|harness| {
-                let binding = harness.registry.selected_binding(PROVIDER)?;
-                crate::account_authority::record_observed_codex_selection_from_source(
-                    Some(run_id),
-                    PROVIDER,
-                    binding
-                        .as_ref()
-                        .map(|_| authority_id_for(harness.registry.metadata_path())),
-                    binding.as_ref(),
-                    None,
-                );
-                Ok::<(), coding_agent_manager_lib::error::Error>(())
-            })
-        })
-        .transpose()?
-        .is_some()
-    {
-        return Ok(());
+    if let Some(harness) = CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        let binding = harness.registry.selected_binding(PROVIDER)?;
+        return freeze_selected_binding_from_registry(
+            Some(run_id),
+            PROVIDER,
+            &harness.registry,
+            binding.as_ref(),
+        );
     }
     if let Some(socket_path) = crate::account_authority::configured_cam_authority_socket() {
         let live = crate::account_authority::selected_binding_via_authority_socket(
             &socket_path,
             PROVIDER,
         )?;
-        match live {
-            Some((authority, binding)) => {
+        return match live {
+            Some((authority, binding)) => record_discovered_account_binding(
+                Some(run_id),
+                PROVIDER,
+                &authority,
+                &binding,
+                Some(&socket_path),
+                project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+            ),
+            None => {
                 crate::account_authority::record_observed_codex_selection_from_source(
                     Some(run_id),
                     PROVIDER,
-                    Some(authority),
-                    Some(&binding),
+                    None,
+                    None,
                     Some(&socket_path),
-                )
+                );
+                Ok(())
             }
-            None => crate::account_authority::record_observed_codex_selection_from_source(
-                Some(run_id),
-                PROVIDER,
-                None,
-                None,
-                Some(&socket_path),
-            ),
-        }
-        return Ok(());
+        };
     }
     let Some(data_dir) = project_dirs() else {
         crate::account_authority::record_observed_codex_selection_from_source(
@@ -9439,22 +13628,21 @@ pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Resu
     let binding = registry
         .selected_binding(PROVIDER)
         .context("failed to read selected Coding Agent Manager Codex account")?;
-    crate::account_authority::record_observed_codex_selection_from_source(
-        Some(run_id),
-        PROVIDER,
-        binding
-            .as_ref()
-            .map(|_| authority_id_for(registry.metadata_path())),
-        binding.as_ref(),
-        None,
-    );
-    Ok(())
+    freeze_selected_binding_from_registry(Some(run_id), PROVIDER, &registry, binding.as_ref())
 }
 
 #[cfg(target_os = "linux")]
 fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
     if let Some(catalog) = vm_cam_catalog_for_selection()? {
-        record_observed_vm_cam_selection(&catalog, run_id);
+        // A bound run re-observes its exact frozen binding against the catalog.
+        vm_cam_selection_observation(&catalog, run_id)?;
+        return Ok(());
+    }
+    // Never overwrite a binding the run already froze (for example the account
+    // role selection and lens preflight resolved) with the provider default.
+    if run_id.is_some_and(|run_id| {
+        crate::account_authority::claude_run_account_binding(run_id).is_some()
+    }) {
         return Ok(());
     }
     const PROVIDER: &str = crate::account_authority::CLAUDE_CODE_PROVIDER_ID;
@@ -9467,21 +13655,20 @@ fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
             &socket_path,
             PROVIDER,
         )?;
-        match selected {
-            Some((authority_id, binding)) => {
-                record_observed_managed_selection(
-                    run_id,
-                    PROVIDER,
-                    Some(authority_id),
-                    Some(&binding),
-                    Some(&socket_path),
-                );
-            }
+        return match selected {
+            Some((authority_id, binding)) => record_discovered_account_binding(
+                run_id,
+                PROVIDER,
+                &authority_id,
+                &binding,
+                Some(&socket_path),
+                project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+            ),
             None => {
                 record_observed_managed_selection(run_id, PROVIDER, None, None, Some(&socket_path));
+                Ok(())
             }
-        }
-        return Ok(());
+        };
     }
     let data_dir = project_dirs()
         .map(|dirs| dirs.data_dir().to_path_buf())
@@ -9490,17 +13677,16 @@ fn freeze_selected_claude_launch_binding(run_id: Option<&str>) -> Result<()> {
     let binding = registry
         .selected_binding(PROVIDER)
         .context("failed to read selected Coding Agent Manager Claude account")?;
-    record_observed_managed_selection(
-        run_id,
-        PROVIDER,
-        binding
-            .as_ref()
-            .map(|_| authority_id_for(registry.metadata_path())),
-        binding.as_ref(),
-        None,
-    );
-    Ok(())
+    freeze_selected_binding_from_registry(run_id, PROVIDER, &registry, binding.as_ref())
 }
+
+/// The run's account binding after a discovery-time recording (the winner)
+/// with its recorded execution authority ID.
+#[cfg(target_os = "linux")]
+type RecordedRunBinding = (
+    coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    Option<String>,
+);
 
 #[cfg(target_os = "linux")]
 fn record_observed_managed_selection(
@@ -9509,7 +13695,7 @@ fn record_observed_managed_selection(
     authority_id: Option<String>,
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
-) {
+) -> Option<RecordedRunBinding> {
     let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
     record_observed_managed_selection_in(
         run_id,
@@ -9518,12 +13704,21 @@ fn record_observed_managed_selection(
         binding,
         authority_socket,
         data_dir.as_deref(),
-    );
+    )
 }
 
 /// [`record_observed_managed_selection`] with the registry data directory the
 /// observation came from; Vibe and Antigravity resolve their isolated managed
 /// home from it.
+///
+/// Discovery-time recording is strictly INSERT-ONLY and atomic: each
+/// provider's binding is inserted with `entry().or_insert()` inside that
+/// provider's own binding mutex, so a concurrent or later observation (of the
+/// provider default or another account) can never replace or clear the frozen
+/// account. An empty observation is a no-op; Codex alone records its explicit
+/// local-auth / missing admission state, insert-only as well. Explicit cleanup
+/// stays with the `admit_*` primitives. Returns the run's binding after the
+/// insertion (the winner) for the caller's full winner check.
 #[cfg(target_os = "linux")]
 fn record_observed_managed_selection_in(
     run_id: Option<&str>,
@@ -9532,57 +13727,61 @@ fn record_observed_managed_selection_in(
     binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
     authority_socket: Option<&Path>,
     data_dir: Option<&Path>,
-) {
-    if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID {
+) -> Option<RecordedRunBinding> {
+    let run_id = run_id?;
+    if provider_id == crate::account_authority::CODEX_CLI_PROVIDER_ID
+        && (binding.is_none() || authority_id.is_none())
+    {
         crate::account_authority::record_observed_codex_selection_from_source(
-            run_id,
+            Some(run_id),
             provider_id,
             authority_id,
             binding,
             authority_socket,
         );
-    } else if provider_id == crate::account_authority::GROK_CLI_PROVIDER_ID {
-        crate::account_authority::record_observed_grok_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::CLAUDE_CODE_PROVIDER_ID {
-        crate::account_authority::record_observed_claude_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::GEMINI_CLI_PROVIDER_ID {
-        crate::account_authority::record_observed_gemini_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if provider_id == crate::account_authority::CURSOR_PROVIDER_ID {
-        crate::account_authority::record_observed_cursor_selection_from_source(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-        );
-    } else if crate::account_authority::is_managed_home_provider(provider_id) {
-        crate::account_authority::record_observed_managed_home_selection(
-            run_id,
-            provider_id,
-            authority_id,
-            binding,
-            authority_socket,
-            data_dir,
-        );
+        return None;
     }
+    crate::account_authority::insert_observed_run_account_binding(
+        run_id,
+        provider_id,
+        authority_id,
+        binding?,
+        authority_socket,
+        data_dir,
+    )
+}
+
+/// Insert-only discovery recording of one observed account followed by the
+/// full winner check of [`require_recorded_winner`]: the observation is usable
+/// only when the run's binding after insertion is exactly it, under exactly
+/// `authority_id`. Without a run nothing is recorded or checked.
+#[cfg(target_os = "linux")]
+fn record_discovered_account_binding(
+    run_id: Option<&str>,
+    provider_id: &str,
+    authority_id: &str,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    authority_socket: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    if run_id.is_none() {
+        return Ok(());
+    }
+    let recorded = record_observed_managed_selection_in(
+        run_id,
+        provider_id,
+        Some(authority_id.to_string()),
+        Some(binding),
+        authority_socket,
+        data_dir,
+    );
+    require_recorded_winner(
+        recorded
+            .as_ref()
+            .map(|(winner, authority)| (winner, authority.as_deref())),
+        binding,
+        authority_id,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -9628,6 +13827,7 @@ fn freeze_selected_secondary_managed_launch_bindings(
     } else {
         None
     };
+    let child_runtime = resolved_runtime(AgentRole::ChildOrchestrator)?;
     for runtime in [
         SupervisorRuntime::Grok,
         SupervisorRuntime::GeminiCli,
@@ -9639,7 +13839,8 @@ fn freeze_selected_secondary_managed_launch_bindings(
                 .iter()
                 .any(|assignment| assignment.runtime == Some(runtime))
                 && nested_runtime != Some(runtime)
-                && auditor_runtime != Some(runtime))
+                && auditor_runtime != Some(runtime)
+                && child_runtime != Some(runtime))
         {
             continue;
         }
@@ -9713,13 +13914,17 @@ fn freeze_selected_secondary_managed_launch_bindings(
         if binding.provider_id != provider {
             bail!("selected secondary Coding Agent Manager binding has a different provider");
         }
-        record_observed_managed_selection(
+        record_discovered_account_binding(
             Some(run_id),
             provider,
-            Some(authority),
-            Some(&binding),
+            &authority,
+            &binding,
             authority_socket.as_deref(),
-        );
+            project_dirs().as_ref().map(|dirs| dirs.data_dir()),
+        )
+        .with_context(|| {
+            format!("selected secondary `{provider}` account lost the run's insert-only binding")
+        })?;
     }
     Ok(())
 }
@@ -9884,25 +14089,84 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let frozen_history = current_run
                 .map(|run| load_frozen_outcome_history(repo, run))
                 .transpose()?;
-            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
-                #[cfg(target_os = "linux")]
-                {
-                    discover_normal_intake_observations_filtered(
-                        repo,
+            // Discovery for prepared selection is read-only for every unbound
+            // runtime; each observation carries the source it came from.
+            #[cfg(target_os = "linux")]
+            let (account_observations, observed_sources, unavailable_runtimes) =
+                if plan_metadata.normal_intake_selection.is_some() {
+                    let (observations, _, sources) =
+                        discover_normal_intake_observations_with_sources(
+                            repo,
+                            current_run.map(RunId::as_str),
+                            codex_bin,
+                            runtime != SupervisorRuntime::Codex,
+                            &[],
+                        )?;
+                    (observations, sources, Vec::new())
+                } else {
+                    prepared_account_observations_for_selection(
+                        runtime,
                         current_run.map(RunId::as_str),
-                        codex_bin,
-                        runtime != SupervisorRuntime::Codex,
-                        &[],
                     )?
-                    .0
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Vec::new()
-                }
+                };
+            // A runtime whose every account vanished during discovery refuses
+            // here when required, before ANY binding of this call is recorded.
+            #[cfg(target_os = "linux")]
+            let unavailable_optional_runtimes =
+                refuse_required_unavailable_runtimes(unavailable_runtimes, |candidate| {
+                    prepared_selection_requires_runtime(plan, runtime, candidate)
+                })?;
+            #[cfg(not(target_os = "linux"))]
+            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
+                Vec::new()
             } else {
                 account_observations_for_selection(runtime, current_run.map(RunId::as_str))?
             };
+            // A runtime whose account the run already froze (for example the
+            // normal-intake winner) only ranks that account for role selection.
+            // A runtime still unbound with several observed accounts resolves
+            // ONE launch binding here, so role eligibility, lens preflight and
+            // dispatch cannot diverge on which account the run launches with.
+            // An optional secondary without an eligible account is dropped
+            // (observations and advertised candidates) rather than aborting a
+            // valid primary-only run; a required runtime refuses.
+            #[cfg(target_os = "linux")]
+            let (account_observations, dropped_optional_runtimes) = bind_unbound_launch_accounts(
+                account_observations,
+                &observed_sources,
+                current_run.map(RunId::as_str),
+                quota.context,
+                || super::selection_bridge::project_launch_quota_pools(&quota),
+                |runtime, observation| {
+                    exact_account_launch_ready(runtime, observation, plan.child_timeout_seconds)
+                },
+                |candidate| prepared_selection_requires_runtime(plan, runtime, candidate),
+            )?;
+            #[cfg(target_os = "linux")]
+            let dropped_optional_runtimes = {
+                let mut dropped = dropped_optional_runtimes;
+                for unavailable in unavailable_optional_runtimes {
+                    if !dropped.contains(&unavailable) {
+                        dropped.push(unavailable);
+                    }
+                }
+                dropped
+            };
+            #[cfg(target_os = "linux")]
+            let advertised = {
+                let mut advertised = advertised;
+                suppress_dropped_runtime_advertisements(
+                    &mut advertised,
+                    &dropped_optional_runtimes,
+                );
+                advertised
+            };
+            #[cfg(not(target_os = "linux"))]
+            let account_observations =
+                super::selection_bridge::restrict_observations_to_bound_accounts(
+                    account_observations,
+                    current_run.map(RunId::as_str),
+                );
             #[cfg(not(test))]
             let (advertised, account_observations) = {
                 let mut advertised = advertised;
@@ -9915,7 +14179,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                     #[cfg(target_os = "linux")]
                     crate::account_authority::claude::claude_launch_ready,
                     #[cfg(not(target_os = "linux"))]
-                    |_| false,
+                    |_, _| false,
                 );
                 (advertised, accounts)
             };
@@ -10066,7 +14330,17 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                 }
                 resolution
             };
+            let mut resolution = resolution;
+            if let (Some(state), Some(run)) = (resolution.automatic_state.as_mut(), current_run) {
+                state.bind_run_id(run.as_str());
+            }
             if resolution.selection_preflight_failure.is_none() {
+                #[cfg(target_os = "linux")]
+                refuse_dropped_runtime_launch(
+                    plan,
+                    &resolution.decisions,
+                    &dropped_optional_runtimes,
+                )?;
                 bind_selected_assignment_runtimes(plan, &resolution.decisions)?;
                 #[cfg(target_os = "linux")]
                 // Automatic state supplies budget-selected Worker/Auditor
@@ -10194,6 +14468,15 @@ fn persist_supervisor_predispatch_failure(
         message: finding_message,
         paths: Vec::new(),
     });
+    let mut success = false;
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
     let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
         plan,
         runtime_model_catalog,
@@ -10206,7 +14489,7 @@ fn persist_supervisor_predispatch_failure(
         report_run_dir,
         runtime: options.runtime,
         execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
-        success: false,
+        success,
         run_budget_report: Some(run_budget_report.clone()),
         budget_degradations: Vec::new(),
         assignment_effort_bindings: Vec::new(),
@@ -10480,7 +14763,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         mut plan,
         mut requested_plan,
         consultant,
-        assignment_metadata,
+        mut assignment_metadata,
         mut plan_metadata,
         max_concurrent_children,
         admission_policy_input,
@@ -10631,14 +14914,25 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
-    let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
+    let mut field_guide_propagation = RunFieldGuidePropagationState::default();
+    let mut field_guide_mutation_failed_mid_run = false;
+    let mut field_guide_mutation_errors = Vec::new();
+    let dynamic_expansion_eligible = (plan_metadata.dynamic_o1_expansion.is_some()
+        || plan_metadata
+            .closed_loop_coordination
+            .as_ref()
+            .is_some_and(super::dynamic_replan::ClosedLoopCoordinationPolicy::any_enabled))
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
-    let release_per_assignment = release_assignment_resources_after_completion(
-        &plan,
-        &assignment_schedule,
-        max_concurrent_children,
-    ) || dynamic_expansion_eligible;
+    let release_per_assignment = evidence_only_reaudit.is_none()
+        && (release_assignment_resources_after_completion_with_metadata(
+            &plan,
+            &assignment_schedule,
+            &assignment_metadata,
+            max_concurrent_children,
+        ) || dynamic_expansion_eligible);
+    let mut megafile_wave_state = super::dynamic_replan::MegafileDecompositionWaveState::default();
+    let mut runtime_breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
     let run_result = (|| -> Result<()> {
         let mut evidence_initialization = SchedulerEvidenceInitialization {
             plan: &requested_plan,
@@ -10700,6 +14994,12 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             })
             .transpose()?;
         let mut live_escalation_ledger = super::escalation::RunEscalationLedger::new();
+        let mut observed_decision_resolutions =
+            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation {
+                snapshot_existing_decision_resolutions(&repo)?
+            } else {
+                BTreeMap::new()
+            };
         let mut dynamic_escalation_failed = false;
         let (scheduler_result, mut progress) = {
             let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
@@ -10723,9 +15023,205 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
-            let mut wave_pending: BTreeSet<usize> = (0..plan.assignments.len()).collect();
+            progress.contract_first = plan_metadata.contract_first.as_deref();
+            progress.install_plan_dependency_edges(
+                &plan,
+                &assignment_metadata,
+                Some(&plan_metadata),
+                None,
+            )?;
+            progress.install_field_guide(field_guide_store_slot.clone(), field_guide.clone());
+            let contract_index = plan_metadata
+                .contract_first
+                .as_ref()
+                .map(|contract| {
+                    plan.assignments
+                        .iter()
+                        .position(|assignment| assignment.id == contract.contract_wave)
+                        .context("validated contract wave assignment is missing")
+                })
+                .transpose()?;
+            let contract_cleanliness = if contract_index.is_some() {
+                match worktree_creation {
+                    SupervisorWorktreeCreation::Bound(cleanliness) => Some(cleanliness),
+                    _ => bail!("contract wave requires a bound repository cleanliness capability"),
+                }
+            } else {
+                None
+            };
+            let mut contract_wave = plan_metadata
+                .contract_first
+                .as_ref()
+                .map(|contract| {
+                    let primary_head = current_head_oid(&repo)?;
+                    Ok::<_, anyhow::Error>(contract_first::WaveExecution {
+                        base: primary_head,
+                        primary_head,
+                        plan: contract,
+                        mode: contract_first::WaveMode::Freeze,
+                    })
+                })
+                .transpose()?;
+            let mut wave_pending: BTreeSet<usize> = contract_index.map_or_else(
+                || (0..plan.assignments.len()).collect(),
+                |index| BTreeSet::from([index]),
+            );
             let mut scheduler_result = Ok(());
             loop {
+                // Opt-in calibrated megafile blocking / auto-decomposition admission gate.
+                if let Some(megafile_policy) = plan_metadata
+                    .closed_loop_coordination
+                    .as_ref()
+                    .and_then(|cfg| cfg.megafile_policy())
+                {
+                    let pre_wave_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                        &budget_ledger,
+                        budget_config,
+                        &plan,
+                        options.runtime,
+                        &progress.budget_degradation.policy.selector_decisions,
+                        &progress
+                            .budget_degradation
+                            .policy
+                            .initial_selector_decisions,
+                    );
+                    let breaker_permits = progress.health_breaker.permits_admission();
+                    let gate_outcome = evaluate_megafile_wave_admission(
+                        &repo,
+                        Some(megafile_policy),
+                        &wave_pending,
+                        &mut plan,
+                        &mut requested_plan,
+                        &mut assignment_schedule,
+                        &mut progress,
+                        dynamic_controller.as_mut(),
+                        &mut live_escalation_ledger,
+                        &mut megafile_wave_state,
+                        pre_wave_headroom,
+                        breaker_permits,
+                        None,
+                    );
+                    match gate_outcome {
+                        Ok(ClosedLoopMegafileGateOutcome::PassThrough) => {}
+                        Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                            runnable_indices,
+                            blocked_indices,
+                            gate_denials,
+                            findings,
+                        }) => {
+                            let _ = record_shared_closed_loop_coordination_event(
+                                &shared_artifacts,
+                                "supervisor",
+                                OrchestrationEventKind::Gate,
+                                "megafile",
+                                "megafile_admission_blocked",
+                                json!({
+                                    "blocked_count": blocked_indices.len(),
+                                    "runnable_count": runnable_indices.len(),
+                                    "waves_dispatched": megafile_wave_state.waves_dispatched,
+                                }),
+                            );
+                            collected.gate_denials.extend(gate_denials);
+                            collected.findings.extend(findings);
+                            dynamic_escalation_failed = true;
+                            if runnable_indices.is_empty() {
+                                break;
+                            }
+                            // Pause/block ONLY overlapping assignments; keep unrelated
+                            // non-overlapping pending assignments runnable.
+                            wave_pending = runnable_indices;
+                        }
+                        Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                            wave_pending_now,
+                            revision,
+                            added_checkpoint_entries,
+                            added_worker_metadata,
+                            findings,
+                        }) => {
+                            collected.findings.extend(findings);
+                            for (key, meta) in added_worker_metadata {
+                                assignment_metadata.workers.insert(key, meta);
+                            }
+                            let start_index = prepared_semantic_assignments.len();
+                            let prior_assignment_ids: BTreeSet<String> = plan.assignments
+                                [..start_index]
+                                .iter()
+                                .map(|assignment| assignment.id.clone())
+                                .collect();
+                            let persist_result: Result<()> = (|| {
+                                {
+                                    let mut guard = shared_artifacts.lock().map_err(|_| {
+                                        anyhow!("supervisor shared artifacts lock poisoned")
+                                    })?;
+                                    super::dynamic_replan::persist_plan_revision_artifact(
+                                        guard.writer,
+                                        &revision,
+                                        &plan.assignments[start_index..],
+                                        &prior_assignment_ids,
+                                    )?;
+                                    if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                                        checkpoint.plan_revision_admitted(
+                                            &revision,
+                                            &added_checkpoint_entries,
+                                        )?;
+                                    }
+                                }
+                                super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                                    &run_dir,
+                                    revision.revision,
+                                    &plan.assignments[start_index..],
+                                )?;
+                                record_shared_closed_loop_coordination_event(
+                                    &shared_artifacts,
+                                    "supervisor",
+                                    OrchestrationEventKind::Status,
+                                    "megafile",
+                                    "megafile_decomposition_wave_scheduled",
+                                    json!({
+                                        "revision": revision.revision,
+                                        "waves_dispatched": megafile_wave_state.waves_dispatched,
+                                        "added_o1_assignment_ids": revision.added_o1_assignment_ids,
+                                    }),
+                                )?;
+                                if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref()
+                                {
+                                    let mut new_decisions = Vec::new();
+                                    for assignment in &plan.assignments[start_index..] {
+                                        let decision = preclaim_assignment(
+                                            &shared_artifacts,
+                                            assignment,
+                                            &requested_plan.assignments,
+                                            evidence,
+                                        )?;
+                                        if !decision.allows_path_claim() {
+                                            collected
+                                                .preclaim_parked_assignment_ids
+                                                .insert(decision.assignment_id.clone());
+                                        }
+                                        new_decisions.push(decision);
+                                    }
+                                    for decision in new_decisions {
+                                        progress.push_preclaim_decision(decision);
+                                    }
+                                }
+                                for _ in start_index..plan.assignments.len() {
+                                    prepared_semantic_assignments
+                                        .push(PreparedSemanticAssignment::default());
+                                }
+                                Ok(())
+                            })();
+                            if let Err(err) = persist_result {
+                                scheduler_result = Err(err);
+                                break;
+                            }
+                            wave_pending = wave_pending_now;
+                        }
+                        Err(err) => {
+                            scheduler_result = Err(err);
+                            break;
+                        }
+                    }
+                }
                 let completed_wave_indices = wave_pending.clone();
                 let wave_result = {
                     let scheduler_context = AssignmentSchedulerContext {
@@ -10741,7 +15237,12 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         dirs: &dirs,
                         execution_runtime,
                         execution_target: plan_metadata.execution_target.as_ref(),
-                        worktree_creation,
+                        worktree_creation: match (contract_cleanliness, contract_wave.as_ref()) {
+                            (Some(cleanliness), Some(wave)) => {
+                                SupervisorWorktreeCreation::ContractWave(cleanliness, wave)
+                            }
+                            _ => worktree_creation,
+                        },
                         manager: &manager,
                         existing_ids: &existing_ids,
                         sync_store,
@@ -10773,6 +15274,114 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         )
                     }
                 };
+                if let Some((wave, index)) = contract_wave.as_mut().zip(contract_index) {
+                    if wave.mode == contract_first::WaveMode::Freeze {
+                        let next_base = wave_result.and_then(|()| {
+                            let outcome = progress.indexed_outcomes[index].as_ref()
+                                .filter(|outcome| assignment_outcome_succeeded(outcome))
+                                .context("contract wave did not earn acceptance; implementation lanes were withheld")?;
+                            ensure!(
+                                outcome.escalation_proposals.is_empty()
+                                    && outcome.report.as_ref().is_some_and(|report| report.escalation_proposals.is_empty()),
+                                "contract wave raised an unresolved escalation"
+                            );
+                            contract_first::freeze(
+                                &shared_artifacts, &repo, wave, &wave.plan.contract_wave,
+                                "reports/contract-freeze.json", outcome,
+                            )
+                        });
+                        match next_base {
+                            Ok(base) => {
+                                wave.base = base;
+                                wave.mode = contract_first::WaveMode::Implementation;
+                                wave_pending = (0..plan.assignments.len())
+                                    .filter(|candidate| *candidate != index)
+                                    .collect();
+                                continue;
+                            }
+                            Err(error) => {
+                                scheduler_result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation
+                    && ingest_reconciled_decision_invalidations(
+                        &repo,
+                        &mut observed_decision_resolutions,
+                        &mut live_escalation_ledger,
+                    )
+                    .is_err()
+                {
+                    dynamic_escalation_failed = true;
+                }
+                let megafile_reconcile = match reconcile_completed_megafile_decomposition_wave(
+                    &repo,
+                    plan_metadata
+                        .closed_loop_coordination
+                        .as_ref()
+                        .and_then(|cfg| cfg.megafile_policy()),
+                    &completed_wave_indices,
+                    &plan,
+                    &progress,
+                    &mut megafile_wave_state,
+                ) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                };
+                let resumed_megafile_indices = megafile_reconcile.resumed_indices;
+                let megafile_findings = megafile_reconcile.findings;
+                let megafile_verify_failed = megafile_reconcile.verification_failed;
+                for (deferred_id, base_oid) in megafile_reconcile.resumed_base_oids {
+                    assignment_metadata.insert_isolated_base_oid(deferred_id, base_oid);
+                }
+                if !megafile_reconcile.candidate_patches.is_empty() {
+                    let patch_persist: Result<()> = (|| {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        for (_wave, rel_path, bytes) in &megafile_reconcile.candidate_patches {
+                            guard.writer.write_bytes(
+                                rel_path,
+                                bytes,
+                                ArtifactFileDisposition::PrivateEvidence,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = patch_persist {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                }
+                if !megafile_findings.is_empty() {
+                    let _ = record_shared_closed_loop_coordination_event(
+                        &shared_artifacts,
+                        "supervisor",
+                        if megafile_verify_failed {
+                            OrchestrationEventKind::Gate
+                        } else {
+                            OrchestrationEventKind::Status
+                        },
+                        "megafile",
+                        if megafile_verify_failed {
+                            "megafile_decomposition_wave_failed"
+                        } else {
+                            "megafile_decomposition_wave_verified"
+                        },
+                        json!({
+                            "resumed_count": resumed_megafile_indices.len(),
+                            "verified_targets": megafile_wave_state.verified_targets,
+                            "verification_failed": megafile_verify_failed,
+                        }),
+                    );
+                    collected.findings.extend(megafile_findings);
+                }
+                dynamic_escalation_failed |= megafile_verify_failed;
                 let Some(controller) = dynamic_controller.as_mut() else {
                     scheduler_result = wave_result;
                     break;
@@ -10812,7 +15421,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 } else {
                     None
                 };
-                let wave_eval = match evaluate_live_o2_dynamic_replan_wave(
+                let breaking_records_before = runtime_breaking_state.records.len();
+                let wave_eval = match evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
                     &completed_wave_indices,
                     &mut plan,
                     &mut requested_plan,
@@ -10825,6 +15435,14 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     remaining_messaging_capacity,
                     plan_metadata.execution_target.is_some(),
                     evidence_only_reaudit.is_some(),
+                    plan_metadata
+                        .closed_loop_coordination
+                        .as_ref()
+                        .and_then(|cfg| cfg.runtime_breaking_change_policy()),
+                    &mut runtime_breaking_state,
+                    Some(&repo),
+                    options.run_id.as_str(),
+                    None,
                 ) {
                     Ok(eval) => eval,
                     Err(err) => {
@@ -10832,12 +15450,50 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                         break;
                     }
                 };
+                collected.gate_denials.extend(wave_eval.gate_denials);
+                collected.findings.extend(wave_eval.findings);
+                for (spawned_id, base_oid) in wave_eval.spawned_isolated_base_oids {
+                    assignment_metadata.insert_isolated_base_oid(spawned_id, base_oid);
+                }
+                if !wave_eval.breaking_core_patches.is_empty() {
+                    let core_persist: Result<()> = (|| {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        persist_breaking_change_core_patches(
+                            guard.writer,
+                            &mut runtime_breaking_state,
+                            &wave_eval.breaking_core_patches,
+                        )
+                    })();
+                    if let Err(err) = core_persist {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                }
+                if runtime_breaking_state.records.len() > breaking_records_before {
+                    let _ = record_shared_closed_loop_coordination_event(
+                        &shared_artifacts,
+                        "supervisor",
+                        OrchestrationEventKind::Status,
+                        "runtime_breaking_change",
+                        "runtime_breaking_change_follow_ups_dispatched",
+                        json!({
+                            "new_record_count": runtime_breaking_state.records.len() - breaking_records_before,
+                            "total_records": runtime_breaking_state.records.len(),
+                        }),
+                    );
+                }
                 dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
                 if wave_result.is_err() {
                     scheduler_result = wave_result;
                     break;
                 }
                 let Some(revision) = wave_eval.admitted_revision else {
+                    if !resumed_megafile_indices.is_empty() && !megafile_verify_failed {
+                        wave_pending = resumed_megafile_indices;
+                        continue;
+                    }
                     break;
                 };
                 let start_index = prepared_semantic_assignments.len();
@@ -10886,10 +15542,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     )?;
                     if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
                         let mut new_decisions = Vec::new();
-                        for index in start_index..plan.assignments.len() {
+                        for assignment in &plan.assignments[start_index..] {
                             let decision = preclaim_assignment(
                                 &shared_artifacts,
-                                &plan.assignments[index],
+                                assignment,
                                 &requested_plan.assignments,
                                 evidence,
                             )?;
@@ -10951,6 +15607,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     break;
                 }
                 wave_pending = wave_eval.admitted_indices;
+                wave_pending.extend(resumed_megafile_indices);
             }
             (scheduler_result, progress)
         };
@@ -10971,8 +15628,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .append(&mut progress.budget_degradation.assignment_effort_bindings);
         breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
+        field_guide_propagation = progress.field_guide_propagation;
+        field_guide_mutation_failed_mid_run = progress.field_guide_mutation_failed;
+        field_guide_mutation_errors = progress.field_guide_mutation_errors;
 
-        if dynamic_controller.is_some() {
+        if dynamic_controller.is_some() || !live_escalation_ledger.records().is_empty() {
             collected.escalation_ledger = live_escalation_ledger;
         }
         collected.assignment_execution_failed |= dynamic_escalation_failed;
@@ -11173,26 +15833,51 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paths: Vec::new(),
         });
     }
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &options.run_id,
-        field_guide_store_slot.as_ref(),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if field_guide_mutation_failed_mid_run {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut field_guide_propagation,
+            &options.run_id,
+            field_guide_store_slot.as_ref(),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &options.run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let autonomy_kpis =
         autonomy_kpi_collector.report(orchestration_journal_observable(&orchestration_journal));
     if let Some(trip) = &mut supervisor_breaker_trip {
@@ -11200,7 +15885,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -11211,12 +15896,86 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut success,
+    );
+    if !megafile_wave_state.records.is_empty() {
+        let _ = artifact_writer.write_json(
+            super::dynamic_replan::MEGAFILE_DECOMPOSITION_WAVES_ARTIFACT_PATH,
+            &megafile_wave_state,
+            ArtifactFileDisposition::PrivateEvidence,
+        );
+    }
+    finalize_runtime_breaking_change_outputs_and_validate_bounds(
+        &repo,
+        &plan,
+        &mut runtime_breaking_state,
+        &mut collected,
+        &mut artifact_writer,
+        &mut success,
+    )?;
+    if plan_metadata.execution_target.is_none() {
+        let budget_allows_arbitration = run_budget_report
+            .as_ref()
+            .map_or(!budget_prevented_dispatch, |report| {
+                report.new_dispatch_allowed
+            });
+        if let Err(error) = run_in_run_merge_arbitration_if_enabled(
+            &repo,
+            &options.run_id,
+            plan_metadata
+                .closed_loop_coordination
+                .as_ref()
+                .and_then(|cfg| cfg.merge_arbitration_policy()),
+            plan_metadata
+                .closed_loop_coordination
+                .as_ref()
+                .and_then(|cfg| cfg.megafile_policy()),
+            &options,
+            &plan,
+            &mut collected,
+            budget_allows_arbitration,
+            breaker_tripped,
+            &mut artifact_writer,
+            &mut orchestration_journal,
+            &mut success,
+        ) {
+            success = false;
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "{}merge_arbitration] in-run neutral merge arbitration errored: {error:#}",
+                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+                ),
+                paths: Vec::new(),
+            });
+        }
+    }
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
-    let awaiting_human = !failed && collected.escalation_ledger.has_awaiting_human();
+    let contract_pause_safe = run_result.is_ok()
+        && release_errors.is_empty()
+        && semantic_release_errors.is_empty()
+        && !budget_prevented_dispatch
+        && !budget_accounting_failed
+        && !collected.external_containment_failed
+        && !final_primary_integrity_failed
+        && !breaker_tripped
+        && !field_guide_mutation_failed
+        && environment_failures.is_empty();
+    let awaiting_human = should_pause_for_human(
+        !success,
+        plan_metadata.contract_first.as_deref(),
+        contract_pause_safe,
+        &collected.escalation_ledger,
+    );
     // Same-run continuation requires the ordinary clean primary base. End a
     // snapshot run at this boundary so new work must bind a new capture.
     let pause_eligible = awaiting_human && primary_base_snapshot.is_none();
@@ -11225,7 +15984,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -11340,7 +16098,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -11372,7 +16129,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(plan_metadata.run_budget_max_duration_seconds);
-            let paused_state = PausedAwaitingHumanRunState {
+            let mut paused_state = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan: plan.clone(),
@@ -11396,7 +16153,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -11407,21 +16164,19 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut paused_bytes = serde_json::to_vec_pretty(&paused_state)
-                .context("serialize paused awaiting-human run state")?;
-            paused_bytes.push(b'\n');
-            if paused_bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let paused_bytes = paused_state.encode_checkpoint(&rel_path)?;
             let paused_state_sha256 = crate::artifacts::state_auth::sha256_hex(&paused_bytes);
             artifact_writer.write_bytes(
                 &rel_path,
                 &paused_bytes,
                 ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            persist_closed_loop_paused_state(
+                &mut artifact_writer,
+                final_report.plan_revisions.len(),
+                plan_metadata.closed_loop_coordination.as_ref(),
+                &megafile_wave_state,
+                &runtime_breaking_state,
             )?;
             if let Some(journal) = orchestration_journal.as_mut() {
                 let _ = journal.append(
@@ -11552,6 +16307,51 @@ pub(super) struct PausedAwaitingHumanRunState {
     pub(super) preclaim_parked_assignment_ids: BTreeSet<String>,
 }
 
+impl PausedAwaitingHumanRunState {
+    fn encode_checkpoint(&mut self, path: &Path) -> Result<Vec<u8>> {
+        // Every selector event includes its full normalized input. Store the
+        // replay history once, at the top level of the authenticated pause.
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+            .filter(|execution| !execution.selection_decisions.is_empty())
+        {
+            ensure!(
+                self.selection_decisions.is_empty()
+                    || self.selection_decisions == execution.selection_decisions,
+                "paused report selector history disagrees with resume state"
+            );
+            self.selection_decisions = std::mem::take(&mut execution.selection_decisions);
+        }
+        let mut bytes =
+            serde_json::to_vec(self).context("serialize paused awaiting-human run state")?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= MAX_SUPERVISOR_REPORT_BYTES,
+            "paused awaiting-human state {} exceeds {} byte limit",
+            path.display(),
+            MAX_SUPERVISOR_REPORT_BYTES
+        );
+        Ok(bytes)
+    }
+
+    fn restore_report_selection_history(&mut self) {
+        if let Some(execution) = self
+            .paused_report
+            .role_economics_profile
+            .as_mut()
+            .and_then(|profile| profile.execution.as_mut())
+        {
+            // Older pauses already carry a complete embedded report.
+            if execution.selection_decisions.is_empty() {
+                execution.selection_decisions = std::mem::take(&mut self.selection_decisions);
+            }
+        }
+    }
+}
+
 pub(super) fn inspect_paused_awaiting_human_runtime(
     repo: &Path,
     run_id: &RunId,
@@ -11657,7 +16457,7 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
     let mut artifact_writer = ArtifactRunWriter::reopen_unfinalized(repo, &pause.artifact)?;
-    let paused_state = load_verified_paused_awaiting_human_state(
+    let mut paused_state = load_verified_paused_awaiting_human_state(
         &artifact_writer,
         run_id,
         pause,
@@ -11689,40 +16489,23 @@ fn finalize_paused_run_from_rejections_with_retention(
         );
     }
 
+    paused_state.restore_report_selection_history();
     let mut report = paused_state.paused_report;
     report.escalation_records = ledger.records();
     report.findings = paused_state.prior_findings;
-    let publishable = terminal_publishable(
-        true,
-        paused_state.runtime,
-        paused_state.execution_runtime,
+    let manifest = super::sharded_exploration::read_paused_manifest(
+        repo,
+        &artifact_writer,
         &paused_state.plan,
-        &report.orchestrator_reports,
+        &report,
+    )?;
+    apply_paused_rejection_outcome(
+        manifest.as_deref(),
+        &mut report,
+        &paused_state.plan,
+        paused_state.execution_runtime,
         &paused_state.candidate_inspections,
-    ) && report.release_errors.is_empty()
-        && report.semantic_release_errors.is_empty()
-        && report.environment_failures.is_empty()
-        && report.breaker_trip.is_none();
-    report.success = true;
-    report.publishable = publishable;
-    report.accepted = publishable;
-    report.rejected = false;
-    report.status = ReviewStatus::Succeeded;
-    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
-    report.remaining_risk = if publishable {
-        "none".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .0
-            .to_string()
-    };
-    report.next_safe_action = if publishable {
-        "review the finalized run report and merge approved worktrees".to_string()
-    } else {
-        nonpublishable_success_guidance(report.runtime)
-            .1
-            .to_string()
-    };
+    );
 
     let mut orchestration_journal = initialize_orchestration_event_journal(repo, run_id, None);
     if let Some(journal) = orchestration_journal.as_mut() {
@@ -11757,6 +16540,60 @@ fn finalize_paused_run_from_rejections_with_retention(
         Some((repo, &paused_state.created_worktree_incarnations)),
         retention,
     )
+}
+
+pub(super) fn apply_paused_rejection_outcome(
+    manifest: Option<&crate::sharding::ShardManifest>,
+    report: &mut SupervisorFinalReport,
+    plan: &SupervisorPlan,
+    execution_runtime: SupervisorExecutionRuntime,
+    inspections: &BTreeMap<String, SupervisorCandidateInspection>,
+) {
+    let mut success = true;
+    super::sharded_exploration::record_shard_coverage(
+        manifest,
+        &mut report.shard_coverage,
+        &report.orchestrator_reports,
+        inspections,
+        &mut report.findings,
+        &mut success,
+    );
+    let publishable = terminal_publishable(
+        success,
+        report.runtime,
+        execution_runtime,
+        plan,
+        &report.orchestrator_reports,
+        inspections,
+    ) && report.release_errors.is_empty()
+        && report.semantic_release_errors.is_empty()
+        && report.environment_failures.is_empty()
+        && report.breaker_trip.is_none();
+    report.success = success;
+    report.publishable = publishable;
+    report.accepted = publishable;
+    report.rejected = !success;
+    report.status = if success {
+        ReviewStatus::Succeeded
+    } else {
+        ReviewStatus::Failed
+    };
+    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
+    let (risk, action) = if publishable {
+        (
+            "none",
+            "review the finalized run report and merge approved worktrees",
+        )
+    } else if success {
+        nonpublishable_success_guidance(report.runtime)
+    } else {
+        (
+            "sharded exploration coverage is incomplete",
+            "inspect shard_coverage and rerun the exploration with complete shard evidence",
+        )
+    };
+    report.remaining_risk = risk.to_string();
+    report.next_safe_action = action.to_string();
 }
 
 /// Resumes a paused `AwaitingHuman` Run in the exact same Run after authenticated
@@ -11896,7 +16733,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         artifact_writer.bind_supervisor_invocation_runtime(invocation_root)?;
     }
     let manager = WorktreeManager::new(&repo).with_supervisor_root(supervisor_worktree_root);
-    let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
+    let primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
     snapshot.verify_completed_worktrees(&manager)?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &run_id)?;
@@ -11923,6 +16760,15 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let runtime_model_catalog = runtime_model_catalog
         .map_err(|failure| anyhow!("runtime model catalog unavailable on resume: {failure:?}"))?;
 
+    let archived_plan: Value = serde_json::from_slice(&artifact_writer.read_authenticated(
+        Path::new("assignments/supervisor-plan.json"),
+        MAX_SUPERVISOR_REPORT_BYTES,
+    )?)?;
+    let contract = archived_plan
+        .get("contract_first")
+        .cloned()
+        .map(serde_json::from_value::<Box<contract_first::ContractFirst>>)
+        .transpose()?;
     let mut plan = paused_state.plan.clone();
     let mut requested_plan = paused_state.requested_plan.clone();
     let mut assignment_schedule = paused_state.assignment_schedule.clone();
@@ -11969,6 +16815,15 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             completed_set,
         )?;
 
+    let paused_closed_loop =
+        load_closed_loop_paused_state(&artifact_writer, snapshot.plan_revisions.len())?;
+    let (closed_loop_coordination, mut megafile_wave_state, mut runtime_breaking_state) =
+        restore_closed_loop_paused_state_for_resume(
+            &archived_plan,
+            paused_closed_loop,
+            snapshot.plan_revisions.len(),
+            &run_id,
+        )?;
     let mut plan_metadata = SupervisorPlanMetadata {
         run_budget: budget_config.clone(),
         run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
@@ -11977,6 +16832,13 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         coverage_gaps: paused_state.plan_coverage_gaps.clone(),
         assignment_schedule: assignment_schedule.clone(),
         dynamic_o1_expansion: Some(paused_state.dynamic_o1_expansion.clone()),
+        closed_loop_coordination,
+        shard_manifest: super::sharded_exploration::read_paused_manifest(
+            &repo,
+            &artifact_writer,
+            &plan,
+            &paused_state.paused_report,
+        )?,
         ..SupervisorPlanMetadata::default()
     };
 
@@ -11998,12 +16860,19 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .collect::<BTreeSet<_>>();
     let assessment_runtime =
         preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
-    let preclaim_evidence = supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime);
+    let mut assignment_metadata = AssignmentMetadata::new();
+    repopulate_isolated_base_oids_from_closed_loop_state(
+        &mut assignment_metadata,
+        &megafile_wave_state,
+        &runtime_breaking_state,
+    )?;
 
     // Apply all authenticated operator decisions for AwaitingHuman proposals.
     let mut approved_triggers = Vec::new();
     let mut approved_assignments = Vec::new();
     let mut approval_tokens = Vec::new();
+    let mut pending_resume_breaking: Vec<PendingBreakingChangeAdmission> = Vec::new();
+    let mut approved_contract_runtime = None;
     let next_round = dynamic_controller.next_revision_number()?;
     let mut known_ids = dynamic_controller.tracked_assignment_ids();
     let mut ordinal = 0usize;
@@ -12022,6 +16891,102 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 live_escalation_ledger.reject(proposal_id, rationale.clone())?;
             }
             super::escalation::OperatorEscalationAction::ApproveReplan { .. } => {
+                if record.proposal.kind
+                    == super::escalation::EscalationProposalKind::CoreBreakingChange
+                {
+                    if let (Some(spec), Some(breaking_policy)) = (
+                        record.proposal.parse_breaking_change_spec()?,
+                        plan_metadata
+                            .closed_loop_coordination
+                            .as_ref()
+                            .and_then(|cfg| cfg.runtime_breaking_change_policy()),
+                    ) {
+                        if spec.targeted_patch.is_some()
+                            && !breaking_policy.diagnostic_commands.is_empty()
+                        {
+                            let detected = super::dynamic_replan::apply_breaking_change_in_isolated_worktree_and_detect_dependents(
+                                &repo,
+                                run_id.as_str(),
+                                &record.proposal.proposal_id,
+                                &spec,
+                                breaking_policy,
+                                None,
+                            )?;
+                            let parsed_base_oid = Oid::from_str(&detected.isolated_base_oid)
+                                .with_context(|| {
+                                    format!(
+                                        "isolated breaking-change base OID '{}' is invalid for proposal '{}'",
+                                        detected.isolated_base_oid, record.proposal.proposal_id
+                                    )
+                                })?;
+                            let approval_token = decision.approval_evidence_token();
+                            let follow_ups =
+                                super::dynamic_replan::synthesize_breaking_change_follow_up_assignments(
+                                    next_round,
+                                    &record.proposal,
+                                    &spec,
+                                    &detected.detected_dependents,
+                                    &known_ids,
+                                    Some(&approval_token),
+                                )?;
+                            let spawned_ids: Vec<String> =
+                                follow_ups.iter().map(|a| a.id.clone()).collect();
+                            for assignment in follow_ups {
+                                known_ids.insert(assignment.id.clone());
+                                approved_assignments.push(assignment);
+                            }
+                            let core_patch_artifact = runtime_breaking_core_patch_artifact_path(
+                                &record.proposal.proposal_id,
+                            );
+                            let finding = Finding {
+                                severity: FindingSeverity::Info,
+                                message: format!(
+                                    "{}runtime_breaking_change] operator-approved '{}' in isolated integration branch '{}' (base commit {}); detected {} dependent(s) and queued [{}]",
+                                    CLOSED_LOOP_COORDINATION_FINDING_PREFIX,
+                                    record.proposal.proposal_id,
+                                    detected.isolated_integration_branch,
+                                    detected.isolated_base_oid,
+                                    detected.detected_dependents.len(),
+                                    spawned_ids.join(", ")
+                                ),
+                                paths: spec.target_files.clone(),
+                            };
+                            pending_resume_breaking.push(PendingBreakingChangeAdmission {
+                                proposal_id: record.proposal.proposal_id.clone(),
+                                origin_assignment_id: record.proposal.origin_assignment_id.clone(),
+                                isolated_base_oid: parsed_base_oid,
+                                core_patch: detected.core_patch,
+                                core_patch_sha256: detected.core_patch_sha256.clone(),
+                                declaration: detected.declaration,
+                                record: super::dynamic_replan::RuntimeBreakingChangeRecord {
+                                    proposal_id: record.proposal.proposal_id.clone(),
+                                    origin_assignment_id: record
+                                        .proposal
+                                        .origin_assignment_id
+                                        .clone(),
+                                    migration_rationale: spec.migration_rationale,
+                                    target_files: spec.target_files,
+                                    interface_symbols: spec.interface_symbols,
+                                    isolated_integration_branch: Some(
+                                        detected.isolated_integration_branch,
+                                    ),
+                                    isolated_base_oid: Some(detected.isolated_base_oid),
+                                    core_patch_artifact: Some(core_patch_artifact),
+                                    core_patch_sha256: Some(detected.core_patch_sha256),
+                                    unified_candidate_patch_artifact: None,
+                                    primary_mutated: detected.primary_mutated,
+                                    detected_dependents: detected.detected_dependents,
+                                    spawned_assignment_ids: spawned_ids,
+                                    declaration_sha256: detected.declaration_sha256,
+                                },
+                                finding,
+                            });
+                            approval_tokens.push(approval_token);
+                            approved_triggers.push(proposal_id.clone());
+                            continue;
+                        }
+                    }
+                }
                 ordinal = ordinal.saturating_add(1);
                 let synthesized = super::dynamic_replan::synthesize_human_approved_o1_assignment(
                     next_round,
@@ -12030,6 +16995,29 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                     decision,
                     &known_ids,
                 )?;
+                if let Some(contract) = &contract {
+                    ensure!(
+                        record.proposal.requests_contract_revision(contract)
+                            && approved_assignments.is_empty(),
+                        "approve exactly one frozen contract revision at a time"
+                    );
+                    dynamic_replan::validate_contract_revision_scope(
+                        &synthesized.assigned_paths,
+                        &contract.frozen_contract_paths,
+                    )?;
+                    let choice = paused_state
+                        .selection_decisions
+                        .iter()
+                        .find(|event| {
+                            event.assignment_id.is_none() && event.role == synthesized.role
+                        })
+                        .and_then(|event| event.provenance.choice.as_ref())
+                        .context("approved contract revision has no frozen launch selection")?;
+                    approved_contract_runtime = Some(runtime_from_name(&choice.candidate.runtime)?);
+                    assignment_metadata
+                        .contract_check_assignments
+                        .insert(synthesized.id.clone());
+                }
                 known_ids.insert(synthesized.id.clone());
                 approval_tokens.push(decision.approval_evidence_token());
                 approved_triggers.push(proposal_id.clone());
@@ -12042,7 +17030,14 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let mut candidate_plan = plan.clone();
     candidate_plan
         .assignments
-        .extend(approved_assignments.clone());
+        .extend(approved_assignments.iter().cloned().map(|mut assignment| {
+            // The frozen selector choice binds execution only. The revision ledger
+            // records the canonical synthesized assignment.
+            if let Some(runtime) = approved_contract_runtime {
+                assignment.runtime = Some(runtime);
+            }
+            assignment
+        }));
     super::runtime_executables::validate_plan(&candidate_plan, &options)?;
     super::grok_acp_qualification::archive_and_admit(
         &mut artifact_writer,
@@ -12108,6 +17103,55 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         }
     };
 
+    // Commit staged operator-approved breaking-change records & declarations ONLY
+    // AFTER O1 admission succeeded, persist their core patches, and bind their
+    // isolated base commit OIDs to spawned follow-up assignments.
+    let mut resume_breaking_findings = Vec::new();
+    if !pending_resume_breaking.is_empty() {
+        let mut core_patches = Vec::with_capacity(pending_resume_breaking.len());
+        for pending in pending_resume_breaking {
+            for spawned_id in &pending.record.spawned_assignment_ids {
+                assignment_metadata
+                    .insert_isolated_base_oid(spawned_id.clone(), pending.isolated_base_oid);
+            }
+            core_patches.push((
+                pending.proposal_id,
+                pending.core_patch,
+                pending.core_patch_sha256,
+            ));
+            runtime_breaking_state
+                .approved_declarations_by_origin
+                .insert(pending.origin_assignment_id, pending.declaration);
+            runtime_breaking_state.records.push(pending.record);
+            resume_breaking_findings.push(pending.finding);
+        }
+        persist_breaking_change_core_patches(
+            &mut artifact_writer,
+            &mut runtime_breaking_state,
+            &core_patches,
+        )?;
+    }
+
+    let approved_contract_revision_id = if contract.is_some() {
+        let [approved] = admitted_assignments.as_slice() else {
+            bail!("contract resume requires exactly one approved revision assignment");
+        };
+        Some(approved.id.clone())
+    } else {
+        None
+    };
+    let revision_wave = contract
+        .as_ref()
+        .zip(approved_contract_revision_id.as_deref())
+        .map(|(contract, approved)| {
+            contract_first::resume_revision(&artifact_writer, &repo, contract, approved)
+        })
+        .transpose()?;
+    let worktree_creation = match revision_wave.as_ref() {
+        Some(wave) => SupervisorWorktreeCreation::ContractWave(&primary_cleanliness, wave),
+        None => worktree_creation,
+    };
+
     let start_index = plan.assignments.len();
     let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> = admitted_assignments
         .iter()
@@ -12130,7 +17174,18 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .policy
         .initial_selector_decisions = paused_state.selection_decisions.clone();
     progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
-    progress.prepared_preclaim_evidence = Some(preclaim_evidence);
+    progress.prepared_preclaim_evidence = Some(
+        supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime)
+            .with_assignment_metadata(&assignment_metadata),
+    );
+    progress.contract_first = contract.as_deref();
+    progress.install_plan_dependency_edges(
+        &plan,
+        &assignment_metadata,
+        None,
+        Some(&archived_plan),
+    )?;
+    progress.install_field_guide(Some(field_guide_store.clone()), field_guide.clone());
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
     let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
@@ -12145,6 +17200,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 report: Some((*prior).clone()),
                 ..AssignmentExecutionOutcome::default()
             });
+            progress
+                .field_guide_propagation
+                .restore_prior_assignment(assignment, prior)?;
         }
     }
     let prior_assignment_ids: BTreeSet<String> = plan
@@ -12159,7 +17217,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &prior_assignment_ids,
     )?;
     let mut wave_pending = BTreeSet::new();
-    let cloned_for_requested = admitted_assignments.clone();
+    let execution_assignments = candidate_plan.assignments.split_off(start_index);
     let applied_revision = apply_admitted_o1_plan_revision(
         &mut plan,
         &mut assignment_schedule,
@@ -12167,11 +17225,11 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &mut wave_pending,
         super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
             revision: admitted_revision,
-            admitted_assignments,
+            admitted_assignments: execution_assignments,
         },
     )?
     .context("admitted human-approved revision missing after apply")?;
-    requested_plan.assignments.extend(cloned_for_requested);
+    requested_plan.assignments.extend(admitted_assignments);
 
     checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
     super::messaging_bridge::admit_dynamic_o1_messaging_identities(
@@ -12220,6 +17278,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     collected
         .findings
         .extend(paused_state.prior_findings.clone());
+    collected.findings.extend(resume_breaking_findings);
     collected
         .gate_denials
         .extend(paused_state.prior_gate_denials.clone());
@@ -12235,7 +17294,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     collected.plan_revisions = snapshot.plan_revisions.clone();
 
     let consultant = SupervisorConsultantPlan::default();
-    let assignment_metadata = AssignmentMetadata::new();
     let mut dynamic_escalation_failed = false;
 
     let scheduler_result = {
@@ -12274,10 +17332,10 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         )?;
         if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
             let mut new_decisions = Vec::new();
-            for index in start_index..plan.assignments.len() {
+            for assignment in &plan.assignments[start_index..] {
                 let decision = preclaim_assignment(
                     &shared_artifacts,
-                    &plan.assignments[index],
+                    assignment,
                     &requested_plan.assignments,
                     evidence,
                 )?;
@@ -12296,6 +17354,158 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         let serial_semantic_warn_intents = Mutex::new(Vec::<(usize, SemanticIntent)>::new());
         let mut scheduler_result = Ok(());
         loop {
+            // Enforce opt-in calibrated megafile blocking / auto-decomposition
+            // admission gate on resumed waves too (matching initial run).
+            if let Some(megafile_policy) = plan_metadata
+                .closed_loop_coordination
+                .as_ref()
+                .and_then(|cfg| cfg.megafile_policy())
+            {
+                let pre_wave_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                    &budget_ledger,
+                    &budget_config,
+                    &plan,
+                    runtime,
+                    &progress.budget_degradation.policy.selector_decisions,
+                    &progress
+                        .budget_degradation
+                        .policy
+                        .initial_selector_decisions,
+                );
+                let breaker_permits = progress.health_breaker.permits_admission();
+                let gate_outcome = evaluate_megafile_wave_admission(
+                    &repo,
+                    Some(megafile_policy),
+                    &wave_pending,
+                    &mut plan,
+                    &mut requested_plan,
+                    &mut assignment_schedule,
+                    &mut progress,
+                    Some(&mut dynamic_controller),
+                    &mut live_escalation_ledger,
+                    &mut megafile_wave_state,
+                    pre_wave_headroom,
+                    breaker_permits,
+                    None,
+                );
+                match gate_outcome {
+                    Ok(ClosedLoopMegafileGateOutcome::PassThrough) => {}
+                    Ok(ClosedLoopMegafileGateOutcome::Blocked {
+                        runnable_indices,
+                        blocked_indices,
+                        gate_denials,
+                        findings,
+                    }) => {
+                        let _ = record_shared_closed_loop_coordination_event(
+                            &shared_artifacts,
+                            "supervisor",
+                            OrchestrationEventKind::Gate,
+                            "megafile",
+                            "megafile_admission_blocked",
+                            json!({
+                                "blocked_count": blocked_indices.len(),
+                                "runnable_count": runnable_indices.len(),
+                                "waves_dispatched": megafile_wave_state.waves_dispatched,
+                            }),
+                        );
+                        collected.gate_denials.extend(gate_denials);
+                        collected.findings.extend(findings);
+                        dynamic_escalation_failed = true;
+                        if runnable_indices.is_empty() {
+                            break;
+                        }
+                        wave_pending = runnable_indices;
+                    }
+                    Ok(ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                        wave_pending_now,
+                        revision,
+                        added_checkpoint_entries,
+                        added_worker_metadata,
+                        findings,
+                    }) => {
+                        collected.findings.extend(findings);
+                        for (key, meta) in added_worker_metadata {
+                            assignment_metadata.workers.insert(key, meta);
+                        }
+                        let decomp_start_index = prepared_semantic_assignments.len();
+                        let prior_assignment_ids: BTreeSet<String> = plan.assignments
+                            [..decomp_start_index]
+                            .iter()
+                            .map(|assignment| assignment.id.clone())
+                            .collect();
+                        let persist_result: Result<()> = (|| {
+                            {
+                                let mut guard = shared_artifacts.lock().map_err(|_| {
+                                    anyhow!("supervisor shared artifacts lock poisoned")
+                                })?;
+                                super::dynamic_replan::persist_plan_revision_artifact(
+                                    guard.writer,
+                                    &revision,
+                                    &plan.assignments[decomp_start_index..],
+                                    &prior_assignment_ids,
+                                )?;
+                                if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                                    checkpoint.plan_revision_admitted(
+                                        &revision,
+                                        &added_checkpoint_entries,
+                                    )?;
+                                }
+                            }
+                            super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                                &run_dir,
+                                revision.revision,
+                                &plan.assignments[decomp_start_index..],
+                            )?;
+                            record_shared_closed_loop_coordination_event(
+                                &shared_artifacts,
+                                "supervisor",
+                                OrchestrationEventKind::Status,
+                                "megafile",
+                                "megafile_decomposition_wave_scheduled",
+                                json!({
+                                    "revision": revision.revision,
+                                    "waves_dispatched": megafile_wave_state.waves_dispatched,
+                                    "added_o1_assignment_ids": revision.added_o1_assignment_ids,
+                                }),
+                            )?;
+                            if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                                let mut new_decisions = Vec::new();
+                                for assignment in &plan.assignments[decomp_start_index..] {
+                                    let decision = preclaim_assignment(
+                                        &shared_artifacts,
+                                        assignment,
+                                        &requested_plan.assignments,
+                                        evidence,
+                                    )?;
+                                    if !decision.allows_path_claim() {
+                                        collected
+                                            .preclaim_parked_assignment_ids
+                                            .insert(decision.assignment_id.clone());
+                                    }
+                                    new_decisions.push(decision);
+                                }
+                                for decision in new_decisions {
+                                    progress.push_preclaim_decision(decision);
+                                }
+                            }
+                            for _ in decomp_start_index..plan.assignments.len() {
+                                prepared_semantic_assignments
+                                    .push(PreparedSemanticAssignment::default());
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = persist_result {
+                            scheduler_result = Err(err);
+                            break;
+                        }
+                        wave_pending = wave_pending_now;
+                    }
+                    Err(err) => {
+                        scheduler_result = Err(err);
+                        break;
+                    }
+                }
+            }
             let completed_wave_indices = wave_pending.clone();
             let wave_result = {
                 let scheduler_context = AssignmentSchedulerContext {
@@ -12343,6 +17553,35 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                     )
                 }
             };
+            if let Some((wave, approved)) = revision_wave
+                .as_ref()
+                .zip(approved_contract_revision_id.as_deref())
+                .filter(|_| wave_result.is_ok())
+            {
+                let revision_outcome = completed_wave_indices
+                    .iter()
+                    .find(|&&index| plan.assignments[index].id == approved)
+                    .and_then(|&index| progress.indexed_outcomes[index].as_ref())
+                    .filter(|outcome| assignment_outcome_succeeded(outcome));
+                if let Some(outcome) = revision_outcome {
+                    let refreeze_result = contract_first::freeze(
+                        &shared_artifacts,
+                        &repo,
+                        wave,
+                        approved,
+                        &format!(
+                            "reports/contract-refreeze-{}.json",
+                            applied_revision.revision
+                        ),
+                        outcome,
+                    )
+                    .and_then(|_| manager.supersede_frozen_contract(run_id.as_str(), wave.base));
+                    if let Err(error) = refreeze_result {
+                        scheduler_result = Err(error);
+                        break;
+                    }
+                }
+            }
             let wave_aborted = completed_wave_indices.iter().any(|idx| {
                 progress
                     .indexed_outcomes
@@ -12371,7 +17610,38 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             } else {
                 None
             };
-            let wave_eval = evaluate_live_o2_dynamic_replan_wave(
+            let megafile_reconcile = reconcile_completed_megafile_decomposition_wave(
+                &repo,
+                plan_metadata
+                    .closed_loop_coordination
+                    .as_ref()
+                    .and_then(|cfg| cfg.megafile_policy()),
+                &completed_wave_indices,
+                &plan,
+                &progress,
+                &mut megafile_wave_state,
+            )?;
+            let resumed_megafile_indices = megafile_reconcile.resumed_indices;
+            let megafile_findings = megafile_reconcile.findings;
+            let megafile_verify_failed = megafile_reconcile.verification_failed;
+            for (deferred_id, base_oid) in megafile_reconcile.resumed_base_oids {
+                assignment_metadata.insert_isolated_base_oid(deferred_id, base_oid);
+            }
+            if !megafile_reconcile.candidate_patches.is_empty() {
+                let mut guard = shared_artifacts
+                    .lock()
+                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                for (_wave, rel_path, bytes) in &megafile_reconcile.candidate_patches {
+                    guard.writer.write_bytes(
+                        rel_path,
+                        bytes,
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )?;
+                }
+            }
+            collected.findings.extend(megafile_findings);
+            dynamic_escalation_failed |= megafile_verify_failed;
+            let wave_eval = evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
                 &completed_wave_indices,
                 &mut plan,
                 &mut requested_plan,
@@ -12384,13 +17654,40 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 remaining_capacity,
                 false,
                 false,
+                plan_metadata
+                    .closed_loop_coordination
+                    .as_ref()
+                    .and_then(|cfg| cfg.runtime_breaking_change_policy()),
+                &mut runtime_breaking_state,
+                Some(&repo),
+                run_id.as_str(),
+                None,
             )?;
+            collected.gate_denials.extend(wave_eval.gate_denials);
+            collected.findings.extend(wave_eval.findings);
+            for (spawned_id, base_oid) in wave_eval.spawned_isolated_base_oids {
+                assignment_metadata.insert_isolated_base_oid(spawned_id, base_oid);
+            }
+            if !wave_eval.breaking_core_patches.is_empty() {
+                let mut guard = shared_artifacts
+                    .lock()
+                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                persist_breaking_change_core_patches(
+                    guard.writer,
+                    &mut runtime_breaking_state,
+                    &wave_eval.breaking_core_patches,
+                )?;
+            }
             dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
             if wave_result.is_err() {
                 scheduler_result = wave_result;
                 break;
             }
             let Some(next_rev) = wave_eval.admitted_revision else {
+                if !resumed_megafile_indices.is_empty() && !megafile_verify_failed {
+                    wave_pending = resumed_megafile_indices;
+                    continue;
+                }
                 break;
             };
             let next_start = prepared_semantic_assignments.len();
@@ -12454,6 +17751,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 prepared_semantic_assignments.push(PreparedSemanticAssignment::default());
             }
             wave_pending = wave_eval.admitted_indices;
+            wave_pending.extend(resumed_megafile_indices);
         }
         scheduler_result
     };
@@ -12536,29 +17834,54 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         autonomy_kpis: autonomy_kpis.clone(),
         recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
     });
-    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
-        &plan,
-        &collected.orchestrator_reports,
-        &run_id,
-        Some(&field_guide_store),
-        &mut orchestration_journal,
-        &mut artifact_writer,
-    ) {
-        Ok(_) => false,
-        Err(error) => {
-            collected.findings.push(Finding {
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
-                ),
-                paths: Vec::new(),
-            });
-            true
+    for message in progress.field_guide_mutation_errors {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    let field_guide_mutation_failed = if progress.field_guide_mutation_failed {
+        true
+    } else {
+        match append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &collected.orchestrator_reports,
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&field_guide_store),
+            &mut orchestration_journal,
+            &mut artifact_writer,
+        ) {
+            Ok(_) => false,
+            Err(error) => {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                    ),
+                    paths: Vec::new(),
+                });
+                true
+            }
         }
     };
+    if let Err(error) = record_peer_advisory_run_summary(
+        &run_dir,
+        &run_id,
+        &mut orchestration_journal,
+        &mut artifact_writer,
+        &mut collected.findings,
+    ) {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: format!("peer-advisory run summary reporting failed: {error:#}"),
+            paths: Vec::new(),
+        });
+    }
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
-    let failed = run_result.is_err()
+    let mut wave_success = !(run_result.is_err()
         || !release_errors.is_empty()
         || !semantic_release_errors.is_empty()
         || collected.assignment_execution_failed
@@ -12569,16 +17892,80 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         || breaker_tripped
         || field_guide_mutation_failed
         || !environment_failures.is_empty()
-        || collected.orchestrator_reports.iter().any(report_failed);
-    let success = !failed;
+        || collected.orchestrator_reports.iter().any(report_failed));
+    if revision_wave.is_some() {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message: "The reviewed contract revision requires a fresh implementation run. Earlier lanes were checked against the previous freeze.".into(),
+            paths: Vec::new(),
+        });
+    }
+    super::sharded_exploration::record_shard_coverage(
+        plan_metadata.shard_manifest.as_deref(),
+        &mut collected.shard_coverage,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+        &mut collected.findings,
+        &mut wave_success,
+    );
+    if !megafile_wave_state.records.is_empty() {
+        let _ = artifact_writer.write_json(
+            super::dynamic_replan::MEGAFILE_DECOMPOSITION_WAVES_ARTIFACT_PATH,
+            &megafile_wave_state,
+            ArtifactFileDisposition::PrivateEvidence,
+        );
+    }
+    finalize_runtime_breaking_change_outputs_and_validate_bounds(
+        &repo,
+        &plan,
+        &mut runtime_breaking_state,
+        &mut collected,
+        &mut artifact_writer,
+        &mut wave_success,
+    )?;
+    let budget_allows_arbitration = run_budget_report
+        .as_ref()
+        .map_or(!budget_prevented_dispatch, |report| {
+            report.new_dispatch_allowed
+        });
+    if let Err(error) = run_in_run_merge_arbitration_if_enabled(
+        &repo,
+        &run_id,
+        plan_metadata
+            .closed_loop_coordination
+            .as_ref()
+            .and_then(|cfg| cfg.merge_arbitration_policy()),
+        plan_metadata
+            .closed_loop_coordination
+            .as_ref()
+            .and_then(|cfg| cfg.megafile_policy()),
+        &options,
+        &plan,
+        &mut collected,
+        budget_allows_arbitration,
+        breaker_tripped,
+        &mut artifact_writer,
+        &mut orchestration_journal,
+        &mut wave_success,
+    ) {
+        wave_success = false;
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "{}merge_arbitration] in-run neutral merge arbitration errored: {error:#}",
+                CLOSED_LOOP_COORDINATION_FINDING_PREFIX
+            ),
+            paths: Vec::new(),
+        });
+    }
     let usage_complete = !collected.usage_incomplete;
-    let pause_again = !failed && collected.escalation_ledger.has_awaiting_human();
+    let success = wave_success && revision_wave.is_none();
+    let pause_again = wave_success && collected.escalation_ledger.has_awaiting_human();
     let pause_again_inputs = pause_again.then(|| {
         (
             collected.usage_samples.clone(),
             collected.candidate_inspections.clone(),
             collected.command_records.clone(),
-            collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
             collected.findings.clone(),
             collected.gate_denials.clone(),
@@ -12677,7 +18064,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             paused_usage_samples,
             paused_candidate_inspections,
             paused_command_records,
-            paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
             paused_prior_findings,
             paused_prior_gate_denials,
@@ -12708,7 +18094,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 .as_ref()
                 .and_then(|budget| budget.max_duration_seconds)
                 .or(paused_state.effective_max_duration_seconds);
-            let next_paused = PausedAwaitingHumanRunState {
+            let mut next_paused = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
                 plan,
@@ -12729,7 +18115,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
-                selection_decisions: paused_selection_decisions,
+                selection_decisions: Vec::new(),
                 prior_findings: paused_prior_findings,
                 prior_gate_denials: paused_prior_gate_denials,
                 prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
@@ -12740,20 +18126,19 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
             };
             let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
-            let mut bytes = serde_json::to_vec_pretty(&next_paused)?;
-            bytes.push(b'\n');
-            if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-                bail!(
-                    "paused awaiting-human state {} exceeds {} byte limit",
-                    rel_path.display(),
-                    MAX_SUPERVISOR_REPORT_BYTES
-                );
-            }
+            let bytes = next_paused.encode_checkpoint(&rel_path)?;
             let sha = crate::artifacts::state_auth::sha256_hex(&bytes);
             artifact_writer.write_bytes(
                 &rel_path,
                 &bytes,
                 ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            persist_closed_loop_paused_state(
+                &mut artifact_writer,
+                final_report.plan_revisions.len(),
+                plan_metadata.closed_loop_coordination.as_ref(),
+                &megafile_wave_state,
+                &runtime_breaking_state,
             )?;
             if let Some(journal) = orchestration_journal.as_mut() {
                 let _ = journal.append(
@@ -12819,6 +18204,124 @@ mod selection_policy_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SELECTOR_TEST_TARGET: &str = "tests/selector.rs";
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn auto_selection_binding(
+        account: &str,
+        revision: u64,
+    ) -> coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+        coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+            provider_id: "claude-code".into(),
+            account_id: account.into(),
+            account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+            selection_revision: revision,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_insert_only_winner_must_equal_the_complete_observation() {
+        let observed = auto_selection_binding("acct-b", 4);
+        // The discovery that won the insert keeps its observation.
+        assert!(require_recorded_winner(
+            Some((&observed, Some("authority"))),
+            &observed,
+            "authority"
+        )
+        .is_ok());
+        // A concurrent discovery froze the same account at another revision or
+        // incarnation, another account, or under another authority: refused.
+        let other_revision = auto_selection_binding("acct-b", 5);
+        let other_incarnation =
+            coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                account_incarnation: "fedcba9876543210fedcba9876543210".into(),
+                ..observed.clone()
+            };
+        let other_account = auto_selection_binding("acct-a", 4);
+        for winner in [&other_revision, &other_incarnation, &other_account] {
+            assert!(require_recorded_winner(
+                Some((winner, Some("authority"))),
+                &observed,
+                "authority"
+            )
+            .is_err());
+        }
+        assert!(require_recorded_winner(
+            Some((&observed, Some("replacement"))),
+            &observed,
+            "authority"
+        )
+        .is_err());
+        assert!(require_recorded_winner(Some((&observed, None)), &observed, "authority").is_err());
+        // Nothing recorded for a run that should hold a binding is a loss too.
+        assert!(require_recorded_winner(None, &observed, "authority").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_freeze_uses_the_carried_authority_and_refuses_a_replacement() {
+        let observed = auto_selection_binding("acct-b", 4);
+        let source = ObservedAccountSource {
+            authority_id: "observed-authority".into(),
+            location: ObservedAccountLocation::Socket(PathBuf::from("authority.sock")),
+        };
+        let sources: ObservedAccountSources = vec![(
+            SupervisorRuntime::ClaudeCode,
+            observed.clone(),
+            source.clone(),
+        )];
+        // The source travels with exactly that runtime and complete binding.
+        assert_eq!(
+            carried_account_source(&sources, SupervisorRuntime::ClaudeCode, &observed),
+            Some(&source)
+        );
+        assert!(carried_account_source(
+            &sources,
+            SupervisorRuntime::ClaudeCode,
+            &auto_selection_binding("acct-b", 5)
+        )
+        .is_none());
+        assert!(carried_account_source(&sources, SupervisorRuntime::Grok, &observed).is_none());
+        // At freeze the source must still present the carried authority.
+        assert!(require_carried_authority(&source, "observed-authority").is_ok());
+        assert!(require_carried_authority(&source, "replacement-authority").is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn auto_selection_vibe_discovery_keeps_the_sole_managed_home_sibling() {
+        use coding_agent_manager_lib::model::{
+            AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+        };
+        let account = |id: &str, material, is_selected| StoredAccountMetadata {
+            id: id.into(),
+            provider_id: "vibe-cli".into(),
+            label: id.into(),
+            auth_kind: AuthKind::ApiKey,
+            state: StoredAccountState::Complete,
+            material,
+            is_selected,
+            account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let complete = vec![
+            account("api-default", StoredAccountMaterial::CredentialStore, true),
+            account("managed-sibling", StoredAccountMaterial::VendorHome, false),
+        ];
+        // The API-key provider default is filtered out and never substituted
+        // back: the sole managed-home sibling stays the only candidate.
+        let kept = launchable_complete_accounts("vibe-cli", complete.clone());
+        assert_eq!(
+            kept.iter()
+                .map(|account| account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["managed-sibling"]
+        );
+        // Other providers keep every complete account.
+        assert_eq!(
+            launchable_complete_accounts("claude-code", complete).len(),
+            2
+        );
+    }
 
     fn accepted_review_report(assignment_id: &str) -> OrchestratorReviewReport {
         OrchestratorReviewReport {
@@ -14646,6 +20149,156 @@ mod selection_policy_tests {
             plan,
             frozen,
         ))
+    }
+
+    #[test]
+    fn contract_first_pause_checkpoint_stays_well_below_the_size_limit() -> Result<()> {
+        use super::super::escalation::{EscalationProposalKind, RunEscalationLedger};
+
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(
+            &json!({
+                "task": "Freeze the shared interface and implement both consumers",
+                "max_child_assignments": 4,
+                "assignments": [
+                    {"id": "freeze", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["api"]},
+                    {"id": "left", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["left"]},
+                    {"id": "right", "phase": "execution", "role": "worker",
+                     "role_category": "non_delegating_terminal_worker", "assigned_paths": ["right"]}
+                ],
+                "contract_first": {
+                    "contract_wave": "freeze",
+                    "frozen_contract_paths": ["api"],
+                    "contract_checks": [["true"]],
+                    "parallel_impl_wave": {"left": [["true"]], "right": [["true"]]}
+                }
+            })
+            .to_string(),
+        )?;
+        let (catalog, _, mut decisions, _, policy) = automatic_selection_fixture()?;
+        // Model a freeze and two implementation lanes, with the failing lane
+        // stopped before review. Retain real selector input and score evidence.
+        for (role, ids) in [
+            (AgentRole::Worker, &["freeze", "left", "right"][..]),
+            (AgentRole::Auditor, &["freeze", "left"][..]),
+        ] {
+            let template = decisions
+                .iter()
+                .find(|event| event.role == role)
+                .context("missing selector fixture for role")?
+                .clone();
+            decisions.extend(ids.iter().map(|id| SupervisorSelectionEvent {
+                assignment_id: Some((*id).into()),
+                ..template.clone()
+            }));
+        }
+        let run_id = RunId::new("contract-first-pause-size")?;
+        let mut escalation = RunEscalationLedger::new();
+        escalation.ingest_idempotent(EscalationProposal {
+            proposal_id: "revise-api".into(),
+            origin_assignment_id: "left".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The shared API needs a recoverable error".into(),
+            evidence: vec!["The right lane failed its contract check".into()],
+            suggested_paths: vec!["api".into()],
+            blocking: true,
+        })?;
+        escalation.request_human_decision("revise-api", "Approve the API revision?".into())?;
+        let runtime = SupervisorRuntime::Codex;
+        let directory = tempfile::tempdir()?;
+        let admission = SupervisorAdmissionPolicyInput::resolve(
+            directory.path(),
+            2,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+        )?;
+        let mut construction =
+            super::decomposition_tests::test_report_construction(&loaded.plan, run_id.clone());
+        construction.runtime = runtime;
+        construction.execution_runtime = SupervisorExecutionRuntime::Verified;
+        construction.runtime_model_catalog = Some(&catalog);
+        construction.max_concurrent_children = 2;
+        construction.admission_policy_input = admission.clone();
+        construction.success = false;
+        construction.run_budget_report =
+            Some(RunBudgetLedger::new(RunBudgetLimits::default())?.report()?);
+        construction.collected.escalation_ledger = escalation;
+        construction.collected.selection_decisions = decisions.clone();
+        construction.collected.orchestrator_reports = ["freeze", "left", "right"]
+            .into_iter()
+            .map(accepted_review_report)
+            .collect();
+        let reports = &mut construction.collected.orchestrator_reports;
+        reports[1].escalation_proposals = construction
+            .collected
+            .escalation_ledger
+            .records()
+            .into_iter()
+            .map(|record| record.proposal)
+            .collect();
+        reports[2].status = ReviewStatus::Failed;
+        reports[2].accepted = false;
+        let mut report = build_supervisor_final_report(construction);
+        report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+        assert_eq!(report.escalation_records.len(), 1);
+        let mut state = PausedAwaitingHumanRunState {
+            schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
+            run_id: run_id.as_str().into(),
+            requested_plan: loaded.plan.clone(),
+            plan: loaded.plan,
+            dynamic_o1_expansion: Default::default(),
+            run_budget_config: Default::default(),
+            run_budget_max_duration_seconds: None,
+            effective_max_duration_seconds: None,
+            operator_pricing: None,
+            assignment_schedule: loaded.plan_metadata.assignment_schedule,
+            runtime,
+            execution_runtime: SupervisorExecutionRuntime::Verified,
+            max_concurrent_children: 2,
+            admission_policy_input: admission,
+            resolved_routing_policy: Some(policy),
+            plan_coverage_gaps: Vec::new(),
+            paused_report: report.clone(),
+            usage_samples: Vec::new(),
+            candidate_inspections: BTreeMap::new(),
+            command_records: Vec::new(),
+            selection_decisions: Vec::new(),
+            prior_findings: Vec::new(),
+            prior_gate_denials: Vec::new(),
+            prior_gate_correction_outcomes: Vec::new(),
+            prior_pre_action_review_metrics: Vec::new(),
+            budget_degradations: Vec::new(),
+            assignment_effort_bindings: Vec::new(),
+            created_worktree_incarnations: Vec::new(),
+            preclaim_parked_assignment_ids: BTreeSet::new(),
+        };
+        let path = paused_awaiting_human_state_path(0);
+        let legacy = serde_json::to_vec_pretty(&PausedAwaitingHumanRunState {
+            selection_decisions: decisions.clone(),
+            ..state.clone()
+        })?;
+        let bytes = state.encode_checkpoint(&path)?;
+        eprintln!(
+            "contract-first pause size: {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        assert!(
+            bytes.len() < MAX_SUPERVISOR_REPORT_BYTES / 2,
+            "contract-first pause is {} bytes (previous encoding: {} bytes)",
+            bytes.len(),
+            legacy.len(),
+        );
+        let mut decoded: PausedAwaitingHumanRunState = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded.selection_decisions, decisions);
+        decoded.restore_report_selection_history();
+        assert!(decoded.paused_report == report);
+        let mut old: PausedAwaitingHumanRunState = serde_json::from_slice(&legacy)?;
+        old.restore_report_selection_history();
+        assert!(old.paused_report == report);
+        Ok(())
     }
 
     pub(super) fn automatic_provenance() -> Result<crate::selection::SelectionProvenance> {
@@ -17434,6 +23087,8 @@ mod selection_policy_tests {
         enum SchedulerObserveStubMode {
             ObservedModels,
             ObservedSynthetic(ObservedModel),
+            /// An unready account: its model catalog was not observed.
+            UnobservedModels,
             ObserveError,
         }
 
@@ -17510,6 +23165,9 @@ mod selection_policy_tests {
                             provenance: None,
                             models: vec![model.clone()],
                         }))
+                    }
+                    SchedulerObserveStubMode::UnobservedModels => {
+                        Ok(CategoryObservation::unknown())
                     }
                     SchedulerObserveStubMode::ObserveError => Err(CamError::ConfigRead {
                         provider: self.id.to_string(),
@@ -17639,6 +23297,1540 @@ mod selection_policy_tests {
                 ..SupervisorPlanMetadata::default()
             };
             Ok((temporary, repo, catalog, admission, plan, plan_metadata))
+        }
+
+        #[test]
+        fn frozen_binding_reobservation_targets_the_frozen_account_not_the_provider_default(
+        ) -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let default = account_observation_for_launch_runtime(SupervisorRuntime::Codex, None)?
+                .context("provider default account")?;
+            let run = "frozen-binding-reobservation";
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let authority = authority_id_for(harness.registry.metadata_path());
+            // Without a recorded authority nothing is re-observed.
+            assert!(account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &default.binding
+            )
+            .is_err());
+            // A binding frozen against another (replacement) authority is
+            // refused even though the account metadata matches.
+            let replaced = "frozen-binding-replacement-authority";
+            record_observed_managed_selection_in(
+                Some(replaced),
+                "codex-cli",
+                Some(format!("{authority}-replacement")),
+                Some(&default.binding),
+                None,
+                None,
+            );
+            let error = account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                replaced,
+                &default.binding,
+            )
+            .expect_err("a different execution authority must not be adopted");
+            assert!(
+                format!("{error:#}").contains("execution authority"),
+                "{error:#}"
+            );
+            record_observed_managed_selection_in(
+                Some(run),
+                "codex-cli",
+                Some(authority),
+                Some(&default.binding),
+                None,
+                None,
+            );
+            // Intake froze the account the provider default also names.
+            let exact = account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &default.binding,
+            )?;
+            assert_eq!(exact.binding, default.binding);
+            // Intake froze a sibling while the provider default stays on
+            // `default`: the exact account is re-observed (and refused when it
+            // is gone), never swapped for the default.
+            let sibling = SelectedAccountBinding {
+                account_id: "frozen-sibling".into(),
+                ..default.binding.clone()
+            };
+            let error =
+                account_observation_for_frozen_binding(SupervisorRuntime::Codex, run, &sibling)
+                    .expect_err("a vanished frozen account must not fall back to the default");
+            assert!(format!("{error:#}").contains("frozen-sibling"), "{error:#}");
+            // A binding of another provider is never observed for this runtime.
+            let foreign = SelectedAccountBinding {
+                provider_id: "claude-code".into(),
+                ..default.binding.clone()
+            };
+            assert!(account_observation_for_frozen_binding(
+                SupervisorRuntime::Codex,
+                run,
+                &foreign
+            )
+            .is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn discovery_recording_is_insert_only_and_reobserves_the_exact_frozen_account() -> Result<()>
+        {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, claude_run_account_binding,
+                frozen_run_selected_binding,
+            };
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            // Insert-only: a discovery observation of another account (or an
+            // empty observation) never replaces or clears a frozen binding.
+            let claude_run = "insert-only-claude-discovery";
+            let frozen_b = SelectedAccountBinding {
+                provider_id: "claude-code".into(),
+                account_id: "acct-b".into(),
+                account_incarnation: "0123456789abcdef0123456789abcdef".into(),
+                selection_revision: 2,
+            };
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                Some("authority".into()),
+                Some(&frozen_b),
+                None,
+                None,
+            );
+            let default_a = SelectedAccountBinding {
+                account_id: "acct-a".into(),
+                ..frozen_b.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                Some("authority".into()),
+                Some(&default_a),
+                None,
+                None,
+            );
+            record_observed_managed_selection_in(
+                Some(claude_run),
+                "claude-code",
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", claude_run),
+                Some(frozen_b)
+            );
+            assert!(claude_run_account_binding(claude_run).is_some());
+            admit_claude_run_account_binding(claude_run, None);
+
+            // Exact re-observation: discovery for a bound runtime observes the
+            // frozen non-default sibling, never the provider default.
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let registry = &harness.registry;
+            registry.begin_add(
+                "codex-cli",
+                "personal",
+                "Personal",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.complete_add("codex-cli", "personal")?;
+            let sibling = registry.complete("codex-cli", "personal")?;
+            let frozen = SelectedAccountBinding {
+                provider_id: "codex-cli".into(),
+                account_id: sibling.id,
+                account_incarnation: sibling.account_incarnation,
+                selection_revision: registry.selection_revision("codex-cli")?,
+            };
+            let run = "insert-only-codex-discovery";
+            crate::account_authority::record_observed_codex_selection_from_source(
+                Some(run),
+                "codex-cli",
+                Some(authority_id_for(registry.metadata_path())),
+                Some(&frozen),
+                None,
+            );
+            let observed =
+                account_observation_for_launch_runtime(SupervisorRuntime::Codex, Some(run))?
+                    .context("exact frozen account observation")?;
+            assert_eq!(observed.binding, frozen);
+            assert_eq!(
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Codex, Some(run))?
+                    .into_iter()
+                    .map(|(observation, _)| observation.binding)
+                    .collect::<Vec<_>>(),
+                vec![frozen.clone()]
+            );
+            // A selection drift refuses instead of substituting another account,
+            // and the frozen binding itself is never rewritten.
+            registry.select_complete_revision("codex-cli", "personal", None)?;
+            assert!(
+                account_observation_for_launch_runtime(SupervisorRuntime::Codex, Some(run))
+                    .is_err()
+            );
+            assert_eq!(frozen_run_selected_binding("codex-cli", run), Some(frozen));
+            Ok(())
+        }
+
+        fn discovery_harness(
+            registry: StoredAccountRegistry,
+            root: tempfile::TempDir,
+            secondary: &'static str,
+        ) -> CamObserveTestGuard {
+            activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
+                registry,
+                adapter: Box::new(SchedulerObserveStub {
+                    id: "codex-cli",
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                }),
+                secondary_adapter: Some(Box::new(SchedulerObserveStub {
+                    id: secondary,
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                })),
+                advertised: None,
+                resolved_auditor: None,
+                _root: root,
+            })
+        }
+
+        fn add_complete_account(
+            registry: &StoredAccountRegistry,
+            provider: &str,
+            account: &str,
+            auth: AuthKind,
+            material: StoredAccountMaterial,
+        ) -> Result<()> {
+            registry.begin_add(provider, account, account, auth, material)?;
+            registry.complete_add(provider, account)?;
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_secondary_discovery_is_read_only_and_merge_keeps_the_selected_account(
+        ) -> Result<()> {
+            use crate::account_authority::{frozen_run_selected_binding, grok_run_account_binding};
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "grok-cli",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let grok_accounts = |observations: &[(SupervisorRuntime, AccountObserveResult)]| {
+                let mut accounts = observations
+                    .iter()
+                    .filter(|(runtime, _)| *runtime == SupervisorRuntime::Grok)
+                    .map(|(_, observation)| observation.binding.account_id.clone())
+                    .collect::<Vec<_>>();
+                accounts.sort();
+                accounts
+            };
+            // Merge arbitration (selected-account discovery) never receives a
+            // non-default sibling its launch path cannot revalidate.
+            let merge = account_observations_for_selection(
+                SupervisorRuntime::Codex,
+                Some("merge-arbiter-selected-account-discovery"),
+            )?;
+            assert_eq!(grok_accounts(&merge), vec!["work".to_string()]);
+            // Prepared supervisor selection discovers every sibling read-only,
+            // each with its carried source.
+            let run = "prepared-secondary-read-only-discovery";
+            let (observations, sources, unavailable) =
+                prepared_account_observations_for_selection(SupervisorRuntime::Codex, Some(run))?;
+            assert!(unavailable.is_empty());
+            assert_eq!(
+                grok_accounts(&observations),
+                vec!["spare".to_string(), "work".to_string()]
+            );
+            assert_eq!(
+                sources
+                    .iter()
+                    .filter(|(runtime, _, _)| *runtime == SupervisorRuntime::Grok)
+                    .count(),
+                2
+            );
+            assert!(grok_run_account_binding(run).is_none());
+            // The present selected primary is discovered read-only as well.
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            // The binding is recorded only after filtering, against the source.
+            let (kept, dropped) = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )?;
+            assert!(dropped.is_empty());
+            assert_eq!(grok_accounts(&kept), vec!["work".to_string()]);
+            assert!(frozen_run_selected_binding("codex-cli", run).is_some());
+            let frozen = grok_run_account_binding(run).context("frozen Grok winner")?;
+            assert_eq!(frozen.account_id, "work");
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_discovery_keeps_the_sole_managed_home_sibling_without_recording() -> Result<()> {
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "vibe-cli",
+                "api-default",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )?;
+            registry.select_complete_revision("vibe-cli", "api-default", None)?;
+            add_complete_account(
+                &registry,
+                "vibe-cli",
+                "managed-sibling",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            let _guard = discovery_harness(registry, root, "vibe-cli");
+            let run = "vibe-sole-managed-home-sibling";
+            let discovered =
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Vibe, Some(run))?;
+            assert_eq!(
+                discovered
+                    .iter()
+                    .map(|(observation, _)| observation.binding.account_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["managed-sibling"]
+            );
+            assert!(discovered.iter().all(|(_, source)| source.is_some()));
+            assert!(
+                crate::account_authority::managed_home_run_account_binding("vibe-cli", run)
+                    .is_none()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn winner_freeze_refuses_a_replaced_authority_and_a_concurrent_winner() -> Result<()> {
+            use crate::account_authority::{frozen_run_selected_binding, grok_run_account_binding};
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let metadata = registry.metadata_path().to_path_buf();
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let run = "winner-freeze-carried-authority";
+            let discovered =
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Grok, Some(run))?;
+            let [(observation, Some(source))] = discovered.as_slice() else {
+                bail!("expected one unbound Grok observation with its source");
+            };
+            assert_eq!(
+                source,
+                &ObservedAccountSource {
+                    authority_id: authority.clone(),
+                    location: ObservedAccountLocation::Registry(metadata),
+                }
+            );
+            // The authority changed between observation and freeze: refused.
+            let replaced = ObservedAccountSource {
+                authority_id: format!("{authority}-previous"),
+                ..source.clone()
+            };
+            let error = freeze_winning_account_selection(run, "grok-cli", observation, &replaced)
+                .expect_err("a replaced authority must not be attached to the observation");
+            assert!(
+                format!("{error:#}").contains("execution authority"),
+                "{error:#}"
+            );
+            assert!(grok_run_account_binding(run).is_none());
+            // A concurrent discovery froze another revision first: refused, and
+            // the winner it froze is kept.
+            let raced = "winner-freeze-concurrent-revision";
+            let other = SelectedAccountBinding {
+                selection_revision: observation.binding.selection_revision + 1,
+                ..observation.binding.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(raced),
+                "grok-cli",
+                Some(authority.clone()),
+                Some(&other),
+                None,
+                None,
+            );
+            let error = freeze_winning_account_selection(raced, "grok-cli", observation, source)
+                .expect_err("a losing observation must not enter selection");
+            assert!(
+                format!("{error:#}").contains("immutable launch binding"),
+                "{error:#}"
+            );
+            assert_eq!(frozen_run_selected_binding("grok-cli", raced), Some(other));
+            // The carried source freezes exactly the observed winner.
+            freeze_winning_account_selection(run, "grok-cli", observation, source)?;
+            let frozen = grok_run_account_binding(run).context("frozen Grok winner")?;
+            assert_eq!(frozen.to_selected_binding(), observation.binding);
+            assert_eq!(frozen.authority_id.as_deref(), Some(authority.as_str()));
+            Ok(())
+        }
+
+        type GrokWorkDiscovery = (
+            CamObserveTestGuard,
+            String,
+            Vec<(SupervisorRuntime, AccountObserveResult)>,
+            ObservedAccountSources,
+        );
+
+        fn grok_work_discovery(run: &str) -> Result<GrokWorkDiscovery> {
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let guard = discovery_harness(registry, root, "grok-cli");
+            let mut observations = Vec::new();
+            let mut sources = Vec::new();
+            for (observation, source) in
+                account_observations_for_launch_runtime_all(SupervisorRuntime::Grok, Some(run))?
+            {
+                let source = source.context("unbound Grok observation carries its source")?;
+                sources.push((SupervisorRuntime::Grok, observation.binding.clone(), source));
+                observations.push((SupervisorRuntime::Grok, observation));
+            }
+            Ok((guard, authority, observations, sources))
+        }
+
+        /// Unbound read-only discovery of the selected Codex primary and every
+        /// Claude account, each with its carried source.
+        fn codex_and_claude_discovery(
+            run: &str,
+        ) -> Result<(
+            Vec<(SupervisorRuntime, AccountObserveResult)>,
+            ObservedAccountSources,
+        )> {
+            let mut discovered = selected_account_observation_for_launch_runtime(
+                SupervisorRuntime::Codex,
+                Some(run),
+            )?
+            .map(|observed| (SupervisorRuntime::Codex, observed))
+            .into_iter()
+            .collect::<Vec<_>>();
+            for observed in account_observations_for_launch_runtime_all(
+                SupervisorRuntime::ClaudeCode,
+                Some(run),
+            )? {
+                discovered.push((SupervisorRuntime::ClaudeCode, observed));
+            }
+            let mut observations = Vec::new();
+            let mut sources = Vec::new();
+            for (runtime, (observation, source)) in discovered {
+                let source = source.context("unbound observation carries its source")?;
+                sources.push((runtime, observation.binding.clone(), source));
+                observations.push((runtime, observation));
+            }
+            Ok((observations, sources))
+        }
+
+        /// Codex primary with a selected account, plus one selected Claude
+        /// account whose observation is UNREADY (models unobserved), and
+        /// populated ambient Claude catalog and usage advertisements.
+        fn unready_claude_harness() -> Result<(CamObserveTestGuard, AdvertisedCatalogSet)> {
+            unready_claude_harness_with(true)
+        }
+
+        /// [`unready_claude_harness`]; without `managed_codex` the Codex
+        /// primary has no stored account and runs on local auth.
+        fn unready_claude_harness_with(
+            managed_codex: bool,
+        ) -> Result<(CamObserveTestGuard, AdvertisedCatalogSet)> {
+            let (root, registry) = isolated_registry();
+            if managed_codex {
+                seed_complete_account(&registry, true);
+            }
+            add_complete_account(
+                &registry,
+                "claude-code",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let claude_prior = crate::selection::built_in_prior_dataset()?
+                .models
+                .into_iter()
+                .find(|prior| {
+                    prior.runtime == runtime_name(SupervisorRuntime::ClaudeCode)
+                        && !prior.prohibited
+                })
+                .context("synthetic advertised Claude prior")?;
+            let observed_ms: u64 = 1_787_240_463_000;
+            let mut advertised = AdvertisedCatalogSet::empty();
+            advertised.claude = Some(
+                crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+                    serde_json::to_vec(&serde_json::json!({
+                        "version": 2,
+                        "fetchedAt": observed_ms,
+                        "catalog": {
+                            "surface": "cc",
+                            "config": {
+                                "models": [{"id": claude_prior.model, "section": "main"}]
+                            }
+                        }
+                    }))?
+                    .as_slice(),
+                    observed_ms,
+                )?,
+            );
+            advertised.claude_usage =
+                Some(crate::runtime_adapter::claude::ClaudeUsageObservation {
+                    windows: vec![
+                        crate::runtime_adapter::claude::ClaudeUsageWindow {
+                            id: "five_hour".to_string(),
+                            window_seconds: 18_000,
+                            remaining_basis_points: 9_000,
+                            reset_time: None,
+                        },
+                        crate::runtime_adapter::claude::ClaudeUsageWindow {
+                            id: "seven_day".to_string(),
+                            window_seconds: 604_800,
+                            remaining_basis_points: 9_000,
+                            reset_time: None,
+                        },
+                    ],
+                    extra_usage_enabled: false,
+                    source_sha256: "6".repeat(64),
+                    observed_at_unix_millis: observed_ms,
+                });
+            let guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
+                registry,
+                adapter: Box::new(SchedulerObserveStub {
+                    id: "codex-cli",
+                    mode: SchedulerObserveStubMode::ObservedModels,
+                }),
+                secondary_adapter: Some(Box::new(SchedulerObserveStub {
+                    id: "claude-code",
+                    mode: SchedulerObserveStubMode::UnobservedModels,
+                })),
+                advertised: None,
+                resolved_auditor: None,
+                _root: root,
+            });
+            Ok((guard, advertised))
+        }
+
+        #[test]
+        fn prepared_selection_drops_an_unready_optional_secondary_but_refuses_a_required_one(
+        ) -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+
+            let (_guard, advertised) = unready_claude_harness()?;
+            let claude = runtime_name(SupervisorRuntime::ClaudeCode);
+
+            // (a) Optional Claude: the prepared entry point freezes the Codex
+            // primary, drops Claude (no binding) and leaves NO Claude catalog,
+            // usage pool or candidate in any selection input.
+            {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("codex-only");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let run = RunId::new("prepared-optional-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )?;
+                assert!(
+                    resolution.selection_preflight_failure.is_none(),
+                    "{:?}",
+                    resolution.selection_preflight_failure
+                );
+                assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+                assert!(frozen_run_selected_binding("codex-cli", run.as_str()).is_some());
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+                assert!(!resolution.decisions.is_empty());
+                for event in &resolution.decisions {
+                    let input = &event.provenance.normalized_input;
+                    assert!(
+                        input
+                            .catalogs
+                            .iter()
+                            .all(|catalog| catalog.runtime != claude),
+                        "a dropped Claude catalog reached selection"
+                    );
+                    assert!(
+                        input.pools.iter().all(|pool| pool.runtime != claude),
+                        "a dropped Claude usage pool reached selection"
+                    );
+                    assert!(event
+                        .provenance
+                        .candidate_set
+                        .iter()
+                        .all(|candidate| candidate.candidate.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .choice
+                        .as_ref()
+                        .is_none_or(|choice| choice.candidate.runtime != claude));
+                }
+            }
+
+            // (b) The same unready Claude, explicitly required by the plan: the
+            // prepared entry point refuses before EITHER managed binding (the
+            // eligible Codex primary included) is recorded.
+            {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("claude-required");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                plan.assignments[0].runtime = Some(SupervisorRuntime::ClaudeCode);
+                let run = RunId::new("prepared-required-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let error = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )
+                .expect_err("a required unready runtime must refuse");
+                assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+                assert!(frozen_run_selected_binding("codex-cli", run.as_str()).is_none());
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_local_auth_selection_suppresses_a_dropped_claude_and_refuses_its_late_choice(
+        ) -> Result<()> {
+            use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
+            use crate::account_authority::{
+                codex_run_account_binding, frozen_run_selected_binding, CodexRunAccountBinding,
+            };
+
+            let _socket = CamAuthoritySocketTestGuard::install(None);
+            let (_guard, advertised) = unready_claude_harness_with(false)?;
+            let claude = runtime_name(SupervisorRuntime::ClaudeCode);
+            let has_claude_catalog = |decisions: &[SupervisorSelectionEvent]| {
+                decisions.iter().any(|event| {
+                    event
+                        .provenance
+                        .normalized_input
+                        .catalogs
+                        .iter()
+                        .any(|catalog| catalog.runtime == claude)
+                })
+            };
+
+            // (a) Local-auth Codex primary: no account observation replaces
+            // the ambient catalogs, so the injected Claude advertisement
+            // reaches selection unless the dropped Claude is suppressed.
+            let auditor = {
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("local-auth-worker");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let mut control_plan = plan.clone();
+                let control =
+                    super::super::super::selection_bridge::initialize_supervisor_selection_with_assessment(
+                        &mut control_plan,
+                        SupervisorRuntime::Codex,
+                        catalog
+                            .as_ref()
+                            .map_err(|_| anyhow!("fixture runtime model catalog"))?,
+                        &admission,
+                        &advertised,
+                        metadata.resolved_objective_profile.as_ref(),
+                        SupervisorQuotaSelectionInput::default(),
+                        None,
+                        &[],
+                        metadata.task_routing_assessment.as_ref(),
+                    )?;
+                assert!(
+                    has_claude_catalog(&control.decisions),
+                    "the injected Claude advertisement must reach unsuppressed selection"
+                );
+                let run = RunId::new("prepared-local-auth-optional-unready-claude")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )?;
+                assert!(
+                    resolution.selection_preflight_failure.is_none(),
+                    "{:?}",
+                    resolution.selection_preflight_failure
+                );
+                assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+                assert_eq!(
+                    codex_run_account_binding(run.as_str()),
+                    Some(CodexRunAccountBinding::LocalAuth)
+                );
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+                assert!(!resolution.decisions.is_empty());
+                assert!(
+                    !has_claude_catalog(&resolution.decisions),
+                    "a dropped Claude advertisement reached selection"
+                );
+                for event in &resolution.decisions {
+                    assert!(event
+                        .provenance
+                        .normalized_input
+                        .pools
+                        .iter()
+                        .all(|pool| pool.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .candidate_set
+                        .iter()
+                        .all(|candidate| candidate.candidate.runtime != claude));
+                    assert!(event
+                        .provenance
+                        .choice
+                        .as_ref()
+                        .is_none_or(|choice| choice.candidate.runtime != claude));
+                }
+                resolution
+                    .decisions
+                    .iter()
+                    .find(|decision| decision.role == AgentRole::Auditor)
+                    .cloned()
+                    .context("resolved Auditor fixture")?
+            };
+
+            // (b) A late Claude choice injected through the resolved-role seam
+            // reaches the fallback guard, which refuses before any fallback
+            // freezes the dropped runtime's provider default.
+            {
+                let mut auditor = auditor;
+                auditor
+                    .provenance
+                    .choice
+                    .as_mut()
+                    .context("Auditor choice")?
+                    .candidate
+                    .runtime = claude.to_string();
+                CAM_OBSERVE_TEST_OVERRIDE.with(|cell| -> Result<()> {
+                    let mut cell = cell.borrow_mut();
+                    let harness = Arc::get_mut(cell.as_mut().context("CAM fixture harness")?)
+                        .context("CAM fixture setup requires exclusive observer custody")?;
+                    harness.resolved_auditor = Some(auditor);
+                    Ok(())
+                })?;
+                let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                    prepared_selection_fixture()?;
+                let mut worker = super::terminal_worker_assignment("local-auth-worker");
+                worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+                plan.assignments = vec![worker];
+                let _routing_policy =
+                    crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+                let run = RunId::new("prepared-local-auth-late-claude-choice")?;
+                let mut request = prepared_codex_request(&repo, &catalog, &admission);
+                request.current_run = Some(&run);
+                let offered = advertised.clone();
+                let error = initialize_supervisor_selection_with_catalog_discovery(
+                    &mut plan,
+                    &mut metadata,
+                    request,
+                    move |_| Ok(offered),
+                )
+                .expect_err("a late choice of a dropped runtime must refuse");
+                assert!(
+                    format!("{error:#}").contains("refusing to freeze its provider default"),
+                    "{error:#}"
+                );
+                assert!(frozen_run_selected_binding("claude-code", run.as_str()).is_none());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_primary_binding_of_another_account() -> Result<()>
+        {
+            use crate::account_authority::frozen_run_selected_binding;
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            add_complete_account(
+                &registry,
+                "claude-code",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let _guard = discovery_harness(registry, root, "claude-code");
+            let run = "prepared-concurrent-primary-other-account";
+            let (observations, sources) = codex_and_claude_discovery(run)?;
+            let observed = observations
+                .iter()
+                .find(|(runtime, _)| *runtime == SupervisorRuntime::Codex)
+                .map(|(_, observation)| observation.binding.clone())
+                .context("carried Codex primary observation")?;
+            // Another caller binds Codex to a DIFFERENT account (same authority)
+            // after discovery and before the binding pass.
+            let other = SelectedAccountBinding {
+                account_id: "concurrent-other".into(),
+                ..observed
+            };
+            record_observed_managed_selection_in(
+                Some(run),
+                "codex-cli",
+                Some(authority),
+                Some(&other),
+                None,
+                None,
+            );
+            assert_eq!(
+                frozen_run_selected_binding("codex-cli", run),
+                Some(other.clone())
+            );
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )
+            .expect_err("a concurrent binding of another account must refuse");
+            assert!(
+                format!("{error:#}").contains("recorded launch binding"),
+                "{error:#}"
+            );
+            // Refused before ANY winner was recorded: the eligible Claude
+            // secondary stays unbound and the concurrent binding is untouched.
+            assert!(frozen_run_selected_binding("claude-code", run).is_none());
+            assert_eq!(frozen_run_selected_binding("codex-cli", run), Some(other));
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_binding_whose_observation_is_unready(
+        ) -> Result<()> {
+            let run = "prepared-concurrent-unready";
+            let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+            let observed = observations[0].1.binding.clone();
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(authority),
+                Some(&observed),
+                None,
+                None,
+            );
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |runtime, _| runtime != SupervisorRuntime::Grok,
+                |_| true,
+            )
+            .expect_err("a concurrent binding of an unready observation must refuse");
+            assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn candidate_availability_failures_mark_the_runtime_unavailable_only_when_all_fail(
+        ) -> Result<()> {
+            let (_root, registry) = isolated_registry();
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            let complete = registry.list_complete_accounts("claude-code")?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id_for(registry.metadata_path()),
+                location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+            };
+            // Every candidate removed or replaced since listing: unavailable.
+            let error = observe_policy_candidates(
+                "claude-code",
+                None,
+                complete.clone(),
+                &source,
+                |account| {
+                    Err(classify_registry_candidate_observe_error(
+                        if account.id == "work" {
+                            CamError::StaleAccount {
+                                account_id: account.id.clone(),
+                            }
+                        } else {
+                            CamError::UnknownAccount(account.id.clone())
+                        },
+                    ))
+                },
+            )
+            .expect_err("no candidate was observable");
+            assert!(runtime_accounts_unavailable(&error), "{error:#}");
+            // Any other failure (authority, provider, configuration) stays fatal.
+            let error =
+                observe_policy_candidates("claude-code", None, complete, &source, |account| {
+                    Err(classify_registry_candidate_observe_error(
+                        if account.id == "work" {
+                            CamError::StaleAccount {
+                                account_id: account.id.clone(),
+                            }
+                        } else {
+                            CamError::ConfigRead {
+                                provider: "claude-code".into(),
+                                reason: "authority refused".into(),
+                            }
+                        },
+                    ))
+                })
+                .expect_err("no candidate was observable");
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn a_fatal_candidate_error_is_not_masked_by_a_healthy_sibling() -> Result<()> {
+            let (_root, registry) = isolated_registry();
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            let complete = registry.list_complete_accounts("claude-code")?;
+            let source = ObservedAccountSource {
+                authority_id: authority_id_for(registry.metadata_path()),
+                location: ObservedAccountLocation::Registry(registry.metadata_path().to_path_buf()),
+            };
+            // A healthy observation followed by a typed registry access
+            // denial: the denial propagates through the registry classifier
+            // with its original typed cause instead of being discarded or
+            // flattened to text.
+            let mut calls = 0;
+            let error = observe_policy_candidates(
+                "claude-code",
+                None,
+                complete.clone(),
+                &source,
+                |account| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(account_observation_fixture("claude-code", &account.id))
+                    } else {
+                        Err(classify_registry_candidate_observe_error(CamError::Io(
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "synthetic authority access denied",
+                            ),
+                        )))
+                    }
+                },
+            )
+            .expect_err("a fatal sibling failure must not be masked");
+            assert_eq!(calls, 2);
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("synthetic authority access denied"),
+                "{error:#}"
+            );
+            assert!(
+                error.chain().any(|cause| cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)),
+                "the typed PermissionDenied cause must survive: {error:#}"
+            );
+            assert!(
+                matches!(
+                    error.downcast_ref::<CamError>(),
+                    Some(CamError::Io(io)) if io.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "the typed registry error must survive: {error:#}"
+            );
+            // A provider mismatch after a healthy observation is fatal too.
+            let mut calls = 0;
+            let error =
+                observe_policy_candidates("claude-code", None, complete, &source, |account| {
+                    calls += 1;
+                    let provider = if calls == 1 {
+                        "claude-code"
+                    } else {
+                        "grok-cli"
+                    };
+                    Ok(account_observation_fixture(provider, &account.id))
+                })
+                .expect_err("a provider mismatch must not be masked");
+            assert!(!runtime_accounts_unavailable(&error), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("different provider"),
+                "{error:#}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_concurrently_bound_eligible_sibling_is_kept_not_re_resolved() -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            for account in ["work", "spare"] {
+                add_complete_account(
+                    &registry,
+                    "claude-code",
+                    account,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )?;
+            }
+            registry.select_complete_revision("claude-code", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let _guard = discovery_harness(registry, root, "claude-code");
+            let run = "prepared-concurrent-eligible-sibling";
+            let (observations, sources) = codex_and_claude_discovery(run)?;
+            // The unbound lookup runs before the concurrent insertion.
+            let stale_unbound = super::super::super::selection_bridge::unbound_observed_runtimes(
+                &observations,
+                |runtime| {
+                    super::super::super::selection_bridge::immutable_bound_account(runtime, run)
+                },
+            );
+            assert!(stale_unbound.contains(&SupervisorRuntime::ClaudeCode));
+            // Another caller binds the eligible non-default sibling.
+            let spare = observations
+                .iter()
+                .find(|(runtime, observation)| {
+                    *runtime == SupervisorRuntime::ClaudeCode
+                        && observation.binding.account_id == "spare"
+                })
+                .map(|(_, observation)| observation.binding.clone())
+                .context("observed Claude sibling")?;
+            record_observed_managed_selection_in(
+                Some(run),
+                "claude-code",
+                Some(authority),
+                Some(&spare),
+                None,
+                None,
+            );
+            let (kept, dropped) = bind_launch_accounts_from_unbound(
+                observations,
+                &sources,
+                run,
+                stale_unbound,
+                None,
+                || Ok(Vec::new()),
+                |_, _| true,
+                |_| true,
+            )?;
+            assert!(dropped.is_empty());
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", run),
+                Some(spare.clone())
+            );
+            let kept_claude: Vec<_> = kept
+                .iter()
+                .filter(|(runtime, _)| *runtime == SupervisorRuntime::ClaudeCode)
+                .map(|(_, observation)| observation.binding.clone())
+                .collect();
+            assert_eq!(kept_claude, vec![spare]);
+            assert!(frozen_run_selected_binding("codex-cli", run).is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn unavailable_runtimes_refuse_when_required_and_drop_when_optional() -> Result<()> {
+            let mut plan = super::test_plan();
+            plan.assignments = vec![super::terminal_worker_assignment("codex-only")];
+            let required = |plan: &SupervisorPlan| {
+                let plan = plan.clone();
+                move |runtime| {
+                    prepared_selection_requires_runtime(&plan, SupervisorRuntime::Codex, runtime)
+                }
+            };
+            let dropped = refuse_required_unavailable_runtimes(
+                vec![SupervisorRuntime::ClaudeCode],
+                required(&plan),
+            )?;
+            assert_eq!(dropped, vec![SupervisorRuntime::ClaudeCode]);
+            let mut advertised = AdvertisedCatalogSet::empty();
+            advertised.claude_usage =
+                Some(crate::runtime_adapter::claude::ClaudeUsageObservation {
+                    windows: Vec::new(),
+                    extra_usage_enabled: false,
+                    source_sha256: "6".repeat(64),
+                    observed_at_unix_millis: 1,
+                });
+            suppress_dropped_runtime_advertisements(&mut advertised, &dropped);
+            assert!(advertised.claude.is_none() && advertised.claude_usage.is_none());
+            refuse_dropped_runtime_launch(&plan, &[], &dropped)?;
+            let mut claude_assigned = plan.clone();
+            claude_assigned.assignments[0].runtime = Some(SupervisorRuntime::ClaudeCode);
+            assert!(refuse_dropped_runtime_launch(&claude_assigned, &[], &dropped).is_err());
+            let error = refuse_required_unavailable_runtimes(
+                vec![SupervisorRuntime::ClaudeCode],
+                required(&claude_assigned),
+            )
+            .expect_err("a required unavailable runtime must refuse");
+            assert!(format!("{error:#}").contains("unavailable"), "{error:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_primary_outside_quota_scope_is_refused_without_recording() -> Result<()> {
+            use crate::account_authority::frozen_run_selected_binding;
+            use crate::optimizer::{
+                ids::RuntimeSlug,
+                quota_pools::{
+                    AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity,
+                    PoolKind, QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+                },
+            };
+
+            let (root, registry) = isolated_registry();
+            seed_complete_account(&registry, true);
+            let _guard = discovery_harness(registry, root, "grok-cli");
+            let run = "prepared-primary-outside-quota-scope";
+            let (observations, sources, unavailable) =
+                prepared_account_observations_for_selection(SupervisorRuntime::Codex, Some(run))?;
+            assert!(unavailable.is_empty());
+            assert!(observations.iter().any(|(runtime, observation)| {
+                *runtime == SupervisorRuntime::Codex && observation.binding.account_id == "work"
+            }));
+            // Discovery recorded nothing for the selected primary.
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            let repo = tempfile::tempdir()?;
+            let quota_context = crate::supervise::LiveQuotaSelectionContext {
+                repo: repo.path().to_path_buf(),
+                relative_path: PathBuf::from("config/operator-quota.json"),
+                config: QuotaConfig {
+                    version: QUOTA_CONFIG_VERSION,
+                    pools: vec![EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("codex")?,
+                        account: AccountId::new("operator-other")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(10),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    }],
+                },
+            };
+            let plan = super::test_plan();
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                Some(&quota_context),
+                || Ok(Vec::new()),
+                |_, _| true,
+                |runtime| {
+                    prepared_selection_requires_runtime(&plan, SupervisorRuntime::Codex, runtime)
+                },
+            )
+            .expect_err("an out-of-scope selected primary must be refused");
+            assert!(
+                format!("{error:#}").contains("operator quota scope"),
+                "{error:#}"
+            );
+            assert!(frozen_run_selected_binding("codex-cli", run).is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_an_ineligible_only_runtime_without_recording() -> Result<()> {
+            let run = "prepared-ineligible-only-runtime";
+            let (_guard, _, observations, sources) = grok_work_discovery(run)?;
+            let error = bind_unbound_launch_accounts(
+                observations,
+                &sources,
+                Some(run),
+                None,
+                || Ok(Vec::new()),
+                |runtime, _| runtime != SupervisorRuntime::Grok,
+                |_| true,
+            )
+            .expect_err("an unready sole account must not be frozen");
+            assert!(format!("{error:#}").contains("launch-ready"), "{error:#}");
+            assert!(crate::account_authority::grok_run_account_binding(run).is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_selection_refuses_a_concurrent_binding_of_another_revision_or_authority(
+        ) -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            for (run, drift) in [
+                ("prepared-concurrent-revision", "revision"),
+                ("prepared-concurrent-authority", "authority"),
+                ("prepared-concurrent-identical", "none"),
+            ] {
+                let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+                let observed = observations[0].1.binding.clone();
+                let (binding, recorded_authority) = match drift {
+                    "revision" => (
+                        SelectedAccountBinding {
+                            selection_revision: observed.selection_revision + 1,
+                            ..observed.clone()
+                        },
+                        authority.clone(),
+                    ),
+                    "authority" => (observed.clone(), format!("{authority}-concurrent")),
+                    _ => (observed.clone(), authority.clone()),
+                };
+                // Another caller binds the runtime after discovery.
+                record_observed_managed_selection_in(
+                    Some(run),
+                    "grok-cli",
+                    Some(recorded_authority),
+                    Some(&binding),
+                    None,
+                    None,
+                );
+                let result = bind_unbound_launch_accounts(
+                    observations,
+                    &sources,
+                    Some(run),
+                    None,
+                    || Ok(Vec::new()),
+                    |_, _| true,
+                    |_| true,
+                );
+                if drift == "none" {
+                    assert_eq!(result?.0.len(), 1);
+                } else {
+                    let error = result.expect_err("a mismatched concurrent winner must refuse");
+                    assert!(
+                        format!("{error:#}").contains("recorded launch binding"),
+                        "{drift}: {error:#}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn normal_intake_refuses_a_concurrent_freeze_under_another_authority() -> Result<()> {
+            let run = "normal-intake-concurrent-authority";
+            let (_guard, authority, observations, sources) = grok_work_discovery(run)?;
+            let observed = observations[0].1.binding.clone();
+            // Identical tuple, frozen concurrently under another authority.
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(format!("{authority}-concurrent")),
+                Some(&observed),
+                None,
+                None,
+            );
+            let error = require_bound_carried_authority(
+                SupervisorRuntime::Grok,
+                run,
+                &observed,
+                Some(&sources),
+            )
+            .expect_err("the original carried authority must be required");
+            assert!(
+                format!("{error:#}").contains("different execution authority"),
+                "{error:#}"
+            );
+            let same = "normal-intake-concurrent-same-authority";
+            record_observed_managed_selection_in(
+                Some(same),
+                "grok-cli",
+                Some(authority),
+                Some(&observed),
+                None,
+                None,
+            );
+            require_bound_carried_authority(
+                SupervisorRuntime::Grok,
+                same,
+                &observed,
+                Some(&sources),
+            )?;
+            Ok(())
+        }
+
+        #[test]
+        fn metadata_only_freeze_refuses_a_concurrent_insert_winner() -> Result<()> {
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let (root, registry) = isolated_registry();
+            add_complete_account(
+                &registry,
+                "grok-cli",
+                "work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.select_complete_revision("grok-cli", "work", None)?;
+            let authority = authority_id_for(registry.metadata_path());
+            let selected = registry
+                .selected_binding("grok-cli")?
+                .context("selected Grok binding")?;
+            let run = "metadata-only-concurrent-winner";
+            let other = SelectedAccountBinding {
+                selection_revision: selected.selection_revision + 1,
+                ..selected.clone()
+            };
+            record_observed_managed_selection_in(
+                Some(run),
+                "grok-cli",
+                Some(authority),
+                Some(&other),
+                None,
+                None,
+            );
+            let error = freeze_selected_binding_from_registry(
+                Some(run),
+                "grok-cli",
+                &registry,
+                Some(&selected),
+            )
+            .expect_err("a concurrent insert winner must be refused");
+            assert!(format!("{error:#}").contains("lost the run"), "{error:#}");
+            assert_eq!(
+                crate::account_authority::frozen_run_selected_binding("grok-cli", run),
+                Some(other)
+            );
+            // The empty observation stays a no-op for a non-Codex provider.
+            freeze_selected_binding_from_registry(Some(run), "grok-cli", &registry, None)?;
+            // An unraced selection is recorded and winner-checked.
+            let fresh = "metadata-only-unraced";
+            freeze_selected_binding_from_registry(
+                Some(fresh),
+                "grok-cli",
+                &registry,
+                Some(&selected),
+            )?;
+            assert_eq!(
+                crate::account_authority::frozen_run_selected_binding("grok-cli", fresh),
+                Some(selected)
+            );
+            drop(root);
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_discovery_for_a_bound_run_refuses_a_different_authority_or_binding() -> Result<()>
+        {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, frozen_run_selected_binding,
+            };
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _ambient = activate_stub(true, SchedulerObserveStubMode::ObserveError);
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let _attached = TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+            let freeze = |run: &str, authority: String, binding: &SelectedAccountBinding| {
+                record_observed_managed_selection_in(
+                    Some(run),
+                    "claude-code",
+                    Some(authority),
+                    Some(binding),
+                    None,
+                    None,
+                );
+            };
+            // Bound under another authority: the active catalog is not adopted.
+            let replaced = "vm-cam-bound-replaced-authority";
+            freeze(
+                replaced,
+                format!("{}-previous", catalog.authority_id),
+                &catalog.binding,
+            );
+            assert!(account_observations_for_selection(
+                SupervisorRuntime::ClaudeCode,
+                Some(replaced)
+            )
+            .is_err());
+            // Bound to another revision under the same authority: refused, and
+            // the frozen binding is never rewritten.
+            let drifted = "vm-cam-bound-drifted-binding";
+            let other = SelectedAccountBinding {
+                selection_revision: catalog.binding.selection_revision + 1,
+                ..catalog.binding.clone()
+            };
+            freeze(drifted, catalog.authority_id.clone(), &other);
+            assert!(account_observations_for_selection(
+                SupervisorRuntime::ClaudeCode,
+                Some(drifted)
+            )
+            .is_err());
+            assert!(account_observation_for_launch_runtime(
+                SupervisorRuntime::ClaudeCode,
+                Some(drifted)
+            )
+            .is_err());
+            assert_eq!(
+                frozen_run_selected_binding("claude-code", drifted),
+                Some(other)
+            );
+            // An exact match re-observes the catalog.
+            let exact = "vm-cam-bound-exact";
+            freeze(exact, catalog.authority_id.clone(), &catalog.binding);
+            assert_eq!(
+                account_observations_for_selection(SupervisorRuntime::ClaudeCode, Some(exact))?,
+                vec![vm_cam_observation_from_catalog(&catalog)?]
+            );
+            for run in [replaced, drifted, exact] {
+                admit_claude_run_account_binding(run, None);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn claude_launch_freeze_never_overwrites_an_existing_run_binding() -> Result<()> {
+            use crate::account_authority::{
+                admit_claude_run_account_binding, claude_run_account_binding,
+                FrozenClaudeSelectedBinding,
+            };
+
+            let run = "claude-binding-preserved";
+            let pinned = FrozenClaudeSelectedBinding {
+                authority_socket: None,
+                authority_id: None,
+                provider_id: "claude-code".to_owned(),
+                account_id: "pinned-b".to_owned(),
+                account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+                selection_revision: 3,
+            };
+            admit_claude_run_account_binding(run, Some(pinned.clone()));
+            // The provider default is never consulted for an already bound run.
+            freeze_selected_claude_launch_binding(Some(run))?;
+            assert_eq!(claude_run_account_binding(run), Some(pinned));
+            admit_claude_run_account_binding(run, None);
+            Ok(())
+        }
+
+        #[test]
+        fn worker_launch_on_a_non_default_sibling_keeps_the_revision_and_the_lens_binding_check(
+        ) -> Result<()> {
+            use crate::account_authority::auto_selection::validate_frozen_selection;
+            use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+            let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let harness =
+                captured_cam_observe_test_harness().context("CAM fixture harness is installed")?;
+            let registry = &harness.registry;
+            registry.begin_add(
+                "codex-cli",
+                "personal",
+                "Personal",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )?;
+            registry.complete_add("codex-cli", "personal")?;
+            let default = registry
+                .selected_binding("codex-cli")?
+                .context("provider default account")?;
+            assert_eq!(default.account_id, "work");
+            // Intake froze the non-default sibling while the default stays `work`.
+            let sibling = registry.complete("codex-cli", "personal")?;
+            let frozen = SelectedAccountBinding {
+                provider_id: "codex-cli".into(),
+                account_id: sibling.id,
+                account_incarnation: sibling.account_incarnation,
+                selection_revision: registry.selection_revision("codex-cli")?,
+            };
+            // The Worker launch resolves and leases exactly that account.
+            validate_frozen_selection(registry, &frozen)?;
+            let lease = registry.acquire_launch_use(&frozen)?;
+            let selected_after = registry
+                .selected_binding("codex-cli")?
+                .context("provider default after launch")?;
+            assert_eq!(
+                selected_after, default,
+                "the default account is not promoted"
+            );
+            assert_eq!(
+                registry.selection_revision("codex-cli")?,
+                frozen.selection_revision,
+                "the launch must not bump the provider selection revision"
+            );
+            // Intake froze the sibling for this run against the fixture
+            // registry's execution authority, exactly as production records it.
+            let run = "worker-then-lens";
+            crate::account_authority::record_observed_codex_selection_from_source(
+                Some(run),
+                "codex-cli",
+                Some(authority_id_for(registry.metadata_path())),
+                Some(&frozen),
+                None,
+            );
+            // The live lens re-observes the frozen sibling and passes the full
+            // binding check against the run's frozen binding.
+            let observed =
+                account_observation_for_frozen_binding(SupervisorRuntime::Codex, run, &frozen)?;
+            assert_eq!(
+                crate::selection::routing_policy::AccountBinding::from(&observed.binding),
+                crate::selection::routing_policy::AccountBinding::from(&frozen)
+            );
+            drop(lease);
+            Ok(())
         }
 
         #[test]
@@ -18414,10 +25606,29 @@ mod selection_policy_tests {
                         .as_path()
                     )
                 );
-                // A stale incarnation or missing data dir freezes no managed home,
-                // which launch (and winning-account freezing) refuses.
+                // Insert-only: a later stale or empty observation neither
+                // replaces nor clears the frozen managed home.
                 let mut stale = winner.clone();
                 stale.account_incarnation = "recreated".into();
+                record_observed_managed_selection_in(
+                    Some(run),
+                    provider,
+                    None,
+                    Some(&stale),
+                    None,
+                    Some(data.path()),
+                );
+                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
+                assert_eq!(
+                    crate::account_authority::managed_home_run_account_binding(provider, run),
+                    Some(frozen)
+                );
+                // Only explicit cleanup clears it; a stale incarnation then
+                // freezes no managed home, which launch (and winning-account
+                // freezing) refuses.
+                crate::account_authority::admit_managed_home_run_account_binding(
+                    provider, run, None,
+                );
                 record_observed_managed_selection_in(
                     Some(run),
                     provider,
@@ -18430,10 +25641,8 @@ mod selection_policy_tests {
                     crate::account_authority::managed_home_run_account_binding(provider, run)
                         .is_some_and(|frozen| frozen.managed_home.is_none())
                 );
-                record_observed_managed_selection_in(Some(run), provider, None, None, None, None);
-                assert!(
-                    crate::account_authority::managed_home_run_account_binding(provider, run)
-                        .is_none()
+                crate::account_authority::admit_managed_home_run_account_binding(
+                    provider, run, None,
                 );
             }
             Ok(())
@@ -19562,6 +26771,44 @@ mod run_scoped_replan_scheduler_tests {
         EscalationProposal, EscalationProposalKind, RunEscalationLedger,
     };
 
+    #[test]
+    fn contract_first_scheduler_pauses_failed_lane_only_for_safe_frozen_revision() -> Result<()> {
+        let contract = contract_first::ContractFirst {
+            contract_wave: "freeze".into(),
+            parallel_impl_wave: BTreeMap::from([("lane".into(), vec![vec!["true".into()]])]),
+            frozen_contract_paths: vec!["checks".into()],
+            contract_checks: vec![vec!["true".into()]],
+            discover_semantic_contracts: false,
+        };
+        let mut ledger = RunEscalationLedger::new();
+        ledger.ingest_idempotent(EscalationProposal {
+            proposal_id: "revision-needed".into(),
+            origin_assignment_id: "lane".into(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "The frozen check needs a new case".into(),
+            evidence: Vec::new(),
+            suggested_paths: vec!["checks/case.sh".into()],
+            blocking: true,
+        })?;
+        assert!(!should_pause_for_human(
+            true,
+            Some(&contract),
+            true,
+            &ledger
+        ));
+        ledger.request_human_decision("revision-needed", "Approve the changed case".into())?;
+        assert!(should_pause_for_human(true, Some(&contract), true, &ledger));
+        assert!(!should_pause_for_human(
+            true,
+            Some(&contract),
+            false,
+            &ledger
+        ));
+        assert!(!should_pause_for_human(true, None, true, &ledger));
+        Ok(())
+    }
+
     fn minimal_assignment(id: &str, paths: &[&str]) -> OrchestratorAssignment {
         serde_json::from_value(serde_json::json!({
             "id": id,
@@ -19887,6 +27134,736 @@ mod run_scoped_replan_scheduler_tests {
         )
         .expect_err("missing plan-revision prerequisite must fail closed");
         assert!(format!("{err:#}").contains("missing plan-revision prerequisite"));
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_admission_enforces_depends_on_order_and_resume() -> Result<()> {
+        let planner_note = |id: &str, path: &str, deps: &[&str]| -> String {
+            let contract = serde_json::json!({
+                "verification_contract": {
+                    "kind": "post_work_verification",
+                    "contract": {
+                        "paths": [path],
+                        "execution_assignment": {
+                            "id": id,
+                            "phase": "execution",
+                            "role": "worker",
+                            "role_category": "non_delegating_terminal_worker",
+                            "task_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                        },
+                        "planner": {
+                            "run_id": "wave-run",
+                            "new_files": [path],
+                            "depends_on": deps,
+                            "assignment_set_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "tag": ""
+                        }
+                    }
+                }
+            });
+            format!("mars-preclaim-v1:{contract}")
+        };
+        let plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Wave admission test",
+            "assignments": [
+                {
+                    "id": "schema",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/schema.py"],
+                    "notes": planner_note("schema", "src/schema.py", &[])
+                },
+                {
+                    "id": "impl",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/impl.py"],
+                    "notes": planner_note("impl", "src/impl.py", &["schema"])
+                },
+                {
+                    "id": "tests",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["tests/test_impl.py"],
+                    "notes": planner_note("tests", "tests/test_impl.py", &["impl"])
+                }
+            ]
+        }))?;
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "schema".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "impl".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 1,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "tests".to_string(),
+                parent_assignment_id: None,
+                depth: 2,
+                flattened_index: 2,
+            },
+        ];
+
+        // Fresh run: `impl` and `tests` cannot be admitted before `schema` completes, even when
+        // their paths are completely disjoint and concurrency > 1.
+        let progress = SchedulerProgress::new(3, 4);
+        let mut pending: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+        let first = select_ready_nonoverlapping_assignment_with_revisions(
+            &pending,
+            &schedule,
+            &progress.indexed_outcomes,
+            &plan,
+            std::iter::empty(),
+            &progress.plan_revisions,
+        )?;
+        assert_eq!(first, Some(0), "only schema may be admitted in wave 0");
+        pending.remove(&0);
+        // While `schema` is active/incomplete, neither `impl` nor `tests` may be admitted.
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &pending,
+                &schedule,
+                &progress.indexed_outcomes,
+                &plan,
+                [0].into_iter(),
+                &progress.plan_revisions,
+            )?,
+            None,
+            "impl and tests must remain blocked while schema is active"
+        );
+
+        // Simulate resume after `schema` completed in Wave 0 and run paused before `impl` / `tests`.
+        let mut resumed_progress = SchedulerProgress::new(3, 4);
+        resumed_progress.indexed_outcomes[0] = Some(succeeded_outcome("schema"));
+        let resumed_pending: BTreeSet<usize> = [1, 2].into_iter().collect();
+        let next = select_ready_nonoverlapping_assignment_with_revisions(
+            &resumed_pending,
+            &schedule,
+            &resumed_progress.indexed_outcomes,
+            &plan,
+            std::iter::empty(),
+            &resumed_progress.plan_revisions,
+        )?;
+        assert_eq!(
+            next,
+            Some(1),
+            "impl becomes ready after schema completes on resume"
+        );
+        let only_tests: BTreeSet<usize> = [2].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_tests,
+                &schedule,
+                &resumed_progress.indexed_outcomes,
+                &plan,
+                [1].into_iter(),
+                &resumed_progress.plan_revisions,
+            )?,
+            None,
+            "tests must remain blocked until impl completes"
+        );
+        resumed_progress.indexed_outcomes[1] = Some(succeeded_outcome("impl"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_tests,
+                &schedule,
+                &resumed_progress.indexed_outcomes,
+                &plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+            )?,
+            Some(2),
+            "tests becomes ready once impl completes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hand_written_depends_on_plan_loads_normalizes_and_enforces_fresh_and_resumed_admission(
+    ) -> Result<()> {
+        let raw_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Hand-written depends_on end-to-end test",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+
+        // Load through the real plan parser (no planner notes).
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&raw_plan)?;
+        assert!(loaded.plan.assignments.iter().all(|a| a.notes.is_none()));
+        assert_eq!(
+            loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        assert!(
+            release_assignment_resources_after_completion_with_metadata(
+                &loaded.plan,
+                &loaded.plan_metadata.assignment_schedule,
+                &loaded.assignment_metadata,
+                1,
+            ),
+            "preserved non-contract depends_on must enable per-assignment resource release"
+        );
+
+        // Normalized plan serialization must preserve hand-written depends_on and dependency_waves.
+        let archived_plan = supervisor_plan_value(
+            &loaded.plan,
+            &loaded.consultant,
+            &loaded.assignment_metadata,
+            &loaded.plan_metadata,
+        )?;
+        let archived_assignments = archived_plan
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("normalized hand-written plan missing assignments")?;
+        assert_eq!(archived_assignments[0].get("depends_on"), None);
+        assert_eq!(
+            archived_assignments[1].get("depends_on"),
+            Some(&serde_json::json!(["a"]))
+        );
+        assert_eq!(
+            archived_plan.get("dependency_waves"),
+            Some(&serde_json::json!([["a"], ["b"]]))
+        );
+
+        // Fresh scheduler initialization populates plan_dependency_edges without hand-injection.
+        let mut fresh_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        fresh_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &loaded.assignment_metadata,
+            Some(&loaded.plan_metadata),
+            None,
+        )?;
+        let schedule = &loaded.plan_metadata.assignment_schedule;
+        let mut pending: BTreeSet<usize> = [0, 1].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            Some(0),
+            "only `a` may be admitted in wave 0 on a fresh run"
+        );
+        pending.remove(&0);
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                [0].into_iter(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            None,
+            "`b` must NOT be admitted before `a` succeeds on a fresh run"
+        );
+
+        // Once `a` succeeds, `b` IS admitted.
+        fresh_progress.indexed_outcomes[0] = Some(succeeded_outcome("a"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &pending,
+                schedule,
+                &fresh_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &fresh_progress.plan_revisions,
+                &fresh_progress.plan_dependency_edges,
+            )?,
+            Some(1),
+            "`b` must be admitted after `a` succeeds on a fresh run"
+        );
+
+        // If `a` fails, `b` IS suppressed.
+        let mut failed_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        failed_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &loaded.assignment_metadata,
+            Some(&loaded.plan_metadata),
+            None,
+        )?;
+        let mut failed_a = succeeded_outcome("a");
+        failed_a.assignment_failed = true;
+        if let Some(report) = failed_a.report.as_mut() {
+            report.accepted = false;
+            report.rejected = true;
+            report.status = ReviewStatus::Rejected;
+        }
+        failed_progress.indexed_outcomes[0] = Some(failed_a);
+        let mut failed_pending: BTreeSet<usize> = [1].into_iter().collect();
+        let mut suppressed = Vec::new();
+        suppress_failed_descendants_with_revisions_and_edges(
+            &mut failed_pending,
+            &mut failed_progress.indexed_outcomes,
+            &loaded.plan,
+            schedule,
+            &failed_progress.plan_revisions,
+            &failed_progress.plan_dependency_edges,
+            |assignment, prereq| {
+                suppressed.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(failed_pending.is_empty());
+        assert_eq!(suppressed, vec![("b".to_string(), "a".to_string())]);
+
+        // Resumed scheduler restores edges from archived_plan even with empty AssignmentMetadata.
+        let mut resumed_progress = SchedulerProgress::new(loaded.plan.assignments.len(), 4);
+        resumed_progress.install_plan_dependency_edges(
+            &loaded.plan,
+            &AssignmentMetadata::new(),
+            Some(&loaded.plan_metadata),
+            Some(&archived_plan),
+        )?;
+        let only_b: BTreeSet<usize> = [1].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &only_b,
+                schedule,
+                &resumed_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+                &resumed_progress.plan_dependency_edges,
+            )?,
+            None,
+            "`b` must remain blocked on resume before `a` succeeds"
+        );
+        resumed_progress.indexed_outcomes[0] = Some(succeeded_outcome("a"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+                &only_b,
+                schedule,
+                &resumed_progress.indexed_outcomes,
+                &loaded.plan,
+                std::iter::empty(),
+                &resumed_progress.plan_revisions,
+                &resumed_progress.plan_dependency_edges,
+            )?,
+            Some(1),
+            "`b` must become ready on resume once `a` succeeded"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_only_re_audit_projection_clears_depends_on_and_ignores_planner_edges() -> Result<()>
+    {
+        let make_operation = |source_run_id: &str| -> Result<EvidenceOnlyReauditPlan> {
+            Ok(EvidenceOnlyReauditPlan {
+                source_run_id: RunId::new(source_run_id)?,
+                assignment_id: "b".to_string(),
+                attempt: 1,
+                preserved_candidate_binding: CandidateValidationBinding {
+                    version: 1,
+                    agent_id: "b".to_string(),
+                    primary_head: Some("1".repeat(40)),
+                    agent_head: Some("2".repeat(40)),
+                    merge_base: Some("1".repeat(40)),
+                    diff_oid: "3".repeat(40),
+                },
+            })
+        };
+
+        // Case 1: Hand-written plan with `b` depending on `a`.
+        let hand_written_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Hand-written depends_on re-audit source",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+        let hw_loaded = plan_api::parse_supervisor_plan_with_consultant(&hand_written_plan)?;
+        assert_eq!(
+            hw_loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        let hw_source_b = hw_loaded.plan.assignments[1].clone();
+        let hw_reaudit = plan_api::project_evidence_only_reaudit_plan(
+            hw_loaded,
+            hw_source_b,
+            None,
+            make_operation("reaudit-handwritten-depends-on")?,
+            None,
+        )?;
+        assert_eq!(hw_reaudit.plan.assignments.len(), 1);
+        assert_eq!(hw_reaudit.plan.assignments[0].id, "b");
+        assert!(
+            hw_reaudit.assignment_metadata.depends_on.is_empty(),
+            "retain_assignment must clear cross-assignment depends_on in single-assignment projection"
+        );
+        let hw_report_value = plan_api::supervisor_plan_report_value(
+            &hw_reaudit.plan,
+            &hw_reaudit.consultant,
+            &hw_reaudit.assignment_metadata,
+            &hw_reaudit.plan_metadata,
+        )?;
+        let hw_assignments = hw_report_value
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("hand-written re-audit plan report missing assignments")?;
+        assert_eq!(hw_assignments.len(), 1);
+        assert_eq!(hw_assignments[0].get("depends_on"), None);
+        assert_eq!(hw_report_value.get("dependency_waves"), None);
+        let mut hw_progress = SchedulerProgress::new(hw_reaudit.plan.assignments.len(), 1);
+        hw_progress.install_plan_dependency_edges(
+            &hw_reaudit.plan,
+            &hw_reaudit.assignment_metadata,
+            Some(&hw_reaudit.plan_metadata),
+            Some(&hw_report_value),
+        )?;
+        assert!(hw_progress.plan_dependency_edges.is_empty());
+        let only_zero: BTreeSet<usize> = [0].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                &only_zero,
+                &hw_reaudit.plan_metadata.assignment_schedule,
+                &hw_progress.indexed_outcomes,
+                &hw_reaudit.plan,
+                std::iter::empty(),
+                &hw_progress.plan_revisions,
+                &hw_progress.plan_dependency_edges,
+                true,
+            )?,
+            Some(0),
+            "hand-written re-audit assignment must be immediately ready"
+        );
+        let hw_reparsed =
+            plan_api::parse_supervisor_plan_with_consultant(&hw_report_value.to_string())?;
+        assert!(hw_reparsed.assignment_metadata.depends_on.is_empty());
+
+        // Case 2: Planner-bound source notes carrying both `depends_on` and `plan_depends_on`.
+        let planner_note = |id: &str, path: &str, depends_on: &[&str]| -> String {
+            let contract = serde_json::json!({
+                "verification_contract": {
+                    "kind": "post_work_verification",
+                    "contract": {
+                        "paths": [path],
+                        "execution_assignment": {
+                            "id": id,
+                            "phase": "execution",
+                            "role": "worker",
+                            "role_category": "non_delegating_terminal_worker",
+                            "task_sha256": "c".repeat(64)
+                        },
+                        "planner": {
+                            "run_id": "planner-source-run",
+                            "new_files": [],
+                            "depends_on": depends_on,
+                            "plan_depends_on": {
+                                "b": ["a"]
+                            },
+                            "assignment_set_sha256": "a".repeat(64),
+                            "tag": "b".repeat(64)
+                        }
+                    }
+                }
+            });
+            format!("{}{}", post_work_verification::PREFIX, contract)
+        };
+        let planner_note_a = planner_note("a", "src/a.py", &[]);
+        let planner_note_b = planner_note("b", "src/b.py", &["a"]);
+        let planner_bound_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Planner-bound depends_on re-audit source",
+            "review_lenses": [{
+                "id": "diff-review",
+                "backend": {
+                    "kind": "model",
+                    "backend_id": "auditor-alpha",
+                    "model": "model-alpha"
+                },
+                "information_scope": "output_report_only"
+            }],
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "task": "Implement a",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "notes": planner_note_a
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "task": "Implement b",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"],
+                    "notes": planner_note_b
+                }
+            ]
+        })
+        .to_string();
+        let pb_loaded = plan_api::parse_supervisor_plan_with_consultant(&planner_bound_plan)?;
+        assert_eq!(
+            pb_loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        let pb_source_b = pb_loaded.plan.assignments[1].clone();
+        let pb_reaudit = plan_api::project_evidence_only_reaudit_plan(
+            pb_loaded,
+            pb_source_b,
+            None,
+            make_operation("reaudit-planner-depends-on")?,
+            None,
+        )?;
+        assert_eq!(pb_reaudit.plan.assignments.len(), 1);
+        assert_eq!(pb_reaudit.plan.assignments[0].id, "b");
+        assert_eq!(
+            pb_reaudit.plan.assignments[0].notes.as_deref(),
+            Some(planner_note_b.as_str()),
+            "re-audit projection must preserve verbatim authenticated planner contract notes"
+        );
+        let preserved_contract =
+            post_work_verification::declaration(&pb_reaudit.plan.assignments[0])?
+                .context("preserved planner contract must remain parseable")?;
+        let preserved_planner = preserved_contract
+            .planner()
+            .context("preserved contract must retain planner binding")?;
+        assert_eq!(preserved_planner.depends_on, vec!["a".to_string()]);
+        assert_eq!(
+            preserved_planner.plan_depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        assert!(
+            pb_reaudit.assignment_metadata.depends_on.is_empty(),
+            "re-audit metadata must not retain cross-assignment depends_on"
+        );
+        let pb_report_value = plan_api::supervisor_plan_report_value(
+            &pb_reaudit.plan,
+            &pb_reaudit.consultant,
+            &pb_reaudit.assignment_metadata,
+            &pb_reaudit.plan_metadata,
+        )?;
+        let pb_assignments = pb_report_value
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("planner-bound re-audit plan report missing assignments")?;
+        assert_eq!(pb_assignments.len(), 1);
+        assert_eq!(pb_assignments[0].get("depends_on"), None);
+        assert_eq!(pb_report_value.get("dependency_waves"), None);
+        let mut pb_progress = SchedulerProgress::new(pb_reaudit.plan.assignments.len(), 1);
+        pb_progress.install_plan_dependency_edges(
+            &pb_reaudit.plan,
+            &pb_reaudit.assignment_metadata,
+            Some(&pb_reaudit.plan_metadata),
+            Some(&pb_report_value),
+        )?;
+        assert!(
+            pb_progress.plan_dependency_edges.is_empty(),
+            "planner-bound re-audit must install zero dangling dependency edges"
+        );
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                &only_zero,
+                &pb_reaudit.plan_metadata.assignment_schedule,
+                &pb_progress.indexed_outcomes,
+                &pb_reaudit.plan,
+                std::iter::empty(),
+                &pb_progress.plan_revisions,
+                &pb_progress.plan_dependency_edges,
+                true,
+            )?,
+            Some(0),
+            "planner-bound re-audit assignment must be immediately ready without choking on source plan_depends_on"
+        );
+        let pb_reparsed =
+            plan_api::parse_supervisor_plan_with_consultant(&pb_report_value.to_string())?;
+        assert!(pb_reparsed.assignment_metadata.depends_on.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evidence_only_re_audit_from_authenticated_source_run_ignores_depends_on() -> Result<()> {
+        use crate::artifacts::{ArtifactFileDisposition, ArtifactRunWriter, RunArtifactFamily};
+
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let repo = temp.path();
+
+        let run_id = RunId::new("reaudit-authenticated-depends-on")?;
+        let binding = CandidateValidationBinding {
+            version: 1,
+            agent_id: "b".to_string(),
+            primary_head: Some("1".repeat(40)),
+            agent_head: Some("2".repeat(40)),
+            merge_base: Some("1".repeat(40)),
+            diff_oid: "3".repeat(40),
+        };
+        let denial = GateDenial::new(
+            run_id.as_str(),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            VerifiedGateContext::new("b", GateCheckSource::Auditor, std::iter::empty::<&Path>())?,
+        )?;
+        let report: SupervisorFinalReport = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "run_id": run_id,
+            "role": "supervisor",
+            "repo": ".",
+            "plan_file": "plan.json",
+            "run_dir": ".",
+            "publishable": false,
+            "success": false,
+            "accepted": false,
+            "rejected": true,
+            "status": "rejected",
+            "run_lifecycle": "finalized",
+            "remaining_risk": "evidence gap on dependent assignment b",
+            "next_safe_action": "re-audit",
+            "orchestrator_reports": [{
+                "id": "b",
+                "role": "worker",
+                "accepted": false,
+                "rejected": true,
+                "status": "rejected",
+                "gate_denials": [denial]
+            }],
+            "assignment_traceability": [{
+                "assignment_id": "b",
+                "depth": 1,
+                "flattened_index": 1,
+                "produced_diff_binding": binding
+            }]
+        }))?;
+        let plan_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Authenticated source run with depends_on",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+        let mut writer = ArtifactRunWriter::reserve(
+            repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "reaudit-depends-on-fixture",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+
+        let reaudit = plan_api::evidence_only_reaudit_plan_from_source(repo, &run_id, "b")?;
+        let operation = reaudit
+            .plan_metadata
+            .evidence_only_reaudit
+            .as_ref()
+            .context("expected evidence_only_reaudit metadata")?;
+        plan_api::verify_evidence_only_reaudit_source(
+            repo,
+            operation,
+            &reaudit.plan.assignments[0],
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )?;
+        let report_value = plan_api::supervisor_plan_report_value(
+            &reaudit.plan,
+            &reaudit.consultant,
+            &reaudit.assignment_metadata,
+            &reaudit.plan_metadata,
+        )?;
+        let mut progress = SchedulerProgress::new(reaudit.plan.assignments.len(), 1);
+        progress.install_plan_dependency_edges(
+            &reaudit.plan,
+            &reaudit.assignment_metadata,
+            Some(&reaudit.plan_metadata),
+            Some(&report_value),
+        )?;
+        assert!(progress.plan_dependency_edges.is_empty());
         Ok(())
     }
 
@@ -21210,6 +29187,2929 @@ mod run_scoped_replan_scheduler_tests {
             &mut collected_empty,
         );
         assert_eq!(join_fatal_errors(&empty_errors), None);
+    }
+
+    #[test]
+    fn auditor_reselection_rebinds_heterogeneous_default_lenses_without_mismatched_pairs_and_preserves_custom_lenses(
+    ) -> Result<()> {
+        let make_role_selection = |model: &str, effort: &str| RoleModelSelection {
+            model: Some(model.to_string()),
+            reasoning_effort: Some(effort.to_string()),
+            ..RoleModelSelection::default()
+        };
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Heterogeneous default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        plan.role_models
+            .insert(AgentRole::Auditor, make_role_selection("gpt-5.4", "xhigh"));
+        plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "parent-acceptance".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("xhigh".to_string()),
+                },
+                information_scope: ReviewInformationScope::FullChildTranscript,
+            },
+            ReviewLensConfig {
+                id: "output-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "claude-opus-4-6".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+            ReviewLensConfig {
+                id: "diff-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.3-codex".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+        ];
+
+        let mut initial_auditor_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        if let Some(choice) = initial_auditor_prov.choice.as_mut() {
+            choice.candidate.runtime = "codex".to_string();
+            choice.candidate.model = "gpt-5.4".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::Xhigh;
+        }
+        let initial_auditor_event = SupervisorSelectionEvent {
+            assignment_id: None,
+            parent_assignment_id: None,
+            attempt: 0,
+            role: AgentRole::Auditor,
+            primary_cause: SupervisorSelectionEventCause::Initial,
+            provenance: initial_auditor_prov.clone(),
+        };
+
+        // 1. Before any Auditor change (initial policy mirrors initial Auditor),
+        // heterogeneous default lenses must stay intact.
+        let mut unchanged_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        unchanged_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let unchanged = unchanged_policy.apply(&plan);
+        assert_eq!(unchanged.review_lenses, plan.review_lenses);
+
+        // 2. Auditor reselection switches runtime and model without full re-bind provenance:
+        // ALL default lenses collapse cleanly to ("automatic", new_model, new_effort) so
+        // diff-only never keeps "gpt-5.3-codex" under Claude and output-only never keeps a
+        // mismatched (backend_id, model) pair.
+        let mut collapsed_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        collapsed_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-sonnet-4-6", "high"),
+        );
+        let collapsed = collapsed_policy.apply(&plan);
+        assert_eq!(collapsed.review_lenses.len(), 3);
+        for lens in &collapsed.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), "claude-sonnet-4-6");
+            assert_eq!(lens.backend.reasoning_effort(), Some("high"));
+        }
+
+        // 3. Auditor reselection with full SelectionProvenance re-binds all default lenses as
+        // complete (backend_id, model, effort) triples from the new Auditor provenance.
+        let mut reselected_prov = initial_auditor_prov.clone();
+        reselected_prov.normalized_input.debug_override = None;
+        reselected_prov
+            .normalized_input
+            .constraints
+            .allowed_runtimes = BTreeSet::from(["claude-code".to_string()]);
+        let template = reselected_prov
+            .candidate_set
+            .first()
+            .cloned()
+            .context("provenance candidate template")?;
+        let mut primary_candidate = template.clone();
+        primary_candidate.candidate.runtime = "claude-code".to_string();
+        primary_candidate.candidate.model = "claude-opus-4-6".to_string();
+        primary_candidate.candidate.effort = crate::selection::ReasoningEffort::High;
+        primary_candidate.eligible = true;
+        if let Some(score) = primary_candidate.score.as_mut() {
+            score.total_score_microunits = 1_500;
+        }
+        let mut secondary_candidate = template;
+        secondary_candidate.candidate.runtime = "claude-code".to_string();
+        secondary_candidate.candidate.model = "claude-sonnet-4-6".to_string();
+        secondary_candidate.candidate.effort = crate::selection::ReasoningEffort::Medium;
+        secondary_candidate.eligible = true;
+        if let Some(score) = secondary_candidate.score.as_mut() {
+            score.total_score_microunits = 900;
+        }
+        reselected_prov.candidate_set = vec![primary_candidate, secondary_candidate];
+        if let Some(choice) = reselected_prov.choice.as_mut() {
+            choice.candidate.runtime = "claude-code".to_string();
+            choice.candidate.model = "claude-opus-4-6".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::High;
+        }
+        let mut rebound_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        rebound_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-opus-4-6", "high"),
+        );
+        rebound_policy.set_reselected_auditor_provenance_for_test(reselected_prov);
+        let rebound = rebound_policy.apply(&plan);
+        assert_eq!(rebound.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(rebound.review_lenses[0].backend.model(), "claude-opus-4-6");
+        assert_eq!(
+            rebound.review_lenses[0].backend.reasoning_effort(),
+            Some("high")
+        );
+        assert_eq!(rebound.review_lenses[1].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[1].backend.model(),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            rebound.review_lenses[1].backend.reasoning_effort(),
+            Some("medium")
+        );
+        assert_eq!(rebound.review_lenses[2].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[2].backend.model(),
+            "claude-sonnet-4-6"
+        );
+
+        // 4. Custom user-authored non-default lenses are preserved untouched even if a custom
+        // cross-runtime lens happens to share the initial Auditor's (model, effort).
+        let mut custom_plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Custom non-default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        custom_plan.role_models.insert(
+            AgentRole::Auditor,
+            make_role_selection("shared-model", "high"),
+        );
+        custom_plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "custom-claude-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "shared-model".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+            ReviewLensConfig {
+                id: "custom-fixed-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "custom-provider".to_string(),
+                    model: "fixed-auditor".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("medium".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+        ];
+        let mut custom_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event],
+            ..Default::default()
+        };
+        custom_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let custom_effective = custom_policy.apply(&custom_plan);
+        assert_eq!(custom_effective.review_lenses, custom_plan.review_lenses);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_budget_headroom_resolves_cross_runtime_lens_pricing_from_backend_id() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Cross-runtime lens cost estimation test",
+            "model_pricing": {
+                "codex-o1": {
+                    "input_usd_per_million_tokens": 10.0,
+                    "output_usd_per_million_tokens": 20.0
+                },
+                "codex-auditor": {
+                    "input_usd_per_million_tokens": 5.0,
+                    "output_usd_per_million_tokens": 10.0
+                },
+                "codex-secondary": {
+                    "input_usd_per_million_tokens": 2.0,
+                    "output_usd_per_million_tokens": 5.0
+                }
+            },
+            "review_lenses": [
+                {
+                    "id": "parent-acceptance",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "codex-cli",
+                        "model": "codex-auditor",
+                        "reasoning_effort": "xhigh"
+                    },
+                    "information_scope": "full_child_transcript"
+                },
+                {
+                    "id": "diff-only",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "automatic",
+                        "model": "codex-secondary",
+                        "reasoning_effort": "high"
+                    },
+                    "information_scope": "diff_only"
+                }
+            ],
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let budget_config = SupervisorBudgetConfig {
+            limits: crate::supervise_budget::RunBudgetLimits {
+                hard_cost_usd: Some(0.50),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::ChildOrchestrator, 10_000),
+                (AgentRole::Auditor, 10_000),
+            ]),
+            ..Default::default()
+        };
+        let mut ledger = RunBudgetLedger::new(budget_config.limits)?;
+        super::operator_pricing::synthetic_ledger(&plan, &mut ledger);
+
+        let base_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        let make_sel = |role: AgentRole, rt: &str, model: &str| {
+            let mut prov = base_prov.clone();
+            if let Some(choice) = prov.choice.as_mut() {
+                choice.candidate.runtime = rt.to_string();
+                choice.candidate.model = model.to_string();
+            }
+            SupervisorSelectionEvent {
+                assignment_id: None,
+                parent_assignment_id: None,
+                attempt: 0,
+                role,
+                primary_cause: SupervisorSelectionEventCause::Initial,
+                provenance: prov,
+            }
+        };
+        let initial_sel = vec![
+            make_sel(AgentRole::ChildOrchestrator, "codex", "codex-o1"),
+            make_sel(AgentRole::Auditor, "codex", "codex-auditor"),
+        ];
+
+        // Primary runtime is ClaudeCode (no Claude pricing scope), while the lenses target
+        // Codex via explicit backend_id="codex-cli" and "automatic" (falling back to the
+        // Auditor's selected runtime Codex). Per-O1 cost = $0.20 + $0.10 + $0.05 = $0.35.
+        let headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::ClaudeCode,
+            &[],
+            &initial_sel,
+        );
+        let estimated = headroom
+            .per_o1_estimated_cost_usd
+            .context("cross-runtime lens cost estimate must resolve via lens backend_id")?;
+        assert!((estimated - 0.35).abs() < 1e-9, "got {estimated}");
+        assert!(headroom.allows_wave(1));
+        assert!(!headroom.allows_wave(2));
+
+        // Conversely, a lens explicitly targeting claude-code on a Codex primary run must
+        // look up ClaudeCode pricing (not falsely reuse Codex pricing) and fail closed when
+        // ClaudeCode has no pricing scope.
+        plan.review_lenses[0].backend = ReviewLensBackendConfig::Model {
+            backend_id: "claude-code".to_string(),
+            model: "codex-auditor".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("high".to_string()),
+        };
+        let missing_claude_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::Codex,
+            &[],
+            &initial_sel,
+        );
+        assert!(
+            missing_claude_headroom.per_o1_estimated_cost_usd.is_none(),
+            "claude-code lens must look up ClaudeCode pricing rather than primary Codex pricing"
+        );
+        assert!(!missing_claude_headroom.allows_wave(1));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_propagates_across_waves_without_finalization_duplicates() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().to_path_buf();
+        git2::Repository::init(&repo)?;
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Propagate accepted field guide entries from Wave 1 to Wave 2",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Discover build cache behavior",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Use Wave 1 finding without rediscovery",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let run_id = RunId::new("intra-run-field-guide-prop")?;
+        let store = FieldGuideStore::open(&repo, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "intra-run-field-guide-test",
+        )?;
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let mut kpis = AutonomyKpiCollector::default();
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(Some(store.clone()), initial_prompt.clone());
+
+        let make_audited_report = |assignment: &OrchestratorAssignment,
+                                   finding: &str,
+                                   context: &str| {
+            let mut report = super::tests::injected_child_report(assignment);
+            report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                finding: finding.to_string(),
+                context: context.to_string(),
+            });
+            report.audit_reports.push(AuditorReport {
+                escalation_proposals: Vec::new(),
+                id: review_lens_auditor_id(assignment, 0),
+                role: AgentRole::Auditor,
+                reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                reviewed_paths: required_auditor_review_paths(assignment, &report),
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                validation_results: vec![ValidationResult {
+                    name: "parent auditor validation".to_string(),
+                    status: ReviewStatus::Succeeded,
+                    command: Vec::new(),
+                    message: None,
+                }],
+                findings: Vec::new(),
+                rejection_kind: None,
+                no_further_delegation: Some(true),
+                read_only: true,
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: "none".to_string(),
+                next_safe_action: "review".to_string(),
+            });
+            let output_report =
+                serde_json::to_string(&report).expect("serialize test orchestrator report");
+            let sources = ReviewLensRequestSources {
+                child_transcript: "bounded transcript",
+                diff: "bounded diff",
+                output_report: &output_report,
+            };
+            let coverage = supervisor_review_coverage_requirement(assignment, &report);
+            let requests = plan
+                .review_lenses
+                .iter()
+                .map(|lens| build_review_lens_request(lens, sources).expect("build lens request"))
+                .collect::<Vec<_>>();
+            let verdicts = plan
+                .review_lenses
+                .iter()
+                .zip(&requests)
+                .map(|(lens, request)| {
+                    ReviewLensVerdict::for_lens(
+                        lens,
+                        request.request_binding.clone(),
+                        ReviewLensVerdictStatus::Accept,
+                        ReviewLensCoverage {
+                            worker_ids: coverage.worker_ids.clone(),
+                            paths: coverage.paths.clone(),
+                        },
+                        vec![(
+                            ReviewLensEvidenceKind::ModelReview,
+                            format!("verified {}", lens.id),
+                        )],
+                    )
+                    .expect("build verdict")
+                })
+                .collect::<Vec<_>>();
+            report.review_lens_aggregate = Some(
+                aggregate_review_lenses_against_requests(
+                    &plan.review_lenses,
+                    &requests,
+                    plan.review_aggregation_policy,
+                    coverage,
+                    verdicts,
+                )
+                .expect("aggregate review lenses"),
+            );
+            report
+        };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Cargo target cache requires offline locked mode",
+            "topic:build-cache",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 confirmed offline build passes",
+            "wave2 verification",
+        );
+
+        {
+            let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            propagate_completed_assignment_field_guide_core(
+                &plan,
+                &run_id,
+                &shared_artifacts,
+                &mut progress,
+                true,
+                Some(&wave1_report),
+            );
+        }
+        assert!(!progress.field_guide_mutation_failed);
+        assert!(progress
+            .field_guide_propagation
+            .contains_assignment("wave1-parent"));
+
+        // Wave 2 receives the refreshed SupervisorFieldGuidePrompt containing Wave 1's finding.
+        let wave2_prompt = progress.active_field_guide(&initial_prompt).clone();
+        assert_eq!(wave2_prompt.entry_count, 1);
+        assert_ne!(wave2_prompt.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(wave2_prompt
+            .section
+            .contains("Cargo target cache requires offline locked mode"));
+        assert!(wave2_prompt.section.contains("topic:build-cache"));
+
+        // End-of-run finalization appends only Wave 2 and never duplicates Wave 1.
+        let final_appended = append_accepted_field_guide_drafts_incremental(
+            &plan,
+            &[wave1_report, wave2_report],
+            &mut progress.field_guide_propagation,
+            &run_id,
+            Some(&store),
+            &mut journal,
+            &mut writer,
+        )?;
+        assert_eq!(final_appended, 1);
+
+        let snapshot = store.snapshot()?;
+        assert_eq!(snapshot.entries().len(), 2);
+        assert_eq!(
+            snapshot.entries()[0].finding(),
+            "Cargo target cache requires offline locked mode"
+        );
+        assert_eq!(
+            snapshot.entries()[1].finding(),
+            "Wave 2 confirmed offline build passes"
+        );
+
+        // Journal contains the intra-run PromptInjectionEvidence refresh with deterministic digest.
+        let journal_text = std::fs::read_to_string(
+            writer
+                .run_dir()
+                .join(crate::orchestration_event::ORCHESTRATION_EVENT_PATH),
+        )?;
+        let events: Vec<crate::orchestration_event::OrchestrationEvent> = journal_text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        let refresh_event = events
+            .iter()
+            .find(|event| {
+                event.kind == OrchestrationEventKind::Journal
+                    && event.payload["field_guide_event_kind"]
+                        == json!(FieldGuideEventKind::PromptInjectionEvidence)
+                    && event.payload["phase"] == "intra_run_refresh"
+            })
+            .context("missing intra-run PromptInjectionEvidence event")?;
+        assert_eq!(
+            refresh_event.payload["prompt_sha256"],
+            json!(wave2_prompt.prompt_sha256())
+        );
+        assert_eq!(refresh_event.payload["entry_count"], json!(1));
+        assert_eq!(
+            refresh_event.payload["line_count"],
+            json!(wave2_prompt.line_count)
+        );
+        assert_eq!(
+            refresh_event.payload["rendered_bytes"],
+            json!(wave2_prompt.rendered_bytes)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_tracks_appended_waves_and_prompt_sha256_is_deterministic(
+    ) -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Track intra-run field guide propagation state without duplicates",
+            "assignments": [
+                {
+                    "id": "wave1-parent",
+                    "phase": "execution",
+                    "task": "Wave 1",
+                    "assigned_paths": ["src/wave1.rs"]
+                },
+                {
+                    "id": "wave2-dependent",
+                    "phase": "execution",
+                    "task": "Wave 2",
+                    "depends_on": ["wave1-parent"],
+                    "assigned_paths": ["src/wave2.rs"]
+                }
+            ]
+        }))?;
+        let make_audited_report =
+            |assignment: &OrchestratorAssignment, finding: &str, context: &str| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries.push(FieldGuideEntrySuggestion {
+                    finding: finding.to_string(),
+                    context: context.to_string(),
+                });
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report =
+                    serde_json::to_string(&report).expect("serialize test orchestrator report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded transcript",
+                    diff: "bounded diff",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(
+                                ReviewLensEvidenceKind::ModelReview,
+                                format!("verified {}", lens.id),
+                            )],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        let wave1_report = make_audited_report(
+            &plan.assignments[0],
+            "Wave 1 verified lockfile behavior",
+            "topic:lockfile",
+        );
+        let wave2_report = make_audited_report(
+            &plan.assignments[1],
+            "Wave 2 applied Wave 1 finding",
+            "wave2-context",
+        );
+
+        let mut propagation = RunFieldGuidePropagationState::default();
+        propagation.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert!(propagation.contains_assignment("wave1-parent"));
+        assert!(!propagation.contains_assignment("wave2-dependent"));
+        assert_eq!(propagation.appended_entry_count(), 1);
+        assert_eq!(
+            propagation.appended_bytes(),
+            "Wave 1 verified lockfile behavior".len() + "topic:lockfile".len()
+        );
+
+        let empty_prompt = SupervisorFieldGuidePrompt::empty()?;
+        let rendered_wave1 = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=intra-run-prop",
+            crate::field_guide::encode_utf8_lower_hex("Wave 1 verified lockfile behavior"),
+            crate::field_guide::encode_utf8_lower_hex("topic:lockfile")
+        );
+        let mut nonce_1 = || Ok("a".repeat(64));
+        let mut nonce_2 = || Ok("b".repeat(64));
+        let prompt_a = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_1,
+        )?;
+        let prompt_b = SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(
+            &rendered_wave1,
+            &mut nonce_2,
+        )?;
+        assert_ne!(
+            prompt_a.section, prompt_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            prompt_a.prompt_sha256(),
+            prompt_b.prompt_sha256(),
+            "prompt_sha256 must be reproducible and independent of random framing nonces"
+        );
+        assert_eq!(prompt_a.prompt_sha256().len(), 64);
+        assert_ne!(prompt_a.prompt_sha256(), empty_prompt.prompt_sha256());
+
+        // Injection payload includes the exact nonce-free prompt_sha256.
+        let injection_payload =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &prompt_a, 1);
+        assert_eq!(
+            injection_payload["prompt_sha256"],
+            json!(prompt_a.prompt_sha256())
+        );
+
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+        progress.install_field_guide(None, prompt_a.clone());
+        assert_eq!(
+            progress.active_field_guide(&empty_prompt).prompt_sha256(),
+            prompt_a.prompt_sha256()
+        );
+
+        let all_drafts =
+            accepted_field_guide_drafts(&plan, &[wave1_report.clone(), wave2_report.clone()])?;
+        assert_eq!(all_drafts.len(), 2);
+        let (remaining_drafts, covered, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_report],
+            &propagation,
+        )?;
+        assert_eq!(remaining_drafts.len(), 1);
+        assert_eq!(
+            remaining_drafts[0].draft.finding(),
+            "Wave 2 applied Wave 1 finding"
+        );
+        assert!(covered.contains("wave2-dependent"));
+        assert!(!covered.contains("wave1-parent"));
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=nonce-test-run",
+            crate::field_guide::encode_utf8_lower_hex(
+                "Nonce-free digest remains stable across renders"
+            ),
+            crate::field_guide::encode_utf8_lower_hex("topic:digest-reproducibility")
+        );
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_rendered_with_nonce_source(&rendered, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same selected entries rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn intra_run_field_guide_store_prompt_sha256_is_nonce_independent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        let repo = git2::Repository::init(&repo_path)?;
+        std::fs::write(repo_path.join("README.md"), "# Field Guide Nonce Test\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("README.md"))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = repo.find_tree(tree_id)?;
+        let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        store.append(
+            FieldGuideDraft::new(
+                "Nonce-free digest remains stable across renders",
+                "topic:digest-reproducibility",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "nonce-test-run")?,
+        )?;
+
+        let mut nonce_a = || Ok("a".repeat(64));
+        let mut nonce_b = || Ok("b".repeat(64));
+        let rendered_a =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_a)?;
+        let rendered_b =
+            SupervisorFieldGuidePrompt::from_store_with_nonce_source(&store, &mut nonce_b)?;
+
+        assert_ne!(
+            rendered_a.section, rendered_b.section,
+            "different framing nonces must produce distinct framed prompt sections"
+        );
+        assert_eq!(
+            rendered_a.prompt_sha256(),
+            rendered_b.prompt_sha256(),
+            "same FieldGuideStore rendered with different nonces must have identical prompt_sha256"
+        );
+        assert_eq!(rendered_a.prompt_sha256().len(), 64);
+
+        let payload_a =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_a, 1);
+        let payload_b =
+            field_guide_injection_payload(SupervisePromptRole::TerminalWorker, &rendered_b, 1);
+        assert_eq!(payload_a["prompt_sha256"], payload_b["prompt_sha256"]);
+        assert_eq!(
+            payload_a["prompt_sha256"],
+            json!(rendered_a.prompt_sha256())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_preserves_resume_entry_and_byte_bounds() -> Result<()> {
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "version": 1,
+            "goal": "Verify resume preserves field-guide run entry and byte counters",
+            "assignments": [
+                {
+                    "id": "wave1-prior",
+                    "phase": "execution",
+                    "task": "Prior wave before pause",
+                    "assigned_paths": ["src/a.rs"]
+                },
+                {
+                    "id": "wave2-resumed",
+                    "phase": "execution",
+                    "task": "Resumed wave after pause",
+                    "depends_on": ["wave1-prior"],
+                    "assigned_paths": ["src/b.rs"]
+                }
+            ]
+        }))?;
+        let make_audited =
+            |assignment: &OrchestratorAssignment, suggestions: Vec<FieldGuideEntrySuggestion>| {
+                let mut report = super::tests::injected_child_report(assignment);
+                report.field_guide_entries = suggestions;
+                report.audit_reports.push(AuditorReport {
+                    escalation_proposals: Vec::new(),
+                    id: review_lens_auditor_id(assignment, 0),
+                    role: AgentRole::Auditor,
+                    reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, &report),
+                    reviewed_paths: required_auditor_review_paths(assignment, &report),
+                    commands_run: Vec::new(),
+                    environment_failures: Vec::new(),
+                    validation_results: vec![ValidationResult {
+                        name: "parent auditor validation".to_string(),
+                        status: ReviewStatus::Succeeded,
+                        command: Vec::new(),
+                        message: None,
+                    }],
+                    findings: Vec::new(),
+                    rejection_kind: None,
+                    no_further_delegation: Some(true),
+                    read_only: true,
+                    accepted: true,
+                    rejected: false,
+                    status: ReviewStatus::Succeeded,
+                    remaining_risk: "none".to_string(),
+                    next_safe_action: "review".to_string(),
+                });
+                let output_report = serde_json::to_string(&report).expect("serialize report");
+                let sources = ReviewLensRequestSources {
+                    child_transcript: "bounded",
+                    diff: "bounded",
+                    output_report: &output_report,
+                };
+                let coverage = supervisor_review_coverage_requirement(assignment, &report);
+                let requests = plan
+                    .review_lenses
+                    .iter()
+                    .map(|lens| build_review_lens_request(lens, sources).expect("lens request"))
+                    .collect::<Vec<_>>();
+                let verdicts = plan
+                    .review_lenses
+                    .iter()
+                    .zip(&requests)
+                    .map(|(lens, request)| {
+                        ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::Accept,
+                            ReviewLensCoverage {
+                                worker_ids: coverage.worker_ids.clone(),
+                                paths: coverage.paths.clone(),
+                            },
+                            vec![(ReviewLensEvidenceKind::ModelReview, "ok".to_string())],
+                        )
+                        .expect("verdict")
+                    })
+                    .collect::<Vec<_>>();
+                report.review_lens_aggregate = Some(
+                    aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        coverage,
+                        verdicts,
+                    )
+                    .expect("aggregate"),
+                );
+                report
+            };
+
+        // 1. Entry-count cap preserved across resume: Wave 1 consumed MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1 entries.
+        let prior_entries: Vec<FieldGuideEntrySuggestion> = (0..MAX_FIELD_GUIDE_ENTRIES_PER_RUN
+            - 1)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: format!("prior finding {idx}"),
+                context: format!("ctx-{idx}"),
+            })
+            .collect();
+        let expected_prior_bytes: usize = prior_entries
+            .iter()
+            .map(|s| s.finding.len() + s.context.len())
+            .sum();
+        let wave1_report = make_audited(&plan.assignments[0], prior_entries);
+        let mut restored = RunFieldGuidePropagationState::default();
+        restored.restore_prior_assignment(&plan.assignments[0], &wave1_report)?;
+        assert_eq!(
+            restored.appended_entry_count(),
+            MAX_FIELD_GUIDE_ENTRIES_PER_RUN - 1
+        );
+        assert_eq!(restored.appended_bytes(), expected_prior_bytes);
+
+        // One more entry in Wave 2 fits exactly at the run cap.
+        let wave2_fits = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "final allowed".to_string(),
+                context: "ctx-final".to_string(),
+            }],
+        );
+        let (drafts, _, _) = accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report.clone(), wave2_fits],
+            &restored,
+        )?;
+        assert_eq!(drafts.len(), 1);
+
+        // Two entries in Wave 2 exceed MAX_FIELD_GUIDE_ENTRIES_PER_RUN because Wave 1's count was preserved!
+        let wave2_overflow = make_audited(
+            &plan.assignments[1],
+            vec![
+                FieldGuideEntrySuggestion {
+                    finding: "entry-a".to_string(),
+                    context: "ctx-a".to_string(),
+                },
+                FieldGuideEntrySuggestion {
+                    finding: "entry-b".to_string(),
+                    context: "ctx-b".to_string(),
+                },
+            ],
+        );
+        let err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[wave1_report, wave2_overflow],
+            &restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped entry cap"),
+        };
+        assert!(err.to_string().contains("item run bound"));
+
+        // 2. Byte cap preserved across resume (MAX_FIELD_GUIDE_RUN_BYTES = 64 KiB).
+        let heavy_entries: Vec<FieldGuideEntrySuggestion> = (0..16)
+            .map(|idx| FieldGuideEntrySuggestion {
+                finding: "f".repeat(2000),
+                context: format!("c{idx:02}{}", "x".repeat(2000)),
+            })
+            .collect();
+        let heavy_wave1 = make_audited(&plan.assignments[0], heavy_entries);
+        let mut byte_restored = RunFieldGuidePropagationState::default();
+        byte_restored.restore_prior_assignment(&plan.assignments[0], &heavy_wave1)?;
+        assert!(byte_restored.appended_bytes() > 64_000);
+        let wave2_byte_overflow = make_audited(
+            &plan.assignments[1],
+            vec![FieldGuideEntrySuggestion {
+                finding: "y".repeat(2000),
+                context: "z".repeat(2000),
+            }],
+        );
+        let byte_err = match accepted_field_guide_drafts_for_state(
+            &plan,
+            &[heavy_wave1, wave2_byte_overflow],
+            &byte_restored,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("resumed wave must enforce preserved run-scoped byte cap"),
+        };
+        assert!(byte_err.to_string().contains("byte run bound"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn field_guide_propagation_state_retry_refreshes_snapshot_and_updates_digest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let store = FieldGuideStore::open(&repo_path, FieldGuideLimits::default())?;
+        let initial_prompt = SupervisorFieldGuidePrompt::from_store(&store)?;
+        assert_eq!(initial_prompt.entry_count, 0);
+
+        // Attempt 1 uses the initial snapshot without re-reading disk.
+        let attempt_1 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            1,
+        )?;
+        assert_eq!(attempt_1.prompt_sha256(), initial_prompt.prompt_sha256());
+
+        // While assignment is running attempt 1, a sibling completes and appends a finding.
+        store.append(
+            FieldGuideDraft::new(
+                "Sibling discovered lock ordering in crates/mars/src/messaging.rs",
+                "path:crates/mars/src/messaging.rs",
+            )?,
+            ParentFieldGuideProvenance::new("2026-07-26", "retry-refresh-run")?,
+        )?;
+
+        // Attempt 2 (retry) refreshes from the authenticated store, observes the sibling
+        // finding, and records a new deterministic prompt_sha256.
+        let attempt_2 = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &initial_prompt,
+            2,
+        )?;
+        assert_eq!(attempt_2.entry_count, 1);
+        assert_ne!(attempt_2.prompt_sha256(), initial_prompt.prompt_sha256());
+        assert!(attempt_2
+            .section
+            .contains("Sibling discovered lock ordering in crates/mars/src/messaging.rs"));
+
+        let payload_1 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_1, 1);
+        let payload_2 =
+            field_guide_injection_payload(SupervisePromptRole::O1ChildOrchestrator, &attempt_2, 2);
+        assert_ne!(payload_1["prompt_sha256"], payload_2["prompt_sha256"]);
+        assert_eq!(payload_2["attempt"], json!(2));
+
+        // Path-scoped active prompt helper prioritizes assigned paths cleanly.
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(Some(store), initial_prompt.clone());
+        let scoped = progress.active_field_guide_for_paths(
+            &initial_prompt,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(scoped.prompt_sha256(), attempt_2.prompt_sha256());
+        Ok(())
+    }
+
+    #[test]
+    fn field_guide_propagation_state_retry_helper_preserves_base_when_store_absent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        git2::Repository::init(&repo_path)?;
+
+        let rendered = format!(
+            "{FIELD_GUIDE_PROMPT_HEADER}\nMARS_FIELD_GUIDE_ENTRY_V1|finding_utf8_hex={}|context_utf8_hex={}|date=2026-07-26|source_run=retry-absent-store",
+            crate::field_guide::encode_utf8_lower_hex("Baseline finding"),
+            crate::field_guide::encode_utf8_lower_hex("path:crates/mars/src/messaging.rs")
+        );
+        let base = SupervisorFieldGuidePrompt::from_rendered(&rendered)?;
+        let retry_prompt = super::assignment_execution::resolve_attempt_field_guide(
+            &repo_path,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+            &base,
+            2,
+        )?;
+        assert_eq!(retry_prompt.prompt_sha256(), base.prompt_sha256());
+        let mut progress = SchedulerProgress::new(1, 1);
+        progress.install_field_guide(None, base.clone());
+        let active = progress.active_field_guide_for_paths(
+            &base,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )?;
+        assert_eq!(active.prompt_sha256(), base.prompt_sha256());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_megafile_blocking_and_auto_decompose_wave_lifecycle_and_resume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        let original_monolith = "pub fn bloated() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/monolith.rs"), &original_monolith)?;
+        std::fs::write(repo_path.join("src/other.rs"), "pub fn small() {}\n")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/monolith.rs"))?;
+        index.add_path(Path::new("src/other.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let configured_thresholds = crate::megafile::MegafileThresholds {
+            calibration: crate::megafile::MegafileThresholdCalibration::Configured,
+            file_bytes: 200,
+            file_lines: 15,
+            growth_bytes: 100,
+            growth_lines: 10,
+            claim_count: 4,
+            collision_count: 2,
+            activity_window_records: 64,
+        };
+        let make_plan = || -> Result<(SupervisorPlan, Vec<AssignmentScheduleEntry>)> {
+            let plan = SupervisorPlan {
+                version: SUPERVISOR_SCHEMA_VERSION,
+                task: "Closed-loop megafile test".to_string(),
+                task_file: None,
+                max_depth: 2,
+                max_child_assignments: 6,
+                max_child_retries: 1,
+                max_gate_corrections: 1,
+                child_timeout_seconds: 60,
+                semantic_coordination: SemanticCoordinationMode::Off,
+                role_models: BTreeMap::new(),
+                model_pricing: BTreeMap::new(),
+                review_lenses: Vec::new(),
+                review_lens_correlation: Default::default(),
+                review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+                assignments: vec![
+                    OrchestratorAssignment {
+                        id: "o1-monolith".to_string(),
+                        assignment_shape: None,
+                        phase: AssignmentPhase::Execution,
+                        runtime: None,
+                        role: AgentRole::ChildOrchestrator,
+                        role_category: Some(RoleCategory::DelegatingCoordinator),
+                        selection_source: None,
+                        assigned_paths: vec![PathBuf::from("src/monolith.rs")],
+                        semantic_symbols: Vec::new(),
+                        semantic_modules: Vec::new(),
+                        task: Some("Modify monolith".to_string()),
+                        worker_assignments: Vec::new(),
+                        environment_requirements: Vec::new(),
+                        licensed_breakage: None,
+                        notes: None,
+                        decision_refs: Vec::new(),
+                    },
+                    OrchestratorAssignment {
+                        id: "o1-other".to_string(),
+                        assignment_shape: None,
+                        phase: AssignmentPhase::Execution,
+                        runtime: None,
+                        role: AgentRole::ChildOrchestrator,
+                        role_category: Some(RoleCategory::DelegatingCoordinator),
+                        selection_source: None,
+                        assigned_paths: vec![PathBuf::from("src/other.rs")],
+                        semantic_symbols: Vec::new(),
+                        semantic_modules: Vec::new(),
+                        task: Some("Modify other".to_string()),
+                        worker_assignments: Vec::new(),
+                        environment_requirements: Vec::new(),
+                        licensed_breakage: None,
+                        notes: None,
+                        decision_refs: Vec::new(),
+                    },
+                ],
+            };
+            let schedule = vec![
+                AssignmentScheduleEntry {
+                    assignment_id: "o1-monolith".to_string(),
+                    parent_assignment_id: None,
+                    depth: 1,
+                    flattened_index: 0,
+                },
+                AssignmentScheduleEntry {
+                    assignment_id: "o1-other".to_string(),
+                    parent_assignment_id: None,
+                    depth: 1,
+                    flattened_index: 1,
+                },
+            ];
+            Ok((plan, schedule))
+        };
+
+        // 1. Default WarnOnly policy passes through unchanged.
+        let (mut plan, mut schedule) = make_plan()?;
+        let mut requested = plan.clone();
+        let mut progress = SchedulerProgress::new(2, 2);
+        let mut ledger = super::escalation::RunEscalationLedger::new();
+        let mut state = super::dynamic_replan::MegafileDecompositionWaveState::default();
+        let pending = BTreeSet::from([0usize, 1usize]);
+        let warn_outcome = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&crate::megafile::MegafileCoordinationPolicy::default()),
+            &pending,
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            None,
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        assert!(matches!(
+            warn_outcome,
+            ClosedLoopMegafileGateOutcome::PassThrough
+        ));
+
+        // 2. CalibratedBlocking blocks ONLY overlapping o1-monolith while keeping unrelated o1-other runnable.
+        let blocking_policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::CalibratedBlocking,
+            thresholds: configured_thresholds.clone(),
+            max_decomposition_waves: 1,
+        };
+        let blocked_outcome = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&blocking_policy),
+            &pending,
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            None,
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        match blocked_outcome {
+            ClosedLoopMegafileGateOutcome::Blocked {
+                runnable_indices,
+                blocked_indices,
+                gate_denials,
+                findings,
+            } => {
+                assert_eq!(blocked_indices, BTreeSet::from([0usize]));
+                assert_eq!(
+                    runnable_indices,
+                    BTreeSet::from([1usize]),
+                    "unrelated non-overlapping assignment o1-other must stay runnable"
+                );
+                assert_eq!(gate_denials.len(), 1);
+                assert_eq!(findings.len(), 1);
+            }
+            other => bail!("expected Blocked outcome, got {other:?}"),
+        }
+
+        // 3. AutoDecompose defers overlapping assignment and schedules isolated decomposition wave.
+        let (mut plan, mut schedule) = make_plan()?;
+        let mut requested = plan.clone();
+        let mut progress = SchedulerProgress::new(2, 2);
+        let mut ledger = super::escalation::RunEscalationLedger::new();
+        let mut state = super::dynamic_replan::MegafileDecompositionWaveState::default();
+        let mut controller = super::dynamic_replan::DynamicO1ExpansionController::new(
+            super::dynamic_replan::DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            },
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+        )?;
+        let auto_policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::AutoDecompose,
+            thresholds: configured_thresholds,
+            max_decomposition_waves: 1,
+        };
+        let scheduled = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&auto_policy),
+            &pending,
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            Some(&mut controller),
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        let (wave_pending_now, decomp_id) = match scheduled {
+            ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                wave_pending_now,
+                revision,
+                added_worker_metadata,
+                ..
+            } => {
+                assert!(
+                    !wave_pending_now.contains(&0),
+                    "overlapping o1-monolith must be deferred"
+                );
+                assert!(
+                    wave_pending_now.contains(&1),
+                    "disjoint o1-other remains runnable"
+                );
+                assert!(
+                    wave_pending_now.contains(&2),
+                    "decomposition wave must be scheduled"
+                );
+                assert_eq!(added_worker_metadata.len(), 1);
+                assert_eq!(
+                    added_worker_metadata[0].1.kind,
+                    AssignmentKind::MegafileDecomposition
+                );
+                (
+                    wave_pending_now,
+                    revision.added_o1_assignment_ids[0].clone(),
+                )
+            }
+            other => bail!("expected ScheduledDecompositionWave, got {other:?}"),
+        };
+
+        // Pause/resume checkpoint state round-trips cleanly.
+        let paused = ClosedLoopPausedState {
+            schema_version: CLOSED_LOOP_PAUSED_STATE_VERSION,
+            policy: super::dynamic_replan::ClosedLoopCoordinationPolicy {
+                megafile: Some(auto_policy.clone()),
+                merge_arbitration: None,
+                runtime_breaking_change: None,
+            },
+            megafile_wave_state: state.clone(),
+            runtime_breaking_state: Default::default(),
+        };
+        let encoded = serde_json::to_vec(&paused)?;
+        let decoded: ClosedLoopPausedState = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded, paused);
+
+        // Materialize a real isolated decomposition worktree with real replacement files!
+        let manager = WorktreeManager::new(&repo_path);
+        let cleanliness = manager.acquire_repository_cleanliness()?;
+        let (decomp_wt, _incarnation) = manager
+            .create_with_repository_cleanliness_and_incarnation(
+                WorktreeCreateOptions {
+                    agent_id: decomp_id.clone(),
+                    branch: None,
+                    base: None,
+                    worktree_root: None,
+                },
+                &cleanliness,
+            )?;
+        std::fs::write(
+            decomp_wt.path.join("src/monolith.rs"),
+            "pub use crate::part_a::a;\npub use crate::part_b::b;\n",
+        )?;
+        std::fs::write(decomp_wt.path.join("src/part_a.rs"), "pub fn a() {}\n")?;
+        std::fs::write(decomp_wt.path.join("src/part_b.rs"), "pub fn b() {}\n")?;
+
+        let mut decomp_report = OrchestratorReviewReport {
+            id: decomp_id,
+            role: AgentRole::ChildOrchestrator,
+            assigned_paths: vec![PathBuf::from("src")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            claim_token: None,
+            semantic_intent_token: None,
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            files_changed: vec![
+                PathBuf::from("src/monolith.rs"),
+                PathBuf::from("src/part_a.rs"),
+                PathBuf::from("src/part_b.rs"),
+            ],
+            validation_results: Vec::new(),
+            findings: Vec::new(),
+            escalation_proposals: Vec::new(),
+            field_guide_entries: Vec::new(),
+            worker_reports: Vec::new(),
+            audit_reports: Vec::new(),
+            review_lens_aggregate: None,
+            decomposition_completions: vec![DecompositionCompletion {
+                target_path: PathBuf::from("src/monolith.rs"),
+                replacement_paths: vec![
+                    PathBuf::from("src/part_a.rs"),
+                    PathBuf::from("src/part_b.rs"),
+                ],
+                supervisor_candidate_binding: None,
+            }],
+            licensed_breakage_review: None,
+            generated_follow_up_tasks: Vec::new(),
+            gate_denials: Vec::new(),
+            gate_correction_outcomes: Vec::new(),
+            accepted: true,
+            rejected: false,
+            status: ReviewStatus::Succeeded,
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        };
+        decomp_report.status = ReviewStatus::Succeeded;
+        progress.indexed_outcomes[2] = Some(AssignmentExecutionOutcome {
+            report: Some(decomp_report),
+            ..AssignmentExecutionOutcome::default()
+        });
+        let reconcile = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&auto_policy),
+            &wave_pending_now,
+            &plan,
+            &progress,
+            &mut state,
+        )?;
+        assert!(!reconcile.verification_failed);
+        assert_eq!(reconcile.resumed_indices, BTreeSet::from([0usize]));
+        assert!(!reconcile.findings.is_empty());
+        assert!(state.verified_targets.contains("src/monolith.rs"));
+        let decomposed_oid = *reconcile
+            .resumed_base_oids
+            .get("o1-monolith")
+            .expect("deferred assignment must inherit verified decomposed_base_oid");
+        assert_ne!(
+            decomposed_oid, primary_head,
+            "decomposed_base_oid must be a real isolated commit distinct from primary HEAD"
+        );
+        assert_eq!(
+            state
+                .records
+                .last()
+                .and_then(|r| r.decomposed_base_oid.as_deref()),
+            Some(decomposed_oid.to_string().as_str())
+        );
+        assert!(!reconcile.candidate_patches.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/monolith.rs"))?,
+            original_monolith,
+            "primary worktree must never be mutated"
+        );
+
+        // Wave ceiling check: when waves_dispatched == max_decomposition_waves (1), another target blocks fail-closed!
+        std::fs::write(
+            repo_path.join("src/second_big.rs"),
+            "pub fn second() {}\n".repeat(40),
+        )?;
+        plan.assignments[0].assigned_paths = vec![PathBuf::from("src/second_big.rs")];
+        let ceiling_outcome = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&auto_policy),
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            Some(&mut controller),
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        assert!(matches!(
+            ceiling_outcome,
+            ClosedLoopMegafileGateOutcome::Blocked { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_megafile_verification_fails_closed_when_worktree_missing_or_unreadable(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        std::fs::write(
+            repo_path.join("src/monolith.rs"),
+            "pub fn bloated() {}\n".repeat(40),
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/monolith.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::AutoDecompose,
+            thresholds: crate::megafile::MegafileThresholds {
+                calibration: crate::megafile::MegafileThresholdCalibration::Configured,
+                file_bytes: 200,
+                file_lines: 15,
+                growth_bytes: 100,
+                growth_lines: 10,
+                claim_count: 4,
+                collision_count: 2,
+                activity_window_records: 64,
+            },
+            max_decomposition_waves: 2,
+        };
+        let decomp_id = "o1-replan-r1-1-megafile-missing".to_string();
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Missing worktree fail-closed test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 4,
+            max_child_retries: 1,
+            max_gate_corrections: 1,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![
+                OrchestratorAssignment {
+                    id: "o1-monolith".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/monolith.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Modify monolith".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+                OrchestratorAssignment {
+                    id: decomp_id.clone(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Decompose monolith".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+            ],
+        };
+        let mut progress = SchedulerProgress::new(2, 1);
+        progress.indexed_outcomes[1] = Some(AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: decomp_id.clone(),
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: vec![PathBuf::from("src")],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: vec![PathBuf::from("src/part_a.rs")],
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: vec![DecompositionCompletion {
+                    target_path: PathBuf::from("src/monolith.rs"),
+                    replacement_paths: vec![PathBuf::from("src/part_a.rs")],
+                    supervisor_candidate_binding: None,
+                }],
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        });
+
+        let make_state = || super::dynamic_replan::MegafileDecompositionWaveState {
+            waves_dispatched: 1,
+            deferred_by_target: BTreeMap::from([(
+                "src/monolith.rs".to_string(),
+                vec!["o1-monolith".to_string()],
+            )]),
+            active_decomposition_by_target: BTreeMap::from([(
+                "src/monolith.rs".to_string(),
+                decomp_id.clone(),
+            )]),
+            verified_targets: BTreeSet::new(),
+            blocking_targets_by_deferred: BTreeMap::new(),
+            verified_base_oid_by_target: BTreeMap::new(),
+            composed_base_oid_by_deferred: BTreeMap::new(),
+            records: vec![super::dynamic_replan::MegafileDecompositionWaveRecord {
+                wave: 1,
+                target_path: PathBuf::from("src/monolith.rs"),
+                decomposition_assignment_id: decomp_id.clone(),
+                deferred_assignment_ids: vec!["o1-monolith".to_string()],
+                replacement_paths: Vec::new(),
+                decomposed_base_oid: None,
+                candidate_patch_artifact: None,
+                status: super::dynamic_replan::MegafileDecompositionWaveStatus::Scheduled,
+                reason: "scheduled".to_string(),
+            }],
+        };
+
+        // 1. Missing decomposition worktree MUST fail closed (never silently resume!).
+        let mut missing_state = make_state();
+        let missing_res = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([1usize]),
+            &plan,
+            &progress,
+            &mut missing_state,
+        )?;
+        assert!(missing_res.verification_failed);
+        assert!(missing_res.resumed_indices.is_empty());
+        assert!(missing_res.resumed_base_oids.is_empty());
+        assert!(!missing_state.verified_targets.contains("src/monolith.rs"));
+        assert_eq!(
+            missing_state.records[0].status,
+            super::dynamic_replan::MegafileDecompositionWaveStatus::Failed
+        );
+        assert!(missing_state
+            .deferred_by_target
+            .contains_key("src/monolith.rs"));
+
+        // 2. Unreadable / non-git repo causing `manager.list()` to error MUST fail closed too!
+        let unreadable_repo = temp.path().join("not-a-git-repo");
+        std::fs::create_dir_all(&unreadable_repo)?;
+        let mut unreadable_state = make_state();
+        let unreadable_res = reconcile_completed_megafile_decomposition_wave(
+            &unreadable_repo,
+            Some(&policy),
+            &BTreeSet::from([1usize]),
+            &plan,
+            &progress,
+            &mut unreadable_state,
+        )?;
+        assert!(unreadable_res.verification_failed);
+        assert!(unreadable_res.resumed_indices.is_empty());
+        assert!(!unreadable_state
+            .verified_targets
+            .contains("src/monolith.rs"));
+        assert_eq!(
+            unreadable_state.records[0].status,
+            super::dynamic_replan::MegafileDecompositionWaveStatus::Failed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_resume_fails_closed_when_opted_in_state_missing() -> Result<()> {
+        let run_id = RunId::new("run-resume-missing-state")?;
+        let opted_in_plan = json!({
+            "closed_loop_coordination": {
+                "megafile": {
+                    "mode": "calibrated_blocking",
+                    "thresholds": {
+                        "calibration": "configured",
+                        "file_bytes": 16384,
+                        "file_lines": 400,
+                        "growth_bytes": 4096,
+                        "growth_lines": 100,
+                        "claim_count": 4,
+                        "collision_count": 2,
+                        "activity_window_records": 512
+                    }
+                }
+            }
+        });
+        let err = restore_closed_loop_paused_state_for_resume(&opted_in_plan, None, 1, &run_id)
+            .expect_err("opted-in closed-loop run missing paused state must fail closed on resume");
+        assert!(format!("{err:#}").contains("missing its authenticated paused closed-loop state"));
+
+        // Non-opted-in run without closed-loop state resumes cleanly with None policy.
+        let default_plan = json!({});
+        let (policy, megafile_state, breaking_state) =
+            restore_closed_loop_paused_state_for_resume(&default_plan, None, 0, &run_id)?;
+        assert!(policy.is_none());
+        assert!(megafile_state.records.is_empty());
+        assert!(breaking_state.records.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_runtime_breaking_change_respects_default_off_and_isolated_dispatch() -> Result<()>
+    {
+        struct TestBreakingDiagnosticRunner;
+        impl super::dynamic_replan::BreakingChangeDiagnosticRunner for TestBreakingDiagnosticRunner {
+            fn run_diagnostic_command(
+                &self,
+                _worktree_path: &Path,
+                _command: &[String],
+            ) -> Result<super::dynamic_replan::BreakingChangeDiagnosticCommandOutput> {
+                Ok(
+                    super::dynamic_replan::BreakingChangeDiagnosticCommandOutput {
+                        exit_code: Some(101),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: "src/app/caller.rs:1:1: error[E0061]: expected 1 argument\n"
+                            .to_string(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        process_error: None,
+                        confinement_verified: true,
+                    },
+                )
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        let original_core = "pub fn api() -> u32 { 1 }\n";
+        std::fs::write(repo_path.join("src/core/api.rs"), original_core)?;
+        std::fs::write(repo_path.join("src/app/caller.rs"), "pub fn call() {}\n")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_v: u32) -> u32 { 1 }\n",
+        );
+        let proposal = super::escalation::EscalationProposal::for_core_breaking_change(
+            "esc-rt-brk",
+            "o1-core",
+            AgentRole::Worker,
+            super::escalation::BreakingChangeProposalSpec {
+                migration_rationale: "Add version argument to core::api::api".to_string(),
+                target_files: vec![PathBuf::from("src/core/api.rs")],
+                interface_symbols: vec!["core::api::api".to_string()],
+                max_dependents: Some(2),
+                targeted_patch: Some(patch.to_string()),
+            },
+            Vec::new(),
+        )?;
+
+        let make_fixture = |proposal: &super::escalation::EscalationProposal| -> Result<(
+            SupervisorPlan,
+            SupervisorPlan,
+            Vec<AssignmentScheduleEntry>,
+            SchedulerProgress<'static>,
+            super::dynamic_replan::DynamicO1ExpansionController,
+            super::escalation::RunEscalationLedger,
+        )> {
+            let plan = SupervisorPlan {
+                version: SUPERVISOR_SCHEMA_VERSION,
+                task: "Runtime breaking-change test".to_string(),
+                task_file: None,
+                max_depth: 2,
+                max_child_assignments: 6,
+                max_child_retries: 1,
+                max_gate_corrections: 1,
+                child_timeout_seconds: 60,
+                semantic_coordination: SemanticCoordinationMode::Off,
+                role_models: BTreeMap::new(),
+                model_pricing: BTreeMap::new(),
+                review_lenses: Vec::new(),
+                review_lens_correlation: Default::default(),
+                review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+                assignments: vec![OrchestratorAssignment {
+                    id: "o1-core".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/core/api.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Refactor core".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                }],
+            };
+            let requested = plan.clone();
+            let schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-core".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            progress.indexed_outcomes[0] = Some(AssignmentExecutionOutcome {
+                escalation_proposals: vec![proposal.clone()],
+                ..AssignmentExecutionOutcome::default()
+            });
+            let controller = super::dynamic_replan::DynamicO1ExpansionController::new(
+                super::dynamic_replan::DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                plan.max_child_assignments,
+                plan.max_depth,
+                &plan.assignments,
+            )?;
+            let ledger = super::escalation::RunEscalationLedger::new();
+            Ok((plan, requested, schedule, progress, controller, ledger))
+        };
+
+        // 1. Default-off (no runtime_breaking_change policy) pauses in AwaitingHuman.
+        let (mut plan, mut requested, mut schedule, mut progress, mut controller, mut ledger) =
+            make_fixture(&proposal)?;
+        let mut breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
+        let eval_default = evaluate_live_o2_dynamic_replan_wave_with_closed_loops(
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            None,
+            false,
+            false,
+            None,
+            &mut breaking_state,
+            Some(&repo_path),
+            "run-rt-default",
+            None,
+        )?;
+        assert!(eval_default.admitted_revision.is_none());
+        assert!(ledger.has_awaiting_human());
+
+        // 2. When O1 admission is denied (insufficient budget), runtime_breaking_state MUST NOT
+        //    record declarations or records prematurely!
+        let (mut plan, mut requested, mut schedule, mut progress, mut controller, mut ledger) =
+            make_fixture(&proposal)?;
+        let mut denied_breaking_state =
+            super::dynamic_replan::RuntimeBreakingChangeState::default();
+        let policy = super::dynamic_replan::RuntimeBreakingChangePolicy {
+            enabled: true,
+            autonomous_approval: true,
+            max_dependents: 2,
+            diagnostic_commands: vec![vec!["cargo".to_string(), "check".to_string()]],
+        };
+        let eval_denied = evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(false),
+            None,
+            false,
+            false,
+            Some(&policy),
+            &mut denied_breaking_state,
+            Some(&repo_path),
+            "run-rt-denied",
+            None,
+            Some(&TestBreakingDiagnosticRunner),
+        )?;
+        assert!(eval_denied.admitted_revision.is_none());
+        assert!(
+            denied_breaking_state.records.is_empty(),
+            "unadmitted breaking-change expansion must not record RuntimeBreakingChangeRecord"
+        );
+        assert!(
+            denied_breaking_state
+                .approved_declarations_by_origin
+                .is_empty(),
+            "unadmitted breaking-change expansion must not record approved_declarations_by_origin"
+        );
+
+        // 3. Opt-in with autonomous_approval=true detects dependents in isolated worktree,
+        //    commits a real isolated base OID (not primary HEAD), and propagates it to follow-up.
+        let (mut plan, mut requested, mut schedule, mut progress, mut controller, mut ledger) =
+            make_fixture(&proposal)?;
+        let mut breaking_state = super::dynamic_replan::RuntimeBreakingChangeState::default();
+        let eval_opt_in = evaluate_live_o2_dynamic_replan_wave_with_closed_loops_and_runner(
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            None,
+            false,
+            false,
+            Some(&policy),
+            &mut breaking_state,
+            Some(&repo_path),
+            "run-rt-optin",
+            None,
+            Some(&TestBreakingDiagnosticRunner),
+        )?;
+        assert!(eval_opt_in.admitted_revision.is_some());
+        assert_eq!(eval_opt_in.admitted_indices.len(), 1);
+        assert_eq!(breaking_state.records.len(), 1);
+        assert!(!breaking_state.records[0].primary_mutated);
+        let isolated_oid_str = breaking_state.records[0]
+            .isolated_base_oid
+            .as_deref()
+            .expect("isolated_base_oid must be recorded");
+        assert_ne!(
+            isolated_oid_str,
+            primary_head.to_string(),
+            "isolated_base_oid must be the real isolated commit OID, not primary HEAD"
+        );
+        let spawned_id = &breaking_state.records[0].spawned_assignment_ids[0];
+        assert_eq!(
+            eval_opt_in.spawned_isolated_base_oids.get(spawned_id),
+            Some(&Oid::from_str(isolated_oid_str)?),
+            "spawned follow-up must inherit real isolated_base_oid"
+        );
+        assert_eq!(eval_opt_in.breaking_core_patches.len(), 1);
+        assert!(breaking_state
+            .approved_declarations_by_origin
+            .contains_key("o1-core"));
+        validate_runtime_breaking_follow_up_bounds(&repo_path, &plan, &breaking_state, &[])?;
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/core/api.rs"))?,
+            original_core,
+            "primary worktree must never be mutated"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_megafile_multi_target_defers_until_all_verified_and_composes_base() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        let original_a = "pub fn mega_a_fn() {}\n".repeat(40);
+        let original_b = "pub fn mega_b_fn() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/mega_a.rs"), &original_a)?;
+        std::fs::write(repo_path.join("src/mega_b.rs"), &original_b)?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/mega_a.rs"))?;
+        index.add_path(Path::new("src/mega_b.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let policy = crate::megafile::MegafileCoordinationPolicy {
+            mode: crate::megafile::MegafilePolicyMode::AutoDecompose,
+            thresholds: crate::megafile::MegafileThresholds {
+                calibration: crate::megafile::MegafileThresholdCalibration::Configured,
+                file_bytes: 200,
+                file_lines: 15,
+                growth_bytes: 100,
+                growth_lines: 10,
+                claim_count: 4,
+                collision_count: 2,
+                activity_window_records: 64,
+            },
+            max_decomposition_waves: 4,
+        };
+        let mut plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Multi-megafile composition test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 6,
+            max_child_retries: 1,
+            max_gate_corrections: 1,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![OrchestratorAssignment {
+                id: "o1-combo".to_string(),
+                assignment_shape: None,
+                phase: AssignmentPhase::Execution,
+                runtime: None,
+                role: AgentRole::ChildOrchestrator,
+                role_category: Some(RoleCategory::DelegatingCoordinator),
+                selection_source: None,
+                assigned_paths: vec![
+                    PathBuf::from("src/mega_a.rs"),
+                    PathBuf::from("src/mega_b.rs"),
+                ],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: Some("Modify both megafiles".to_string()),
+                worker_assignments: Vec::new(),
+                environment_requirements: Vec::new(),
+                licensed_breakage: None,
+                notes: None,
+                decision_refs: Vec::new(),
+            }],
+        };
+        let mut requested = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-combo".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 1);
+        let mut controller = super::dynamic_replan::DynamicO1ExpansionController::new(
+            super::dynamic_replan::DynamicO1ExpansionPolicy {
+                max_replan_rounds: 3,
+                autonomous_within_budget: true,
+            },
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+        )?;
+        let mut ledger = super::escalation::RunEscalationLedger::new();
+        let mut state = super::dynamic_replan::MegafileDecompositionWaveState::default();
+
+        let admission = evaluate_megafile_wave_admission(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([0usize]),
+            &mut plan,
+            &mut requested,
+            &mut schedule,
+            &mut progress,
+            Some(&mut controller),
+            &mut ledger,
+            &mut state,
+            DynamicBudgetHeadroom::unbounded(true),
+            true,
+            None,
+        )?;
+        let wave_pending_now = match admission {
+            ClosedLoopMegafileGateOutcome::ScheduledDecompositionWave {
+                wave_pending_now, ..
+            } => wave_pending_now,
+            other => bail!("expected ScheduledDecompositionWave, got {other:?}"),
+        };
+        assert!(!wave_pending_now.contains(&0));
+        assert_eq!(wave_pending_now.len(), 2);
+        assert_eq!(
+            state.blocking_targets_by_deferred.get("o1-combo"),
+            Some(&BTreeSet::from([
+                "src/mega_a.rs".to_string(),
+                "src/mega_b.rs".to_string(),
+            ]))
+        );
+
+        let decomp_a_id = state
+            .active_decomposition_by_target
+            .get("src/mega_a.rs")
+            .cloned()
+            .context("missing decomposition assignment for src/mega_a.rs")?;
+        let decomp_b_id = state
+            .active_decomposition_by_target
+            .get("src/mega_b.rs")
+            .cloned()
+            .context("missing decomposition assignment for src/mega_b.rs")?;
+        let decomp_a_idx = plan
+            .assignments
+            .iter()
+            .position(|a| a.id == decomp_a_id)
+            .context("missing index for decomp_a")?;
+        let decomp_b_idx = plan
+            .assignments
+            .iter()
+            .position(|a| a.id == decomp_b_id)
+            .context("missing index for decomp_b")?;
+
+        let make_decomp_report = |id: String, target: &str, replacements: &[&str]| {
+            let mut files_changed = vec![PathBuf::from(target)];
+            let replacement_paths: Vec<PathBuf> = replacements.iter().map(PathBuf::from).collect();
+            files_changed.extend(replacement_paths.iter().cloned());
+            OrchestratorReviewReport {
+                id,
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: vec![PathBuf::from("src")],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed,
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: vec![DecompositionCompletion {
+                    target_path: PathBuf::from(target),
+                    replacement_paths,
+                    supervisor_candidate_binding: None,
+                }],
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }
+        };
+
+        // 1. Verify ONLY src/mega_a.rs first: o1-combo MUST stay deferred!
+        let manager = WorktreeManager::new(&repo_path);
+        let cleanliness = manager.acquire_repository_cleanliness()?;
+        let (wt_a, _) = manager.create_with_repository_cleanliness_and_incarnation(
+            WorktreeCreateOptions {
+                agent_id: decomp_a_id.clone(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            },
+            &cleanliness,
+        )?;
+        std::fs::write(
+            wt_a.path.join("src/mega_a.rs"),
+            "pub use crate::mega_a_1::a1;\npub use crate::mega_a_2::a2;\n",
+        )?;
+        std::fs::write(wt_a.path.join("src/mega_a_1.rs"), "pub fn a1() {}\n")?;
+        std::fs::write(wt_a.path.join("src/mega_a_2.rs"), "pub fn a2() {}\n")?;
+
+        progress.indexed_outcomes[decomp_a_idx] = Some(AssignmentExecutionOutcome {
+            report: Some(make_decomp_report(
+                decomp_a_id,
+                "src/mega_a.rs",
+                &["src/mega_a_1.rs", "src/mega_a_2.rs"],
+            )),
+            ..AssignmentExecutionOutcome::default()
+        });
+        let reconcile_1 = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([decomp_a_idx]),
+            &plan,
+            &progress,
+            &mut state,
+        )?;
+        assert!(!reconcile_1.verification_failed);
+        assert!(state.verified_targets.contains("src/mega_a.rs"));
+        assert!(!state.verified_targets.contains("src/mega_b.rs"));
+        assert!(
+            reconcile_1.resumed_indices.is_empty(),
+            "o1-combo must stay deferred while src/mega_b.rs is still unverified"
+        );
+        assert!(reconcile_1.resumed_base_oids.is_empty());
+
+        // 2. Verify src/mega_b.rs next: o1-combo now resumes on a single composed base commit containing BOTH!
+        let (wt_b, _) = manager.create_with_repository_cleanliness_and_incarnation(
+            WorktreeCreateOptions {
+                agent_id: decomp_b_id.clone(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            },
+            &cleanliness,
+        )?;
+        std::fs::write(
+            wt_b.path.join("src/mega_b.rs"),
+            "pub use crate::mega_b_1::b1;\npub use crate::mega_b_2::b2;\n",
+        )?;
+        std::fs::write(wt_b.path.join("src/mega_b_1.rs"), "pub fn b1() {}\n")?;
+        std::fs::write(wt_b.path.join("src/mega_b_2.rs"), "pub fn b2() {}\n")?;
+
+        progress.indexed_outcomes[decomp_b_idx] = Some(AssignmentExecutionOutcome {
+            report: Some(make_decomp_report(
+                decomp_b_id,
+                "src/mega_b.rs",
+                &["src/mega_b_1.rs", "src/mega_b_2.rs"],
+            )),
+            ..AssignmentExecutionOutcome::default()
+        });
+        let reconcile_2 = reconcile_completed_megafile_decomposition_wave(
+            &repo_path,
+            Some(&policy),
+            &BTreeSet::from([decomp_b_idx]),
+            &plan,
+            &progress,
+            &mut state,
+        )?;
+        assert!(!reconcile_2.verification_failed);
+        assert!(state.verified_targets.contains("src/mega_b.rs"));
+        assert_eq!(reconcile_2.resumed_indices, BTreeSet::from([0usize]));
+        let composed_oid = *reconcile_2
+            .resumed_base_oids
+            .get("o1-combo")
+            .context("o1-combo must receive composed isolated base OID")?;
+        assert_ne!(composed_oid, primary_head);
+
+        let verify_repo = crate::git_repository::open(&repo_path)?;
+        let composed_tree = verify_repo.find_commit(composed_oid)?.tree()?;
+        for required_path in [
+            "src/mega_a.rs",
+            "src/mega_a_1.rs",
+            "src/mega_a_2.rs",
+            "src/mega_b.rs",
+            "src/mega_b_1.rs",
+            "src/mega_b_2.rs",
+        ] {
+            assert!(
+                composed_tree.get_path(Path::new(required_path)).is_ok(),
+                "composed isolated base commit missing '{required_path}'"
+            );
+        }
+        let read_blob = |path: &str| -> Result<String> {
+            let entry = composed_tree.get_path(Path::new(path))?;
+            let blob = verify_repo.find_blob(entry.id())?;
+            Ok(String::from_utf8_lossy(blob.content()).into_owned())
+        };
+        assert!(read_blob("src/mega_a.rs")?.contains("mega_a_1"));
+        assert!(read_blob("src/mega_b.rs")?.contains("mega_b_1"));
+
+        // Pause/resume metadata restoration preserves the exact composed base OID.
+        let mut restored_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut restored_meta,
+            &state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(
+            restored_meta.isolated_base_oid("o1-combo"),
+            Some(composed_oid)
+        );
+
+        // Primary worktree stays completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_a.rs"))?,
+            original_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_b.rs"))?,
+            original_b
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_loop_runtime_breaking_unified_candidate_requires_accepted_and_apply_to_tree(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        std::fs::write(
+            repo_path.join("src/core/api.rs"),
+            "pub fn api() -> u32 { 1 }\n",
+        )?;
+        std::fs::write(
+            repo_path.join("src/app/caller.rs"),
+            "pub fn call() -> u32 { crate::core::api::api() }\n",
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        drop(tree);
+        drop(repo);
+
+        let core_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_v: u32) -> u32 { 1 }\n",
+        );
+        let valid_followup_patch = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn call() -> u32 { crate::core::api::api() }\n",
+            "+pub fn call() -> u32 { crate::core::api::api(1) }\n",
+        );
+        let conflicting_followup_patch = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn nonexistent_context() {}\n",
+            "+pub fn call() -> u32 { 99 }\n",
+        );
+
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "Unified breaking candidate test".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 4,
+            max_child_retries: 0,
+            max_gate_corrections: 0,
+            child_timeout_seconds: 60,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: Vec::new(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![
+                OrchestratorAssignment {
+                    id: "o1-core".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/core/api.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Core change".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+                OrchestratorAssignment {
+                    id: "o1-followup-1".to_string(),
+                    assignment_shape: None,
+                    phase: AssignmentPhase::Execution,
+                    runtime: None,
+                    role: AgentRole::ChildOrchestrator,
+                    role_category: Some(RoleCategory::DelegatingCoordinator),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("src/app/caller.rs")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Followup caller".to_string()),
+                    worker_assignments: Vec::new(),
+                    environment_requirements: Vec::new(),
+                    licensed_breakage: None,
+                    notes: None,
+                    decision_refs: Vec::new(),
+                },
+            ],
+        };
+
+        let make_report = |id: &str, accepted: bool| OrchestratorReviewReport {
+            id: id.to_string(),
+            role: AgentRole::ChildOrchestrator,
+            assigned_paths: Vec::new(),
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            claim_token: None,
+            semantic_intent_token: None,
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            files_changed: Vec::new(),
+            validation_results: Vec::new(),
+            findings: Vec::new(),
+            escalation_proposals: Vec::new(),
+            field_guide_entries: Vec::new(),
+            worker_reports: Vec::new(),
+            audit_reports: Vec::new(),
+            review_lens_aggregate: None,
+            decomposition_completions: Vec::new(),
+            licensed_breakage_review: None,
+            generated_follow_up_tasks: Vec::new(),
+            gate_denials: Vec::new(),
+            gate_correction_outcomes: Vec::new(),
+            accepted,
+            rejected: !accepted,
+            status: if accepted {
+                ReviewStatus::Succeeded
+            } else {
+                ReviewStatus::Failed
+            },
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        };
+
+        let make_state = || super::dynamic_replan::RuntimeBreakingChangeState {
+            records: vec![super::dynamic_replan::RuntimeBreakingChangeRecord {
+                proposal_id: "core-breaking-change-1".to_string(),
+                origin_assignment_id: "o1-core".to_string(),
+                migration_rationale: "Add version arg".to_string(),
+                target_files: vec![PathBuf::from("src/core/api.rs")],
+                interface_symbols: vec!["core::api::api".to_string()],
+                isolated_integration_branch: None,
+                isolated_base_oid: None,
+                core_patch_artifact: Some(runtime_breaking_core_patch_artifact_path(
+                    "core-breaking-change-1",
+                )),
+                core_patch_sha256: Some(crate::artifacts::state_auth::sha256_hex(
+                    core_patch.as_bytes(),
+                )),
+                unified_candidate_patch_artifact: None,
+                primary_mutated: false,
+                detected_dependents: vec![super::dynamic_replan::DetectedBreakingDependent {
+                    dependent_id: "dep-caller".to_string(),
+                    paths: vec![PathBuf::from("src/app/caller.rs")],
+                    interfaces: vec!["core::api::api".to_string()],
+                    diagnostic_summary: "E0061".to_string(),
+                }],
+                spawned_assignment_ids: vec!["o1-followup-1".to_string()],
+                declaration_sha256: "abc".to_string(),
+            }],
+            approved_declarations_by_origin: BTreeMap::new(),
+        };
+
+        // Case (a): Rejected follow-up withholds unified candidate publication and fails closed.
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-rejected")?,
+                "test-rejected",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                valid_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", false),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(!success, "rejected follow-up must fail closed");
+            assert!(state.records[0].unified_candidate_patch_artifact.is_none());
+            assert!(writer
+                .read_optional_authenticated(
+                    Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                    MAX_SUPERVISOR_REPORT_BYTES,
+                )?
+                .is_none());
+        }
+
+        // Case (b): Conflicting follow-up patch fails apply_to_tree verification and withholds unified candidate.
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-conflict")?,
+                "test-conflict",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                conflicting_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", true),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(!success, "conflicting patch must fail apply_to_tree");
+            assert!(state.records[0].unified_candidate_patch_artifact.is_none());
+            assert!(writer
+                .read_optional_authenticated(
+                    Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                    MAX_SUPERVISOR_REPORT_BYTES,
+                )?
+                .is_none());
+        }
+
+        // Case (c): Valid core + accepted follow-up pass apply_to_tree and emit the verified unified candidate!
+        {
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo_path,
+                RunArtifactFamily::Supervise,
+                RunId::new("brk-unified-accepted")?,
+                "test-accepted",
+            )?;
+            let mut state = make_state();
+            let core_rel = runtime_breaking_core_patch_artifact_path("core-breaking-change-1");
+            writer.write_bytes(
+                &core_rel,
+                core_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.write_bytes(
+                "reports/o1-followup-1.candidate.patch",
+                valid_followup_patch.as_bytes(),
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            let mut collected = CollectedAssignmentOutcomes {
+                orchestrator_reports: vec![
+                    make_report("o1-core", true),
+                    make_report("o1-followup-1", true),
+                ],
+                ..CollectedAssignmentOutcomes::default()
+            };
+            let mut success = true;
+            finalize_runtime_breaking_change_outputs_and_validate_bounds(
+                &repo_path,
+                &plan,
+                &mut state,
+                &mut collected,
+                &mut writer,
+                &mut success,
+            )?;
+            assert!(success, "accepted valid patches must succeed");
+            assert_eq!(
+                state.records[0].unified_candidate_patch_artifact.as_deref(),
+                Some("reports/runtime-breaking-unified-candidate.patch")
+            );
+            let unified_bytes = writer.read_authenticated(
+                Path::new("reports/runtime-breaking-unified-candidate.patch"),
+                MAX_SUPERVISOR_REPORT_BYTES,
+            )?;
+            let unified_text = String::from_utf8_lossy(&unified_bytes);
+            assert!(unified_text.contains("src/core/api.rs"));
+            assert!(unified_text.contains("src/app/caller.rs"));
+            assert!(unified_text.contains("api(_v: u32)"));
+            assert!(unified_text.contains("api(1)"));
+
+            // Double-check the emitted artifact applies cleanly to primary HEAD.
+            let verify_repo = crate::git_repository::open(&repo_path)?;
+            let head_tree = verify_repo.head()?.peel_to_commit()?.tree()?;
+            let diff = git2::Diff::from_buffer(&unified_bytes)?;
+            let idx = verify_repo.apply_to_tree(&head_tree, &diff, None)?;
+            assert!(!idx.has_conflicts());
+        }
+
+        // Verify core patch artifact path also prevents collisions for shared prefixes.
+        assert_ne!(
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-1"),
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-2"),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_megafile_compose_and_resume_gating_across_two_targets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src"))?;
+        let original_a = "pub fn mega_a_fn() {}\n".repeat(40);
+        let original_b = "pub fn mega_b_fn() {}\n".repeat(40);
+        std::fs::write(repo_path.join("src/mega_a.rs"), &original_a)?;
+        std::fs::write(repo_path.join("src/mega_b.rs"), &original_b)?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        let primary_tree = {
+            let mut index = repo.index()?;
+            index.add_path(Path::new("src/mega_a.rs"))?;
+            index.add_path(Path::new("src/mega_b.rs"))?;
+            index.write()?;
+            repo.find_tree(index.write_tree()?)?
+        };
+        let primary_head = repo.commit(Some("HEAD"), &sig, &sig, "init", &primary_tree, &[])?;
+        let primary_commit = repo.find_commit(primary_head)?;
+
+        let make_commit_from_edits = |updates: &[(&str, &str)], message: &str| -> Result<Oid> {
+            let mut idx = git2::Index::new()?;
+            idx.read_tree(&primary_tree)?;
+            for (path, content) in updates {
+                let blob_oid = repo.blob(content.as_bytes())?;
+                idx.add(&git2::IndexEntry {
+                    ctime: git2::IndexTime::new(0, 0),
+                    mtime: git2::IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    file_size: u32::try_from(content.len()).unwrap_or(u32::MAX),
+                    id: blob_oid,
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.as_bytes().to_vec(),
+                })?;
+            }
+            let tree_id = idx.write_tree_to(&repo)?;
+            let tree = repo.find_tree(tree_id)?;
+            Ok(repo.commit(None, &sig, &sig, message, &tree, &[&primary_commit])?)
+        };
+
+        let oid_a = make_commit_from_edits(
+            &[
+                (
+                    "src/mega_a.rs",
+                    "pub use crate::mega_a_1::a1;\npub use crate::mega_a_2::a2;\n",
+                ),
+                ("src/mega_a_1.rs", "pub fn a1() {}\n"),
+                ("src/mega_a_2.rs", "pub fn a2() {}\n"),
+            ],
+            "decomp a",
+        )?;
+        let oid_b = make_commit_from_edits(
+            &[
+                (
+                    "src/mega_b.rs",
+                    "pub use crate::mega_b_1::b1;\npub use crate::mega_b_2::b2;\n",
+                ),
+                ("src/mega_b_1.rs", "pub fn b1() {}\n"),
+                ("src/mega_b_2.rs", "pub fn b2() {}\n"),
+            ],
+            "decomp b",
+        )?;
+        let oid_conflict = make_commit_from_edits(
+            &[
+                ("src/mega_a.rs", "pub fn conflicting_edit() {}\n"),
+                ("src/mega_a_1.rs", "pub fn conflict() {}\n"),
+            ],
+            "conflicting decomp",
+        )?;
+
+        let composed_oid = compose_verified_megafile_base_commits_in_odb(
+            &repo_path,
+            "o1-combo",
+            &[
+                ("src/mega_a.rs".to_string(), oid_a),
+                ("src/mega_b.rs".to_string(), oid_b),
+            ],
+            &[
+                PathBuf::from("src/mega_a_1.rs"),
+                PathBuf::from("src/mega_a_2.rs"),
+                PathBuf::from("src/mega_b_1.rs"),
+                PathBuf::from("src/mega_b_2.rs"),
+            ],
+        )?;
+        assert_ne!(composed_oid, primary_head);
+        assert_ne!(composed_oid, oid_a);
+        assert_ne!(composed_oid, oid_b);
+
+        let composed_tree = repo.find_commit(composed_oid)?.tree()?;
+        for expected in [
+            "src/mega_a.rs",
+            "src/mega_a_1.rs",
+            "src/mega_a_2.rs",
+            "src/mega_b.rs",
+            "src/mega_b_1.rs",
+            "src/mega_b_2.rs",
+        ] {
+            assert!(
+                composed_tree.get_path(Path::new(expected)).is_ok(),
+                "composed base commit missing '{expected}'"
+            );
+        }
+
+        // Conflicting decompositions fail closed.
+        let err = compose_verified_megafile_base_commits_in_odb(
+            &repo_path,
+            "o1-combo",
+            &[
+                ("src/mega_a.rs".to_string(), oid_a),
+                ("src/mega_conflict.rs".to_string(), oid_conflict),
+            ],
+            &[],
+        )
+        .expect_err("conflicting decompositions must fail closed");
+        assert!(format!("{err:#}").contains("conflicts"));
+
+        // Pause/resume metadata restoration respects pending blocking_targets_by_deferred and composed_base_oid_by_deferred.
+        let mut partial_state = super::dynamic_replan::MegafileDecompositionWaveState {
+            waves_dispatched: 2,
+            deferred_by_target: BTreeMap::from([(
+                "src/mega_b.rs".to_string(),
+                vec!["o1-combo".to_string()],
+            )]),
+            active_decomposition_by_target: BTreeMap::from([(
+                "src/mega_b.rs".to_string(),
+                "decomp-b".to_string(),
+            )]),
+            verified_targets: BTreeSet::from(["src/mega_a.rs".to_string()]),
+            blocking_targets_by_deferred: BTreeMap::from([(
+                "o1-combo".to_string(),
+                BTreeSet::from(["src/mega_a.rs".to_string(), "src/mega_b.rs".to_string()]),
+            )]),
+            verified_base_oid_by_target: BTreeMap::from([(
+                "src/mega_a.rs".to_string(),
+                oid_a.to_string(),
+            )]),
+            composed_base_oid_by_deferred: BTreeMap::new(),
+            records: vec![super::dynamic_replan::MegafileDecompositionWaveRecord {
+                wave: 1,
+                target_path: PathBuf::from("src/mega_a.rs"),
+                decomposition_assignment_id: "decomp-a".to_string(),
+                deferred_assignment_ids: vec!["o1-combo".to_string()],
+                replacement_paths: vec![
+                    PathBuf::from("src/mega_a_1.rs"),
+                    PathBuf::from("src/mega_a_2.rs"),
+                ],
+                decomposed_base_oid: Some(oid_a.to_string()),
+                candidate_patch_artifact: None,
+                status: super::dynamic_replan::MegafileDecompositionWaveStatus::VerifiedAndResumed,
+                reason: "verified a".to_string(),
+            }],
+        };
+        let mut partial_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut partial_meta,
+            &partial_state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(
+            partial_meta.isolated_base_oid("o1-combo"),
+            None,
+            "still-blocked multi-target assignment must not receive partial single-target OID"
+        );
+
+        partial_state
+            .blocking_targets_by_deferred
+            .remove("o1-combo");
+        partial_state
+            .composed_base_oid_by_deferred
+            .insert("o1-combo".to_string(), composed_oid.to_string());
+        let mut full_meta = AssignmentMetadata::new();
+        repopulate_isolated_base_oids_from_closed_loop_state(
+            &mut full_meta,
+            &partial_state,
+            &super::dynamic_replan::RuntimeBreakingChangeState::default(),
+        )?;
+        assert_eq!(full_meta.isolated_base_oid("o1-combo"), Some(composed_oid));
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_a.rs"))?,
+            original_a
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("src/mega_b.rs"))?,
+            original_b
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_loop_runtime_breaking_unified_patch_apply_to_tree_verification() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        std::fs::create_dir_all(repo_path.join("src/core"))?;
+        std::fs::create_dir_all(repo_path.join("src/app"))?;
+        std::fs::write(
+            repo_path.join("src/core/api.rs"),
+            "pub fn api() -> u32 { 1 }\n",
+        )?;
+        std::fs::write(
+            repo_path.join("src/app/caller.rs"),
+            "pub fn call() -> u32 { crate::core::api::api() }\n",
+        )?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/core/api.rs"))?;
+        index.add_path(Path::new("src/app/caller.rs"))?;
+        index.write()?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let sig = git2::Signature::now("Test", "test@example.com")?;
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+
+        let core_patch = concat!(
+            "diff --git a/src/core/api.rs b/src/core/api.rs\n",
+            "--- a/src/core/api.rs\n",
+            "+++ b/src/core/api.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn api() -> u32 { 1 }\n",
+            "+pub fn api(_v: u32) -> u32 { 1 }\n",
+        );
+        let valid_followup = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn call() -> u32 { crate::core::api::api() }\n",
+            "+pub fn call() -> u32 { crate::core::api::api(1) }\n",
+        );
+        let conflicting_followup = concat!(
+            "diff --git a/src/app/caller.rs b/src/app/caller.rs\n",
+            "--- a/src/app/caller.rs\n",
+            "+++ b/src/app/caller.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn wrong_context() {}\n",
+            "+pub fn call() -> u32 { 99 }\n",
+        );
+
+        let unified = build_and_verify_runtime_breaking_unified_candidate_patch(
+            &repo_path,
+            &[
+                ("core:prop-1".to_string(), core_patch.as_bytes().to_vec()),
+                (
+                    "o1-followup-1".to_string(),
+                    valid_followup.as_bytes().to_vec(),
+                ),
+            ],
+        )?;
+        let unified_text = String::from_utf8_lossy(&unified);
+        assert!(unified_text.contains("src/core/api.rs"));
+        assert!(unified_text.contains("src/app/caller.rs"));
+        assert!(unified_text.contains("api(_v: u32)"));
+        assert!(unified_text.contains("api(1)"));
+        let diff = git2::Diff::from_buffer(&unified)?;
+        let idx = repo.apply_to_tree(&tree, &diff, None)?;
+        assert!(!idx.has_conflicts());
+
+        let err = build_and_verify_runtime_breaking_unified_candidate_patch(
+            &repo_path,
+            &[
+                ("core:prop-1".to_string(), core_patch.as_bytes().to_vec()),
+                (
+                    "o1-followup-bad".to_string(),
+                    conflicting_followup.as_bytes().to_vec(),
+                ),
+            ],
+        )
+        .expect_err("conflicting follow-up patch must fail apply_to_tree verification");
+        assert!(format!("{err:#}").contains("does not apply cleanly"));
+
+        assert_ne!(
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-1"),
+            runtime_breaking_core_patch_artifact_path("core-breaking-change-2"),
+        );
+        Ok(())
     }
 }
 

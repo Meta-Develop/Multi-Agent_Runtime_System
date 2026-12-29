@@ -70,6 +70,8 @@ pub mod state;
 pub mod switch_cost;
 pub mod taxonomy;
 pub mod telemetry;
+#[cfg(test)]
+pub(crate) mod test_terminal_worker;
 pub mod trajectory;
 pub mod value_of_information;
 mod weight_profile;

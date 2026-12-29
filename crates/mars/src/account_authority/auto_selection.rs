@@ -2,38 +2,54 @@
 //!
 //! With the default `Auto` policy every complete account of a provider is a
 //! selection candidate, so the account a run froze at selection time is not
-//! necessarily the provider's currently selected account when the launch is
-//! revalidated (a sibling run may have promoted another account, bumping the
-//! selection revision). [`reconcile_frozen_selection`] resolves the frozen
-//! `(provider, account, incarnation)` triple to the live binding the launch
-//! must lease:
+//! necessarily the provider's currently selected (default) account when the
+//! launch is revalidated, and a provider may have no default at all.
+//! [`validate_frozen_selection`] is an early, advisory refusal of a frozen
+//! `(provider, account, incarnation, revision)` binding that can no longer
+//! launch. It NEVER rewrites the binding: every launch path passes the
+//! ORIGINAL frozen binding to both the registry lease and the authority socket
+//! revalidation, so any provider selection-revision change after selection is
+//! refused at launch.
 //!
-//! - `Pinned` policy keeps the strict legacy contract: the frozen binding is
-//!   returned unchanged so the caller's exact selected-binding comparison
-//!   refuses any drift, and a frozen account other than the pin is refused.
-//! - `Auto` policy with at least two complete accounts accepts any complete
-//!   account whose incarnation still matches the frozen one. When it is not
-//!   the selected account it is promoted under an incarnation fence so the
-//!   Coding Agent Manager launch lifecycle (which leases the selected account)
-//!   binds exactly that account. Selection is the automatic-routing mechanism
-//!   under `Auto`, so promoting the winner is the policy's own semantics.
+//! - The provider selection revision must still be the frozen one.
+//! - `Pinned` policy refuses a frozen account other than the pin.
+//! - `Auto` policy with at least two complete accounts requires the frozen
+//!   account to still be complete at the frozen incarnation; it is leased in
+//!   place, never promoted to the provider default.
 //! - A provider with fewer than two complete accounts keeps the legacy strict
-//!   contract so single-account users are unaffected.
+//!   contract (the lease requires the frozen binding to be the selected one).
+//!
+//! The registry's `acquire_launch_use` re-validates the revision, policy,
+//! complete-account count and incarnation under the same lock that takes the
+//! lease, so this validation can never admit a stale launch.
 
 use anyhow::{anyhow, bail, Context, Result};
 use coding_agent_manager_lib::account_authority::{SelectedAccountBinding, StoredAccountRegistry};
 use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
 
-/// Resolve the frozen binding to the live binding a launch must lease.
+/// Refuse a frozen binding that can no longer launch, without ever rewriting
+/// it: the provider selection revision changed, the frozen account is not the
+/// pin, or (multi-account `Auto`) it is no longer a complete account at the
+/// frozen incarnation.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn reconcile_frozen_selection(
+pub(crate) fn validate_frozen_selection(
     registry: &StoredAccountRegistry,
     frozen: &SelectedAccountBinding,
-) -> Result<SelectedAccountBinding> {
+) -> Result<()> {
     let Some(data_dir) = registry.metadata_path().parent() else {
-        return Ok(frozen.clone());
+        return Ok(());
     };
     let provider = frozen.provider_id.as_str();
+    let revision = registry
+        .selection_revision(provider)
+        .map_err(|error| anyhow!("failed to read `{provider}` selection revision: {error}"))?;
+    if revision != frozen.selection_revision {
+        bail!(
+            "the `{provider}` selection changed after account `{}` was selected (revision {} is now {revision})",
+            frozen.account_id,
+            frozen.selection_revision
+        );
+    }
     let policy = SelectionPolicyStore::load(data_dir)
         .map_err(|error| anyhow!("failed to read account selection policy: {error}"))?
         .policy_for(provider);
@@ -45,14 +61,13 @@ pub(crate) fn reconcile_frozen_selection(
                     frozen.account_id
                 );
             }
-            Ok(frozen.clone())
         }
         AccountSelectionMode::Auto => {
             let complete = registry.list_complete_accounts(provider).map_err(|error| {
                 anyhow!("failed to list complete `{provider}` accounts: {error}")
             })?;
             if complete.len() < 2 {
-                return Ok(frozen.clone());
+                return Ok(());
             }
             let account = complete
                 .iter()
@@ -69,48 +84,50 @@ pub(crate) fn reconcile_frozen_selection(
                     frozen.account_id
                 );
             }
-            let current = registry
-                .selected_binding(provider)
-                .map_err(|error| anyhow!("failed to read `{provider}` selection: {error}"))?;
-            if let Some(current) = current {
-                if current.account_id == frozen.account_id
-                    && current.account_incarnation == frozen.account_incarnation
-                {
-                    return Ok(current);
-                }
-            }
-            registry
-                .select_complete_fenced(
-                    provider,
-                    &frozen.account_id,
-                    Some(&frozen.account_incarnation),
-                    None,
-                )
-                .map_err(|error| anyhow!("failed to bind account `{}`: {error}", frozen.account_id))
         }
     }
+    Ok(())
 }
 
-/// Selection revision a frozen launch binding must carry after reconciliation.
-///
-/// A frozen binding observed against a different execution authority is left
-/// untouched so the caller's strict authority check reports the mismatch.
+/// [`validate_frozen_selection`] for a launch: a frozen binding observed
+/// against a different execution authority is left to the caller's strict
+/// authority check, which reports the mismatch.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn reconciled_selection_revision(
+pub(crate) fn validate_frozen_launch(
     registry: &StoredAccountRegistry,
     frozen: &SelectedAccountBinding,
     frozen_authority_id: Option<&str>,
-) -> Result<u64> {
+) -> Result<()> {
     if let Some(expected) = frozen_authority_id {
         if expected
             != coding_agent_manager_lib::account_authority::authority_id_for(
                 registry.metadata_path(),
             )
         {
-            return Ok(frozen.selection_revision);
+            return Ok(());
         }
     }
-    Ok(reconcile_frozen_selection(registry, frozen)?.selection_revision)
+    validate_frozen_selection(registry, frozen)
+}
+
+/// Whether the provider's `current` default selection still admits a launch
+/// of `frozen` (an early, cheap refusal before the atomic registry lease): the
+/// frozen account is the selected one at exactly the frozen binding, or it is
+/// a sibling the launch leases in place while the provider selection revision
+/// is unchanged. A provider with no default admits the launch here and leaves
+/// the decision to the lease.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn launch_admits_current_selection(
+    current: Option<&SelectedAccountBinding>,
+    frozen: &SelectedAccountBinding,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    current == frozen
+        || (current.provider_id == frozen.provider_id
+            && current.account_id != frozen.account_id
+            && current.selection_revision == frozen.selection_revision)
 }
 
 #[cfg(test)]
@@ -153,40 +170,89 @@ mod tests {
     }
 
     #[test]
-    fn single_account_keeps_strict_frozen_binding() {
+    fn single_account_refuses_a_stale_revision() {
         let (_root, registry) = registry_with(&["work"]);
         registry.select_complete(PROVIDER, "work").expect("select");
         let mut frozen = frozen_for(&registry, "work");
+        validate_frozen_selection(&registry, &frozen).expect("current binding");
         frozen.selection_revision += 9;
-        assert_eq!(
-            reconcile_frozen_selection(&registry, &frozen).expect("reconcile"),
-            frozen
-        );
+        assert!(validate_frozen_selection(&registry, &frozen).is_err());
+        assert!(registry.acquire_launch_use(&frozen).is_err());
     }
 
     #[test]
-    fn auto_promotes_unselected_sibling_under_incarnation_fence() {
+    fn lease_resolution_never_promotes_the_unselected_sibling() {
         let (_root, registry) = registry_with(&["work", "personal"]);
         registry.select_complete(PROVIDER, "work").expect("select");
+        let selected_before = registry
+            .selected_binding(PROVIDER)
+            .expect("selected")
+            .expect("binding");
         let frozen = frozen_for(&registry, "personal");
-        let live = reconcile_frozen_selection(&registry, &frozen).expect("promote");
-        assert_eq!(live.account_id, "personal");
-        assert_eq!(live.account_incarnation, frozen.account_incarnation);
+        validate_frozen_selection(&registry, &frozen).expect("sibling admitted");
+        validate_frozen_launch(&registry, &frozen, None).expect("sibling admitted");
         assert_eq!(
             registry.selected_binding(PROVIDER).expect("selected"),
-            Some(live)
+            Some(selected_before)
         );
+        // The launch authority leases that exact frozen sibling in place; the
+        // default account and the selection revision stay put.
+        let _lease = registry.acquire_launch_use(&frozen).expect("exact lease");
+        assert_eq!(
+            registry.selection_revision(PROVIDER).expect("revision"),
+            frozen.selection_revision
+        );
+        // An incarnation fence still refuses a replaced account.
+        let mut stale = frozen.clone();
+        stale.account_incarnation.push_str("-replaced");
+        assert!(validate_frozen_selection(&registry, &stale).is_err());
     }
 
     #[test]
-    fn auto_accepts_selected_account_with_stale_revision() {
+    fn auto_refuses_a_stale_frozen_revision_for_default_and_sibling() {
         let (_root, registry) = registry_with(&["work", "personal"]);
         registry.select_complete(PROVIDER, "work").expect("select");
-        let mut frozen = frozen_for(&registry, "work");
-        frozen.selection_revision = 0;
-        let live = reconcile_frozen_selection(&registry, &frozen).expect("relaxed");
-        assert_eq!(live.account_id, "work");
-        assert_ne!(live.selection_revision, 0);
+        let default = frozen_for(&registry, "work");
+        let sibling = frozen_for(&registry, "personal");
+        // The provider selection changes after both runs froze their account.
+        registry
+            .select_complete(PROVIDER, "personal")
+            .expect("select");
+        registry
+            .select_complete(PROVIDER, "work")
+            .expect("reselect");
+        for frozen in [&default, &sibling] {
+            assert!(
+                validate_frozen_selection(&registry, frozen).is_err(),
+                "{}",
+                frozen.account_id
+            );
+            assert!(
+                registry.acquire_launch_use(frozen).is_err(),
+                "{}: the original frozen binding is refused at the lease",
+                frozen.account_id
+            );
+        }
+    }
+
+    #[test]
+    fn auto_without_a_default_refuses_a_stale_frozen_revision() {
+        let (_root, registry) = registry_with(&["work", "personal"]);
+        assert!(registry
+            .selected_binding(PROVIDER)
+            .expect("selected")
+            .is_none());
+        let frozen = frozen_for(&registry, "personal");
+        validate_frozen_launch(&registry, &frozen, None).expect("current winner");
+        drop(registry.acquire_launch_use(&frozen).expect("exact lease"));
+        let mut stale = frozen.clone();
+        stale.selection_revision += 1;
+        assert!(validate_frozen_launch(&registry, &stale, None).is_err());
+        assert!(registry.acquire_launch_use(&stale).is_err());
+        // A real selection change after the winner froze is refused too.
+        registry.select_complete(PROVIDER, "work").expect("select");
+        assert!(validate_frozen_launch(&registry, &frozen, None).is_err());
+        assert!(registry.acquire_launch_use(&frozen).is_err());
     }
 
     #[test]
@@ -195,10 +261,10 @@ mod tests {
         registry.select_complete(PROVIDER, "work").expect("select");
         let mut stale = frozen_for(&registry, "personal");
         stale.account_incarnation.push_str("-replaced");
-        assert!(reconcile_frozen_selection(&registry, &stale).is_err());
+        assert!(validate_frozen_selection(&registry, &stale).is_err());
         let mut missing = frozen_for(&registry, "personal");
         missing.account_id = "ghost".to_string();
-        assert!(reconcile_frozen_selection(&registry, &missing).is_err());
+        assert!(validate_frozen_selection(&registry, &missing).is_err());
         assert_eq!(
             registry
                 .selected_binding(PROVIDER)
@@ -217,13 +283,15 @@ mod tests {
             .set_pinned(PROVIDER, "work")
             .expect("pin");
         let mut frozen = frozen_for(&registry, "work");
+        validate_frozen_selection(&registry, &frozen).expect("pinned account");
         frozen.selection_revision += 3;
-        assert_eq!(
-            reconcile_frozen_selection(&registry, &frozen).expect("strict"),
-            frozen
-        );
+        assert!(validate_frozen_selection(&registry, &frozen).is_err());
         let sibling = frozen_for(&registry, "personal");
-        assert!(reconcile_frozen_selection(&registry, &sibling).is_err());
+        assert!(validate_frozen_selection(&registry, &sibling).is_err());
+        assert!(
+            registry.acquire_launch_use(&sibling).is_err(),
+            "the atomic launch lease refuses an unpinned sibling too"
+        );
         assert_eq!(
             registry
                 .selected_binding(PROVIDER)
@@ -232,5 +300,101 @@ mod tests {
             Some("work".to_string()),
             "a pinned provider never promotes a sibling"
         );
+    }
+
+    #[test]
+    fn launch_admission_tolerates_siblings_and_no_default_but_not_drift() {
+        let (_root, registry) = registry_with(&["work", "personal"]);
+        let none_selected = frozen_for(&registry, "personal");
+        assert!(launch_admits_current_selection(None, &none_selected));
+        registry.select_complete(PROVIDER, "work").expect("select");
+        let current = registry
+            .selected_binding(PROVIDER)
+            .expect("selected")
+            .expect("binding");
+        let sibling = frozen_for(&registry, "personal");
+        assert!(launch_admits_current_selection(Some(&current), &sibling));
+        assert!(launch_admits_current_selection(Some(&current), &current));
+        let mut stale_sibling = sibling.clone();
+        stale_sibling.selection_revision += 1;
+        assert!(!launch_admits_current_selection(
+            Some(&current),
+            &stale_sibling
+        ));
+        let mut replaced_default = current.clone();
+        replaced_default.account_incarnation.push_str("-replaced");
+        assert!(!launch_admits_current_selection(
+            Some(&current),
+            &replaced_default
+        ));
+    }
+
+    #[test]
+    fn non_codex_providers_lease_a_non_default_sibling_without_promotion() {
+        for provider in ["claude-code", "grok-cli", "gemini-cli", "cursor"] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let registry = StoredAccountRegistry::new(stored_accounts_path(root.path()));
+            for account in ["work", "personal"] {
+                registry
+                    .begin_add(
+                        provider,
+                        account,
+                        account,
+                        AuthKind::OAuth,
+                        StoredAccountMaterial::VendorHome,
+                    )
+                    .expect("begin add");
+                registry.complete_add(provider, account).expect("complete");
+            }
+            registry.select_complete(provider, "work").expect("select");
+            let before = registry
+                .selected_binding(provider)
+                .expect("selected")
+                .expect("binding");
+            let stored = registry.complete(provider, "personal").expect("account");
+            let frozen = SelectedAccountBinding {
+                provider_id: provider.to_owned(),
+                account_id: stored.id,
+                account_incarnation: stored.account_incarnation,
+                selection_revision: before.selection_revision,
+            };
+            validate_frozen_launch(&registry, &frozen, None).expect("sibling admitted");
+            assert!(launch_admits_current_selection(Some(&before), &frozen));
+            let lease = registry.acquire_launch_use(&frozen).expect("exact lease");
+            assert_eq!(
+                registry.selected_binding(provider).expect("selected"),
+                Some(before.clone()),
+                "{provider}: the launch never promotes the frozen sibling"
+            );
+            drop(lease);
+            // The run's later lens re-observation of the sibling still sees
+            // the revision it froze.
+            assert_eq!(
+                registry.selection_revision(provider).expect("revision"),
+                frozen.selection_revision,
+                "{provider}"
+            );
+            // A provider revision change after selection refuses the original
+            // frozen binding at every launch check.
+            registry
+                .select_complete(provider, "personal")
+                .expect("select");
+            registry
+                .select_complete(provider, "work")
+                .expect("reselect");
+            let current = registry
+                .selected_binding(provider)
+                .expect("selected")
+                .expect("binding");
+            assert!(
+                validate_frozen_launch(&registry, &frozen, None).is_err(),
+                "{provider}"
+            );
+            assert!(
+                !launch_admits_current_selection(Some(&current), &frozen),
+                "{provider}"
+            );
+            assert!(registry.acquire_launch_use(&frozen).is_err(), "{provider}");
+        }
     }
 }

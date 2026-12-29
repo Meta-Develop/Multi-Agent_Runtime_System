@@ -201,9 +201,38 @@
       .legend-item { display: inline-flex; align-items: center; gap: 0.35rem; }
       .swatch { width: 0.65rem; height: 0.65rem; border: 1px solid currentColor; border-radius: 50%; }
       .swatch.o2 { box-shadow: 0 0 0 2px #0f161b, 0 0 0 3px currentColor; }
+      .swatch.researcher, .topology-researcher { color: #c0a4f5; }
       .swatch.worker { transform: scale(0.72); }
       .swatch.auditor { border-radius: 0; transform: rotate(45deg) scale(0.75); }
       .swatch.gate { border-radius: 0.18rem; }
+      .topology-panel {
+        display: grid;
+        grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+        gap: 1rem;
+        padding: 0.9rem;
+        border-top: 1px solid var(--line);
+        font: 0.75rem/1.55 var(--mono);
+        overflow-wrap: anywhere;
+      }
+      .topology-panel[hidden] { display: none; }
+      .topology-panel h3, .topology-panel h4, .topology-panel p { margin: 0 0 0.45rem; }
+      .topology-panel ul { margin: 0; padding-left: 1rem; }
+      .topology-panel li { margin-block: 0.45rem; }
+      .topology-panel details > summary { cursor: pointer; color: var(--muted); }
+      .topology-panel button { text-align: left; overflow-wrap: anywhere; }
+      .topology-node { display: block; width: 100%; margin: 0 0 0.25rem; }
+      .topology-node[aria-pressed="true"] { border-color: #4fd8c4; }
+      .topology-chip { display: inline-block; margin: 0.1rem 0.4rem 0.1rem 0; color: var(--muted); }
+      .topology-task { display: block; color: var(--ink); }
+      .topology-inspector { border-left: 1px solid var(--line); padding-left: 0.9rem; min-width: 0; }
+      .topology-inspector dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.2rem 0.75rem; }
+      .topology-inspector dt { color: var(--muted); }
+      .topology-inspector dd { margin: 0; }
+      .topology-feedback { color: var(--amber); }
+      @media (max-width: 680px) {
+        .topology-panel { grid-template-columns: minmax(0, 1fr); }
+        .topology-inspector { border-left: 0; border-top: 1px solid var(--line); padding: 0.75rem 0 0; }
+      }
       .edge-swatch { width: 1.25rem; border-top: 2px solid currentColor; }
       .edge-swatch.dashed { border-top-style: dashed; color: var(--amber); }
       .edge-swatch.dotted { border-top-style: dotted; }
@@ -557,6 +586,15 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
               </select>
             </label>
           </div>
+          <section id="topologyPanel" class="topology-panel" aria-label="Live organization" hidden>
+            <div>
+              <h3>Live organization</h3>
+              <p id="topologyFeedback" class="topology-feedback" role="status"></p>
+              <p id="waveAnnouncement" role="status" aria-live="polite"></p>
+              <div id="topologyTree"></div>
+            </div>
+            <aside id="topologyInspector" class="topology-inspector" aria-label="Node inspector"></aside>
+          </section>
         </div>
 
         <aside class="log-panel" aria-label="Normalized event log">
@@ -568,6 +606,7 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
             <span class="legend-item"><i class="swatch o2"></i>O2</span>
             <span class="legend-item"><i class="swatch"></i>O1</span>
             <span class="legend-item"><i class="swatch worker"></i>worker</span>
+            <span class="legend-item topology-researcher"><i class="swatch researcher"></i>researcher</span>
             <span class="legend-item"><i class="swatch auditor"></i>auditor</span>
             <span class="legend-item"><i class="swatch gate"></i>gate</span>
             <span class="legend-item"><i class="edge-swatch"></i>spawn</span>
@@ -863,6 +902,7 @@ function displayRole(event) {
   if (event.role === "root") return "root";
   if (event.role === "supervisor") return "o2";
   if (event.role === "orchestrator") return "o1";
+  if (event.role === "researcher") return "researcher";
   if (event.role === "auditor") return "auditor";
   return "worker";
 }
@@ -935,12 +975,21 @@ async function fetchRunEvents(repo, family, run, fetcher = fetch) {
   return Array.isArray(events) ? events : [];
 }
 
+async function fetchRunTopology(repo, family, run, fetcher = fetch) {
+  const path = "/api/runs/" + [repo, family, run].map(encodeURIComponent).join("/") + "/topology";
+  const response = await fetcher(path, { cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("run topology request returned HTTP " + response.status);
+  return response.json();
+}
+
 function streamUrl(filter, mode) {
   const params = new URLSearchParams();
   if (filter && filter.repo) params.set("repo", filter.repo);
   if (filter && filter.family) params.set("family", filter.family);
   if (filter && filter.run) params.set("run", filter.run);
   if (mode === "archive") params.set("since", "0");
+  else if (mode === "live" && filter?.repo && filter.family && filter.run) params.set("topology", "1");
   return "/api/stream" + (params.toString() ? "?" + params.toString() : "");
 }
 
@@ -952,8 +1001,166 @@ function parseProjectsPayload(snapshot) {
   global.MarsScope.api = {
     fetchProjects: fetchProjects,
     fetchRunEvents: fetchRunEvents,
+    fetchRunTopology: fetchRunTopology,
     streamUrl: streamUrl,
     parseProjectsPayload: parseProjectsPayload
+  };
+})(globalThis);
+(function (global) {
+// Project the v1 wire snapshot into lookup tables for the live observer.
+const roles = new Set(["root", "o2", "o1", "worker", "researcher", "auditor", "gate", "unknown"]);
+const statuses = new Set([
+  "unknown", "planned", "admitted", "running", "retrying", "parked", "awaiting_human",
+  "succeeded", "failed", "rejected", "cancelled", "stale",
+]);
+
+const selectionFields = {
+  runtime: "Runtime",
+  model: "Model",
+  reasoning_effort: "Reasoning effort",
+  service_tier: "Service tier",
+};
+
+function normalizeTopology(snapshot, expectedKey) {
+  if (!snapshot || snapshot.schema_version !== 1 || typeof snapshot.revision !== "string" ||
+      !["local", "workbench"].includes(snapshot.projection) || !snapshot.key ||
+      !["repo", "family", "run"].every((key) => typeof snapshot.key[key] === "string" &&
+        (!expectedKey || snapshot.key[key] === expectedKey[key])) ||
+      !Array.isArray(snapshot.nodes) || !Array.isArray(snapshot.waves) ||
+      !Array.isArray(snapshot.reviews) || !snapshot.coverage) return null;
+
+  const byId = new Map();
+  for (const node of snapshot.nodes) {
+    if (!node || typeof node.id !== "string" || !node.id || !node.selection || !node.usage) continue;
+    byId.set(node.id, {
+      ...node,
+      role: roles.has(node.role) ? node.role : "unknown",
+      status: statuses.has(node.status) ? node.status : "unknown",
+      wave: Number.isSafeInteger(node.wave) && node.wave >= 0 ? node.wave : 0,
+      assigned_paths: Array.isArray(node.assigned_paths)
+        ? node.assigned_paths.filter((path) => typeof path === "string")
+        : null,
+      task_summary: typeof node.task_summary === "string" ? node.task_summary : null,
+    });
+  }
+
+  const nodes = [...byId.values()].sort((a, b) => a.wave - b.wave || a.id.localeCompare(b.id));
+  const roots = [];
+  const orphans = [];
+  const children = new Map();
+  const parentById = new Map();
+  for (const node of nodes) {
+    if (node.orphan || (node.parent_id != null && !byId.has(node.parent_id))) {
+      orphans.push(node);
+    } else if (node.parent_id != null) {
+      add(children, node.parent_id, node);
+      parentById.set(node.id, node.parent_id);
+    } else {
+      roots.push(node);
+    }
+  }
+  const byDepth = new Map();
+  function visit(root) {
+    const stack = [{ node: root, depth: 0 }];
+    while (stack.length) {
+      const { node, depth } = stack.pop();
+      byDepth.set(node.id, depth);
+      const descendants = (children.get(node.id) || []).filter((child) => {
+        if (!byDepth.has(child.id)) return true;
+        parentById.delete(child.id);
+        return false;
+      });
+      children.set(node.id, descendants);
+      for (let index = descendants.length - 1; index >= 0; index--) {
+        stack.push({ node: descendants[index], depth: depth + 1 });
+      }
+    }
+  }
+  for (const node of [...roots, ...orphans]) visit(node);
+  // Keep records from a malformed cyclic parent chain visible.
+  for (const node of nodes) {
+    if (byDepth.has(node.id)) continue;
+    orphans.push(node);
+    visit(node);
+  }
+
+  const waves = new Map();
+  for (const wave of snapshot.waves) {
+    if (wave && Number.isSafeInteger(wave.revision) && Array.isArray(wave.node_ids)) {
+      waves.set(wave.revision, wave);
+    }
+  }
+  const wavesByNode = new Map();
+  for (const [revision, wave] of waves) {
+    for (const id of new Set(wave.node_ids)) {
+      if (byId.has(id)) add(wavesByNode, id, revision);
+    }
+  }
+  const reviews = snapshot.reviews.filter((review) =>
+    review && typeof review.reviewer_node_id === "string" && typeof review.subject_node_id === "string");
+  const reviewsByNode = new Map();
+  for (const review of reviews) {
+    add(reviewsByNode, review.reviewer_node_id, { direction: "Subject", id: review.subject_node_id, review });
+    if (review.subject_node_id !== review.reviewer_node_id) {
+      add(reviewsByNode, review.subject_node_id, { direction: "Reviewer", id: review.reviewer_node_id, review });
+    }
+  }
+
+  return { snapshot, nodes, byId, roots, orphans, children, parentById, byDepth, waves, wavesByNode, reviews, reviewsByNode };
+}
+
+function add(map, key, value) {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
+}
+
+function formatModelBadge(selection) {
+  const model = [selection.runtime, selection.model ?? "Model unknown"].filter(Boolean).join(" · ");
+  return model + (selection.reasoning_effort ? " (" + selection.reasoning_effort + ")" : "");
+}
+
+function formatSelection(selection) {
+  return Object.entries(selectionFields).map(([field, label]) =>
+    [label, selection[field] ?? "Unknown", selection.provenance?.[field] ?? "unknown"]);
+}
+
+function formatUsage(usage) {
+  const count = (value) => Number.isFinite(value) ? value.toLocaleString() : "Unknown";
+  return [
+    ["Input tokens", count(usage.input_tokens)],
+    ["Output tokens", count(usage.output_tokens)],
+    ["Cached input tokens", count(usage.cached_input_tokens)],
+    ["Charged tokens", count(usage.charged_tokens)],
+    ["Cost USD", Number.isFinite(usage.cost_usd)
+      ? "$" + usage.cost_usd.toLocaleString("en-US", { maximumSignificantDigits: 8 }) : "Unknown"],
+    ["Usage completeness", usage.completeness ?? "unknown"],
+  ];
+}
+
+function waveLabels(topology, node) {
+  const revisions = [...new Set([node.wave, ...(topology.wavesByNode.get(node.id) || [])])].sort((a, b) => a - b);
+  return revisions.map((revision) => {
+    const status = topology.waves.get(revision)?.status;
+    return "Wave " + revision + (status ? " · " + status : "");
+  });
+}
+
+function admittedWaves(previous, next) {
+  if (!previous) return [];
+  return [...next.waves.values()]
+    .filter((wave) => wave.revision > 0 && ["admitted", "finalized"].includes(wave.status) &&
+      !["admitted", "finalized"].includes(previous.waves.get(wave.revision)?.status))
+    .map((wave) => wave.revision)
+    .sort((a, b) => a - b);
+}
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.topology = {
+    normalizeTopology: normalizeTopology,
+    formatModelBadge: formatModelBadge,
+    formatSelection: formatSelection,
+    formatUsage: formatUsage,
+    waveLabels: waveLabels,
+    admittedWaves: admittedWaves
   };
 })(globalThis);
 (function (global) {
@@ -1910,6 +2117,7 @@ function pageFromLocation(location) {
       (function () {
         "use strict";
 
+        var topologyApi = globalThis.MarsScope?.topology;
         var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         var palette = {
           running: "#4fd8c4",
@@ -1923,6 +2131,8 @@ function pageFromLocation(location) {
           muted: "#93a0a6",
           edge: "#40515a",
           auditor: "#71838c",
+          researcher: "#c0a4f5",
+          running: "#4fd8c4",
           background: "#0d1418"
         };
         var glyphs = {
@@ -1934,7 +2144,7 @@ function pageFromLocation(location) {
           blocked: "!",
           done: "✓"
         };
-        var roleOrder = { root: 0, o2: 0, o1: 1, worker: 2, auditor: 3, gate: 4 };
+        var roleOrder = { root: 0, o2: 0, o1: 1, worker: 2, researcher: 2, auditor: 3, gate: 4 };
         var maxBufferedEvents = 2000;
         // This checkpoint precedes the replay window. It stores graph facts, never
         // event payloads, and has independent bounds for nodes and coverage edges.
@@ -1958,6 +2168,11 @@ function pageFromLocation(location) {
           error: document.getElementById("errorMessage"),
           canvasWrap: document.getElementById("canvasWrap"),
           canvas: document.getElementById("treeCanvas"),
+          topologyPanel: document.getElementById("topologyPanel"),
+          topologyTree: document.getElementById("topologyTree"),
+          topologyInspector: document.getElementById("topologyInspector"),
+          topologyFeedback: document.getElementById("topologyFeedback"),
+          waveAnnouncement: document.getElementById("waveAnnouncement"),
           empty: document.getElementById("emptyState"),
           estimate: document.getElementById("estimateNote"),
           treeSummary: document.getElementById("treeSummary"),
@@ -1999,6 +2214,19 @@ function pageFromLocation(location) {
           playing: false,
           live: true,
           source: null,
+          topology: null,
+          topologyKey: "",
+          topologyStale: false,
+          selectedNode: null,
+          collapsedNodes: new Set(),
+          renderedTopology: null,
+          topologyLayout: null,
+          summaryLayout: null,
+          inspectedTopology: null,
+          inspectedNode: null,
+          topologyPageVisible: true,
+          topologyReceivedAt: 0,
+          topologyElapsedTimer: null,
           replayTimer: null,
           animationFrame: null,
           unloading: false,
@@ -2165,6 +2393,7 @@ function pageFromLocation(location) {
           if (event.role === "root") return "root";
           if (event.role === "supervisor") return "o2";
           if (event.role === "orchestrator") return "o1";
+          if (event.role === "researcher") return "researcher";
           if (event.role === "auditor") return "auditor";
           return "worker";
         }
@@ -2570,6 +2799,325 @@ function pageFromLocation(location) {
           return { nodes: nodes, edges: edges };
         }
 
+        function shortLabel(value, limit) {
+          return value.length > limit ? value.slice(0, limit - 1) + "…" : value;
+        }
+
+        function liveTopology() {
+          return state.mode === "live" && state.live ? state.topology : null;
+        }
+
+        function buildTopologyGraph(topology) {
+          var nodes = new Map();
+          var edges = [];
+          var visualStatuses = {
+            unknown: "pending", planned: "pending", admitted: "queued", running: "running",
+            retrying: "running", parked: "pending", awaiting_human: "queued", succeeded: "accepted",
+            failed: "rejected", rejected: "rejected", cancelled: "done", stale: "blocked"
+          };
+          var orphanIds = new Set();
+          var stack = topology.orphans.slice();
+          while (stack.length) {
+            var node = stack.pop();
+            orphanIds.add(node.id);
+            for (var child of topology.children.get(node.id)) stack.push(child);
+          }
+          topology.nodes.forEach(function (node, index) {
+            var parent = topology.parentById.get(node.id) || null;
+            nodes.set(node.id, {
+              id: node.id, label: node.id, role: node.role, status: visualStatuses[node.status],
+              parent: parent, depth: topology.byDepth.get(node.id), born: index,
+              column: orphanIds.has(node.id) ? 1 : 0,
+              repo: topology.snapshot.key.repo, family: topology.snapshot.key.family, run: topology.snapshot.key.run,
+              topology: node, modelBadge: topologyApi.formatModelBadge(node.selection),
+              waveBadge: "Wave " + node.wave
+            });
+            if (parent) edges.push({ from: parent, to: node.id, style: "spawn" });
+          });
+          var seen = new Set();
+          topology.reviews.forEach(function (review) {
+            var from = review.reviewer_node_id;
+            var to = review.subject_node_id;
+            var key = JSON.stringify([from, to]);
+            if (from !== to && nodes.has(from) && nodes.has(to) && !seen.has(key)) {
+              edges.push({ from: from, to: to, style: "coverage" });
+              seen.add(key);
+            }
+          });
+          return { nodes: nodes, edges: edges, topology: true };
+        }
+
+        function addText(parent, tag, value, className) {
+          var element = document.createElement(tag);
+          element.textContent = value;
+          if (className) element.className = className;
+          parent.appendChild(element);
+          return element;
+        }
+
+        function roleLabel(role) {
+          return role === "o2" || role === "o1" ? role.toUpperCase() :
+            role.charAt(0).toUpperCase() + role.slice(1);
+        }
+
+        function updateTopologyVisibility() {
+          var collapsedDepth = Infinity;
+          for (var item of elements.topologyTree.querySelectorAll("li[data-topology-depth]")) {
+            var depth = Number(item.dataset.topologyDepth);
+            item.hidden = depth > collapsedDepth;
+            if (!item.hidden) {
+              collapsedDepth = state.collapsedNodes.has(item.dataset.nodeId) ? depth : Infinity;
+            }
+          }
+        }
+
+        function renderTopologyList(parent, nodes, topology) {
+          var list = document.createElement("ul");
+          parent.appendChild(list);
+          var stack = nodes.slice().reverse();
+          var maxIndentDepth = 6;
+          while (stack.length) {
+            const node = stack.pop();
+            var depth = topology.byDepth.get(node.id);
+            var item = document.createElement("li");
+            item.dataset.nodeId = node.id;
+            item.dataset.topologyDepth = String(depth);
+            item.style.marginInlineStart = Math.min(depth, maxIndentDepth) * 0.75 + "rem";
+            list.appendChild(item);
+            var button = document.createElement("button");
+            button.className = "topology-node";
+            button.type = "button";
+            button.dataset.nodeId = node.id;
+            item.appendChild(button);
+            addText(button, "strong", node.id);
+            addText(button, "span", " · " + roleLabel(node.role), "topology-" + node.role);
+            if (depth > maxIndentDepth) addText(button, "span", " · Depth " + depth);
+            addText(button, "span", node.task_summary ?? (topology.snapshot.projection === "workbench"
+              ? "Task summary withheld" : "Task summary unavailable"), "topology-task");
+            [topologyApi.formatModelBadge(node.selection), node.status.replaceAll("_", " ")]
+              .concat(topologyApi.waveLabels(topology, node))
+              .forEach(function (label) { addText(button, "span", label, "topology-chip"); });
+            button.addEventListener("click", function () { selectTopologyNode(node.id); });
+            var children = topology.children.get(node.id);
+            if (!children.length) continue;
+            const details = document.createElement("details");
+            details.dataset.branchId = node.id;
+            details.open = !state.collapsedNodes.has(node.id);
+            addText(details, "summary", children.length + (children.length === 1 ? " direct report" : " direct reports"));
+            item.appendChild(details);
+            details.addEventListener("toggle", function () {
+              if (state.renderedTopology !== topology) return;
+              if (details.open === !state.collapsedNodes.has(node.id)) return;
+              if (details.open) state.collapsedNodes.delete(node.id);
+              else state.collapsedNodes.add(node.id);
+              updateTopologyVisibility();
+            });
+            for (var index = children.length - 1; index >= 0; index--) stack.push(children[index]);
+          }
+        }
+
+        function selectTopologyNode(id, reveal) {
+          var topology = liveTopology();
+          if (!topology || !topology.byId.has(id)) return;
+          state.selectedNode = id;
+          if (reveal) {
+            var byId = new Map(Array.from(elements.topologyTree.querySelectorAll("details"),
+              function (details) { return [details.dataset.branchId, details]; }));
+            for (var parent = topology.parentById.get(id); parent != null; parent = topology.parentById.get(parent)) {
+              state.collapsedNodes.delete(parent);
+              var details = byId.get(parent);
+              if (details) details.open = true;
+            }
+            updateTopologyVisibility();
+          }
+          renderTopology(topology);
+          scheduleAnimationFrame();
+          if (reveal) {
+            var selected = elements.topologyTree.querySelector('button[aria-pressed="true"]');
+            if (selected) selected.focus();
+          }
+        }
+
+        function renderFacts(parent, rows) {
+          var facts = document.createElement("dl");
+          var values = rows.map(function (row) {
+            addText(facts, "dt", row[0]);
+            var value = addText(facts, "dd", row[1] ?? "Unknown");
+            if (row[2]) addText(value, "span", " · " + row[2].replaceAll("_", " "), "topology-chip");
+            return value;
+          });
+          parent.appendChild(facts);
+          return values;
+        }
+
+        function stopTopologyElapsed() {
+          if (state.topologyElapsedTimer === null) return;
+          window.clearInterval(state.topologyElapsedTimer);
+          state.topologyElapsedTimer = null;
+        }
+
+        function startTopologyElapsed(node, value) {
+          if (!state.topologyPageVisible || node.finished_at ||
+              !["running", "retrying"].includes(node.status)) return;
+          var startedAt = Date.parse(node.started_at);
+          var hasStart = Number.isFinite(startedAt);
+          if (!hasStart && !Number.isFinite(node.elapsed_ms)) return;
+          var receivedAt = state.topologyReceivedAt;
+          function updateElapsed() {
+            var elapsed = hasStart ? Date.now() - startedAt :
+              node.elapsed_ms + performance.now() - receivedAt;
+            value.textContent = Math.floor(Math.max(0, elapsed) / 1000).toLocaleString() + " s";
+          }
+          updateElapsed();
+          state.topologyElapsedTimer = window.setInterval(updateElapsed, 1000);
+        }
+
+        function renderTopologyInspector(topology, node) {
+          stopTopologyElapsed();
+          var panel = elements.topologyInspector;
+          panel.replaceChildren();
+          addText(panel, "h3", "Node inspector");
+          if (!node) {
+            addText(panel, "p", "No node selected.");
+            return;
+          }
+          renderFacts(panel, [
+            ["Node ID", node.id], ["Assignment ID", node.assignment_id], ["Role", roleLabel(node.role)],
+            ["Status", node.status.replaceAll("_", " ")], ["Wave", topologyApi.waveLabels(topology, node).join(", ")],
+            ["Attempt", node.attempt], ["PID liveness", node.pid_alive == null ? "Unknown" : node.pid_alive ? "Alive" : "Not alive"]
+          ]);
+          addText(panel, "h4", "Task summary");
+          addText(panel, "p", node.task_summary ?? "Unavailable");
+          if (topology.snapshot.projection === "workbench") addText(panel, "p", "Task prose is redacted in the Workbench projection.");
+          addText(panel, "h4", "Assigned paths");
+          if (node.assigned_paths?.length) {
+            var paths = document.createElement("ul");
+            node.assigned_paths.forEach(function (path) { addText(paths, "li", path); });
+            panel.appendChild(paths);
+          } else {
+            addText(panel, "p", node.assigned_paths === null ? "Unknown or withheld" : "None");
+          }
+          addText(panel, "h4", "Model & execution");
+          renderFacts(panel, topologyApi.formatSelection(node.selection).concat([["Account ID", node.selection.account_id]]));
+          addText(panel, "h4", "Timing & economics");
+          var [, , , elapsedValue] = renderFacts(panel, [
+            ["Started", node.started_at], ["Finished", node.finished_at], ["Last seen", node.last_seen_at],
+            ["Elapsed", Number.isFinite(node.elapsed_ms) ? (node.elapsed_ms / 1000).toLocaleString() + " s" : null]
+          ].concat(topologyApi.formatUsage(node.usage)));
+          startTopologyElapsed(node, elapsedValue);
+          var notes = [];
+          if (node.preclaim_disposition != null) notes.push(["Preclaim disposition", node.preclaim_disposition]);
+          if (node.error_summary != null) notes.push(["Error summary", node.error_summary]);
+          if (notes.length) renderFacts(panel, notes);
+          addText(panel, "h4", "Review coverage");
+          if (node.review_verdict) addText(panel, "p", "Verdict · " + node.review_verdict);
+          var links = topology.reviewsByNode.get(node.id) || [];
+          if (!links.length) addText(panel, "p", "No review links observed.");
+          links.forEach(function (entry) {
+            var row = addText(panel, "p", entry.direction + " ");
+            if (topology.byId.has(entry.id)) {
+              var link = addText(row, "button", entry.id);
+              link.type = "button";
+              link.addEventListener("click", function () { selectTopologyNode(entry.id, true); });
+            } else {
+              addText(row, "span", entry.id + " (unavailable)");
+            }
+            addText(row, "span", " · " + (entry.review.execution_status || "unknown") +
+              " · " + (entry.review.outcome || "outcome unknown") + " · " + entry.review.evidence);
+          });
+        }
+
+        function renderTopology(topology) {
+          var coverage = topology.snapshot.coverage;
+          var feedback = [];
+          if (state.topologyStale) feedback.push("Topology disconnected · showing the last observation.");
+          if (coverage.truncated) feedback.push("Partial topology · omitted " + coverage.omitted_nodes +
+            " nodes, " + coverage.omitted_waves + " waves, and " + coverage.omitted_reviews + " reviews.");
+          if (coverage.unavailable_sources?.length) feedback.push("Unavailable sources: " + coverage.unavailable_sources.join(", ") + ".");
+          var message = feedback.join(" ");
+          if (elements.topologyFeedback.textContent !== message) elements.topologyFeedback.textContent = message;
+          var node = topology.byId.get(state.selectedNode) || topology.roots[0] || topology.orphans[0];
+          if (state.selectedNode === null && node) state.selectedNode = node.id;
+          if (state.renderedTopology !== topology) {
+            var active = document.activeElement;
+            var focusedId = elements.topologyTree.contains(active) ? active.dataset.nodeId : null;
+            elements.topologyTree.querySelectorAll("details").forEach(function (details) {
+              if (details.open) state.collapsedNodes.delete(details.dataset.branchId);
+              else state.collapsedNodes.add(details.dataset.branchId);
+            });
+            elements.topologyTree.replaceChildren();
+            if (topology.roots.length) renderTopologyList(elements.topologyTree, topology.roots, topology);
+            if (topology.orphans.length) {
+              addText(elements.topologyTree, "h4", "Orphaned nodes");
+              renderTopologyList(elements.topologyTree, topology.orphans, topology);
+            }
+            if (!topology.nodes.length) addText(elements.topologyTree, "p", "No nodes observed.");
+            state.renderedTopology = topology;
+            updateTopologyVisibility();
+            if (focusedId) {
+              Array.from(elements.topologyTree.querySelectorAll("button")).find(function (button) {
+                return button.dataset.nodeId === focusedId;
+              })?.focus();
+            }
+          }
+          if (state.inspectedTopology !== topology || state.inspectedNode !== node) {
+            elements.topologyTree.querySelectorAll("button[data-node-id]").forEach(function (button) {
+              button.setAttribute("aria-pressed", String(button.dataset.nodeId === node?.id));
+            });
+            renderTopologyInspector(topology, node);
+            state.inspectedTopology = topology;
+            state.inspectedNode = node;
+          }
+        }
+
+        function markTopologyStale() {
+          if (!state.topology) return;
+          state.topologyStale = true;
+          if (liveTopology()) render();
+        }
+
+        function connectTopology(source, key) {
+          var receivedStreamTopology = false;
+          var disconnected = false;
+          function acceptTopology(payload, fromStream) {
+            if (state.source !== source) return;
+            var topology = topologyApi.normalizeTopology(payload, key);
+            if (!topology) return;
+            if (fromStream) receivedStreamTopology = true;
+            var wasStale = state.topologyStale;
+            state.topologyStale = disconnected && !fromStream;
+            if (state.topology?.snapshot.revision === topology.snapshot.revision) {
+              if (wasStale !== state.topologyStale && liveTopology()) render();
+              return;
+            }
+            var waves = topologyApi.admittedWaves(state.topology, topology);
+            state.topology = topology;
+            state.topologyReceivedAt = performance.now();
+            if (waves.length) elements.waveAnnouncement.textContent = waves.map(function (revision) {
+              return "Wave " + revision + " admitted";
+            }).join(" · ");
+            if (liveTopology()) render();
+          }
+          source.addEventListener("topology", function (message) {
+            try {
+              acceptTopology(JSON.parse(message.data), true);
+            } catch {
+              showError("Ignored malformed topology event.");
+            }
+          });
+          source.addEventListener("error", function () { disconnected = true; });
+          globalThis.MarsScope.api.fetchRunTopology(key.repo, key.family, key.run).then(function (payload) {
+            if (state.source !== source || receivedStreamTopology) return;
+            if (payload) acceptTopology(payload, false);
+            else if (state.topology) {
+              state.topology = null;
+              render();
+            }
+          }).catch(function () {
+            if (state.source === source && !receivedStreamTopology) markTopologyStale();
+          });
+        }
+
         function computeLayout(graph) {
           var groups = new Map();
           var maxColumn = 0;
@@ -2595,10 +3143,11 @@ function pageFromLocation(location) {
             else peerMax.set(column, Math.max(peerMax.get(column) || 1, group.length));
           });
           var paddingX = 70;
-          var mainWidth = Math.max(650, mainMax * 155);
+          var topology = graph.topology;
+          var mainWidth = Math.max(650, mainMax * (topology ? 246 : 155));
           var peerWidths = [];
           for (var column = 1; column <= maxColumn; column += 1) {
-            peerWidths[column] = Math.max(260, (peerMax.get(column) || 1) * 145);
+            peerWidths[column] = Math.max(260, (peerMax.get(column) || 1) * (topology ? 246 : 145));
           }
           var columnStarts = [paddingX];
           var cursorX = paddingX + mainWidth;
@@ -2608,7 +3157,7 @@ function pageFromLocation(location) {
             cursorX += peerWidths[peerColumn];
           }
           var width = Math.max(900, cursorX + paddingX);
-          var rowHeight = 112;
+          var rowHeight = topology ? 152 : 112;
           var top = 70;
           var height = Math.max(496, top + maxDepth * rowHeight + 105);
 
@@ -2623,7 +3172,7 @@ function pageFromLocation(location) {
               node.y = top + groupDepth * rowHeight;
             });
           });
-          return { nodes: graph.nodes, edges: graph.edges, width: width, height: height, maxDepth: maxDepth };
+          return { nodes: graph.nodes, edges: graph.edges, width: width, height: height, maxDepth: maxDepth, rowHeight: rowHeight };
         }
 
         function resizeCanvas(layout) {
@@ -2682,7 +3231,7 @@ function pageFromLocation(location) {
           context.stroke();
           context.setLineDash([]);
           context.globalAlpha = 1;
-          if (active && !reducedMotion) {
+          if (active && !(child.topology && state.topologyStale) && !reducedMotion) {
             var point = edgePoint(edge, (now * 0.35 + child.born * 0.09) % 1);
             context.beginPath();
             context.arc(point.x, point.y, 2.4, 0, Math.PI * 2);
@@ -2704,7 +3253,7 @@ function pageFromLocation(location) {
         function drawNode(node, now) {
           var color = palette[node.status] || palette.pending;
           var radius = node.role === "o2" ? 14 : node.role === "o1" ? 12 : 8;
-          if (node.status === "running" && !reducedMotion) {
+          if (node.status === "running" && !(node.topology && state.topologyStale) && !reducedMotion) {
             var pulse = 5 + Math.sin(now * 4 + node.x * 0.02) * 2.5;
             context.beginPath();
             context.arc(node.x, node.y, radius + pulse, 0, Math.PI * 2);
@@ -2715,7 +3264,7 @@ function pageFromLocation(location) {
             context.globalAlpha = 1;
           }
           context.fillStyle = palette.background;
-          context.strokeStyle = color;
+          context.strokeStyle = node.role === "researcher" ? palette.researcher : color;
           context.lineWidth = 1.7;
           if (node.role === "auditor") {
             context.save();
@@ -2750,7 +3299,24 @@ function pageFromLocation(location) {
           context.textAlign = "center";
           context.fillStyle = node.status === "pending" || node.status === "done" ? palette.muted : palette.ink;
           context.font = "11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
-          context.fillText(node.label, node.x, node.y + Math.max(radius, 10) + 20);
+          var labelY = node.y + Math.max(radius, 10) + 20;
+          if (!node.topology) {
+            context.fillText(node.label, node.x, labelY);
+            return;
+          }
+          if (node.id === state.selectedNode) {
+            context.beginPath();
+            context.arc(node.x, node.y, radius + 8, 0, Math.PI * 2);
+            context.strokeStyle = palette.ink;
+            context.lineWidth = 1;
+            context.stroke();
+          }
+          context.fillText(shortLabel(node.label, 36), node.x, labelY, 232);
+          context.fillStyle = palette.muted;
+          context.fillText(shortLabel(node.modelBadge, 36), node.x, labelY + 15, 232);
+          context.fillText(shortLabel(node.topology.task_summary || "Task summary unavailable", 36), node.x, labelY + 30, 232);
+          context.fillStyle = color;
+          context.fillText(node.topology.status.replaceAll("_", " ") + " · " + node.waveBadge, node.x, labelY + 45, 232);
         }
 
         function drawGuides(layout) {
@@ -2759,11 +3325,11 @@ function pageFromLocation(location) {
           context.font = "10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
           context.textAlign = "left";
           for (var depth = 0; depth <= layout.maxDepth; depth += 1) {
-            var y = 70 + depth * 112;
+            var y = 70 + depth * layout.rowHeight;
             context.fillText(depth === 0 ? "depth 0 · O2 / escalation →" : "depth " + depth, 12, y - 34);
             context.beginPath();
-            context.moveTo(10, y + 48);
-            context.lineTo(layout.width - 10, y + 48);
+            context.moveTo(10, y + layout.rowHeight - 64);
+            context.lineTo(layout.width - 10, y + layout.rowHeight - 64);
             context.strokeStyle = "rgba(64, 81, 90, 0.22)";
             context.lineWidth = 1;
             context.stroke();
@@ -2780,12 +3346,14 @@ function pageFromLocation(location) {
             var parentNode = node.parent ? layout.nodes.get(node.parent) : null;
             item.dataset.viewGroup = node.groupKey || "combined";
             item.dataset.status = node.groupNode ? "group" : node.status;
-            item.textContent = node.groupNode ? node.label + ", projection group" : node.label + ", " + node.role + ", " + node.status +
+            item.textContent = node.groupNode ? node.label + ", projection group" : node.label + ", " + node.role + ", " + (node.topology?.status ?? node.status) +
               ", repository " + JSON.stringify(node.repo) + ", family " + JSON.stringify(node.family) + ", run " + JSON.stringify(node.run) +
               (node.parent ? ", parent " + (parentNode ? parentNode.label : "unknown") : "") +
               ", depth " + node.depth + ", column " + node.column +
               (node.groupNode ? ", view group " + node.groupKey : "") +
-              (node.estimated ? ", estimated origin anchor" : "");
+              (node.estimated ? ", estimated origin anchor" : "") +
+              (node.topology ? ", " + node.modelBadge + ", " + node.waveBadge +
+                (node.topology.task_summary ? ", " + node.topology.task_summary : "") : "");
             if (node.inferred) item.title = "Escalation origin is an estimate inferred by the backend.";
             if (node.estimated) item.title = "Estimated anchor synthesized because the named escalation origin is absent from the event stream.";
             elements.treeSummary.appendChild(item);
@@ -2866,7 +3434,7 @@ function pageFromLocation(location) {
         }
 
         function animationIsActive() {
-          return !reducedMotion && Array.from(state.layout.nodes.values()).some(function (node) {
+          return !reducedMotion && !(state.topologyStale && !elements.topologyPanel.hidden) && Array.from(state.layout.nodes.values()).some(function (node) {
             return node.status === "running" || node.status === "queued";
           });
         }
@@ -2889,10 +3457,28 @@ function pageFromLocation(location) {
 
         function render() {
           var visibleEvents = state.events.slice(0, state.cursor);
-          var graph = buildGraph(visibleEvents);
-          state.layout = computeLayout(graph);
-          elements.empty.hidden = graph.nodes.size > 0;
-          if (!graph.nodes.size) {
+          var topology = liveTopology();
+          var graph;
+          var root = topology?.roots[0];
+          if (!topology || (topology.nodes.length === 1 && root?.role === "root" && root.status === "unknown")) {
+            graph = buildGraph(visibleEvents);
+            if (topology) {
+              var eventNodes = Array.from(graph.nodes.values()).filter(function (node) { return !node.groupNode; });
+              if (eventNodes.length > 1) topology = null;
+            }
+          }
+          elements.topologyPanel.hidden = !topology;
+          if (topology) {
+            if (state.renderedTopology !== topology) state.topologyLayout = computeLayout(buildTopologyGraph(topology));
+            state.layout = state.topologyLayout;
+            renderTopology(topology);
+          } else {
+            stopTopologyElapsed();
+            state.inspectedTopology = null;
+            state.layout = computeLayout(graph);
+          }
+          elements.empty.hidden = state.layout.nodes.size > 0;
+          if (!state.layout.nodes.size) {
             var hasFilters = state.selectedProject || state.selectedFamily || state.selectedRun;
             elements.empty.querySelector("strong").textContent = state.mode === "archive" ?
               "Archive is empty" : "Waiting for live events";
@@ -2902,14 +3488,17 @@ function pageFromLocation(location) {
                 "Replaying buffered history across all projects." :
                 "Watching the live stream across all projects.");
           }
-          var estimated = Array.from(graph.nodes.values()).filter(function (node) {
+          var estimated = Array.from(state.layout.nodes.values()).filter(function (node) {
             return node.inferred || node.estimated;
           });
           elements.estimate.dataset.visible = String(estimated.length > 0);
           elements.estimate.textContent = estimated.length ? "≈ inferred / estimated origin" +
             (estimated.length > 1 ? "s" : "") : "";
-          renderTreeSummary(state.layout);
-          renderEdgeSummary(state.layout);
+          if (state.summaryLayout !== state.layout) {
+            renderTreeSummary(state.layout);
+            renderEdgeSummary(state.layout);
+            state.summaryLayout = state.layout;
+          }
           renderLog();
           scheduleAnimationFrame();
         }
@@ -3077,15 +3666,34 @@ function pageFromLocation(location) {
           // and must not reuse the previous process's IDs or graph/replay cursor.
           stopPlayback();
           state.streamPartial = false;
-          replaceEvents([]);
           var params = new URLSearchParams();
           if (state.selectedProject) params.set("repo", state.selectedProject);
           if (state.selectedFamily) params.set("family", state.selectedFamily);
           if (state.selectedRun) params.set("run", state.selectedRun);
           if (state.mode === "archive") params.set("since", "0");
+          var exact = state.mode === "live" && state.selectedProject && state.selectedFamily && state.selectedRun;
+          var selectedKey = exact ? { repo: state.selectedProject, family: state.selectedFamily, run: state.selectedRun } : null;
+          var topologyKey = selectedKey ? JSON.stringify(selectedKey) : "";
+          if (topologyKey !== state.topologyKey) {
+            state.topology = null;
+            state.topologyStale = false;
+            state.topologyLayout = null;
+            state.renderedTopology = null;
+            state.inspectedTopology = null;
+            state.inspectedNode = null;
+            elements.topologyTree.replaceChildren();
+            elements.topologyInspector.replaceChildren();
+            state.topologyKey = topologyKey;
+            state.selectedNode = null;
+            state.collapsedNodes.clear();
+            elements.waveAnnouncement.textContent = "";
+          }
+          replaceEvents([]);
+          if (exact && topologyApi) params.set("topology", "1");
           var streamUrl = "/api/stream" + (params.toString() ? "?" + params.toString() : "");
           var source = new EventSource(streamUrl);
           state.source = source;
+          if (exact && topologyApi) connectTopology(source, selectedKey);
           setConnection("CONNECTING", "loading");
           elements.status.textContent = "Connecting read-only stream · waiting for recorded events";
           var opened = false;
@@ -3105,6 +3713,7 @@ function pageFromLocation(location) {
           source.onerror = function () {
             if (state.source !== source) return;
             state.streamPartial = true;
+            markTopologyStale();
             updateControls();
             setConnection(state.mode === "archive" ? "ARCHIVE RECONNECTING" : "RECONNECTING", "error");
             elements.status.textContent = "Stream disconnected · displayed events may be stale. Retrying the existing route." + historyFeedback();
@@ -3152,6 +3761,7 @@ function pageFromLocation(location) {
             state.discovered = false;
             if (state.source) state.source.close();
             state.source = null;
+            markTopologyStale();
             state.projects = [];
             populateProjects();
             setConnection("API ERROR", "error");
@@ -3163,6 +3773,17 @@ function pageFromLocation(location) {
             updateSelection();
           }
         }
+
+        elements.canvas.addEventListener("click", function (event) {
+          if (!liveTopology()) return;
+          var bounds = elements.canvas.getBoundingClientRect();
+          var x = (event.clientX - bounds.left) * state.layout.width / bounds.width;
+          var y = (event.clientY - bounds.top) * state.layout.height / bounds.height;
+          var node = Array.from(state.layout.nodes.values()).find(function (candidate) {
+            return Math.abs(candidate.x - x) < 115 && y >= candidate.y - 22 && y <= candidate.y + 80;
+          });
+          if (node) selectTopologyNode(node.id, true);
+        });
 
         elements.refresh.addEventListener("click", discover);
 
@@ -3237,9 +3858,22 @@ function pageFromLocation(location) {
             schedulePlayback();
           }
         });
+        document.addEventListener("mars-scope-page", function (event) {
+          var visible = event.detail.page === "live";
+          if (state.topologyPageVisible === visible) return;
+          state.topologyPageVisible = visible;
+          if (!visible) {
+            stopTopologyElapsed();
+            return;
+          }
+          var topology = liveTopology();
+          state.inspectedTopology = null;
+          if (topology && !elements.topologyPanel.hidden) renderTopology(topology);
+        });
         window.addEventListener("beforeunload", function () {
           state.unloading = true;
           if (state.source) state.source.close();
+          stopTopologyElapsed();
           if (state.replayTimer !== null) window.clearTimeout(state.replayTimer);
           if (state.animationFrame !== null) window.cancelAnimationFrame(state.animationFrame);
           state.animationFrame = null;

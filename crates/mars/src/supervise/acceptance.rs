@@ -514,6 +514,12 @@ fn collect_child_report_from_source(
                         }
                     },
                 )
+            } else if assignment.role == AgentRole::Auditor {
+                super::sharded_exploration::read_shard_auditor_report(
+                    assignment,
+                    external_run.output_last_message(),
+                    report_path,
+                )
             } else if assignment.role == AgentRole::Researcher {
                 if (runtime == SupervisorRuntime::GeminiCli
                     && external_command.uses_gemini_bridge())
@@ -540,6 +546,12 @@ fn collect_child_report_from_source(
             }
         }
     };
+    let parsed_report = parsed_report.and_then(|parsed| {
+        if super::sharded_exploration::is_shard(assignment) {
+            super::schema_artifacts::validate_shard_findings(external_run.output_last_message())?;
+        }
+        Ok(parsed)
+    });
     let mut report = match parsed_report {
         Ok(parsed) => {
             let mut report = parsed.report;
@@ -682,7 +694,7 @@ fn collect_child_report_from_source(
     }
     prepare_licensed_breakage_review(assignment, &mut report);
     enforce_researcher_zero_diff(&mut report);
-    if assignment.role == AgentRole::Researcher {
+    if matches!(assignment.role, AgentRole::Researcher | AgentRole::Auditor) {
         let observed = if runtime == SupervisorRuntime::Codex
             && external_run.program_trust == ExternalProgramTrust::TrustedSystemCodex
             && external_command.workspace_access == WorkspaceAccess::ReadOnly
@@ -806,8 +818,24 @@ fn collect_child_report_from_source(
                 "researcher command evidence requires a trusted read-only Codex launch"
             ))
         };
+        let observed = observed.and_then(|()| {
+            if super::sharded_exploration::is_shard(assignment)
+                && report.status == ReviewStatus::Succeeded
+            {
+                super::sharded_exploration::verify_inspection(
+                    assignment,
+                    &report,
+                    worktree_path,
+                    child_base_head,
+                )?;
+            }
+            Ok(())
+        });
         if let Err(error) = observed {
-            let message = format!("researcher host command evidence rejected: {error:#}");
+            let message = format!(
+                "{} host command evidence rejected: {error:#}",
+                assignment.role.as_str()
+            );
             report_shape_problems.push(message.clone());
             report.status = ReviewStatus::Failed;
             report.accepted = false;
@@ -2106,7 +2134,7 @@ pub(super) fn parent_auditor_required(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
 ) -> bool {
-    matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
+    matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor)
         // A read-only planning decision can authorize an entire execution subtree.
         // Bind that decision to parent review even when it has no diff or Workers.
         || (assignment.role == AgentRole::ChildOrchestrator
@@ -2184,15 +2212,32 @@ pub(super) fn inspect_supervisor_candidate(
     worktree_write_lease: &ManagedWorktreeWriteLease,
     source_base: Option<Oid>,
 ) -> Result<SupervisorCandidateInspection> {
+    inspect_guarded_supervisor_candidate(
+        repo,
+        assignment,
+        worktree_write_lease,
+        source_base,
+        |_| Ok(()),
+    )
+}
+
+pub(super) fn inspect_guarded_supervisor_candidate(
+    repo: &Path,
+    assignment: &OrchestratorAssignment,
+    worktree_write_lease: &ManagedWorktreeWriteLease,
+    source_base: Option<Oid>,
+    check_paths: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<SupervisorCandidateInspection> {
     if let Some(base) = source_base {
         // This is source-bound supervisor evidence over B -> C, never an
         // ordinary merge candidate or permission to apply against primary A.
-        let candidate = crate::merge::capture_exact_base_worktree_with_write_lease(
+        let candidate = crate::merge::capture_guarded_exact_base_worktree(
             repo,
             &assignment.id,
             &assignment.assigned_paths,
             worktree_write_lease,
             base,
+            check_paths,
         )?;
         let binding = CandidateValidationBinding {
             version: VALIDATION_BINDING_VERSION,
@@ -2341,9 +2386,11 @@ fn required_auditor_review_subject_ids(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
 ) -> BTreeSet<String> {
-    if matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
-        || (assignment.role == AgentRole::ChildOrchestrator
-            && assignment.phase == AssignmentPhase::Planning)
+    if matches!(
+        assignment.role,
+        AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor
+    ) || (assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Planning)
     {
         BTreeSet::from([assignment.id.clone()])
     } else if assignment.worker_assignments.is_empty() {
@@ -2594,6 +2641,12 @@ pub(super) fn validate_assignment_report_plumbing(
     report: &mut OrchestratorReviewReport,
 ) {
     let result = (|| -> Result<()> {
+        if !restore_declared_semantic_modules(
+            &mut report.semantic_modules,
+            &assignment.semantic_modules,
+        ) {
+            bail!("semantic_modules do not exactly match the declared assignment");
+        }
         validate_field_guide_suggestions("child orchestrator", &report.field_guide_entries)?;
         let mut aggregate_entry_count = report.field_guide_entries.len();
         let mut aggregate_bytes = field_guide_suggestion_bytes(&report.field_guide_entries)?;
@@ -2747,6 +2800,27 @@ pub(super) fn restore_declared_order<T: Ord + Clone>(
     true
 }
 
+/// Restore the declared `semantic_modules` when a report lists the exact declared
+/// items (possibly reordered) or an unambiguous 1-to-1 language-preserving
+/// canonical bijection (for example, Python `math_ops` or `pkg.sub` matching
+/// `py::math_ops` or `py::pkg::sub`, or Rust `alpha` matching `crate::alpha`).
+/// Cross-language matches (`py::`/`python::` vs `crate::`), dot-separated Rust
+/// names, and missing, extra, mismatched, invalid, or ambiguous entries fail
+/// closed and leave `reported` unchanged.
+pub(super) fn restore_declared_semantic_modules(
+    reported: &mut Vec<String>,
+    declared: &[String],
+) -> bool {
+    if restore_declared_order(reported, declared) {
+        return true;
+    }
+    if !semantic_modules_match_declared(reported, declared) {
+        return false;
+    }
+    *reported = declared.to_vec();
+    true
+}
+
 fn normalize_worker_report_plumbing(
     assignment: &OrchestratorAssignment,
     assignment_metadata: &AssignmentMetadata,
@@ -2766,7 +2840,10 @@ fn normalize_worker_report_plumbing(
         if !restore_declared_order(&mut report.semantic_symbols, &assignment.semantic_symbols) {
             bail!("semantic_symbols do not exactly match the declared direct worker assignment");
         }
-        if !restore_declared_order(&mut report.semantic_modules, &assignment.semantic_modules) {
+        if !restore_declared_semantic_modules(
+            &mut report.semantic_modules,
+            &assignment.semantic_modules,
+        ) {
             bail!("semantic_modules do not exactly match the declared direct worker assignment");
         }
         if report.assignment_kind != AssignmentKind::Ordinary {
@@ -2791,7 +2868,7 @@ fn normalize_worker_report_plumbing(
     if !restore_declared_order(&mut report.semantic_symbols, &worker.semantic_symbols) {
         bail!("semantic_symbols do not exactly match the declared worker assignment");
     }
-    if !restore_declared_order(&mut report.semantic_modules, &worker.semantic_modules) {
+    if !restore_declared_semantic_modules(&mut report.semantic_modules, &worker.semantic_modules) {
         bail!("semantic_modules do not exactly match the declared worker assignment");
     }
     let metadata = worker_assignment_metadata(assignment_metadata, assignment, worker);
@@ -4642,6 +4719,379 @@ mod antigravity_research_acceptance_tests {
         assert!(rejected.findings.iter().any(|f| f
             .message
             .contains("Antigravity native auditor custody rejected")));
+
+        Ok(())
+    }
+
+    #[test]
+    fn restore_declared_semantic_modules_matches_python_canonical_bijection_and_fails_closed() {
+        let declared = vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()];
+
+        // Reordered canonical Python names unambiguously restore declared order.
+        let mut reported = vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        assert!(restore_declared_semantic_modules(&mut reported, &declared));
+        assert_eq!(reported, declared);
+
+        // Explicit python:: prefix and :: separators also match cleanly.
+        let mut reported = vec!["python::math_ops".to_string(), "pkg::sub".to_string()];
+        assert!(restore_declared_semantic_modules(&mut reported, &declared));
+        assert_eq!(reported, declared);
+
+        // Rust crate:: prefix normalization also works 1-to-1.
+        let rust_declared = vec!["crate::alpha".to_string(), "crate::pkg::beta".to_string()];
+        let mut rust_reported = vec!["pkg::beta".to_string(), "alpha".to_string()];
+        assert!(restore_declared_semantic_modules(
+            &mut rust_reported,
+            &rust_declared
+        ));
+        assert_eq!(rust_reported, rust_declared);
+
+        // Missing, extra, mismatched, duplicate, or invalid entries must fail closed.
+        for mut bad in [
+            vec!["math_ops".to_string()],
+            vec![
+                "math_ops".to_string(),
+                "pkg.sub".to_string(),
+                "extra".to_string(),
+            ],
+            vec!["math_ops".to_string(), "pkg.other".to_string()],
+            vec!["math_ops".to_string(), "py::math_ops".to_string()],
+            vec!["math_ops".to_string(), "pkg..sub".to_string()],
+            vec!["math_ops".to_string(), "".to_string()],
+        ] {
+            let original = bad.clone();
+            assert!(
+                !restore_declared_semantic_modules(&mut bad, &declared),
+                "unexpectedly accepted {original:?}"
+            );
+            assert_eq!(bad, original);
+        }
+
+        // Ambiguous declared set under canonical equivalence must fail closed unless exact.
+        let ambiguous_declared = vec!["py::math_ops".to_string(), "math_ops".to_string()];
+        let mut ambiguous_reported = vec!["python::math_ops".to_string(), "math_ops".to_string()];
+        let original = ambiguous_reported.clone();
+        assert!(!restore_declared_semantic_modules(
+            &mut ambiguous_reported,
+            &ambiguous_declared
+        ));
+        assert_eq!(ambiguous_reported, original);
+    }
+
+    #[test]
+    fn semantic_modules_preserve_rust_pyo3_collision_and_reject_cross_language_or_dotted_rust() {
+        // Blocking Fix 4: Rust PyO3 `py::foo` and `crate::py::foo` must still
+        // normalize to the same canonical module so sibling collisions are caught.
+        assert_eq!(
+            normalize_semantic_modules(&["py::foo".to_string()]),
+            vec!["crate::py::foo".to_string()]
+        );
+        assert_eq!(
+            normalize_semantic_modules(&["py::foo".to_string()]),
+            normalize_semantic_modules(&["crate::py::foo".to_string()])
+        );
+
+        // Blocking Fix 5(a): explicit `py::` / `python::` reports must NEVER match declared `crate::...`.
+        let rust_alpha = vec!["crate::alpha".to_string()];
+        for bad in ["py::alpha", "python::alpha"] {
+            let mut reported = vec![bad.to_string()];
+            assert!(
+                !restore_declared_semantic_modules(&mut reported, &rust_alpha),
+                "cross-language report '{bad}' must be rejected against {rust_alpha:?}"
+            );
+            assert_eq!(reported, vec![bad.to_string()]);
+        }
+
+        // Blocking Fix 5(b): explicit `crate::...` reports must NEVER match declared `py::...`.
+        let py_alpha = vec!["py::alpha".to_string()];
+        let mut reported = vec!["crate::alpha".to_string()];
+        assert!(!restore_declared_semantic_modules(&mut reported, &py_alpha));
+        assert_eq!(reported, vec!["crate::alpha".to_string()]);
+
+        // Blocking Fix 5(c): dot-separated `foo.bar` must NEVER match declared Rust `crate::foo::bar`.
+        let rust_nested = vec!["crate::foo::bar".to_string()];
+        for bad in ["foo.bar", "crate::foo.bar", "py::foo.bar"] {
+            let mut reported = vec![bad.to_string()];
+            assert!(
+                !restore_declared_semantic_modules(&mut reported, &rust_nested),
+                "dotted/cross-language report '{bad}' must be rejected against {rust_nested:?}"
+            );
+            assert_eq!(reported, vec![bad.to_string()]);
+        }
+    }
+
+    #[test]
+    fn coordinator_and_worker_acceptance_restore_canonical_python_semantic_modules() -> Result<()> {
+        let assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "coord-py",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "role_category": "delegating_coordinator",
+            "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+            "semantic_symbols": [],
+            "semantic_modules": ["py::math_ops", "py::pkg::sub"],
+            "worker_assignments": [{
+                "id": "worker-py-1",
+                "role": "worker",
+                "role_category": "non_delegating_terminal_worker",
+                "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                "semantic_symbols": [],
+                "semantic_modules": ["py::math_ops", "py::pkg::sub"]
+            }]
+        }))?;
+        assert_eq!(
+            assignment.semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+
+        let mut report: OrchestratorReviewReport = serde_json::from_value(json!({
+            "id": "coord-py",
+            "role": "child_orchestrator",
+            "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+            "semantic_symbols": [],
+            "semantic_modules": ["pkg.sub", "math_ops"],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": ["math_ops.py"],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "worker_reports": [{
+                "id": "worker-py-1",
+                "role": "worker",
+                "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                "semantic_symbols": [],
+                "semantic_modules": ["pkg.sub", "math_ops"],
+                "commands_run": [],
+                "environment_failures": [],
+                "files_changed": ["math_ops.py"],
+                "validation_results": [],
+                "findings": [],
+                "field_guide_entries": [],
+                "no_further_delegation": true,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+                "remaining_risk": "none",
+                "next_safe_action": "none"
+            }],
+            "audit_reports": [],
+            "decomposition_completions": [],
+            "accepted": true,
+            "rejected": false,
+            "status": "succeeded",
+            "remaining_risk": "none",
+            "next_safe_action": "none"
+        }))?;
+
+        let metadata = AssignmentMetadata::new();
+        validate_worker_report_evidence(
+            &assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut report,
+        );
+        validate_assignment_report_plumbing(
+            &assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut report,
+        );
+        assert_eq!(report.status, ReviewStatus::Succeeded);
+        assert!(report.accepted);
+        assert!(!report.rejected);
+        assert_eq!(report.semantic_modules, assignment.semantic_modules);
+        assert_eq!(
+            report.worker_reports[0].semantic_modules,
+            assignment.worker_assignments[0].semantic_modules
+        );
+
+        // Mismatched coordinator semantic_modules must still fail closed.
+        let mut mismatched = report.clone();
+        mismatched.semantic_modules = vec!["math_ops".to_string(), "pkg.wrong".to_string()];
+        validate_assignment_report_plumbing(
+            &assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut mismatched,
+        );
+        assert_eq!(mismatched.status, ReviewStatus::Failed);
+        assert!(!mismatched.accepted);
+        assert!(mismatched.rejected);
+
+        // Depth-3 Python + docs/config scope normalizes unprefixed modules to `py::...`
+        // and accepts canonical Python module names on both coordinator and worker reports.
+        let py_docs_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [{
+                "id": "coord-py-docs",
+                "phase": "execution",
+                "role": "child_orchestrator",
+                "role_category": "delegating_coordinator",
+                "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md", "pyproject.toml"],
+                "semantic_symbols": [],
+                "semantic_modules": ["math_ops", "pkg::sub"],
+                "worker_assignments": [{
+                    "id": "worker-py-docs",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["math_ops", "pkg::sub"]
+                }]
+            }]
+        })
+        .to_string();
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&py_docs_plan)?;
+        let docs_assignment = &loaded.plan.assignments[0];
+        assert_eq!(
+            docs_assignment.semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        assert_eq!(
+            docs_assignment.worker_assignments[0].semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        let mut docs_report = report.clone();
+        docs_report.id = "coord-py-docs".to_string();
+        docs_report.assigned_paths = docs_assignment.assigned_paths.clone();
+        docs_report.semantic_modules = vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        docs_report.worker_reports[0].id = "worker-py-docs".to_string();
+        docs_report.worker_reports[0].assigned_paths =
+            docs_assignment.worker_assignments[0].assigned_paths.clone();
+        docs_report.worker_reports[0].semantic_modules =
+            vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        validate_worker_report_evidence(
+            docs_assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut docs_report,
+        );
+        validate_assignment_report_plumbing(
+            docs_assignment,
+            &metadata,
+            Path::new("report.json"),
+            &mut docs_report,
+        );
+        assert_eq!(docs_report.status, ReviewStatus::Succeeded);
+        assert!(docs_report.accepted);
+        assert!(!docs_report.rejected);
+        assert_eq!(
+            docs_report.semantic_modules,
+            docs_assignment.semantic_modules
+        );
+        assert_eq!(
+            docs_report.worker_reports[0].semantic_modules,
+            docs_assignment.worker_assignments[0].semantic_modules
+        );
+        assert!(mismatched
+            .findings
+            .iter()
+            .any(|f| f.message.contains("semantic_modules do not exactly match")));
+
+        Ok(())
+    }
+
+    #[test]
+    fn validated_python_plan_end_to_end_restores_python_modules_and_rejects_crate_prefixes(
+    ) -> Result<()> {
+        // Run a real Python supervisor plan (both explicit `py::` tags and the
+        // unprefixed format emitted by `repo_semantic::python` / `planning`)
+        // through the real plan loader + validator first.
+        let plan_json = json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [
+                {
+                    "id": "coord-py-explicit",
+                    "phase": "execution",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["py::math_ops", "py::pkg::sub"],
+                    "worker_assignments": [{
+                        "id": "worker-py-explicit",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "assigned_paths": ["math_ops.py", "pkg/sub.py"],
+                        "semantic_symbols": [],
+                        "semantic_modules": ["py::math_ops", "py::pkg::sub"]
+                    }]
+                },
+                {
+                    "id": "worker-py-repo-semantic",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["analytics.py", "core/utils.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["analytics", "core::utils"]
+                }
+            ]
+        })
+        .to_string();
+
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&plan_json)?;
+        let explicit_assignment = &loaded.plan.assignments[0];
+        assert_eq!(
+            explicit_assignment.semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        assert_eq!(
+            explicit_assignment.worker_assignments[0].semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+
+        // Reported `math_ops` / `pkg.sub` are accepted and restored to `py::...`.
+        let mut reported = vec!["pkg.sub".to_string(), "math_ops".to_string()];
+        assert!(restore_declared_semantic_modules(
+            &mut reported,
+            &explicit_assignment.semantic_modules
+        ));
+        assert_eq!(
+            reported,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+
+        // Cross-language `crate::...` / `crate::py::...` reports fail closed.
+        for mut bad in [
+            vec!["crate::math_ops".to_string(), "pkg.sub".to_string()],
+            vec!["crate::py::math_ops".to_string(), "pkg.sub".to_string()],
+            vec!["crate::math_ops".to_string(), "crate::pkg::sub".to_string()],
+            vec![
+                "crate::py::math_ops".to_string(),
+                "crate::py::pkg::sub".to_string(),
+            ],
+        ] {
+            let original = bad.clone();
+            assert!(
+                !restore_declared_semantic_modules(&mut bad, &explicit_assignment.semantic_modules),
+                "validated Python plan must reject {original:?}"
+            );
+            assert_eq!(bad, original);
+        }
+
+        // Real `repo_semantic::python` unprefixed format (`analytics`, `core::utils`)
+        // also survives plan validation as `py::...` and restores dotted reports.
+        let repo_semantic_worker = &loaded.plan.assignments[1];
+        assert_eq!(
+            repo_semantic_worker.semantic_modules,
+            vec!["py::analytics".to_string(), "py::core::utils".to_string()]
+        );
+        let mut repo_reported = vec!["core.utils".to_string(), "analytics".to_string()];
+        assert!(restore_declared_semantic_modules(
+            &mut repo_reported,
+            &repo_semantic_worker.semantic_modules
+        ));
+        assert_eq!(
+            repo_reported,
+            vec!["py::analytics".to_string(), "py::core::utils".to_string()]
+        );
+        let mut bad_crate = vec!["crate::analytics".to_string(), "core.utils".to_string()];
+        assert!(!restore_declared_semantic_modules(
+            &mut bad_crate,
+            &repo_semantic_worker.semantic_modules
+        ));
 
         Ok(())
     }

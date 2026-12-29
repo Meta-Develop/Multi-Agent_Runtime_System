@@ -9,7 +9,12 @@ use crate::{
     },
     autopilot,
     consult::{self, ConsultAskOptions, ConsultantRuntime, DEFAULT_CONSULT_TIMEOUT_SECONDS},
-    decision_ref::{parse_decision_ref_cli, DecisionRef, DecisionRefError},
+    decision_claim::DecisionScope,
+    decision_ref::{
+        parse_decision_ref_cli, verify_source_decision_citations, DecisionRef, DecisionRefError,
+        SourceCitationVerificationReport,
+    },
+    decision_store::{DecisionPropagationReport, DecisionStore},
     hierarchy_ledger::{is_coordinator_role_label, observe_hierarchy, ObservedHierarchyNode},
     inbox::{
         self, InboxMachineGlobalInput, InboxPermissionMode, InboxRunOptions, InboxScanOptions,
@@ -362,6 +367,61 @@ fn resolve_supervise_machine_global_binding(
     }
 }
 
+fn resolve_plan_live_planner_machine_global_binding(
+    default_machine_global: bool,
+    config: Option<PathBuf>,
+    runtime_root_id: Option<String>,
+) -> Result<(PathBuf, String)> {
+    if default_machine_global {
+        return resolve_literal_machine_global_defaults().context(
+            "cannot resolve --default-machine-global. Run mars machine-global init on Linux to create a missing config",
+        );
+    }
+    match (config, runtime_root_id) {
+        (Some(config), Some(runtime_root_id)) => Ok((config, runtime_root_id)),
+        (None, None) => bail!(
+            "mars plan --from-goal --live-planner requires --machine-global-config and \
+             --machine-global-runtime-root-id, or use --default-machine-global after \
+             mars machine-global init"
+        ),
+        (None, Some(_)) => bail!(
+            "missing --machine-global-config; supply --machine-global-config and \
+             --machine-global-runtime-root-id together, or use --default-machine-global"
+        ),
+        (Some(_), None) => bail!(
+            "missing --machine-global-runtime-root-id; supply --machine-global-config and \
+             --machine-global-runtime-root-id together, or use --default-machine-global"
+        ),
+    }
+}
+
+fn resolve_live_planner_runtime_bin<'a>(
+    planner_runtime: Option<supervise::SupervisorRuntime>,
+    primary_runtime: Option<supervise::SupervisorRuntime>,
+    runtime_bin: Option<&'a Path>,
+    additional_runtime_bins: &'a [(supervise::SupervisorRuntime, PathBuf)],
+) -> Option<&'a Path> {
+    let effective = planner_runtime.unwrap_or(supervise::SupervisorRuntime::Codex);
+    if effective == supervise::SupervisorRuntime::Codex {
+        if primary_runtime.is_none() || primary_runtime == Some(supervise::SupervisorRuntime::Codex)
+        {
+            runtime_bin
+        } else {
+            additional_runtime_bins
+                .iter()
+                .find(|(runtime, _)| *runtime == supervise::SupervisorRuntime::Codex)
+                .map(|(_, path)| path.as_path())
+        }
+    } else if primary_runtime == Some(effective) {
+        runtime_bin
+    } else {
+        additional_runtime_bins
+            .iter()
+            .find(|(runtime, _)| *runtime == effective)
+            .map(|(_, path)| path.as_path())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
     crate::machine_global::repository_state_config_path()
@@ -465,6 +525,7 @@ impl Cli {
             Command::MachineGlobal(command) => command.run(),
             Command::Peer(command) => command.run(),
             Command::Coord(command) => command.run(),
+            Command::Decision(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
             Command::Run(args) => run_supervise(SuperviseSubcommand::Run(*args)),
             Command::Plan(args) => run_supervise(SuperviseSubcommand::Plan(args)),
@@ -766,6 +827,10 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | [
                 "coord",
                 "preview" | "claim" | "release" | "release-agent" | "status"
+            ]
+            | [
+                "decision",
+                "verify" | "status" | "claim" | "resolve" | "supersede"
             ]
             | ["repo", "megafile", "seed" | "query"]
             | ["repo", "query", "risk"]
@@ -1891,6 +1956,8 @@ enum Command {
     Peer(PeerCapacityCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
+    /// Manage authenticated design decisions and verify source-code decision citations.
+    Decision(DecisionCommand),
     /// Start a run from a plan or goal file.
     #[command(
         after_help = "Pass a plan file or --from-goal <FILE>. Use mars run --dry-run <FILE> to validate without starting a runtime. For a literal instruction, use mars <instruction>."
@@ -2625,7 +2692,7 @@ struct SuperviseCommand {
     command: SuperviseSubcommand,
 }
 
-fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
+fn emit_supervisor_plan_error<T>(error: anyhow::Error, json: bool) -> Result<T> {
     if json {
         println!(
             "{}",
@@ -2711,87 +2778,11 @@ fn run_supervise_command(
             )
         }
         SuperviseSubcommand::Plan(args) => {
-            let PlanSuperviseArgs {
-                task_file,
-                from_goal,
-                repo,
-                objective_profile,
-                machine_global_config: _machine_global_config,
-                machine_global_runtime_root_id,
-                worktree_root,
-                json,
-            } = args;
-            let (checked_plan, mut plan) = match (task_file, from_goal) {
-                (Some(task_file), None) => {
-                    match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
-                        Ok(loaded) => loaded,
-                        Err(error) => return emit_supervisor_plan_error(error, json),
-                    }
-                }
-                (None, Some(goal_file)) => {
-                    let goal_spec = read_supervise_goal_file(&goal_file)?;
-                    match supervise::supervisor_plan_and_document_from_goal_spec(
-                        &repo, "", &goal_spec,
-                    ) {
-                        Ok(loaded) => loaded,
-                        Err(error) => return emit_supervisor_plan_error(error, json),
-                    }
-                }
-                _ => bail!(
-                    "supervise plan requires exactly one positional TASK_FILE or --from-goal <FILE>"
-                ),
-            };
-            // Command entry only. Parse and validate stay independent of these
-            // conditions so sniff, queue reopen, and other loaders do not.
-            let discovered = match artifacts::discover_repo_root(&repo) {
-                Ok(root) => root,
-                Err(error) => return emit_supervisor_plan_error(error, json),
-            };
-            let check_worktree_root = || -> Result<()> {
-                let repository = crate::git_repository::open(&discovered)?;
-                let worktree_root = WorktreeManager::resolve_supervisor_root(
-                    &repository,
-                    plan_selection,
-                    worktree_root.as_deref(),
-                )?;
-                if let Some(selection) =
-                    plan_selection.filter(|selection| selection.root().is_some())
-                {
-                    let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
-                    crate::repository_state::inspect_supervisor_plan_selection(
-                        &repository,
-                        Some(selection),
-                        writable,
-                        worktree_root.as_ref(),
-                    )?;
-                    if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
-                        inspect_supervisor_plan_worktree_separation(
-                            selection,
-                            machine_global_runtime_root_id.as_deref(),
-                            worktree_root,
-                        )?;
-                    }
-                }
-                Ok(())
-            };
-            if let Err(error) = check_worktree_root() {
-                return emit_supervisor_plan_error(error, json);
+            let json = args.json;
+            match execute_supervise_plan(args, plan_selection)? {
+                SupervisePlanOutput::Rendered(plan) => print_query_report(&*plan, json),
+                SupervisePlanOutput::AlreadyPrinted => Ok(()),
             }
-            if let Err(error) = supervise::refuse_writable_plan_static_repository_conditions(
-                &checked_plan,
-                &discovered,
-            ) {
-                return emit_supervisor_plan_error(error, json);
-            }
-            if let Some(objective_profile) = objective_profile {
-                plan.as_object_mut()
-                    .context("normalized supervisor plan must be a JSON object")?
-                    .insert(
-                        "objective_profile".to_string(),
-                        serde_json::Value::String(objective_profile),
-                    );
-            }
-            print_query_report(&plan, json)
         }
         SuperviseSubcommand::Run(args) => {
             #[cfg(target_os = "linux")]
@@ -3034,8 +3025,25 @@ fn run_supervise_command(
             {
                 bail!("--additional-runtime-bin requires an explicit --runtime-bin");
             }
+            let live_planner_max_refinement_rounds = args
+                .live_planner_max_refinement_rounds
+                .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
+            if live_planner_max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
+                bail!(
+                    "--live-planner-max-refinement-rounds {} exceeds maximum {}",
+                    live_planner_max_refinement_rounds,
+                    supervise::live_planner::MAX_REFINEMENT_ROUNDS
+                );
+            }
             // Both launch routes below lower the goal to this bound plan.
             use supervise::live_planner::LivePlannerOutcome;
+            let planner_runtime = args.live_planner_runtime.or(args.runtime);
+            let planner_runtime_bin = resolve_live_planner_runtime_bin(
+                planner_runtime,
+                args.runtime,
+                args.runtime_bin.as_deref(),
+                &additional_runtime_bins,
+            );
             let live_planner = match goal_spec
                 .as_deref()
                 .filter(|_| args.live_planner && !resume_existing)
@@ -3045,8 +3053,9 @@ fn run_supervise_command(
                         repo: &resolved_repo,
                         run_id: &resolved_run_id,
                         goal,
-                        runtime: args.runtime,
-                        codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
+                        runtime: planner_runtime,
+                        codex_bin: &args.codex_bin,
+                        runtime_bin: planner_runtime_bin,
                         budget_overrides,
                         budget_max_duration_seconds,
                         rolling_quota,
@@ -3056,6 +3065,7 @@ fn run_supervise_command(
                             owner: "mars-supervise".to_string(),
                             correction_correlation_id: resolved_run_id.as_str().to_string(),
                         },
+                        max_refinement_rounds: live_planner_max_refinement_rounds,
                     },
                 )?,
                 None => LivePlannerOutcome::Deterministic,
@@ -3070,6 +3080,13 @@ fn run_supervise_command(
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
+                None if !resume_existing
+                    && goal_spec
+                        .as_deref()
+                        .is_some_and(crate::sharding::is_sharded_goal) =>
+                {
+                    supervise::SupervisorRuntime::Codex
+                }
                 None if goal_spec.is_some() && !resume_existing => {
                     let (plan, mut document) =
                         supervise::supervisor_plan_and_document_from_goal_spec(
@@ -3195,9 +3212,9 @@ fn run_supervise_command(
                 args.runtime_bin.as_deref(),
             )
             .map(Path::to_path_buf);
-            let _grok_acp_qualification = if args.qualify_grok47_acp {
+            let _grok_acp_qualification = if args.qualify_grok_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
-                    bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
+                    bail!("--qualify-grok-acp requires a fresh explicit supervisor plan");
                 }
                 if crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(
                     supervise::SupervisorRuntime::Grok,
@@ -3205,7 +3222,7 @@ fn run_supervise_command(
                 .grok_interaction_protocol()
                     != crate::runtime_adapter::GrokInteractionProtocol::AcpStdio
                 {
-                    bail!("--qualify-grok47-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
+                    bail!("--qualify-grok-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
                 }
                 Some(supervise::grok_acp_qualification::bind_operator_run(
                     &resolved_repo,
@@ -3601,6 +3618,187 @@ fn run_supervise_command(
 
 /// End a run whose goal needs an owner decision. This always fails, because no
 /// work was done; `--json` also prints the question as one JSON object.
+enum SupervisePlanOutput {
+    Rendered(Box<supervise::SupervisorPlanDocument>),
+    AlreadyPrinted,
+}
+
+fn execute_supervise_plan(
+    args: PlanSuperviseArgs,
+    plan_selection: Option<&RepositoryStateSelection>,
+) -> Result<SupervisePlanOutput> {
+    let PlanSuperviseArgs {
+        task_file,
+        from_goal,
+        shard_preview,
+        live_planner,
+        live_planner_runtime,
+        live_planner_max_refinement_rounds,
+        runtime_bin,
+        repo,
+        objective_profile,
+        default_machine_global,
+        machine_global_config,
+        machine_global_runtime_root_id,
+        worktree_root,
+        json,
+    } = args;
+    if shard_preview && from_goal.is_none() {
+        bail!("--shard-preview requires --from-goal");
+    }
+    let max_refinement_rounds = live_planner_max_refinement_rounds
+        .unwrap_or(supervise::live_planner::DEFAULT_MAX_REFINEMENT_ROUNDS);
+    if max_refinement_rounds > supervise::live_planner::MAX_REFINEMENT_ROUNDS {
+        return emit_supervisor_plan_error(
+            anyhow::anyhow!(
+                "--live-planner-max-refinement-rounds {} exceeds maximum {}",
+                max_refinement_rounds,
+                supervise::live_planner::MAX_REFINEMENT_ROUNDS
+            ),
+            json,
+        );
+    }
+    if let Some(runtime) = live_planner_runtime {
+        if !supervise::live_planner::is_supported_live_planner_runtime(runtime) {
+            return emit_supervisor_plan_error(
+                anyhow::anyhow!(
+                    "--live-planner-runtime '{}' is unsupported; use codex, claude-code, gemini-cli, or antigravity",
+                    runtime.as_str()
+                ),
+                json,
+            );
+        }
+    }
+    let mut _live_planner_guard = None;
+    let mut resolved_runtime_root_id = machine_global_runtime_root_id.clone();
+    let (checked_plan, mut plan) = match (task_file, from_goal) {
+        (Some(task_file), None) => {
+            match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
+                Ok(loaded) => loaded,
+                Err(error) => return emit_supervisor_plan_error(error, json),
+            }
+        }
+        (None, Some(goal_file)) => {
+            let goal_spec = read_supervise_goal_file(&goal_file)?;
+            if shard_preview {
+                return match crate::sharding::preview(&repo, &goal_spec) {
+                    Ok(preview) => {
+                        print_query_report(&preview, json)?;
+                        Ok(SupervisePlanOutput::AlreadyPrinted)
+                    }
+                    Err(error) => emit_supervisor_plan_error(error, json),
+                };
+            }
+            if live_planner {
+                let (retention_config, retention_root_id) =
+                    match resolve_plan_live_planner_machine_global_binding(
+                        default_machine_global,
+                        machine_global_config.clone(),
+                        machine_global_runtime_root_id.clone(),
+                    ) {
+                        Ok(binding) => binding,
+                        Err(error) => return emit_supervisor_plan_error(error, json),
+                    };
+                resolved_runtime_root_id = Some(retention_root_id.clone());
+                let discovered_repo = match artifacts::discover_repo_root(&repo) {
+                    Ok(root) => root,
+                    Err(error) => return emit_supervisor_plan_error(error, json),
+                };
+                let plan_run_id = match supervise::live_planner::generated_plan_run_id() {
+                    Ok(id) => id,
+                    Err(error) => return emit_supervisor_plan_error(error, json),
+                };
+                use supervise::live_planner::LivePlannerOutcome;
+                match supervise::live_planner::plan_and_bind(
+                    &supervise::live_planner::LivePlannerLaunch {
+                        repo: &discovered_repo,
+                        run_id: &plan_run_id,
+                        goal: &goal_spec,
+                        runtime: live_planner_runtime,
+                        codex_bin: Path::new("codex"),
+                        runtime_bin: runtime_bin.as_deref(),
+                        budget_overrides: supervise::RunBudgetLimits::default(),
+                        budget_max_duration_seconds: None,
+                        rolling_quota: None,
+                        machine_global_retention: MachineGlobalRetentionBinding {
+                            config: retention_config,
+                            root_id: retention_root_id,
+                            owner: "mars-plan".to_string(),
+                            correction_correlation_id: plan_run_id.as_str().to_string(),
+                        },
+                        max_refinement_rounds,
+                    },
+                ) {
+                    Ok(LivePlannerOutcome::Deterministic) => {}
+                    Ok(LivePlannerOutcome::Planned(guard)) => {
+                        _live_planner_guard = Some(guard);
+                    }
+                    Ok(LivePlannerOutcome::NeedsOwner(question)) => {
+                        report_needs_owner(&plan_run_id, &question, json)?;
+                        return Ok(SupervisePlanOutput::AlreadyPrinted);
+                    }
+                    Err(error) => return emit_supervisor_plan_error(error, json),
+                }
+            }
+            match supervise::supervisor_plan_and_document_from_goal_spec(&repo, "", &goal_spec) {
+                Ok(loaded) => loaded,
+                Err(error) => return emit_supervisor_plan_error(error, json),
+            }
+        }
+        _ => {
+            bail!("supervise plan requires exactly one positional TASK_FILE or --from-goal <FILE>")
+        }
+    };
+    // Command entry only. Parse and validate stay independent of these
+    // conditions so sniff, queue reopen, and other loaders do not.
+    let discovered = match artifacts::discover_repo_root(&repo) {
+        Ok(root) => root,
+        Err(error) => return emit_supervisor_plan_error(error, json),
+    };
+    let check_worktree_root = || -> Result<()> {
+        let repository = crate::git_repository::open(&discovered)?;
+        let worktree_root = WorktreeManager::resolve_supervisor_root(
+            &repository,
+            plan_selection,
+            worktree_root.as_deref(),
+        )?;
+        if let Some(selection) = plan_selection.filter(|selection| selection.root().is_some()) {
+            let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
+            crate::repository_state::inspect_supervisor_plan_selection(
+                &repository,
+                Some(selection),
+                writable,
+                worktree_root.as_ref(),
+            )?;
+            if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
+                inspect_supervisor_plan_worktree_separation(
+                    selection,
+                    resolved_runtime_root_id.as_deref(),
+                    worktree_root,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = check_worktree_root() {
+        return emit_supervisor_plan_error(error, json);
+    }
+    if let Err(error) =
+        supervise::refuse_writable_plan_static_repository_conditions(&checked_plan, &discovered)
+    {
+        return emit_supervisor_plan_error(error, json);
+    }
+    if let Some(objective_profile) = objective_profile {
+        plan.as_object_mut()
+            .context("normalized supervisor plan must be a JSON object")?
+            .insert(
+                "objective_profile".to_string(),
+                serde_json::Value::String(objective_profile),
+            );
+    }
+    Ok(SupervisePlanOutput::Rendered(Box::new(plan)))
+}
+
 fn report_needs_owner(
     run_id: &RunId,
     question: &crate::planning::OwnerQuestion,
@@ -3650,6 +3848,10 @@ fn run_before_prepared_supervisor_dispatch_hook() {
 }
 
 fn validate_supervise_goal_spec(spec: String) -> Result<String> {
+    if crate::planning::parse_sharded_goal(&spec)?.is_some() {
+        return Ok(spec);
+    }
+
     // Only the exact core fragment grammar/bounds, with no repository/status,
     // inventory, runtime, store or provider access.
     // Keep the exact validated text for later lowering, without rereading the
@@ -3733,13 +3935,35 @@ struct PlanSuperviseArgs {
     /// High-level goal/spec file to decompose, even when its contents are valid JSON.
     #[arg(long, value_name = "FILE", conflicts_with = "task_file")]
     from_goal: Option<PathBuf>,
+    /// Preview the bounded Git snapshot manifest for a sharded exploration goal.
+    #[arg(long, requires = "from_goal", conflicts_with = "task_file")]
+    shard_preview: bool,
+    /// Allow bounded read-only live planning turns when deterministic goal decomposition cannot scope the goal (including greenfield goals).
+    #[arg(long, requires = "from_goal", conflicts_with_all = ["task_file", "shard_preview"])]
+    live_planner: bool,
+    /// Runtime to use for read-only live planning (codex, claude-code, gemini-cli, antigravity). Defaults to codex.
+    #[arg(long = "live-planner-runtime", value_enum, requires = "live_planner")]
+    live_planner_runtime: Option<supervise::SupervisorRuntime>,
+    /// Maximum bounded recursive subtree refinement rounds for live planning (0..=3, default 2).
+    #[arg(
+        long = "live-planner-max-refinement-rounds",
+        value_name = "ROUNDS",
+        requires = "live_planner"
+    )]
+    live_planner_max_refinement_rounds: Option<usize>,
+    /// Optional explicit executable for the live planner runtime.
+    #[arg(long = "runtime-bin", value_name = "PATH", requires = "live_planner")]
+    runtime_bin: Option<PathBuf>,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Named objective profile requested in the emitted supervisor plan.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Reviewed machine-global config for worktree placement preflight.
+    /// Use the default config and its unique trusted runtime root (see mars machine-global init).
+    #[arg(long, conflicts_with_all = ["machine_global_config", "machine_global_runtime_root_id"])]
+    default_machine_global: bool,
+    /// Reviewed machine-global config for worktree placement preflight and live-planner retention.
     #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
     /// Check the selected invocation runtime root. Omit to check all configured roots.
@@ -4066,15 +4290,15 @@ struct RunSuperviseArgs {
     /// Explicit operator trust file for candidate-only supervised SSH (Linux).
     #[arg(long)]
     ssh_trust: Option<PathBuf>,
-    /// Qualification only: permit one bounded grok-4.7/xhigh ACP Worker under Codex control.
+    /// Qualification only: permit one bounded Grok ACP Worker with explicit model and effort under Codex control.
     /// Recorded in run evidence; does not bypass account, prior, containment or publication gates.
     #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
-    qualify_grok47_acp: bool,
+    qualify_grok_acp: bool,
     /// Enable one bounded DeepSeek terminal Worker qualification candidate.
     /// Requires archived intent, managed confinement, journals and settled usage.
     /// Target release requires composed-profile and invocation-wide usage proof.
     /// This candidate never promotes `production_qualified`.
-    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok47_acp"])]
+    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok_acp"])]
     qualify_deepseek_headless: bool,
     /// JSON supervisor plan file to run.
     #[arg(
@@ -4099,9 +4323,19 @@ struct RunSuperviseArgs {
         conflicts_with_all = ["supervisor_plan", "from_goal"]
     )]
     literal_goal: Option<String>,
-    /// Allow one read-only Codex planning turn, charged to the run budget, when a goal's files cannot be planned deterministically (Linux).
+    /// Allow bounded read-only live planning turns, charged to the run budget, when a goal's files cannot be planned deterministically (Linux).
     #[arg(long, conflicts_with_all = ["supervisor_plan", "lima_cam_run_stdin"])]
     live_planner: bool,
+    /// Runtime to use for read-only live planning (codex, claude-code, gemini-cli, antigravity). Defaults to --runtime or codex.
+    #[arg(long = "live-planner-runtime", value_enum, requires = "live_planner")]
+    live_planner_runtime: Option<supervise::SupervisorRuntime>,
+    /// Maximum bounded recursive subtree refinement rounds for live planning (0..=3, default 2).
+    #[arg(
+        long = "live-planner-max-refinement-rounds",
+        value_name = "ROUNDS",
+        requires = "live_planner"
+    )]
+    live_planner_max_refinement_rounds: Option<usize>,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -5511,6 +5745,7 @@ impl InboxCommand {
             }
             InboxSubcommand::Run(args) => {
                 let repo = args.repo.clone();
+                let _prior_data_guard = bind_inbox_prior_data(&repo, args.prior_data.as_deref())?;
                 let resolved = resolve_run_id_for_run(
                     &repo,
                     RunArtifactFamily::Inbox,
@@ -5540,11 +5775,15 @@ impl InboxCommand {
                 }
                 Ok(())
             }
-            InboxSubcommand::Intake(args) => run_inbox_intake_controller(
-                args,
-                crate::pr_intake::produce_repository_pr_intake,
-                print_query_report,
-            ),
+            InboxSubcommand::Intake(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
+                run_inbox_intake_controller(
+                    args,
+                    crate::pr_intake::produce_repository_pr_intake,
+                    print_query_report,
+                )
+            }
             InboxSubcommand::Status(args) => {
                 let report = inbox::inbox_status(args.repo, RunId::new(&args.run_id)?)?;
                 print_query_report(&report, args.json)
@@ -5575,6 +5814,8 @@ impl InboxCommand {
                 Ok(())
             }
             InboxSubcommand::Watch(args) => {
+                let _prior_data_guard =
+                    bind_inbox_prior_data(&args.repo, args.prior_data.as_deref())?;
                 let report = inbox::watch_inbox(InboxWatchOptions {
                     repo: args.repo,
                     poll_seconds: args.poll_seconds,
@@ -5600,6 +5841,17 @@ impl InboxCommand {
             InboxSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Inbox),
         }
     }
+}
+
+/// Bind operator priors for the lifetime of an inbox command so independent
+/// auditor selection sees the same dataset as `supervise --prior-data`.
+fn bind_inbox_prior_data(
+    repo: &Path,
+    prior_data: Option<&Path>,
+) -> Result<Option<supervise::OperatorPriorDataGuard>> {
+    prior_data
+        .map(|path| supervise::bind_operator_prior_data(repo, path))
+        .transpose()
 }
 
 fn inbox_intake_options(args: &IntakeInboxArgs) -> Result<InboxRunOptions> {
@@ -5762,11 +6014,28 @@ struct ScopeCommand {
 impl ScopeCommand {
     fn run(self) -> Result<()> {
         match self.command {
-            ScopeSubcommand::Serve(args) => scope::serve(ScopeServeOptions {
+            ScopeSubcommand::Serve {
+                args,
+                include_task_previews,
+            } => scope::serve(ScopeServeOptions {
                 repositories: args.repositories,
                 workspace: args.workspace,
                 bind: args.bind,
+                include_task_previews,
             }),
+            ScopeSubcommand::Runs { repo, json } => Self::print_report(&scope::runs(&repo)?, json),
+            ScopeSubcommand::Topology {
+                repo,
+                family,
+                run,
+                projection,
+                max_nodes,
+                json,
+            } => {
+                let snapshot =
+                    scope::run_topology(&repo, family.as_deref(), &run, projection, max_nodes)?;
+                Self::print_report(&snapshot, json)
+            }
             ScopeSubcommand::Event(args) => {
                 let payload = parse_external_event_payload(&args.payload)?;
                 let event = append_external_orchestration_event(
@@ -5782,12 +6051,49 @@ impl ScopeCommand {
             }
         }
     }
+
+    fn print_report(report: &(impl Serialize + std::fmt::Debug), json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(report)?);
+            Ok(())
+        } else {
+            print_query_report(report, false)
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
 enum ScopeSubcommand {
     /// Serve the localhost-only Scope observability backend.
-    Serve(ScopeServeArgs),
+    Serve {
+        #[command(flatten)]
+        args: ScopeServeArgs,
+        /// Include bounded task previews in topology responses on this server.
+        #[arg(long)]
+        include_task_previews: bool,
+    },
+    /// List observed runs in a repository.
+    Runs {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Project a run's current organization and evidence.
+    Topology {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        run: String,
+        #[arg(long, value_enum, default_value = "local")]
+        projection: scope::Projection,
+        #[arg(long)]
+        max_nodes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Append one disclosure-safe event for an external root or directly spawned child.
     Event(EmitScopeEventArgs),
 }
@@ -6001,6 +6307,10 @@ struct RunInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -6029,6 +6339,10 @@ struct IntakeInboxArgs {
     /// Codex-compatible executable used for catalog loading and the independent audit.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -6122,6 +6436,10 @@ struct WatchInboxArgs {
     /// Absolute operator-owned GitHub review policy file outside the source repository.
     #[arg(long)]
     review_policy_file: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot used to select
+    /// the independent auditor.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
@@ -7889,6 +8207,604 @@ struct StatusCoordArgs {
 }
 
 #[derive(Debug, Args)]
+struct DecisionCommand {
+    #[command(subcommand)]
+    command: DecisionSubcommand,
+}
+
+impl DecisionCommand {
+    fn run(self) -> Result<()> {
+        match self.command {
+            DecisionSubcommand::Verify(args) => {
+                let (rendered, report) = execute_decision_verify(&args)?;
+                println!("{rendered}");
+                if !report.verified {
+                    bail!(
+                        "decision citation verification failed with {} issue(s)",
+                        report.failures.len()
+                    );
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Status(args) => {
+                let Some(store) = DecisionStore::open_existing(&args.repo)? else {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "store_present": false,
+                                "claims": [],
+                                "records": [],
+                            }))?
+                        );
+                    } else {
+                        println!("decision store: absent (0 claims, 0 records)");
+                    }
+                    return Ok(());
+                };
+                let snapshot = store.load_registry()?.snapshot()?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "store_present": true,
+                            "claims": snapshot.claims,
+                            "records": snapshot.records,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "decision store: present ({} claim(s), {} record(s))",
+                        snapshot.claims.len(),
+                        snapshot.records.len()
+                    );
+                    for claim in &snapshot.claims {
+                        println!(
+                            "  claim {} [{:?}] owner={} resolution={}",
+                            claim.question_key(),
+                            claim.status(),
+                            claim.owning_assignment(),
+                            claim.resolution().unwrap_or("<none>")
+                        );
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Claim(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let claim =
+                    store.claim_open(&args.question_key, &args.question, &args.assignment)?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&claim)?);
+                } else {
+                    println!(
+                        "claimed decision {} under assignment {}",
+                        claim.question_key(),
+                        claim.owning_assignment()
+                    );
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Resolve(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope = build_cli_decision_scope(
+                    &args.question_key,
+                    args.modules,
+                    args.symbols,
+                    args.topics,
+                )?;
+                let resolved = store.resolve_claim_with_propagation(
+                    &args.question_key,
+                    &args.assignment,
+                    &args.resolution,
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &resolved.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&resolved)?);
+                } else {
+                    println!(
+                        "resolved decision {}={} (assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        resolved.record.question_key(),
+                        resolved.record.resolution(),
+                        resolved.record.deciding_assignment(),
+                        resolved.propagation.invalidation.total_stale_citations,
+                        resolved.propagation.follow_up_candidates.len(),
+                        resolved.propagation.escalation_proposals.len(),
+                        if resolved.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &resolved.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Reconcile(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope =
+                    build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?;
+                let reconciled = store.reconcile_decision(
+                    &args.question_key,
+                    &args.assignment,
+                    &args.resolution,
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &reconciled.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&reconciled)?);
+                } else {
+                    println!(
+                        "reconciled decision {} (previous={}, new={}, assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        reconciled.outcome.question_key,
+                        reconciled
+                            .outcome
+                            .previous_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        reconciled.outcome.new_resolution,
+                        reconciled.outcome.record.deciding_assignment(),
+                        reconciled.propagation.invalidation.total_stale_citations,
+                        reconciled.propagation.follow_up_candidates.len(),
+                        reconciled.propagation.escalation_proposals.len(),
+                        if reconciled.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &reconciled.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Supersede(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope = match args.resolution.as_deref() {
+                    Some(_) => {
+                        build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?
+                    }
+                    None => None,
+                };
+                let superseded = store.supersede_decision(
+                    &args.question_key,
+                    &args.assignment,
+                    args.resolution.as_deref(),
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &superseded.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&superseded)?);
+                } else {
+                    println!(
+                        "superseded decision {} (previous={}, new={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        superseded.outcome.question_key,
+                        superseded
+                            .outcome
+                            .previous_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        superseded
+                            .outcome
+                            .new_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        superseded.propagation.invalidation.total_stale_citations,
+                        superseded.propagation.follow_up_candidates.len(),
+                        superseded.propagation.escalation_proposals.len(),
+                        if superseded.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &superseded.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Invalidations(args) => {
+                let Some(store) = DecisionStore::open_existing(&args.repo)? else {
+                    bail!(
+                        "no authenticated DecisionStore exists in repository for question '{}'",
+                        args.question_key
+                    );
+                };
+                let propagation = store.recompute_invalidation_for_question(
+                    &args.question_key,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&propagation)?);
+                } else {
+                    println!(
+                        "decision invalidations {} (current={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        propagation.invalidation.question_key,
+                        propagation
+                            .invalidation
+                            .new_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        propagation.invalidation.total_stale_citations,
+                        propagation.follow_up_candidates.len(),
+                        propagation.escalation_proposals.len(),
+                        if propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DecisionSubcommand {
+    /// Statically verify source-code `MARS_DECISION_REF(question_key=resolution)` citations.
+    Verify(DecisionVerifyArgs),
+    /// Inspect existing authenticated design-decision claims and records without creating state.
+    Status(DecisionStatusArgs),
+    /// Claim ownership of an open design-decision question.
+    Claim(DecisionClaimArgs),
+    /// Resolve an open design decision and emit downstream invalidation targets for stale citations.
+    Resolve(DecisionResolveArgs),
+    /// Reconcile an existing design decision to a new resolution and emit downstream invalidation targets.
+    Reconcile(DecisionReconcileArgs),
+    /// Supersede or reconcile an existing design decision and emit downstream invalidation targets.
+    Supersede(DecisionSupersedeArgs),
+    /// Recompute downstream invalidation targets, follow-ups, and escalations without mutating state.
+    Invalidations(DecisionInvalidationsArgs),
+}
+
+#[derive(Debug, Args)]
+struct DecisionVerifyArgs {
+    /// Repository path to scan and verify.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Optional repository-relative files or directories to verify instead of the full repository.
+    #[arg(long = "paths", alias = "path", num_args = 1..)]
+    paths: Vec<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionStatusArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionClaimArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key for the design decision.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Human-readable design question statement.
+    #[arg(long)]
+    question: String,
+    /// Owning assignment identifier.
+    #[arg(long)]
+    assignment: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionResolveArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to resolve.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Owning assignment identifier resolving the claim.
+    #[arg(long)]
+    assignment: String,
+    /// Authoritative resolution string.
+    #[arg(long)]
+    resolution: String,
+    /// Module scope key. Repeat for multiple modules.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Symbol scope key. Repeat for multiple symbols.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Topic scope key. Repeat for multiple topics.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionReconcileArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to reconcile.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Assignment identifier performing the reconciliation.
+    #[arg(long)]
+    assignment: String,
+    /// New authoritative resolution string.
+    #[arg(long)]
+    resolution: String,
+    /// Optional replacement module scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Optional replacement symbol scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Optional replacement topic scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionSupersedeArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to supersede or reconcile.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Assignment identifier performing the supersession or reconciliation.
+    #[arg(long)]
+    assignment: String,
+    /// Optional replacement resolution. When omitted, the decision is marked superseded.
+    #[arg(long)]
+    resolution: Option<String>,
+    /// Module scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Symbol scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Topic scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionInvalidationsArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key whose downstream invalidations should be recomputed.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn build_cli_decision_scope(
+    question_key: &str,
+    modules: Vec<String>,
+    symbols: Vec<String>,
+    mut topics: Vec<String>,
+) -> Result<DecisionScope> {
+    if modules.is_empty() && symbols.is_empty() && topics.is_empty() {
+        topics.push(question_key.to_string());
+    }
+    DecisionScope::new(modules, symbols, topics).map_err(Into::into)
+}
+
+fn build_optional_cli_decision_scope(
+    modules: Vec<String>,
+    symbols: Vec<String>,
+    topics: Vec<String>,
+) -> Result<Option<DecisionScope>> {
+    if modules.is_empty() && symbols.is_empty() && topics.is_empty() {
+        return Ok(None);
+    }
+    DecisionScope::new(modules, symbols, topics)
+        .map(Some)
+        .map_err(Into::into)
+}
+
+fn emit_decision_propagation_artifacts(
+    propagation: &DecisionPropagationReport,
+    follow_up_path: Option<&Path>,
+    escalations_path: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = follow_up_path {
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.follow_up_candidates_truncated,
+            "follow_up_candidates": propagation.follow_up_candidates,
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    if let Some(path) = escalations_path {
+        let mut ledger = supervise::escalation::RunEscalationLedger::new();
+        let ingested_proposal_ids = ledger.ingest_decision_invalidation(
+            &propagation.invalidation,
+            supervise::AgentRole::Supervisor,
+        )?;
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.escalation_proposals_truncated,
+            "ingested_proposal_ids": ingested_proposal_ids,
+            "escalation_records": ledger.records(),
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    Ok(())
+}
+
+fn write_json_artifact_no_symlink(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            bail!(
+                "refusing to write decision propagation artifact to symlink or directory '{}'",
+                path.display()
+            );
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to write decision propagation artifact through symlinked parent '{}'",
+                        parent.display()
+                    );
+                }
+            } else {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create parent directory for decision propagation artifact '{}'",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let encoded = serde_json::to_string_pretty(value)
+        .context("failed to serialize decision propagation artifact as JSON")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "failed to open decision propagation artifact '{}' for writing",
+            path.display()
+        )
+    })?;
+    use std::io::Write as _;
+    file.write_all(encoded.as_bytes()).with_context(|| {
+        format!(
+            "failed to write decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    file.write_all(b"\n").with_context(|| {
+        format!(
+            "failed to finish writing decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn execute_decision_verify(
+    args: &DecisionVerifyArgs,
+) -> Result<(String, SourceCitationVerificationReport)> {
+    let filter = (!args.paths.is_empty()).then_some(args.paths.as_slice());
+    let report = verify_source_decision_citations(&args.repo, filter)?;
+    let rendered = render_decision_verify_report(&report, args.json)?;
+    Ok((rendered, report))
+}
+
+fn render_decision_verify_report(
+    report: &SourceCitationVerificationReport,
+    json: bool,
+) -> Result<String> {
+    if json {
+        return serde_json::to_string_pretty(report)
+            .context("failed to serialize decision verification report as JSON");
+    }
+    let mut lines = Vec::new();
+    let status = if report.verified { "OK" } else { "FAILED" };
+    lines.push(format!(
+        "decision citations: {status} ({}/{} valid, {} failure(s), {} file(s) scanned)",
+        report.valid_citations,
+        report.total_citations,
+        report.failures.len(),
+        report.summary.scanned_files
+    ));
+    for failure in &report.failures {
+        lines.push(format!("  - {}", failure.message));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[derive(Debug, Args)]
 struct LlmCommand {
     #[command(subcommand)]
     command: LlmSubcommand,
@@ -7981,6 +8897,9 @@ impl EvaluationCommand {
             EvaluationSubcommand::Experiment(args) => {
                 run_evaluation_experiment_command(args, state_dir)
             }
+            EvaluationSubcommand::BenchmarkFixture(args) => {
+                run_evaluation_benchmark_fixture_command(args)
+            }
         }
     }
 }
@@ -7993,6 +8912,21 @@ enum EvaluationSubcommand {
     Rescore(RescoreEvaluationArgs),
     /// Run the same goal/spec under multiple profiles through isolated Fake supervise.
     Experiment(RunExperimentArgs),
+    /// Generate a reproducible medium-scale multi-module, multi-wave Phase B benchmark fixture and manifest.
+    BenchmarkFixture(BenchmarkFixtureArgs),
+}
+
+#[derive(Debug, Args)]
+struct BenchmarkFixtureArgs {
+    /// Target directory where the initialized multi-module Git fixture and manifest.json are written.
+    #[arg(long, value_name = "DIR")]
+    out_dir: PathBuf,
+    /// Optional explicit upper bound on total benchmark cost in USD.
+    #[arg(long, value_name = "USD")]
+    max_budget_usd: Option<f64>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -8119,6 +9053,18 @@ struct RunExperimentArgs {
     /// --source-repo.
     #[arg(long)]
     machine_global_runtime_root_id: Option<String>,
+    /// Optional strict upper bound on total experiment spend in USD; enforces manifest budget before execution.
+    #[arg(long, value_name = "USD")]
+    max_budget_usd: Option<f64>,
+    /// Optional explicit upper bound on total experiment wall time in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    max_wall_time_seconds: Option<u64>,
+    /// Optional explicit upper bound on total experiment dispatches across all cells.
+    #[arg(long, value_name = "COUNT")]
+    max_total_dispatches: Option<u32>,
+    /// Optional per-dispatch upper-bound cost estimate in USD paired with --max-budget-usd.
+    #[arg(long, value_name = "USD")]
+    estimated_cost_per_dispatch_usd: Option<f64>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -8191,7 +9137,8 @@ fn run_evaluation_experiment_command(
             &args.manifest,
             MAX_EVALUATION_MANIFEST_BYTES,
         )?;
-        let manifest = crate::evaluation::parse_observation_experiment_manifest(&bytes)?;
+        let (manifest, _budget) =
+            crate::evaluation::parse_experiment_manifest_with_budget(&bytes, true)?;
         let inputs = crate::evaluation::validate_held_out_comparison_inputs(&manifest, plan)?;
         return print_query_report(&inputs, args.json);
     }
@@ -8210,40 +9157,64 @@ fn run_evaluation_experiment_command(
                     args.manifest.display()
                 )
             })?;
-    let manifest = if real_provider.is_some() {
-        crate::evaluation::parse_observation_experiment_manifest(&manifest_bytes).with_context(
-            || {
-                format!(
-                    "failed to parse evaluation observation manifest {}",
-                    args.manifest.display()
-                )
-            },
-        )?
-    } else {
-        crate::evaluation::parse_experiment_manifest(&manifest_bytes).with_context(|| {
-            format!(
-                "failed to parse evaluation experiment manifest {}",
-                args.manifest.display()
-            )
-        })?
-    };
+    let (manifest, persisted_budget) = crate::evaluation::parse_experiment_manifest_with_budget(
+        &manifest_bytes,
+        real_provider.is_some(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to parse evaluation experiment manifest {}",
+            args.manifest.display()
+        )
+    })?;
+    let effective_budget = resolve_effective_experiment_budget(
+        persisted_budget.as_ref(),
+        args.max_budget_usd,
+        args.max_wall_time_seconds,
+        args.max_total_dispatches,
+    )?;
     if let Some(request) = real_provider {
         let source_repo = request.source.source_repo.clone();
         let machine_global_config = request.machine_global_retention.config.clone();
-        let results = crate::evaluation::run_held_out_real_provider_experiment_with_admission(
-            &manifest,
-            request,
-            &args.repo,
-            || {
-                admit_evaluation_repository_state(
-                    &args.repo,
-                    Some(&source_repo),
-                    Some(&machine_global_config),
-                    state_dir,
-                )
-            },
-        )?;
+        let execution = args.execution;
+        let allow_real_provider = args.allow_real_provider;
+        let estimated_cost_per_dispatch_usd = args.estimated_cost_per_dispatch_usd;
+        let budget_for_preflight = effective_budget.clone();
+        let results =
+            crate::evaluation::run_held_out_real_provider_experiment_with_admission_and_budget(
+                &manifest,
+                request,
+                &args.repo,
+                effective_budget.as_ref(),
+                || {
+                    admit_evaluation_repository_state(
+                        &args.repo,
+                        Some(&source_repo),
+                        Some(&machine_global_config),
+                        state_dir,
+                    )?;
+                    let budget = budget_for_preflight.as_ref().context(
+                        "real-provider experiment execution requires an explicit cost ceiling (--max-budget-usd or manifest benchmark_budget)",
+                    )?;
+                    crate::evaluation::enforce_effective_benchmark_budget(
+                        &manifest,
+                        budget,
+                        execution,
+                        allow_real_provider,
+                        estimated_cost_per_dispatch_usd,
+                    )
+                },
+            )?;
         return print_query_report(&results, args.json);
+    }
+    if let Some(budget) = effective_budget.as_ref() {
+        crate::evaluation::enforce_effective_benchmark_budget(
+            &manifest,
+            budget,
+            args.execution,
+            args.allow_real_provider,
+            args.estimated_cost_per_dispatch_usd,
+        )?;
     }
     if args.execute_held_out {
         admit_evaluation_repository_state(
@@ -8254,7 +9225,7 @@ fn run_evaluation_experiment_command(
             None,
             state_dir,
         )?;
-        let results = crate::evaluation::run_experiment_with_held_out_and_source(
+        let results = crate::evaluation::run_experiment_with_held_out_source_and_budget(
             &manifest,
             crate::evaluation::ExperimentRunRequest {
                 execution: args.execution,
@@ -8262,6 +9233,7 @@ fn run_evaluation_experiment_command(
             },
             &args.repo,
             held_out_explicit_source_baseline.as_ref(),
+            effective_budget.as_ref(),
         )?;
         return print_query_report(&results, args.json);
     }
@@ -8274,6 +9246,62 @@ fn run_evaluation_experiment_command(
         },
     )?;
     print_query_report(&results, args.json)
+}
+
+fn resolve_effective_experiment_budget(
+    persisted_budget: Option<&crate::evaluation::BenchmarkBudget>,
+    cli_max_budget_usd: Option<f64>,
+    cli_max_wall_time_seconds: Option<u64>,
+    cli_max_total_dispatches: Option<u32>,
+) -> Result<Option<crate::evaluation::EffectiveBenchmarkBudget>> {
+    let mut effective = match persisted_budget {
+        Some(budget) => crate::evaluation::EffectiveBenchmarkBudget::from(budget),
+        None => crate::evaluation::EffectiveBenchmarkBudget {
+            max_total_cost_usd: None,
+            max_wall_time_seconds: None,
+            max_total_dispatches: None,
+            max_amplification_ratio: None,
+            require_explicit_real_provider_opt_in: true,
+        },
+    };
+    if let Some(cli_cost) = cli_max_budget_usd {
+        if !cli_cost.is_finite() || cli_cost <= 0.0 {
+            bail!("--max-budget-usd must be finite and positive");
+        }
+        effective.max_total_cost_usd = Some(match effective.max_total_cost_usd {
+            Some(existing) => existing.min(cli_cost),
+            None => cli_cost,
+        });
+    }
+    if let Some(cli_wall) = cli_max_wall_time_seconds {
+        if cli_wall == 0 {
+            bail!("--max-wall-time-seconds must be greater than zero");
+        }
+        effective.max_wall_time_seconds = Some(match effective.max_wall_time_seconds {
+            Some(existing) => existing.min(cli_wall),
+            None => cli_wall,
+        });
+    }
+    if let Some(cli_dispatches) = cli_max_total_dispatches {
+        if cli_dispatches == 0 {
+            bail!("--max-total-dispatches must be greater than zero");
+        }
+        effective.max_total_dispatches = Some(match effective.max_total_dispatches {
+            Some(existing) => existing.min(cli_dispatches),
+            None => cli_dispatches,
+        });
+    }
+    effective.validate()?;
+    Ok(effective.has_any_limit().then_some(effective))
+}
+
+fn run_evaluation_benchmark_fixture_command(args: BenchmarkFixtureArgs) -> Result<()> {
+    let mut spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+    if let Some(max_budget_usd) = args.max_budget_usd {
+        spec.budget.max_total_cost_usd = max_budget_usd;
+    }
+    let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(&args.out_dir, &spec)?;
+    print_query_report(&fixture, args.json)
 }
 
 fn resolve_held_out_real_provider_cli(
@@ -8634,6 +9662,335 @@ mod peer_capacity_cli_tests {
             );
         }
     }
+
+    #[test]
+    fn plan_from_goal_live_planner_flags_parse_and_validate_bounds() -> Result<()> {
+        let parsed = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--live-planner-runtime",
+            "claude-code",
+            "--live-planner-max-refinement-rounds",
+            "2",
+            "--json",
+        ])?;
+        let Command::Plan(args) = parsed.command else {
+            bail!("expected plan command");
+        };
+        assert!(args.live_planner);
+        assert_eq!(
+            args.live_planner_runtime,
+            Some(supervise::SupervisorRuntime::ClaudeCode)
+        );
+        assert_eq!(args.live_planner_max_refinement_rounds, Some(2));
+        assert!(args.json);
+
+        // --live-planner requires --from-goal and conflicts with task_file and --shard-preview.
+        assert!(Cli::try_parse_from(["mars", "plan", "plan.json", "--live-planner"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--shard-preview",
+            "--live-planner"
+        ])
+        .is_err());
+        // --live-planner-runtime requires --live-planner.
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner-runtime",
+            "gemini-cli"
+        ])
+        .is_err());
+
+        // Default deterministic `mars plan --from-goal` (without --live-planner) stays fail-closed
+        // on a greenfield repository with 0 matching files.
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let goal = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            goal.path(),
+            "Create a brand new Python package under src/app.py.",
+        )?;
+        let deterministic = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+        ])?;
+        let Command::Plan(det_args) = deterministic.command else {
+            bail!("expected plan command");
+        };
+        assert!(!det_args.live_planner);
+        assert!(run_supervise_command(SuperviseSubcommand::Plan(det_args), None, None).is_err());
+
+        // Unsupported live planner runtime fails closed cleanly before launching anything.
+        let bad_runtime = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+            "--live-planner",
+            "--live-planner-runtime",
+            "grok",
+        ])?;
+        let Command::Plan(bad_args) = bad_runtime.command else {
+            bail!("expected plan command");
+        };
+        assert!(run_supervise_command(SuperviseSubcommand::Plan(bad_args), None, None).is_err());
+
+        // --default-machine-global parses on `mars plan` and conflicts with explicit config flags.
+        let default_mg = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--default-machine-global",
+            "--json",
+        ])?;
+        let Command::Plan(default_mg_args) = default_mg.command else {
+            bail!("expected plan command");
+        };
+        assert!(default_mg_args.default_machine_global);
+        assert!(Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--default-machine-global",
+            "--machine-global-config",
+            "/tmp/mg.json",
+        ])
+        .is_err());
+
+        // Missing machine-global binding fails early with an actionable error instead of
+        // defaulting to `<repo>/mars-machine-global.json`.
+        let missing_mg = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            temp.path().to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.path().to_str().context("utf8 goal path")?,
+            "--live-planner",
+        ])?;
+        let Command::Plan(missing_mg_args) = missing_mg.command else {
+            bail!("expected plan command");
+        };
+        let err = execute_supervise_plan(missing_mg_args, None)
+            .err()
+            .context("missing machine-global binding must fail early")?;
+        let err_text = format!("{err:#}");
+        assert!(
+            err_text.contains("--machine-global-config")
+                && err_text.contains("--default-machine-global"),
+            "expected actionable machine-global binding error, got: {err_text}"
+        );
+        assert!(
+            !err_text.contains("mars-machine-global.json"),
+            "must not fall back to <repo>/mars-machine-global.json: {err_text}"
+        );
+
+        // Runtime binary resolution must never forward Codex's `--runtime-bin` to a
+        // non-Codex `--live-planner-runtime`.
+        let custom_codex = PathBuf::from("/opt/custom/codex");
+        let custom_claude = PathBuf::from("/opt/custom/claude");
+        let extra = vec![(
+            supervise::SupervisorRuntime::ClaudeCode,
+            custom_claude.clone(),
+        )];
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::ClaudeCode),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::GeminiCli),
+                None,
+                Some(&custom_codex),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::ClaudeCode),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &extra,
+            ),
+            Some(custom_claude.as_path())
+        );
+        assert_eq!(
+            resolve_live_planner_runtime_bin(
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(supervise::SupervisorRuntime::Codex),
+                Some(&custom_codex),
+                &[],
+            ),
+            Some(custom_codex.as_path())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_from_goal_live_planner_end_to_end_with_fake_runner_emits_validated_plan_json(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        let repository = git2::Repository::init(&repo)?;
+        {
+            let mut config = repository.config()?;
+            config.set_str("user.name", "mars test")?;
+            config.set_str("user.email", "mars-test@example.invalid")?;
+        }
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::create_dir_all(repo.join("tests"))?;
+        std::fs::write(repo.join("README.md"), "# greenfield repo\n")?;
+        {
+            let mut index = repository.index()?;
+            index.add_path(Path::new("README.md"))?;
+            index.write()?;
+            let tree = repository.find_tree(index.write_tree()?)?;
+            let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+            repository.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        }
+        let goal = temp.path().join("goal.md");
+        std::fs::write(
+            &goal,
+            "- Define src/schema.py.\n- Implement src/core.py.\n- Add tests/test_core.py.\n",
+        )?;
+        let mg_config = temp.path().join("machine-global.json");
+        std::fs::write(&mg_config, "{}")?;
+
+        let reply_json = serde_json::json!({
+            "assignments": [
+                {
+                    "id": "schema",
+                    "task": "Create src/schema.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/schema.py"]
+                },
+                {
+                    "id": "impl",
+                    "task": "Implement src/core.py.",
+                    "fragment_ids": ["fragment-002"],
+                    "assigned_paths": [],
+                    "new_files": ["src/core.py"],
+                    "depends_on": ["schema"]
+                },
+                {
+                    "id": "tests",
+                    "task": "Add tests/test_core.py.",
+                    "fragment_ids": ["fragment-003"],
+                    "assigned_paths": [],
+                    "new_files": ["tests/test_core.py"],
+                    "depends_on": ["impl"]
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--repo",
+            repo.to_str().context("utf8 repo path")?,
+            "--from-goal",
+            goal.to_str().context("utf8 goal path")?,
+            "--live-planner",
+            "--live-planner-runtime",
+            "claude-code",
+            "--machine-global-config",
+            mg_config.to_str().context("utf8 mg config path")?,
+            "--machine-global-runtime-root-id",
+            "runtime-custom",
+            "--json",
+        ])?;
+        let Command::Plan(plan_args) = parsed.command else {
+            bail!("expected plan command");
+        };
+
+        let expected_mg_config = mg_config.clone();
+        let output = supervise::live_planner::with_test_plan_and_bind_override(
+            move |launch| {
+                assert_eq!(launch.machine_global_retention.config, expected_mg_config);
+                assert_eq!(launch.machine_global_retention.root_id, "runtime-custom");
+                assert_eq!(
+                    launch.runtime,
+                    Some(supervise::SupervisorRuntime::ClaudeCode)
+                );
+                assert!(
+                    launch.runtime_bin.is_none(),
+                    "non-Codex live planner without --runtime-bin must leave runtime_bin None"
+                );
+                supervise::live_planner::plan_and_bind_with_fake_runner_for_cli_test(
+                    launch,
+                    &reply_json,
+                )
+            },
+            || execute_supervise_plan(plan_args, None),
+        )?;
+
+        let SupervisePlanOutput::Rendered(plan_doc) = output else {
+            bail!("expected rendered plan JSON output");
+        };
+        let plan_json = serde_json::to_value(&*plan_doc)?;
+        let assignments = plan_json
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("rendered plan JSON missing assignments array")?;
+        let ids = assignments
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["schema", "impl", "tests"]);
+        assert_eq!(
+            assignments[0].get("assigned_paths"),
+            Some(&serde_json::json!(["src/schema.py"]))
+        );
+        assert_eq!(assignments[0].get("depends_on"), None);
+        assert_eq!(
+            assignments[1].get("assigned_paths"),
+            Some(&serde_json::json!(["src/core.py"]))
+        );
+        assert_eq!(
+            assignments[1].get("depends_on"),
+            Some(&serde_json::json!(["schema"]))
+        );
+        assert_eq!(
+            assignments[2].get("assigned_paths"),
+            Some(&serde_json::json!(["tests/test_core.py"]))
+        );
+        assert_eq!(
+            assignments[2].get("depends_on"),
+            Some(&serde_json::json!(["impl"]))
+        );
+        assert_eq!(
+            plan_json.get("dependency_waves"),
+            Some(&serde_json::json!([["schema"], ["impl"], ["tests"]]))
+        );
+        Ok(())
+    }
 }
 
 include!("cli/part2.rs");
@@ -8691,6 +10048,40 @@ mod cli_integration_tests {
         assert!(Cli::try_parse_from(route_literal_instruction_args(argv)).is_err());
         Ok(())
     }
+    #[test]
+    fn sharded_preview_requires_goal_file_and_parses_through_dry_run() -> Result<()> {
+        let argv = [
+            "mars",
+            "run",
+            "--dry-run",
+            "--from-goal",
+            "explore.json",
+            "--shard-preview",
+            "--json",
+        ];
+        let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+        let Command::Plan(args) = cli.command else {
+            bail!("expected dry-run plan");
+        };
+        assert!(args.shard_preview);
+        assert!(args.json);
+        assert!(Cli::try_parse_from(["mars", "plan", "plan.json", "--shard-preview"]).is_err());
+
+        let (repo, _) = crate::sharding::tests::fixture(&[("README.md", "tracked")])?;
+        let goal = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            goal.path(),
+            r#"{"kind":"sharded_exploration","task":"Inventory tracked files"}"#,
+        )?;
+        let args = PlanSuperviseArgs {
+            from_goal: Some(goal.path().to_path_buf()),
+            repo: repo.path().to_path_buf(),
+            machine_global_config: None,
+            ..args
+        };
+        run_supervise_command(SuperviseSubcommand::Plan(args), None, None)
+    }
+
     #[test]
     fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
         let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;
@@ -9315,6 +10706,99 @@ mod cli_integration_tests {
         assert_eq!(args.grant_file, PathBuf::from("/tmp/grant.json"));
     }
 
+    #[test]
+    fn inbox_auditor_commands_parse_prior_data() {
+        let run = inbox_run_args(&["mars", "inbox", "run", "--prior-data", "priors.json"]);
+        assert_eq!(run.prior_data, Some(PathBuf::from("priors.json")));
+        assert_eq!(inbox_run_args(&["mars", "inbox", "run"]).prior_data, None);
+
+        let watch = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "watch",
+            "--once",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox watch --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Watch(watch),
+        }) = watch.command
+        else {
+            panic!("expected inbox watch command");
+        };
+        assert_eq!(watch.prior_data, Some(PathBuf::from("priors.json")));
+
+        let intake = Cli::try_parse_from([
+            "mars",
+            "inbox",
+            "intake",
+            "--pr",
+            "7",
+            "--prior-data",
+            "priors.json",
+        ])
+        .expect("inbox intake --prior-data should parse");
+        let Command::Inbox(InboxCommand {
+            command: InboxSubcommand::Intake(intake),
+        }) = intake.command
+        else {
+            panic!("expected inbox intake command");
+        };
+        assert_eq!(intake.prior_data, Some(PathBuf::from("priors.json")));
+    }
+
+    #[test]
+    fn binding_inbox_prior_data_supplies_independent_auditor_priors_for_its_scope() -> Result<()> {
+        const MODEL: &str = "operator-auditor-fixture";
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        git2::Repository::init(&repo)?;
+
+        assert!(bind_inbox_prior_data(&repo, None)?.is_none());
+        let base = supervise::effective_prior_dataset()?;
+        assert!(!base.models.iter().any(|prior| prior.model == MODEL));
+        let mut prior = base
+            .models
+            .first()
+            .cloned()
+            .context("baseline prior row to derive the fixture from")?;
+        prior.runtime = "codex".to_string();
+        prior.model = MODEL.to_string();
+        prior.observed_on = base.published_on.clone();
+        prior.source_id = "operator-auditor-fixture".to_string();
+        prior.prior_scope = "operator dated prior for inbox auditor binding test".to_string();
+        let snapshot = serde_json::json!({
+            "schema_version": 1,
+            "dataset_id": "operator-inbox-auditor-test",
+            "revision": format!("{}+operator-inbox-auditor-test", base.revision),
+            "published_on": base.published_on,
+            "models": [prior],
+            "capability_policy": {
+                "id": "operator-inbox-auditor-capability-test",
+                "version": 1,
+                "source": "operator-owned fixture",
+                "models": []
+            }
+        });
+        std::fs::write(repo.join("priors.json"), serde_json::to_vec(&snapshot)?)?;
+
+        {
+            let guard = bind_inbox_prior_data(&repo, Some(Path::new("priors.json")))?;
+            assert!(guard.is_some());
+            let bound = supervise::effective_prior_dataset()?;
+            assert!(bound
+                .models
+                .iter()
+                .any(|prior| prior.runtime == "codex" && prior.model == MODEL));
+        }
+        let restored = supervise::effective_prior_dataset()?;
+        assert!(!restored.models.iter().any(|prior| prior.model == MODEL));
+        assert!(bind_inbox_prior_data(&repo, Some(Path::new("missing.json"))).is_err());
+        Ok(())
+    }
+
     fn inbox_run_args(argv: &[&str]) -> RunInboxArgs {
         let parsed = Cli::try_parse_from(argv).expect("inbox run arguments should parse");
         let Command::Inbox(InboxCommand {
@@ -9436,6 +10920,72 @@ mod cli_integration_tests {
         assert_eq!(experiment.family, RescoreResultsFamily::Experiment);
         assert_eq!(experiment.repo, PathBuf::from("."));
         assert!(!experiment.json);
+    }
+
+    #[test]
+    fn evaluation_rescore_accepts_generated_fixture_manifest_with_benchmark_budget() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+        let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(temp.path(), &spec)?;
+        let manifest_path = temp.path().join("manifest.json");
+        let manifest_bytes = std::fs::read(&manifest_path)?;
+        let manifest_text = std::str::from_utf8(&manifest_bytes)?;
+        assert!(
+            manifest_text.contains("\"benchmark_budget\""),
+            "generated fixture manifest.json must persist benchmark_budget"
+        );
+
+        let (parsed_manifest, parsed_budget) =
+            crate::evaluation::parse_experiment_manifest_with_budget(&manifest_bytes, false)?;
+        assert_eq!(parsed_manifest, fixture.manifest);
+        assert_eq!(parsed_budget, Some(fixture.budget));
+
+        // Verify `run_evaluation_rescore_command` accepts the generated manifest.json containing
+        // `benchmark_budget` and proceeds past manifest parsing into stored-results parsing.
+        let results_path = temp.path().join("results.json");
+        std::fs::write(&results_path, b"{}")?;
+        let err = run_evaluation_rescore_command(
+            manifest_path,
+            results_path,
+            StoredEvaluationResultsFamily::Experiment,
+            crate::objective_profile::DEFAULT_OBJECTIVE_PROFILE_ID.to_string(),
+            fixture.repo_dir,
+            true,
+        )
+        .expect_err(
+            "empty results.json should fail results parsing after manifest parsing succeeds",
+        );
+        assert!(
+            err.to_string()
+                .contains("failed to parse stored evaluation results"),
+            "expected manifest parsing to succeed and fail only on empty results.json, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evaluation_rescore_end_to_end_succeeds_for_generated_fixture_manifest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+        let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(temp.path(), &spec)?;
+        let manifest_path = temp.path().join("manifest.json");
+        let stored = crate::evaluation::run_fake_supervise_experiment(
+            &fixture.manifest,
+            crate::evaluation::ExperimentRunRequest::default(),
+        )?;
+        let results_path = temp.path().join("results.json");
+        std::fs::write(&results_path, serde_json::to_vec_pretty(&stored)?)?;
+
+        run_evaluation_rescore_command(
+            manifest_path,
+            results_path,
+            StoredEvaluationResultsFamily::Experiment,
+            crate::objective_profile::DEFAULT_OBJECTIVE_PROFILE_ID.to_string(),
+            fixture.repo_dir,
+            true,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -9629,7 +11179,7 @@ mod cli_integration_tests {
     }
 
     #[test]
-    fn supervise_grok47_acp_qualification_is_explicit_cli_only() {
+    fn supervise_grok_acp_qualification_is_explicit_cli_only() {
         let mut argv = vec![
             "mars",
             "supervise",
@@ -9641,9 +11191,9 @@ mod cli_integration_tests {
             "qualification-01",
         ];
         argv.extend(LAUNCH_RETENTION);
-        assert!(!supervise_run_args(&argv).qualify_grok47_acp);
-        argv.push("--qualify-grok47-acp");
-        assert!(supervise_run_args(&argv).qualify_grok47_acp);
+        assert!(!supervise_run_args(&argv).qualify_grok_acp);
+        argv.push("--qualify-grok-acp");
+        assert!(supervise_run_args(&argv).qualify_grok_acp);
         assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
         argv.push("--qualify-deepseek-headless");
         assert!(Cli::try_parse_from(&argv).is_err());
@@ -9680,7 +11230,7 @@ mod cli_integration_tests {
         for forbidden in [
             vec!["--parent-node", "parent"],
             vec!["--allow-primary-worktree"],
-            vec!["--qualify-grok47-acp"],
+            vec!["--qualify-grok-acp"],
         ] {
             let mut invalid = argv.clone();
             invalid.extend(forbidden);

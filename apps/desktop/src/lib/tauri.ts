@@ -1,13 +1,17 @@
 import { invoke as nativeInvoke } from '@tauri-apps/api/core'
 import type {
+  AccountLimits,
   AccountObserveRequest,
   AccountObserveResult,
   AccountSelectionMode,
   AuthKind,
+  DependencyStatus,
+  InstallItemResult,
   LaunchedProcess,
   LaunchOperationStatus,
   LoginAccountBinding,
   LoginStatus,
+  ManualResetOverride,
   ProviderAccountList,
   ProviderAccountUsage,
   ProviderDescriptor,
@@ -67,6 +71,25 @@ export function accountAuthorityState(): Promise<AccountAuthorityState> {
 
 export function listProviders(): Promise<ProviderDescriptor[]> {
   return invoke<ProviderDescriptor[]>('list_providers')
+}
+
+export function listDependencies(): Promise<DependencyStatus[]> {
+  return invoke<DependencyStatus[]>('list_dependencies')
+}
+
+export function installDependency(
+  targetId: string,
+): Promise<InstallItemResult> {
+  return invoke<InstallItemResult>('install_dependency', { targetId })
+}
+
+/** Install the given dependency ids, or every missing auto-installable one. */
+export function installMissingDependencies(
+  targetIds?: string[],
+): Promise<InstallItemResult[]> {
+  return invoke<InstallItemResult[]>('install_missing_dependencies', {
+    targetIds: targetIds ?? null,
+  })
 }
 
 export function listAccounts(
@@ -182,6 +205,37 @@ export function refreshAccountUsage(
   })
 }
 
+export function listResetOverrides(
+  providerId?: string,
+): Promise<ManualResetOverride[]> {
+  return invoke<ManualResetOverride[]>('list_reset_overrides', {
+    providerId: providerId ?? null,
+  })
+}
+
+export function setResetOverride(input: {
+  providerId: string
+  accountId?: string | null
+  resetsAt: string
+  note?: string | null
+}): Promise<ManualResetOverride> {
+  return invoke<ManualResetOverride>('set_reset_override', {
+    ...input,
+    accountId: input.accountId ?? null,
+    note: input.note ?? null,
+  })
+}
+
+export function clearResetOverride(
+  providerId: string,
+  accountId?: string | null,
+): Promise<boolean> {
+  return invoke<boolean>('clear_reset_override', {
+    providerId,
+    accountId: accountId ?? null,
+  })
+}
+
 /** Current selection policies; providers without a stored preference are `auto`. */
 export function getSelectionPolicy(
   providerId?: string,
@@ -203,6 +257,21 @@ export function setSelectionPolicy(
       ? { providerId, mode, pinnedAccountId }
       : { providerId, mode },
   )
+}
+
+/** Configure per-account soft/hard thresholds and reserve floor; all omitted clears them. */
+export function setAccountLimits(
+  providerId: string,
+  accountId: string,
+  limits: AccountLimits,
+): Promise<AccountLimits> {
+  return invoke<AccountLimits>('set_account_limits', {
+    providerId,
+    accountId,
+    softThreshold: limits.softThreshold ?? null,
+    hardThreshold: limits.hardThreshold ?? null,
+    reserveFloor: limits.reserveFloor ?? null,
+  })
 }
 
 export function listRouteRules(): Promise<RouteRule[]> {

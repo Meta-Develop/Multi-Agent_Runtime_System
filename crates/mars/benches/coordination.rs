@@ -341,7 +341,21 @@ fn claim_concurrency(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("claim_concurrency_disjoint");
     bound_group(&mut group);
 
-    for worker_count in [1_usize, 4, 8] {
+    let worker_counts: &[usize] = if envelope::criterion_cli_test_mode() {
+        &[1, 4, 8]
+    } else {
+        &[1, 4, 8, 16, 32]
+    };
+
+    for &worker_count in worker_counts {
+        if envelope::criterion_list_mode() {
+            group.bench_with_input(
+                BenchmarkId::new("threads", worker_count),
+                &worker_count,
+                |_, _| {},
+            );
+            continue;
+        }
         let fixture = RepositoryFixture::claims();
         let stores = (0..worker_count)
             .map(|_| SyncStore::open(&fixture.repo_path).expect("open concurrent SyncStore"))
@@ -352,6 +366,7 @@ fn claim_concurrency(criterion: &mut Criterion) {
         let paths = (0..worker_count)
             .map(|index| format!("generated/thread-{index}.rs"))
             .collect::<Vec<_>>();
+        let lock_before = multi_agent_runtime_system::safe_state::kernel_lock_telemetry_snapshot();
         run_disjoint_round(&stores, &agents, &paths);
 
         group.bench_with_input(
@@ -360,6 +375,12 @@ fn claim_concurrency(criterion: &mut Criterion) {
             |bencher, &_count| {
                 bencher.iter(|| run_disjoint_round(&stores, &agents, &paths));
             },
+        );
+        let lock_delta = multi_agent_runtime_system::safe_state::kernel_lock_telemetry_snapshot()
+            .delta_since(&lock_before);
+        envelope_fixtures::report_kernel_lock_telemetry(
+            &format!("claim_concurrency_disjoint_threads_{worker_count}"),
+            &lock_delta,
         );
     }
 

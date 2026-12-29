@@ -12,7 +12,7 @@ import {
 import type { LoginAccountBinding, LoginStatus } from '@/types'
 
 const binding: LoginAccountBinding = {
-  providerId: 'gemini-cli',
+  providerId: 'antigravity-cli',
   accountId: 'work',
   accountIncarnation: 'inc-1',
 }
@@ -102,7 +102,7 @@ describe('oauthLoginLifecycle', () => {
     )
   })
 
-  it.each(['Codex CLI', 'Grok CLI', 'Gemini CLI'])(
+  it.each(['Codex CLI', 'Grok CLI', 'Antigravity CLI'])(
     'keeps %s progress and selection separate from model access',
     (displayName) => {
       expect(

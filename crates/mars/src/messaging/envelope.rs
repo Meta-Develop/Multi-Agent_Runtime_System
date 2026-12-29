@@ -443,6 +443,106 @@ impl MessageEnvelope {
     }
 }
 
+/// Per-lane and per-run chatter and unread-batch bounds for peer-advisory channels.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAdvisoryLimits {
+    pub max_messages_per_lane: usize,
+    pub max_messages_per_run: usize,
+    pub max_payload_bytes: usize,
+    pub max_body_bytes: usize,
+    pub max_paths: usize,
+    pub max_symbols: usize,
+    pub max_evidence_refs: usize,
+    pub max_path_bytes: usize,
+    pub max_symbol_bytes: usize,
+    pub max_evidence_ref_bytes: usize,
+    pub max_unread_batch_messages: usize,
+    pub max_unread_batch_bytes: usize,
+}
+
+impl Default for PeerAdvisoryLimits {
+    fn default() -> Self {
+        Self {
+            max_messages_per_lane: 32,
+            max_messages_per_run: 256,
+            max_payload_bytes: 8 * 1024,
+            max_body_bytes: 4 * 1024,
+            max_paths: 32,
+            max_symbols: 32,
+            max_evidence_refs: 16,
+            max_path_bytes: 256,
+            max_symbol_bytes: 128,
+            max_evidence_ref_bytes: 256,
+            max_unread_batch_messages: 16,
+            max_unread_batch_bytes: 32 * 1024,
+        }
+    }
+}
+
+impl PeerAdvisoryLimits {
+    pub(crate) fn validate_reason(&self) -> Result<(), &'static str> {
+        for (value, reason) in [
+            (
+                self.max_messages_per_lane,
+                "max_messages_per_lane must be greater than zero",
+            ),
+            (
+                self.max_messages_per_run,
+                "max_messages_per_run must be greater than zero",
+            ),
+            (
+                self.max_payload_bytes,
+                "max_payload_bytes must be greater than zero",
+            ),
+            (
+                self.max_body_bytes,
+                "max_body_bytes must be greater than zero",
+            ),
+            (self.max_paths, "max_paths must be greater than zero"),
+            (self.max_symbols, "max_symbols must be greater than zero"),
+            (
+                self.max_evidence_refs,
+                "max_evidence_refs must be greater than zero",
+            ),
+            (
+                self.max_path_bytes,
+                "max_path_bytes must be greater than zero",
+            ),
+            (
+                self.max_symbol_bytes,
+                "max_symbol_bytes must be greater than zero",
+            ),
+            (
+                self.max_evidence_ref_bytes,
+                "max_evidence_ref_bytes must be greater than zero",
+            ),
+            (
+                self.max_unread_batch_messages,
+                "max_unread_batch_messages must be greater than zero",
+            ),
+            (
+                self.max_unread_batch_bytes,
+                "max_unread_batch_bytes must be greater than zero",
+            ),
+        ] {
+            if value == 0 {
+                return Err(reason);
+            }
+        }
+        if self.max_messages_per_lane > self.max_messages_per_run {
+            return Err("max_messages_per_lane exceeds max_messages_per_run");
+        }
+        if self.max_body_bytes > self.max_payload_bytes {
+            return Err("max_body_bytes exceeds max_payload_bytes");
+        }
+        if self.max_payload_bytes > self.max_unread_batch_bytes {
+            return Err("max_payload_bytes exceeds max_unread_batch_bytes");
+        }
+        Ok(())
+    }
+}
+
 /// Bounded deterministic membership and publication policy for one channel.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +553,8 @@ pub struct GovernedChannel {
     pub members: BTreeSet<String>,
     #[serde(deserialize_with = "deserialize_ordered_identifiers")]
     pub publishers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_advisory_limits: Option<PeerAdvisoryLimits>,
 }
 
 impl GovernedChannel {
@@ -467,6 +569,25 @@ impl GovernedChannel {
             channel_id: channel_id.into(),
             members,
             publishers,
+            peer_advisory_limits: None,
+        };
+        channel.validate(limits)?;
+        Ok(channel)
+    }
+
+    pub fn new_peer_advisory(
+        channel_id: impl Into<String>,
+        members: BTreeSet<String>,
+        publishers: BTreeSet<String>,
+        peer_advisory_limits: PeerAdvisoryLimits,
+        limits: &MessagingLimits,
+    ) -> Result<Self, EnvelopeValidationError> {
+        let channel = Self {
+            version: GOVERNED_CHANNEL_VERSION,
+            channel_id: channel_id.into(),
+            members,
+            publishers,
+            peer_advisory_limits: Some(peer_advisory_limits),
         };
         channel.validate(limits)?;
         Ok(channel)
@@ -510,6 +631,11 @@ impl GovernedChannel {
                     publisher_id: publisher.clone(),
                 });
             }
+        }
+        if let Some(peer_limits) = &self.peer_advisory_limits {
+            peer_limits
+                .validate_reason()
+                .map_err(|reason| EnvelopeValidationError::InvalidLimit { reason })?;
         }
         Ok(())
     }

@@ -10,6 +10,13 @@
 //!   `async def` symbols plus `import` / `from ... import` edges, including
 //!   relative imports. Nested functions inside function bodies are ignored.
 //!   This is not a full CPython grammar.
+//! - **TypeScript / JavaScript** (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`):
+//!   bounded lexer/parser extracting functions, classes, class methods, interfaces,
+//!   type aliases, enums, namespaces, exported const/let/var declarations, ES module
+//!   imports/re-exports, and CommonJS `require(...)` dependencies.
+//! - **Go** (`.go`): bounded lexer/parser extracting package declarations, functions,
+//!   receiver methods, structs, interfaces, type aliases/definitions, const/var
+//!   declarations, and single/grouped imports.
 //!
 //! Additional languages can be added as new files under `src/repo_semantic/`
 //! that implement the language-adapter trait and register in the built-in
@@ -17,8 +24,8 @@
 //!
 //! # Unsupported files
 //!
-//! Programming-language files without an adapter (for example `.ts`, `.go`,
-//! `.java`) are recorded as typed [`SemanticScanErrorKind::Unsupported`]
+//! Programming-language files without an adapter (for example `.java`, `.cpp`,
+//! `.rb`) are recorded as typed [`SemanticScanErrorKind::Unsupported`]
 //! errors. The rest of the scan continues; an unknown language never fails the
 //! whole repository map. Risk reports for a mixed change set therefore include
 //! those unsupported paths instead of silently presenting a Rust-only view.
@@ -36,7 +43,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -49,8 +56,10 @@ use std::os::unix::{
 };
 
 mod adapter;
+mod go;
 mod python;
 mod rust;
+mod typescript;
 
 use adapter::{
     adapter_for, is_semantic_candidate, unsupported_language_label, AdapterOutput, LanguageAdapter,
@@ -351,6 +360,61 @@ fn scan_repository_with_limits_and_exclusions(
 
     sort_map(&mut map);
     Ok(map)
+}
+
+pub(crate) fn supports_snapshot_source(path: &Path) -> bool {
+    adapter_for(path).is_some()
+}
+
+/// Build semantic evidence from already bounded, immutable Git blob contents.
+pub(crate) fn scan_snapshot_sources(sources: &BTreeMap<PathBuf, String>) -> SemanticRepoMap {
+    let mut map = SemanticRepoMap {
+        root: PathBuf::new(),
+        files: Vec::new(),
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        re_exports: Vec::new(),
+        dependencies: Vec::new(),
+        errors: Vec::new(),
+    };
+    let paths = sources.keys().cloned().collect::<Vec<_>>();
+    let mut total_bytes = 0u64;
+    for (file, source) in sources {
+        let Some(adapter) = adapter_for(file) else {
+            continue;
+        };
+        let bytes = u64::try_from(source.len()).unwrap_or(u64::MAX);
+        if bytes > MAX_SEMANTIC_FILE_BYTES
+            || bytes > MAX_SEMANTIC_TOTAL_BYTES.saturating_sub(total_bytes)
+        {
+            map.errors.push(SemanticScanError {
+                file: file.clone(),
+                kind: SemanticScanErrorKind::Read,
+                message: "snapshot source exceeds semantic scan budget".to_string(),
+                span: None,
+            });
+            continue;
+        }
+        total_bytes += bytes;
+        let mut parse_error = None;
+        adapter.parse(
+            file,
+            source,
+            &paths,
+            AdapterOutput {
+                symbols: &mut map.symbols,
+                imports: &mut map.imports,
+                re_exports: &mut map.re_exports,
+                dependencies: &mut map.dependencies,
+                parse_error: &mut parse_error,
+            },
+        );
+        if let Some(error) = parse_error {
+            map.errors.push(error);
+        }
+    }
+    sort_map(&mut map);
+    map
 }
 
 pub fn risk_report_for_paths<I, P>(map: &SemanticRepoMap, paths: I) -> SemanticRiskReport
@@ -1079,6 +1143,15 @@ fn path_key(path: &Path) -> String {
         .filter_map(|component| component.as_os_str().to_str())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Resolved imports connect parsed source files across module boundaries.
+pub(crate) fn resolved_file_imports(map: &SemanticRepoMap) -> impl Iterator<Item = (&Path, &Path)> {
+    map.dependencies.iter().filter_map(|edge| {
+        let target = edge.to_file.as_deref()?;
+        (edge.kind == SemanticDependencyKind::Import && edge.from_file != target)
+            .then_some((edge.from_file.as_path(), target))
+    })
 }
 
 #[cfg(test)]
@@ -1917,8 +1990,8 @@ pub fn endpoint() {}
         write_file(&repo, "src/lib.rs", "pub fn rust_ok() {}\n");
         write_file(
             &repo,
-            "web/app.ts",
-            "export function hidden() { return 1; }\n",
+            "jvm/App.java",
+            "public class App { public static int hidden() { return 1; } }\n",
         );
         write_file(&repo, "pkg/util.py", "def util():\n    return 2\n");
 
@@ -1932,10 +2005,10 @@ pub fn endpoint() {}
                 .filter(|error| error.kind == SemanticScanErrorKind::Unsupported)
                 .map(|error| error.file.as_path())
                 .collect::<Vec<_>>(),
-            vec![Path::new("web/app.ts")]
+            vec![Path::new("jvm/App.java")]
         );
 
-        let report = risk_report_for_paths(&map, ["src/lib.rs", "web/app.ts", "pkg/util.py"]);
+        let report = risk_report_for_paths(&map, ["src/lib.rs", "jvm/App.java", "pkg/util.py"]);
         assert!(report
             .touched_symbols
             .iter()
@@ -1945,7 +2018,7 @@ pub fn endpoint() {}
             .iter()
             .any(|symbol| symbol.name == "util"));
         assert!(report.errors.iter().any(|error| {
-            error.file == Path::new("web/app.ts")
+            error.file == Path::new("jvm/App.java")
                 && error.kind == SemanticScanErrorKind::Unsupported
         }));
         assert!(
@@ -1984,5 +2057,233 @@ pub fn endpoint() {}
                 "signature_end_line".to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn typescript_and_javascript_adapter_extracts_symbols_imports_and_reexports() {
+        let (_temp, repo) = init_repo();
+        write_file(
+            &repo,
+            "web/src/types.ts",
+            r#"export interface MetricSample {
+  tokens: number;
+}
+export type MetricId = string;
+export enum MetricStatus {
+  Ok = "ok",
+  Warn = "warn",
+}
+export const DEFAULT_LIMIT = 42;
+"#,
+        );
+        write_file(
+            &repo,
+            "web/src/client.tsx",
+            r#"import { MetricSample } from "./types";
+import * as util from "./util.mjs";
+
+export class MetricsClient {
+  async fetchSample(id: string): Promise<MetricSample> {
+    return { tokens: util.scale(1) };
+  }
+}
+
+export const renderWidget = (count: number) => `count=${count}`;
+"#,
+        );
+        write_file(
+            &repo,
+            "web/src/util.mjs",
+            "export function scale(n) { return n * 2; }\n",
+        );
+        write_file(
+            &repo,
+            "web/src/legacy.cjs",
+            "const util = require(\"./util.mjs\");\nfunction runLegacy() { return util.scale(3); }\n",
+        );
+        write_file(
+            &repo,
+            "web/src/index.ts",
+            "export * from \"./types\";\nexport { MetricsClient } from \"./client\";\n",
+        );
+
+        let map = scan_repository(&repo).expect("ts/js semantic scan");
+        assert!(map.errors.is_empty(), "unexpected errors: {:?}", map.errors);
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "MetricSample" && s.kind == SemanticSymbolKind::Trait));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "MetricId" && s.kind == SemanticSymbolKind::TypeAlias));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "MetricStatus" && s.kind == SemanticSymbolKind::Enum));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "DEFAULT_LIMIT" && s.kind == SemanticSymbolKind::Const));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "MetricsClient" && s.kind == SemanticSymbolKind::Struct));
+        assert!(map.symbols.iter().any(|s| {
+            s.name == "fetchSample"
+                && s.kind == SemanticSymbolKind::Method
+                && s.impl_target.as_deref() == Some("MetricsClient")
+        }));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "renderWidget" && s.kind == SemanticSymbolKind::Function));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "scale" && s.kind == SemanticSymbolKind::Function));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "runLegacy" && s.kind == SemanticSymbolKind::Function));
+        assert!(map.re_exports.iter().any(|r| r.path == "./types" && r.glob));
+        assert!(map.dependencies.iter().any(|d| {
+            d.from_file == Path::new("web/src/client.tsx")
+                && d.to_file.as_deref() == Some(Path::new("web/src/types.ts"))
+        }));
+        assert!(map.dependencies.iter().any(|d| {
+            d.from_file == Path::new("web/src/legacy.cjs")
+                && d.to_file.as_deref() == Some(Path::new("web/src/util.mjs"))
+        }));
+    }
+
+    #[test]
+    fn go_adapter_extracts_package_funcs_methods_types_consts_and_imports() {
+        let (_temp, repo) = init_repo();
+        write_file(
+            &repo,
+            "services/types/model.go",
+            r#"package types
+
+const DefaultTimeout = 30
+
+var (
+	MaxWorkers = 8
+	internalFlag = false
+)
+
+type (
+	JobID = string
+	Runner interface {
+		Execute(id JobID) error
+	}
+	Job struct {
+		ID JobID
+	}
+)
+"#,
+        );
+        write_file(
+            &repo,
+            "services/engine/worker.go",
+            r#"package engine
+
+import (
+	"fmt"
+	t "example.com/app/services/types"
+)
+
+type Pool struct {
+	limit int
+}
+
+func NewPool(limit int) *Pool {
+	return &Pool{limit: limit}
+}
+
+func (p *Pool) Dispatch(job t.Job) string {
+	return fmt.Sprintf("%s:%d", job.ID, p.limit)
+}
+"#,
+        );
+
+        let map = scan_repository(&repo).expect("go semantic scan");
+        assert!(map.errors.is_empty(), "unexpected errors: {:?}", map.errors);
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "types" && s.kind == SemanticSymbolKind::Module));
+        assert!(map.symbols.iter().any(|s| {
+            s.name == "DefaultTimeout"
+                && s.kind == SemanticSymbolKind::Const
+                && s.visibility == "public"
+        }));
+        assert!(map.symbols.iter().any(|s| {
+            s.name == "internalFlag"
+                && s.kind == SemanticSymbolKind::Const
+                && s.visibility == "private"
+        }));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "JobID" && s.kind == SemanticSymbolKind::TypeAlias));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "Runner" && s.kind == SemanticSymbolKind::Trait));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "Job" && s.kind == SemanticSymbolKind::Struct));
+        assert!(map
+            .symbols
+            .iter()
+            .any(|s| s.name == "NewPool" && s.kind == SemanticSymbolKind::Function));
+        assert!(map.symbols.iter().any(|s| {
+            s.name == "Dispatch"
+                && s.kind == SemanticSymbolKind::Method
+                && s.impl_target.as_deref() == Some("Pool")
+        }));
+        assert!(map.imports.iter().any(|imp| {
+            imp.path == "example.com/app/services/types" && imp.alias.as_deref() == Some("t")
+        }));
+        assert!(map.dependencies.iter().any(|dep| {
+            dep.from_file == Path::new("services/engine/worker.go")
+                && dep.to_file.as_deref() == Some(Path::new("services/types/model.go"))
+        }));
+    }
+
+    #[test]
+    fn malformed_and_oversized_ts_and_go_files_fail_safely_without_aborting_scan() {
+        let (_temp, repo) = init_repo();
+        write_file(
+            &repo,
+            "web/bad.ts",
+            "export function broken() { /* unclosed",
+        );
+        write_file(&repo, "svc/bad.go", "package svc\nfunc broken() {\n");
+        write_file(
+            &repo,
+            "web/good.ts",
+            "export function ok(): number { return 1; }\n",
+        );
+
+        let map = scan_repository(&repo).expect("malformed files must not abort scan");
+        assert!(map.symbols.iter().any(|s| s.name == "ok"));
+        assert!(map.errors.iter().any(|e| {
+            e.file == Path::new("web/bad.ts") && e.kind == SemanticScanErrorKind::Parse
+        }));
+        assert!(map.errors.iter().any(|e| {
+            e.file == Path::new("svc/bad.go") && e.kind == SemanticScanErrorKind::Parse
+        }));
+
+        // Oversized file hits bounded read error cleanly.
+        let mut tight_limits = DEFAULT_SEMANTIC_SCAN_LIMITS;
+        tight_limits.max_file_bytes = 32;
+        let bounded = scan_repository_with_limits(&repo, tight_limits).expect("bounded scan");
+        assert!(bounded
+            .errors
+            .iter()
+            .any(|e| e.file == Path::new("web/good.ts") && e.kind == SemanticScanErrorKind::Read));
     }
 }

@@ -5,6 +5,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react'
+import { Button, Input } from '@/components/ui'
 import {
   CLI_LOGIN_DISCLOSURE,
   macosGuestCliCommand,
@@ -18,7 +19,6 @@ const ACCOUNT_ID_MAX_LENGTH = 128
 
 /** Providers that can import an API key from a native parent-process variable. */
 const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
-  'gemini-cli': 'GEMINI_API_KEY',
   'vibe-cli': 'MISTRAL_API_KEY',
 }
 
@@ -27,8 +27,8 @@ const COPILOT_TOKEN_ENV = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']
 
 /**
  * Adds a stored account for one adapter. The nickname is the account id.
- * OAuth adapters use the core login lifecycle. Gemini and Mistral Vibe can
- * also import GEMINI_API_KEY / MISTRAL_API_KEY from the native parent process.
+ * OAuth adapters use the core login lifecycle. Mistral Vibe can also import
+ * MISTRAL_API_KEY from the native parent process.
  * GitHub Copilot imports a token from the native parent process here (the
  * OAuth device flow prints its code in a terminal: `mars account add copilot`).
  * Every added account joins the provider's multi-account usage ranking. This
@@ -92,18 +92,18 @@ export default function AddAccountForm({
 
   return (
     <form
-      className="mt-5"
+      className="surface-well mt-5 p-4"
       onSubmit={(event) => {
         void handleSubmit(event)
       }}
     >
-      <h3 className="text-sm font-semibold tracking-tight">{flow.heading}</h3>
-      <ol className="mt-3 list-decimal space-y-4 pl-5 text-sm">
+      <h3 className="text-[13px] font-semibold">{flow.heading}</h3>
+      <ol className="mt-3 list-decimal space-y-4 pl-5 text-[13px]">
         <li>
           <label htmlFor={nameId} className="block font-medium">
             Nickname
           </label>
-          <input
+          <Input
             id={nameId}
             type="text"
             name="accountName"
@@ -120,7 +120,7 @@ export default function AddAccountForm({
                 setValidation(null)
               }
             }}
-            className="field mt-1 max-w-md"
+            className="mt-1 max-w-md"
           />
           <p id={rulesId} className="mt-1.5 text-ink-muted">
             The nickname becomes the account&apos;s id. Use letters, digits,{' '}
@@ -135,9 +135,9 @@ export default function AddAccountForm({
           </li>
         ))}
         <li>
-          <button type="submit" disabled={disabled} className="btn btn-primary">
+          <Button type="submit" disabled={disabled} variant="primary">
             {flow.submitLabel}
-          </button>
+          </Button>
           <p id={explanationId} className="mt-1.5 text-ink-muted">
             {flow.submitHint}
           </p>
@@ -145,11 +145,9 @@ export default function AddAccountForm({
       </ol>
       {apiKeyEnv !== null && (
         <div className="mt-6">
-          <h3 className="text-sm font-semibold tracking-tight">
-            Import API key
-          </h3>
+          <h3 className="text-[13px] font-semibold">Import API key</h3>
           <ol
-            className="mt-3 list-decimal space-y-4 pl-5 text-sm"
+            className="mt-3 list-decimal space-y-4 pl-5 text-[13px]"
             start={flow.steps.length + 2}
           >
             <li className="text-ink-muted">
@@ -159,16 +157,15 @@ export default function AddAccountForm({
               importing another account.
             </li>
             <li>
-              <button
-                type="button"
+              <Button
                 disabled={disabled}
-                className="btn"
+                variant="secondary"
                 onClick={() => {
                   void add('api-key')
                 }}
               >
                 Import API key for {provider.displayName}
-              </button>
+              </Button>
               <p id={importExplanationId} className="mt-1.5 text-ink-muted">
                 This copies the parent-process key into CredentialStore. The key
                 is never typed into or returned to this webview.
@@ -178,12 +175,12 @@ export default function AddAccountForm({
         </div>
       )}
       {validation !== null && (
-        <p id={errorId} className="mt-3 text-sm text-danger" role="alert">
+        <p id={errorId} className="mt-3 text-[13px] text-danger" role="alert">
           {validation}
         </p>
       )}
       {cliLoginCommand !== null && (
-        <div className="mt-5 rounded border border-border-subtle bg-surface px-3 py-2.5 text-xs text-ink-muted">
+        <div className="surface-well-item mt-5 px-3 py-2.5 text-xs text-ink-muted">
           <p className="font-medium text-ink">Prefer CLI sign-in?</p>
           <p className="mt-1">
             Run <code className="font-mono text-ink">{cliLoginCommand}</code> in
@@ -206,21 +203,6 @@ function addFlow(provider: ProviderDescriptor): {
   submitLabel: string
   submitHint: ReactNode
 } {
-  if (provider.id === 'gemini-cli') {
-    return {
-      heading: `Sign in to ${provider.displayName}`,
-      steps: [
-        <>
-          Finish Google sign-in in the browser that opens, then return here.
-          This window never takes a password.
-        </>,
-      ],
-      submitLabel: `Sign in to ${provider.displayName}`,
-      submitHint:
-        'The browser completes Google sign-in. This window never takes a password.',
-    }
-  }
-
   if (provider.id === 'antigravity-cli') {
     return {
       heading: `Sign in to ${provider.displayName}`,

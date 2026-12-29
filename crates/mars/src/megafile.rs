@@ -13,7 +13,7 @@ use crate::{
     authenticated_snapshot::{AuthenticatedSnapshotStore, SnapshotSpec},
     safe_state::SafeRoot,
     state_journal::JournalSpec,
-    sync::{normalize_repo_relative_path, PathClaim},
+    sync::{normalize_repo_relative_path, paths_overlap, PathClaim},
     sync_store::validate_state_path,
 };
 use anyhow::{bail, Context, Result};
@@ -78,6 +78,91 @@ impl SnapshotSpec for MegafileSnapshotSpec {
 pub enum MegafileThresholdCalibration {
     BootstrapProvisional,
     Configured,
+}
+
+/// Default maximum number of automated megafile decomposition waves per run.
+pub const DEFAULT_MAX_DECOMPOSITION_WAVES: u32 = 2;
+
+/// Hard upper bound on automated megafile decomposition waves per run.
+pub const MAX_DECOMPOSITION_WAVES_CEILING: u32 = 16;
+
+const fn default_max_decomposition_waves() -> u32 {
+    DEFAULT_MAX_DECOMPOSITION_WAVES
+}
+
+/// Run-scoped coordination mode for threshold-crossing megafiles.
+///
+/// Defaults to [`MegafilePolicyMode::WarnOnly`], preserving existing
+/// `bootstrap_provisional` warn-only behavior unless explicitly opted in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MegafilePolicyMode {
+    /// Emit warnings only; never block or auto-schedule decomposition waves.
+    #[default]
+    WarnOnly,
+    /// Block overlapping admissions targeting flagged megafiles under
+    /// explicitly calibrated (`Configured`) thresholds.
+    CalibratedBlocking,
+    /// Defer overlapping admissions targeting flagged megafiles and schedule
+    /// bounded isolated `megafile_decomposition` worker waves before resuming.
+    AutoDecompose,
+}
+
+/// Opt-in run-scoped megafile coordination policy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MegafileCoordinationPolicy {
+    #[serde(default)]
+    pub mode: MegafilePolicyMode,
+    #[serde(default)]
+    pub thresholds: MegafileThresholds,
+    #[serde(default = "default_max_decomposition_waves")]
+    pub max_decomposition_waves: u32,
+}
+
+impl Default for MegafileCoordinationPolicy {
+    fn default() -> Self {
+        Self {
+            mode: MegafilePolicyMode::WarnOnly,
+            thresholds: MegafileThresholds::provisional_bootstrap(),
+            max_decomposition_waves: DEFAULT_MAX_DECOMPOSITION_WAVES,
+        }
+    }
+}
+
+impl MegafileCoordinationPolicy {
+    pub fn validate(&self) -> Result<()> {
+        self.thresholds.validate()?;
+        if self.mode != MegafilePolicyMode::WarnOnly
+            && self.thresholds.calibration != MegafileThresholdCalibration::Configured
+        {
+            bail!(
+                "megafile policy mode {:?} requires explicitly calibrated thresholds (calibration: configured); bootstrap_provisional thresholds remain warn-only",
+                self.mode
+            );
+        }
+        if self.mode == MegafilePolicyMode::AutoDecompose
+            && (self.max_decomposition_waves == 0
+                || self.max_decomposition_waves > MAX_DECOMPOSITION_WAVES_CEILING)
+        {
+            bail!(
+                "auto_decompose megafile policy requires max_decomposition_waves in 1..={MAX_DECOMPOSITION_WAVES_CEILING} (got {})",
+                self.max_decomposition_waves
+            );
+        }
+        Ok(())
+    }
+
+    pub fn blocks_flagged_admissions(&self) -> bool {
+        matches!(
+            self.mode,
+            MegafilePolicyMode::CalibratedBlocking | MegafilePolicyMode::AutoDecompose
+        )
+    }
+
+    pub fn enables_auto_decompose(&self) -> bool {
+        self.mode == MegafilePolicyMode::AutoDecompose
+    }
 }
 
 /// Language-agnostic threshold inputs. Every threshold is inclusive.
@@ -526,6 +611,45 @@ impl MegafileStore {
         build_report(&snapshot, self.thresholds.clone(), &current_directories)
     }
 
+    /// Returns all authenticated threshold-crossing megafile assessments whose
+    /// paths overlap any of `candidate_paths`.
+    pub fn assess_flagged_paths_for_admission(
+        &self,
+        candidate_paths: &[PathBuf],
+    ) -> Result<Vec<MegafileAssessment>> {
+        let report = self.report()?;
+        assess_flagged_paths_from_assessments(&report.assessments, candidate_paths)
+    }
+
+    /// Verifies that replacement files produced inside `worktree_root` exist,
+    /// are distinct from `target_path`, and stay below configured thresholds,
+    /// then records the accepted decomposition and replacement size samples.
+    pub fn record_verified_decomposition<I, P>(
+        &self,
+        worktree_root: &Path,
+        target_path: impl AsRef<Path>,
+        replacement_paths: I,
+    ) -> Result<MegafileAssessment>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let target_path = normalize_telemetry_path(target_path.as_ref())?;
+        let replacements: Vec<PathBuf> = replacement_paths
+            .into_iter()
+            .map(|p| normalize_telemetry_path(p.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        let samples = verify_decomposition_replacements(
+            worktree_root,
+            &target_path,
+            &replacements,
+            &self.thresholds,
+        )?;
+        let assessment = self.record_accepted_decomposition(&target_path, &replacements)?;
+        let _ = self.record_file_samples(samples)?;
+        Ok(assessment)
+    }
+
     fn record_events_and_assess(
         &self,
         events: Vec<(PathBuf, MegafileRecordKind)>,
@@ -679,6 +803,205 @@ impl MegafileStore {
     ) -> Result<()> {
         validate_snapshot(store.current(), &store.identity().repository)
     }
+}
+
+/// Filters threshold-crossing megafile assessments to those overlapping any
+/// path in `candidate_paths`.
+pub fn assess_flagged_paths_from_assessments(
+    assessments: &[MegafileAssessment],
+    candidate_paths: &[PathBuf],
+) -> Result<Vec<MegafileAssessment>> {
+    let mut normalized_candidates = Vec::with_capacity(candidate_paths.len());
+    for candidate in candidate_paths {
+        normalized_candidates.push(normalize_telemetry_path(candidate)?);
+    }
+    let mut flagged: Vec<MegafileAssessment> = assessments
+        .iter()
+        .filter(|assessment| {
+            assessment.is_megafile
+                && normalized_candidates
+                    .iter()
+                    .any(|candidate| paths_overlap(&assessment.path, candidate))
+        })
+        .cloned()
+        .collect();
+    flagged.sort_by(|left, right| left.path.cmp(&right.path));
+    flagged.dedup_by(|left, right| left.path == right.path);
+    Ok(flagged)
+}
+
+/// Samples existing regular files referenced directly by `candidate_paths`
+/// inside `repo_root` and returns threshold-crossing [`MegafileAssessment`]s
+/// for any file meeting or exceeding `thresholds.file_bytes` or `file_lines`.
+pub fn sample_workspace_files_for_thresholds(
+    repo_root: &Path,
+    candidate_paths: &[PathBuf],
+    thresholds: &MegafileThresholds,
+) -> Result<Vec<MegafileAssessment>> {
+    thresholds.validate()?;
+    let mut normalized_paths = BTreeSet::new();
+    for path in candidate_paths {
+        normalized_paths.insert(normalize_telemetry_path(path)?);
+    }
+    let mut flagged = Vec::new();
+    for rel_path in normalized_paths {
+        let absolute = repo_root.join(&rel_path);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect candidate file metadata at {}",
+                        absolute.display()
+                    )
+                });
+            }
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let sample = sample_regular_file(&absolute, &rel_path)?;
+        let mut signals = Vec::new();
+        if sample.bytes >= thresholds.file_bytes {
+            signals.push(MegafileSignal::FileBytes {
+                observed: sample.bytes,
+                threshold: thresholds.file_bytes,
+            });
+        }
+        if sample.lines >= thresholds.file_lines {
+            signals.push(MegafileSignal::FileLines {
+                observed: sample.lines,
+                threshold: thresholds.file_lines,
+            });
+        }
+        if !signals.is_empty() {
+            flagged.push(MegafileAssessment {
+                version: ASSESSMENT_VERSION,
+                path: rel_path,
+                is_megafile: true,
+                signals,
+                latest_sample: Some(sample),
+                previous_sample: None,
+                growth_bytes: 0,
+                growth_lines: 0,
+                claims_in_window: 0,
+                collisions_in_window: 0,
+                accepted_decompositions: 0,
+            });
+        }
+    }
+    Ok(flagged)
+}
+
+/// Verifies replacement files created by a megafile decomposition wave inside
+/// an isolated `worktree_root` (never mutating the primary checkout).
+///
+/// Fails closed if `replacement_paths` is empty, repeats or aliases
+/// `target_path`, escapes `worktree_root`, points to a missing/non-regular file
+/// or symlink, or produces a replacement file that itself crosses
+/// `thresholds.file_bytes` or `thresholds.file_lines`.
+pub fn verify_decomposition_replacements(
+    worktree_root: &Path,
+    target_path: &Path,
+    replacement_paths: &[PathBuf],
+    thresholds: &MegafileThresholds,
+) -> Result<Vec<FileSizeSample>> {
+    thresholds.validate()?;
+    let normalized_target = normalize_telemetry_path(target_path)?;
+    if replacement_paths.is_empty() {
+        bail!("megafile decomposition verification requires at least one replacement path");
+    }
+    if replacement_paths.len() > MAX_REPLACEMENT_PATHS {
+        bail!("megafile decomposition replacement paths exceed limit of {MAX_REPLACEMENT_PATHS}");
+    }
+    let mut normalized_replacements = BTreeSet::new();
+    for path in replacement_paths {
+        let normalized = normalize_telemetry_path(path)?;
+        if normalized == normalized_target {
+            bail!(
+                "megafile decomposition replacement path '{}' must differ from target '{}'",
+                normalized.display(),
+                normalized_target.display()
+            );
+        }
+        normalized_replacements.insert(normalized);
+    }
+    let canonical_root = fs::canonicalize(worktree_root).with_context(|| {
+        format!(
+            "failed to resolve decomposition worktree root {}",
+            worktree_root.display()
+        )
+    })?;
+    let mut samples = Vec::with_capacity(normalized_replacements.len());
+    for rel_path in normalized_replacements {
+        let absolute = worktree_root.join(&rel_path);
+        let metadata = fs::symlink_metadata(&absolute).with_context(|| {
+            format!(
+                "decomposition replacement file '{}' is missing in worktree {}",
+                rel_path.display(),
+                worktree_root.display()
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            bail!(
+                "decomposition replacement path '{}' must be a regular non-symlink file",
+                rel_path.display()
+            );
+        }
+        let resolved = fs::canonicalize(&absolute).with_context(|| {
+            format!(
+                "failed to canonicalize decomposition replacement file '{}'",
+                rel_path.display()
+            )
+        })?;
+        if !resolved.starts_with(&canonical_root) {
+            bail!(
+                "decomposition replacement file '{}' resolves outside isolated worktree",
+                rel_path.display()
+            );
+        }
+        let sample = sample_regular_file(&resolved, &rel_path)?;
+        if sample.bytes >= thresholds.file_bytes || sample.lines >= thresholds.file_lines {
+            bail!(
+                "decomposition replacement file '{}' still exceeds calibrated megafile thresholds (bytes={}/{}, lines={}/{})",
+                rel_path.display(),
+                sample.bytes,
+                thresholds.file_bytes,
+                sample.lines,
+                thresholds.file_lines
+            );
+        }
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+fn sample_regular_file(absolute: &Path, rel_path: &Path) -> Result<FileSizeSample> {
+    let contents = fs::read(absolute).with_context(|| {
+        format!(
+            "failed to read candidate file '{}' for megafile size sampling",
+            rel_path.display()
+        )
+    })?;
+    let bytes =
+        u64::try_from(contents.len()).context("candidate file byte length overflowed u64")?;
+    let mut lines = contents.iter().filter(|&&b| b == b'\n').count() as u64;
+    if !contents.is_empty() && !contents.ends_with(b"\n") {
+        lines = lines.saturating_add(1);
+    }
+    Ok(FileSizeSample {
+        path: rel_path.to_path_buf(),
+        bytes,
+        lines,
+    })
 }
 
 fn finish_operation<T>(result: Result<T>, verification: Result<()>) -> Result<T> {
@@ -1390,5 +1713,153 @@ mod tests {
             build_report(&state, MegafileThresholds::default(), &BTreeSet::new()).expect("report");
         assert_eq!(report.state_byte_limit, MAX_MEGAFILE_STATE_BYTES);
         assert!(report.serialized_state_bytes <= report.state_byte_limit);
+    }
+
+    #[test]
+    fn calibrated_megafile_policy_defaults_warn_only_and_rejects_provisional_blocking() {
+        let default_policy = MegafileCoordinationPolicy::default();
+        assert_eq!(default_policy.mode, MegafilePolicyMode::WarnOnly);
+        assert!(!default_policy.blocks_flagged_admissions());
+        assert!(!default_policy.enables_auto_decompose());
+        default_policy
+            .validate()
+            .expect("default warn-only policy is valid");
+
+        // Provisional thresholds MUST NOT activate calibrated_blocking or auto_decompose.
+        for mode in [
+            MegafilePolicyMode::CalibratedBlocking,
+            MegafilePolicyMode::AutoDecompose,
+        ] {
+            let provisional = MegafileCoordinationPolicy {
+                mode,
+                ..MegafileCoordinationPolicy::default()
+            };
+            assert!(
+                provisional.validate().is_err(),
+                "{mode:?} with bootstrap_provisional thresholds must fail closed"
+            );
+        }
+
+        let configured_thresholds = MegafileThresholds {
+            calibration: MegafileThresholdCalibration::Configured,
+            file_bytes: 1_024,
+            file_lines: 40,
+            growth_bytes: 256,
+            growth_lines: 10,
+            claim_count: 3,
+            collision_count: 2,
+            activity_window_records: 64,
+        };
+        let zero_waves = MegafileCoordinationPolicy {
+            mode: MegafilePolicyMode::AutoDecompose,
+            thresholds: configured_thresholds.clone(),
+            max_decomposition_waves: 0,
+        };
+        assert!(zero_waves.validate().is_err());
+
+        let too_many_waves = MegafileCoordinationPolicy {
+            mode: MegafilePolicyMode::AutoDecompose,
+            thresholds: configured_thresholds.clone(),
+            max_decomposition_waves: MAX_DECOMPOSITION_WAVES_CEILING + 1,
+        };
+        assert!(too_many_waves.validate().is_err());
+
+        let valid = MegafileCoordinationPolicy {
+            mode: MegafilePolicyMode::AutoDecompose,
+            thresholds: configured_thresholds,
+            max_decomposition_waves: 2,
+        };
+        assert!(valid.blocks_flagged_admissions());
+        assert!(valid.enables_auto_decompose());
+        valid
+            .validate()
+            .expect("calibrated auto_decompose policy is valid");
+    }
+
+    #[test]
+    fn workspace_sampling_and_replacement_verification_enforce_calibrated_thresholds() {
+        let temp = TempDir::new().expect("tempdir");
+        let worktree = temp.path().join("wt");
+        fs::create_dir_all(worktree.join("src")).expect("create src");
+        let big_body = "pub fn line() {}\n".repeat(30);
+        fs::write(worktree.join("src/monolith.rs"), &big_body).expect("write monolith");
+        fs::write(worktree.join("src/part_a.rs"), "pub fn a() {}\n").expect("write part_a");
+        fs::write(worktree.join("src/part_b.rs"), "pub fn b() {}\n").expect("write part_b");
+        fs::write(worktree.join("src/too_big_part.rs"), &big_body).expect("write oversized part");
+
+        let thresholds = MegafileThresholds {
+            calibration: MegafileThresholdCalibration::Configured,
+            file_bytes: 300,
+            file_lines: 20,
+            growth_bytes: 100,
+            growth_lines: 10,
+            claim_count: 4,
+            collision_count: 2,
+            activity_window_records: 64,
+        };
+
+        let sampled = sample_workspace_files_for_thresholds(
+            &worktree,
+            &[
+                PathBuf::from("src/monolith.rs"),
+                PathBuf::from("src/part_a.rs"),
+            ],
+            &thresholds,
+        )
+        .expect("sample workspace files");
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].path, PathBuf::from("src/monolith.rs"));
+        assert!(sampled[0].is_megafile);
+
+        let overlapping = assess_flagged_paths_from_assessments(&sampled, &[PathBuf::from("src")])
+            .expect("overlap directory claim");
+        assert_eq!(overlapping.len(), 1);
+        let disjoint =
+            assess_flagged_paths_from_assessments(&sampled, &[PathBuf::from("docs/guide.md")])
+                .expect("disjoint claim");
+        assert!(disjoint.is_empty());
+
+        // Valid replacement files pass verification.
+        let verified = verify_decomposition_replacements(
+            &worktree,
+            Path::new("src/monolith.rs"),
+            &[
+                PathBuf::from("src/part_a.rs"),
+                PathBuf::from("src/part_b.rs"),
+            ],
+            &thresholds,
+        )
+        .expect("valid replacements");
+        assert_eq!(verified.len(), 2);
+
+        // Empty, self-referencing, missing, or still-megafile replacements fail closed.
+        assert!(verify_decomposition_replacements(
+            &worktree,
+            Path::new("src/monolith.rs"),
+            &[],
+            &thresholds,
+        )
+        .is_err());
+        assert!(verify_decomposition_replacements(
+            &worktree,
+            Path::new("src/monolith.rs"),
+            &[PathBuf::from("src/monolith.rs")],
+            &thresholds,
+        )
+        .is_err());
+        assert!(verify_decomposition_replacements(
+            &worktree,
+            Path::new("src/monolith.rs"),
+            &[PathBuf::from("src/missing.rs")],
+            &thresholds,
+        )
+        .is_err());
+        assert!(verify_decomposition_replacements(
+            &worktree,
+            Path::new("src/monolith.rs"),
+            &[PathBuf::from("src/too_big_part.rs")],
+            &thresholds,
+        )
+        .is_err());
     }
 }

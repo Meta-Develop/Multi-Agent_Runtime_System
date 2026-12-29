@@ -34,6 +34,60 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
+#[test]
+fn sharded_preview_matches_the_plan_manifest_and_public_schema() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().canonicalize()?;
+    let repo = root.join("repo");
+    let repository = Repository::init(&repo)?;
+    fs::write(repo.join("README.md"), "# Tracked source\n")?;
+    commit_all(&repository, "initial")?;
+    let goal = root.join("exploration.json");
+    fs::write(
+        &goal,
+        br#"{"kind":"sharded_exploration","task":"Inventory tracked files","strategy":"locality"}"#,
+    )?;
+    let read_plan = |preview: bool| -> Result<Value> {
+        let mut command = Command::new(BIN);
+        command
+            .args(["plan", "--json", "--repo"])
+            .arg(&repo)
+            .arg("--from-goal")
+            .arg(&goal)
+            .env("MARS_MACOS_NO_VM_BRIDGE", "1")
+            .env_remove("MARS_MACHINE_GLOBAL_CONFIG")
+            .env_remove("MARS_SUPERVISE_WORKTREE_ROOT");
+        if preview {
+            command.arg("--shard-preview");
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let preview = read_plan(true)?;
+    let plan = read_plan(false)?;
+    assert_eq!(plan["shard_manifest"], preview);
+    assert_eq!(plan["assignments"][0]["role"], "researcher");
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/shard-manifest-v1.schema.json"
+    ))?;
+    let mut compiler = boon::Compiler::new();
+    let mut schemas = boon::Schemas::new();
+    let id = "urn:mars:shard-manifest-test";
+    compiler
+        .add_resource(id, schema)
+        .expect("register manifest schema");
+    let index = compiler
+        .compile(id, &mut schemas)
+        .expect("compile manifest schema");
+    assert!(schemas.validate(&preview, index).is_ok());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn off_volume_tempdir(reference: &Path) -> Result<Option<TempDir>> {
     use std::os::unix::fs::MetadataExt;
@@ -386,7 +440,8 @@ fn selection_only_reports_all_override_failures_without_dispatch() -> Result<()>
         .iter()
         .all(|entry| entry["status"] == "unknown" && entry["eligible_efforts"].is_null()));
     // Supply the exact frozen capability/quality inputs without any live probe.
-    let priors = multi_agent_runtime_system::selection::built_in_prior_dataset()?;
+    let priors: multi_agent_runtime_system::selection::PriorDataset =
+        serde_json::from_str(include_str!("fixtures/model-data/priors-fixture.json"))?;
     let objective = multi_agent_runtime_system::objective_profile::ResolvedObjectiveProfile {
         profile: multi_agent_runtime_system::objective_profile::default_objective_profile()
             .binding()?,

@@ -256,7 +256,7 @@ fn validate_report_binding(
         || report.role != AgentRole::Worker
         || report.assigned_paths != subject.assigned_paths
         || report.semantic_symbols != subject.semantic_symbols
-        || report.semantic_modules != subject.semantic_modules
+        || !semantic_modules_match_declared(&report.semantic_modules, &subject.semantic_modules)
         || report.claim_token != Some(claim.token.get())
         || report.semantic_intent_token != semantic_token
         || report.no_further_delegation != Some(true)
@@ -739,7 +739,11 @@ fn execute_nested_worker_dispatch(
         )?;
         spawned = true;
         preflight.mandatory_worktree_controls.revalidate()?;
-        if let Some(expected) = context.worktree_creation.expected_source_head() {
+        if let Some(expected) = super::assignment_execution::effective_expected_source_head(
+            context.worktree_creation,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+        ) {
             if current_head_oid(&preflight.worktree.path)? != expected {
                 bail!("nested parent worktree no longer has the admitted source HEAD");
             }
@@ -1309,6 +1313,74 @@ mod tests {
             assert!(
                 validate_report_binding(&report, &subject, &claim, Some(3)).is_err(),
                 "accepted {field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_executor_report_binding_accepts_canonical_python_modules_and_rejects_undeclared(
+    ) -> Result<()> {
+        let plan_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "assignments": [{
+                "id": "parent-py",
+                "phase": "execution",
+                "role": "child_orchestrator",
+                "role_category": "delegating_coordinator",
+                "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md", "pyproject.toml"],
+                "semantic_symbols": [],
+                "semantic_modules": ["py::math_ops", "py::pkg::sub"],
+                "worker_assignments": [{
+                    "id": "worker-py",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["math_ops.py", "pkg/sub.py", "README.md"],
+                    "semantic_symbols": [],
+                    "semantic_modules": ["math_ops", "pkg::sub"]
+                }]
+            }]
+        })
+        .to_string();
+        let loaded = plan_api::parse_supervisor_plan_with_consultant(&plan_json)?;
+        let subject = terminal_subject(&loaded.plan.assignments[0], "worker-py")?;
+        assert_eq!(
+            subject.semantic_modules,
+            vec!["py::math_ops".to_string(), "py::pkg::sub".to_string()]
+        );
+        let claim: PathClaim = serde_json::from_value(json!({
+            "token": 7,
+            "agent_id": "parent-py",
+            "paths": ["math_ops.py", "pkg/sub.py", "README.md", "pyproject.toml"]
+        }))?;
+        let mut report: WorkerReport = serde_json::from_value(json!({
+            "id": "worker-py",
+            "role": "worker",
+            "assigned_paths": ["README.md", "math_ops.py", "pkg/sub.py"],
+            "semantic_symbols": [],
+            "semantic_modules": ["pkg.sub", "math_ops"],
+            "claim_token": 7,
+            "semantic_intent_token": 9,
+            "no_further_delegation": true,
+            "files_changed": ["math_ops.py"],
+            "accepted": true,
+            "rejected": false,
+            "status": "succeeded",
+            "remaining_risk": "none",
+            "next_safe_action": "none"
+        }))?;
+        validate_report_binding(&report, &subject, &claim, Some(9))?;
+
+        // Undeclared or cross-language modules must still be rejected fail-closed.
+        for bad in [
+            vec!["pkg.other".to_string(), "math_ops".to_string()],
+            vec!["crate::math_ops".to_string(), "py::pkg::sub".to_string()],
+            vec!["math_ops".to_string()],
+        ] {
+            report.semantic_modules = bad.clone();
+            assert!(
+                validate_report_binding(&report, &subject, &claim, Some(9)).is_err(),
+                "unexpectedly accepted semantic_modules {bad:?}"
             );
         }
         Ok(())

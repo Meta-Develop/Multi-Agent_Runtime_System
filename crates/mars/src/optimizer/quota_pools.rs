@@ -409,6 +409,9 @@ pub struct LedgerEntry {
     /// 10_000 = full window remaining), derived from the window boundary and observation clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
 }
 
 impl LedgerEntry {
@@ -419,6 +422,7 @@ impl LedgerEntry {
             observation_revision: observation_revision.into(),
             source: ConsumptionSource::LocalObserved,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
         }
     }
 
@@ -427,6 +431,14 @@ impl LedgerEntry {
         reset_remaining_basis_points: Option<u16>,
     ) -> Self {
         self.reset_remaining_basis_points = reset_remaining_basis_points;
+        self
+    }
+
+    pub fn with_expected_burn_before_reset_basis_points(
+        mut self,
+        expected_burn_before_reset_basis_points: Option<u16>,
+    ) -> Self {
+        self.expected_burn_before_reset_basis_points = expected_burn_before_reset_basis_points;
         self
     }
 
@@ -458,6 +470,14 @@ impl LedgerEntry {
         {
             return Err(OptimizerError::invalid(
                 "ledger reset_remaining_basis_points exceeds 10000 basis points",
+            ));
+        }
+        if self
+            .expected_burn_before_reset_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return Err(OptimizerError::invalid(
+                "ledger expected_burn_before_reset_basis_points exceeds 10000 basis points",
             ));
         }
         Ok(())
@@ -532,6 +552,152 @@ impl ConsumptionLedger {
     }
 }
 
+/// Operator-configured soft/hard thresholds and mandatory reserve floor of one
+/// pool, in basis points of nominal capacity. Kept beside, not inside, the
+/// entitlement descriptor so the persisted quota configuration is unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolUsageLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_basis_points: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_basis_points: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_floor_basis_points: Option<u16>,
+}
+
+impl PoolUsageLimits {
+    pub fn is_empty(&self) -> bool {
+        self.soft_basis_points.is_none()
+            && self.hard_basis_points.is_none()
+            && self.reserve_floor_basis_points.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), OptimizerError> {
+        for (value, name) in [
+            (self.soft_basis_points, "soft"),
+            (self.hard_basis_points, "hard"),
+        ] {
+            // 0 is a valid floor of a tiny positive threshold (e.g. 0.00004).
+            if value.is_some_and(|bp| bp > 10_000) {
+                return Err(OptimizerError::invalid(format!(
+                    "{name} usage threshold must be between 0 and 10000 basis points"
+                )));
+            }
+        }
+        if self
+            .reserve_floor_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return Err(OptimizerError::invalid(
+                "reserve floor must be at most 10000 basis points",
+            ));
+        }
+        if let (Some(soft), Some(hard)) = (self.soft_basis_points, self.hard_basis_points) {
+            if soft > hard {
+                return Err(OptimizerError::invalid(
+                    "soft usage threshold must not exceed the hard threshold",
+                ));
+            }
+        }
+        if let Some(soft) = self.soft_basis_points {
+            if soft > self.hard_ceiling_basis_points().unwrap_or(10_000) {
+                return Err(OptimizerError::invalid(
+                    "soft usage threshold must not exceed the ceiling left by the reserve floor",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The lower of the hard threshold and `10000 - reserve floor`.
+    pub fn hard_ceiling_basis_points(&self) -> Option<u16> {
+        let reserve = self.reserve_floor_basis_points.map(|bp| 10_000 - bp);
+        match (self.hard_basis_points, reserve) {
+            (Some(hard), Some(reserve)) => Some(hard.min(reserve)),
+            (hard, reserve) => hard.or(reserve),
+        }
+    }
+
+    pub(crate) fn evaluate(&self, used_basis_points: Option<u16>) -> PoolLimitState {
+        if self.is_empty() {
+            return PoolLimitState::Unconfigured;
+        }
+        let Some(used) = used_basis_points else {
+            // A mandatory ceiling that cannot be measured must not be treated
+            // as headroom; a soft-only configuration only loses its warning.
+            return if self.hard_ceiling_basis_points().is_some() {
+                PoolLimitState::CeilingUnverifiable
+            } else {
+                PoolLimitState::Unverifiable
+            };
+        };
+        if let Some(ceiling) = self.hard_ceiling_basis_points() {
+            if used >= ceiling {
+                let reserve_binds = self.reserve_floor_basis_points.is_some_and(|reserve| {
+                    self.hard_basis_points
+                        .is_none_or(|hard| 10_000 - reserve < hard)
+                });
+                return if reserve_binds {
+                    PoolLimitState::ReserveFloorReached
+                } else {
+                    PoolLimitState::HardReached
+                };
+            }
+        }
+        if self
+            .soft_basis_points
+            .is_some_and(|soft| soft > 0 && used >= soft)
+        {
+            return PoolLimitState::SoftReached;
+        }
+        PoolLimitState::Within
+    }
+}
+
+/// Outcome of checking a pool's local pressure against its operator limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolLimitState {
+    Unconfigured,
+    /// Only a soft threshold exists and the pool has no known capacity to
+    /// measure it against; admission stays open.
+    Unverifiable,
+    /// A hard threshold or reserve floor exists but the pool has no known
+    /// capacity to measure it against. The ceiling cannot be enforced, so the
+    /// pool is closed rather than assumed to have headroom.
+    CeilingUnverifiable,
+    Within,
+    SoftReached,
+    HardReached,
+    ReserveFloorReached,
+}
+
+impl PoolLimitState {
+    /// Whether the state closes admission for new work. This is a limit
+    /// closure, distinct from entitlement exhaustion: it must never be read as
+    /// permission to fail over outside the operator's authorized alternatives.
+    pub fn closes_admission(self) -> bool {
+        matches!(
+            self,
+            Self::HardReached | Self::ReserveFloorReached | Self::CeilingUnverifiable
+        )
+    }
+}
+
+/// Per-pool operator limits plus active durable reservations (in the pool's
+/// token units) that count against headroom before they are consumed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolAccounting {
+    pub limits: PoolUsageLimits,
+    pub reserved_units: u64,
+    /// Settled consumption recorded in the durable account usage ledger by any
+    /// workspace for this account window. Limits use the larger of this and the
+    /// workspace's own projected consumption, never their sum, because this
+    /// workspace's settlements are mirrored into the durable ledger.
+    pub settled_units: u64,
+}
+
 /// One validated pool row for the selector. Missing observations never become
 /// this type; the builder fails closed instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +713,9 @@ pub struct QuotaPoolSelectorState {
     pub pool_pressure_basis_points: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub observed_requests: u64,
     pub marginal_cost_microunits: u64,
@@ -561,6 +730,16 @@ pub struct QuotaPoolSelectorState {
     pub observation_revision: String,
     pub admission_provenance: String,
     pub observation_source: ConsumptionSource,
+    /// Active durable reservations counted against headroom (0 when none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_units: u64,
+    /// Present only when operator limits are configured for the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_state: Option<PoolLimitState>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Fail-closed quota input for later selector scoring. This is not a live bill.
@@ -580,6 +759,22 @@ pub fn build_quota_selector_input(
     entitlements: &[EntitlementDescriptor],
     ledger: &ConsumptionLedger,
 ) -> Result<QuotaSelectorInput, OptimizerError> {
+    build_quota_selector_input_with_accounting(entitlements, ledger, &BTreeMap::new())
+}
+
+/// Like [`build_quota_selector_input`], additionally enforcing per-pool
+/// soft/hard thresholds and reserve floors and counting active durable
+/// reservations against headroom. A hard threshold or reserve floor closes
+/// admission for the pool without inventing exhaustion; the operator's
+/// authorized alternatives remain the only fallback.
+pub fn build_quota_selector_input_with_accounting(
+    entitlements: &[EntitlementDescriptor],
+    ledger: &ConsumptionLedger,
+    accounting: &BTreeMap<PoolKey, PoolAccounting>,
+) -> Result<QuotaSelectorInput, OptimizerError> {
+    for entry in accounting.values() {
+        entry.limits.validate()?;
+    }
     if entitlements.is_empty() {
         return Err(OptimizerError::invalid(
             "quota selector input requires at least one entitlement descriptor",
@@ -620,7 +815,11 @@ pub fn build_quota_selector_input(
                 entitlement.runtime, entitlement.account
             ))
         })?;
-        pools.push(project_pool(entitlement, entry)?);
+        let pool_accounting = accounting
+            .get(&entitlement.key())
+            .copied()
+            .unwrap_or_default();
+        pools.push(project_pool(entitlement, entry, pool_accounting)?);
     }
     pools.sort_by(|left, right| {
         (left.runtime.as_str(), left.account.as_str())
@@ -635,8 +834,10 @@ pub fn build_quota_selector_input(
 fn project_pool(
     entitlement: &EntitlementDescriptor,
     entry: &LedgerEntry,
+    accounting: PoolAccounting,
 ) -> Result<QuotaPoolSelectorState, OptimizerError> {
     entry.validate()?;
+    let effective_used = entry.tokens.max(accounting.settled_units);
     let (remaining_units, pressure, inside_included_pool, exhausted) = match entitlement.pool_kind {
         PoolKind::SubscriptionIncluded | PoolKind::PrepaidCredits => {
             let NominalCapacity::Units(capacity) = entitlement.nominal_capacity else {
@@ -645,7 +846,7 @@ fn project_pool(
                     entitlement.runtime
                 )));
             };
-            let remaining = capacity.saturating_sub(entry.tokens);
+            let remaining = capacity.saturating_sub(effective_used);
             let used = capacity.saturating_sub(remaining);
             (
                 Some(remaining),
@@ -657,7 +858,7 @@ fn project_pool(
         PoolKind::Metered => match entitlement.nominal_capacity {
             NominalCapacity::Unknown => (None, 0, false, false),
             NominalCapacity::Units(capacity) => {
-                let remaining = capacity.saturating_sub(entry.tokens);
+                let remaining = capacity.saturating_sub(effective_used);
                 let used = capacity.saturating_sub(remaining);
                 (
                     Some(remaining),
@@ -682,12 +883,36 @@ fn project_pool(
         entitlement.declared_list_price_microunits.unwrap_or(0)
     };
 
-    let admission_open = !exhausted;
+    // Limits are measured against known capacity, with active reservations
+    // already counted as spent so concurrent runs cannot overshoot the floor.
+    let limit_state = match entitlement.nominal_capacity {
+        NominalCapacity::Units(capacity) => accounting.limits.evaluate(Some(pressure_bp(
+            effective_used
+                .saturating_add(accounting.reserved_units)
+                .min(capacity),
+            capacity,
+        ))),
+        NominalCapacity::Unknown => accounting.limits.evaluate(None),
+    };
+    let limit_closed = limit_state.closes_admission();
+    let admission_open = !exhausted && !limit_closed;
     let admission_provenance = match (exhausted, entitlement.exhaustion_behavior) {
         (true, ExhaustionBehavior::Degrade) => format!(
             "{LOCAL_ADMISSION_PROVENANCE}; exhausted source is ineligible and only operator-authorized alternatives may be considered"
         ),
         _ => LOCAL_ADMISSION_PROVENANCE.to_string(),
+    };
+    let admission_provenance = match limit_state {
+        PoolLimitState::HardReached => format!(
+            "{admission_provenance}; operator hard threshold reached, pool closed for new admission"
+        ),
+        PoolLimitState::ReserveFloorReached => format!(
+            "{admission_provenance}; operator reserve floor reached, pool closed for new admission"
+        ),
+        PoolLimitState::CeilingUnverifiable => format!(
+            "{admission_provenance}; operator hard ceiling cannot be verified without a known capacity, pool closed for new admission"
+        ),
+        _ => admission_provenance,
     };
 
     Ok(QuotaPoolSelectorState {
@@ -700,6 +925,7 @@ fn project_pool(
         remaining_units,
         pool_pressure_basis_points: pressure,
         reset_remaining_basis_points: entry.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: entry.expected_burn_before_reset_basis_points,
         observed_consumption_units: entry.tokens,
         observed_requests: entry.requests,
         marginal_cost_microunits,
@@ -712,6 +938,8 @@ fn project_pool(
         observation_revision: entry.observation_revision.clone(),
         admission_provenance,
         observation_source: entry.source,
+        reserved_units: accounting.reserved_units,
+        limit_state: (limit_state != PoolLimitState::Unconfigured).then_some(limit_state),
     })
 }
 
@@ -963,6 +1191,46 @@ mod tests {
     }
 
     #[test]
+    fn ledger_expected_burn_is_optional_and_validated() -> Result<(), Box<dyn std::error::Error>> {
+        let entitlement = included();
+        let mut ledger = ConsumptionLedger::new();
+        let legacy = LedgerEntry::local(20, 1, "local-observation");
+        let wire = serde_json::to_value(&legacy)?;
+        assert!(wire
+            .get("expected_burn_before_reset_basis_points")
+            .is_none());
+        let entry: LedgerEntry = serde_json::from_value(wire)?;
+        assert_eq!(entry.expected_burn_before_reset_basis_points, None);
+
+        let invalid = entry
+            .clone()
+            .with_expected_burn_before_reset_basis_points(Some(10_001));
+        let error = ledger
+            .insert_snapshot(entitlement.key(), invalid.clone())
+            .expect_err("invalid forecast must be rejected");
+        assert!(error
+            .to_string()
+            .contains("expected_burn_before_reset_basis_points"));
+        ledger.entries.insert(entitlement.key(), invalid);
+        let error = build_quota_selector_input(std::slice::from_ref(&entitlement), &ledger)
+            .expect_err("persisted invalid forecast must also be rejected");
+        assert!(error
+            .to_string()
+            .contains("expected_burn_before_reset_basis_points"));
+
+        ledger.insert_snapshot(
+            entitlement.key(),
+            entry.with_expected_burn_before_reset_basis_points(Some(10_000)),
+        )?;
+        let projected = build_quota_selector_input(&[entitlement], &ledger)?;
+        assert_eq!(
+            projected.pools[0].expected_burn_before_reset_basis_points,
+            Some(10_000)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn provider_reported_consumption_fails_closed() {
         let entitlement = included();
         let mut ledger = ConsumptionLedger::new();
@@ -975,6 +1243,7 @@ mod tests {
                     observation_revision: "provider-header".to_string(),
                     source: ConsumptionSource::ProviderReported,
                     reset_remaining_basis_points: None,
+                    expected_burn_before_reset_basis_points: None,
                 },
             )
             .expect_err("provider snapshot rejected");
@@ -987,6 +1256,7 @@ mod tests {
                 observation_revision: "provider-header".to_string(),
                 source: ConsumptionSource::ProviderReported,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
             },
         );
         let error = build_quota_selector_input(&[entitlement], &accepted).expect_err("provider");
@@ -1217,5 +1487,229 @@ mod tests {
         .expect_err("cycle")
         .to_string()
         .contains("cycle"));
+    }
+
+    fn accounting(
+        entitlement: &EntitlementDescriptor,
+        limits: PoolUsageLimits,
+        reserved_units: u64,
+    ) -> BTreeMap<PoolKey, PoolAccounting> {
+        BTreeMap::from([(
+            entitlement.key(),
+            PoolAccounting {
+                limits,
+                reserved_units,
+                settled_units: 0,
+            },
+        )])
+    }
+
+    #[test]
+    fn soft_threshold_is_never_reached_at_zero_usage() {
+        for soft in [0_u16, 1] {
+            let limits = PoolUsageLimits {
+                soft_basis_points: Some(soft),
+                ..PoolUsageLimits::default()
+            };
+            assert_eq!(limits.evaluate(Some(0)), PoolLimitState::Within);
+        }
+    }
+
+    #[test]
+    fn fresh_workspace_sees_exhaustion_from_other_workspace_settled_units() {
+        let mut entitlement = included();
+        entitlement.nominal_capacity = NominalCapacity::Units(100);
+        let ledger = ledger_one(&entitlement, 0);
+        let accounting = BTreeMap::from([(
+            entitlement.key(),
+            PoolAccounting {
+                limits: PoolUsageLimits::default(),
+                reserved_units: 0,
+                settled_units: 100,
+            },
+        )]);
+        let input = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger,
+            &accounting,
+        )
+        .expect("input");
+        let pool = &input.pools[0];
+        assert_eq!(pool.remaining_units, Some(0));
+        assert!(pool.exhausted);
+        assert!(!pool.admission_open);
+    }
+
+    #[test]
+    fn tiny_soft_only_threshold_does_not_abort_selection() {
+        let entitlement = included();
+        let ledger = ledger_one(&entitlement, 0);
+        let limits = PoolUsageLimits {
+            soft_basis_points: Some(0),
+            ..PoolUsageLimits::default()
+        };
+        build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger,
+            &accounting(&entitlement, limits, 0),
+        )
+        .expect("tiny soft threshold stays valid");
+    }
+
+    #[test]
+    fn hard_threshold_closes_admission_without_inventing_exhaustion() {
+        let entitlement = included();
+        let ledger = ledger_one(&entitlement, 900);
+        let limits = PoolUsageLimits {
+            hard_basis_points: Some(9_000),
+            ..PoolUsageLimits::default()
+        };
+        let input = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger,
+            &accounting(&entitlement, limits, 0),
+        )
+        .expect("limited pool");
+        let pool = &input.pools[0];
+        assert!(!pool.admission_open);
+        assert!(!pool.exhausted, "a hard threshold is not exhaustion");
+        assert_eq!(pool.limit_state, Some(PoolLimitState::HardReached));
+        assert!(pool.admission_provenance.contains("hard threshold reached"));
+    }
+
+    #[test]
+    fn reserve_floor_and_active_reservations_bound_headroom() {
+        let entitlement = included();
+        let limits = PoolUsageLimits {
+            reserve_floor_basis_points: Some(2_000),
+            ..PoolUsageLimits::default()
+        };
+        // 700 consumed is under the 800 ceiling...
+        let open = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger_one(&entitlement, 700),
+            &accounting(&entitlement, limits, 0),
+        )
+        .expect("open");
+        assert!(open.pools[0].admission_open);
+        assert_eq!(open.pools[0].limit_state, Some(PoolLimitState::Within));
+
+        // ...but 150 reserved units already count against it.
+        let closed = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger_one(&entitlement, 700),
+            &accounting(&entitlement, limits, 150),
+        )
+        .expect("closed");
+        let pool = &closed.pools[0];
+        assert!(!pool.admission_open);
+        assert_eq!(pool.reserved_units, 150);
+        assert_eq!(pool.limit_state, Some(PoolLimitState::ReserveFloorReached));
+        assert!(pool.admission_provenance.contains("reserve floor reached"));
+    }
+
+    #[test]
+    fn reserve_floor_of_full_window_is_valid_and_closes_admission() {
+        let limits = PoolUsageLimits {
+            soft_basis_points: None,
+            hard_basis_points: None,
+            reserve_floor_basis_points: Some(10_000),
+        };
+        assert!(limits.validate().is_ok());
+        assert_eq!(limits.hard_ceiling_basis_points(), Some(0));
+        let state = limits.evaluate(Some(0));
+        assert_eq!(state, PoolLimitState::ReserveFloorReached);
+        assert!(state.closes_admission());
+        let over = PoolUsageLimits {
+            reserve_floor_basis_points: Some(10_001),
+            ..limits
+        };
+        assert!(over.validate().is_err());
+    }
+
+    #[test]
+    fn soft_threshold_warns_but_keeps_admission_open_and_unknown_capacity_is_unverifiable() {
+        let entitlement = included();
+        let soft = PoolUsageLimits {
+            soft_basis_points: Some(5_000),
+            ..PoolUsageLimits::default()
+        };
+        let input = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger_one(&entitlement, 600),
+            &accounting(&entitlement, soft, 0),
+        )
+        .expect("soft");
+        assert!(input.pools[0].admission_open);
+        assert_eq!(
+            input.pools[0].limit_state,
+            Some(PoolLimitState::SoftReached)
+        );
+
+        let metered = metered();
+        let unknown = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&metered),
+            &ledger_one(&metered, 10),
+            &accounting(&metered, soft, 0),
+        )
+        .expect("unknown capacity");
+        assert_eq!(
+            unknown.pools[0].limit_state,
+            Some(PoolLimitState::Unverifiable)
+        );
+        assert!(unknown.pools[0].admission_open);
+    }
+
+    #[test]
+    fn unmeasurable_hard_ceiling_closes_admission_and_is_marked_limit_closed() {
+        let metered = metered();
+        let hard = PoolUsageLimits {
+            hard_basis_points: Some(9_000),
+            ..PoolUsageLimits::default()
+        };
+        let input = build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&metered),
+            &ledger_one(&metered, 10),
+            &accounting(&metered, hard, 0),
+        )
+        .expect("unknown capacity with a hard ceiling");
+        let pool = &input.pools[0];
+        assert_eq!(pool.limit_state, Some(PoolLimitState::CeilingUnverifiable));
+        assert!(
+            !pool.admission_open,
+            "an unmeasurable ceiling is not headroom"
+        );
+        assert!(!pool.exhausted);
+        assert!(PoolLimitState::CeilingUnverifiable.closes_admission());
+        assert!(PoolLimitState::HardReached.closes_admission());
+        assert!(PoolLimitState::ReserveFloorReached.closes_admission());
+        assert!(!PoolLimitState::SoftReached.closes_admission());
+        assert!(!PoolLimitState::Unverifiable.closes_admission());
+    }
+
+    #[test]
+    fn invalid_limits_fail_closed_and_default_input_is_unchanged() {
+        let entitlement = included();
+        let bad = PoolUsageLimits {
+            soft_basis_points: Some(9_000),
+            hard_basis_points: Some(8_000),
+            ..PoolUsageLimits::default()
+        };
+        assert!(build_quota_selector_input_with_accounting(
+            std::slice::from_ref(&entitlement),
+            &ledger_one(&entitlement, 0),
+            &accounting(&entitlement, bad, 0),
+        )
+        .is_err());
+
+        let plain = build_quota_selector_input(
+            std::slice::from_ref(&entitlement),
+            &ledger_one(&entitlement, 0),
+        )
+        .expect("plain");
+        assert_eq!(plain.pools[0].limit_state, None);
+        assert_eq!(plain.pools[0].reserved_units, 0);
+        let wire = serde_json::to_value(&plain.pools[0]).expect("wire");
+        assert!(wire.get("limit_state").is_none() && wire.get("reserved_units").is_none());
     }
 }

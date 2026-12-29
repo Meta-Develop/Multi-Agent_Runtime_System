@@ -201,15 +201,18 @@ success probes run outside the timed loops. The groups measure:
   together, and an overlapping ownership handoff that completes two successful
   claim/release cycles.
 - `claim_concurrency_disjoint`: successful disjoint claim/release throughput at
-  bounded thread counts of 1, 4, and 8.
+  bounded thread counts of 1, 4, 8, 16, and 32 (1, 4, and 8 in `--test` smoke
+  mode), reporting per-class `KernelStateLock` wait/hold latency telemetry.
 - `repository_queries`: public small-repository inventory scan, semantic scan,
   and semantic risk query over a precomputed map.
 - `worktree_lifecycle_s`: Git-native managed-worktree
   `create` → `list_managed_verified` → `remove(force=true)` on the small (S,
-  four tracked files) fixture at concurrency 1 and 4 with disjoint `agent_id`s.
-  `cargo bench` also attempts concurrency 8; Criterion `--test` /
-  `cargo test --bench` skip that 8-way stampede. Public
-  `WorktreeManager::create` already derives cleanliness on a clean repository.
+  four tracked files) fixture at concurrency 1, 4, 8, 16, and 32 with disjoint
+  `agent_id`s (`cargo bench` measures 1/4/8/16/32; Criterion `--test` /
+  `cargo test --bench` probe 1 and 4 only). Public `WorktreeManager::create`
+  derives cleanliness on a clean repository and reports per-cell
+  `KernelStateLock` wait/hold latency histograms plus worktree materialization
+  backend counters.
 - `merge_preview`: claim plus a committed single-path worktree diff, then
   `preview_merge_apply_with_evidence` with validation off, concurrency 1, on
   S and medium (M, 128 tracked ~1 KiB files) fixtures.
@@ -233,14 +236,104 @@ confidence bound is not an operation-latency percentile and is not used as
 p95/p99. Those host numbers document one local run; they are not universal CI
 timing thresholds. Success and failure counts are printed on stderr for
 envelope cells (including warmup). Optional post-hoc `.git/mars` byte totals
-may be printed after lifecycle probes. Lock wait/hold time is UNAVAILABLE (no
-public `KernelStateLock` hooks). Each run prints OS, architecture,
-`rustc --version`, and a best-effort filesystem identity; keep those host
-results distinct. Linux `ntfs3` profile sweeps, a standalone
-`classify_semantic_conflicts` microbench, and Continuity-scale commits/sec
-remain out of scope.
+may be printed after lifecycle probes. Lock wait/hold latencies are collected
+via lock-free 16-bucket atomic histograms in `KernelStateLock`
+(`kernel_lock_telemetry_snapshot()`), classified by lock family
+(`managed_worktrees`, `claims`, `snapshot_metadata`, `bounded_status`,
+`worktree_lease`, `other`, and `total`) and printed on stderr per cell. Each
+run prints OS, architecture, `rustc --version`, and a best-effort filesystem
+identity; keep those host results distinct. Linux `ntfs3` profile sweeps, a
+standalone `classify_semantic_conflicts` microbench, and Continuity-scale
+commits/sec remain out of scope.
 
-**Measured host baseline (2026-09-22):** `cargo bench --locked --bench coordination`
+#### Managed-worktree concurrency architecture & calibrated envelope (Issue #1282)
+
+To eliminate coarse `managed_worktrees.lock` serialization bottlenecks under
+high-fanout agent workloads while preserving primary-worktree isolation,
+authenticated state integrity, and crash-safe quarantine recovery:
+
+- **Two-phase `create`, `remove`, `retire_run_lane`, and GC removal with per-incarnation leases:**
+  - `create` rejects branches already checked out in the primary or any linked
+    worktree as well as branches named by any in-flight `create` or `remove`
+    operation in `registry.operations`, persists `CreateIntent` /
+    `CreatePrepared`, and acquires the per-incarnation
+    `ManagedWorktreeCreateLease` under a brief global lock; runs worktree
+    materialization and cleanliness checks off-lock; and re-acquires the global
+    lock only for authenticated state publication. Redundant back-to-back
+    primary cleanliness scans and repeated snapshot re-opens inside Phase 1 are
+    eliminated.
+  - Explicit `remove(force=true)`, `retire_run_lane`, and apply-mode GC removal
+    (both full worktree removal and target-only cleanup) all keep
+    `managed_worktrees.lock` narrow: slow preflight scans run off-lock under
+    the per-incarnation `ManagedWorktreeRemovalLease`, Phase 1 re-validates
+    cleanliness/dirtiness and retirement branch invariants at the quarantine
+    boundary, atomically quarantines the worktree and Git metadata directories
+    (`renameat`) under a brief global lock, and persists `MetadataQuarantined`;
+    recursive tree deletion and post-quarantine inspection run off-lock while
+    the pending remove operation still reserves its branch name against
+    concurrent creates; and Phase 2 verifies the branch is not checked out
+    elsewhere and commits final branch cleanup and record/operation retirement
+    under a brief global lock. Recovery skips busy off-lock removals for
+    unrelated lanes while failing closed on duplicate same-lane removal; a
+    crash during off-lock deletion drops the OS lease and resumes idempotently
+    from `MetadataQuarantined`.
+  - `list_managed_verified` snapshots candidate bindings under a brief global
+    lock and runs per-worktree Git/filesystem verification off-lock, re-checking
+    under a brief lock on any verification error so concurrent peer removals
+    do not spuriously fail while genuine tampering or missing paths still fail
+    closed.
+- **Narrower authenticated-snapshot & `SyncStore` lock paths:**
+  - `AuthenticatedSnapshotStore::try_open_initialized` collapses the prior
+    `initialized()` + `open_instance()` double root-lock pass into one pass,
+    skips redundant post-open root-inventory re-verification when no crash
+    recovery write occurred, and validates historical journal envelope headers
+    without cloning/deserializing full historical state snapshots while still
+    fully validating the active terminal snapshot and HMAC chain.
+  - `KernelStateLock` uses bounded exponential retry backoff (200 us up to
+    10 ms, clipped to the remaining deadline) and lock-free atomic wait/hold
+    latency histograms, classifying real `managed-worktree-*.execution.lock`
+    lease files under `worktree_lease`.
+- **CoW/reflink cached-base worktree materialization with portable fallback:**
+  - Controlled by `MARS_WORKTREE_MATERIALIZATION_MODE` (`auto`, `reflink`, or
+    `portable`; default `auto`). Before populating a base cache, MARS runs a
+    1-byte reflink capability probe on the worktree root filesystem and caches
+    the result per device (`st_dev`) so non-reflink filesystems (e.g.,
+    ext4/tmpfs) skip base-cache construction and go directly to portable
+    libgit2 checkout.
+  - For plain SHA-1 regular-file trees without symlinks, submodules, CRLF
+    conversion, `.gitattributes`, or case-insensitive / HFS+ / NTFS `.git*`
+    path aliases, MARS populates an immutable base cache under
+    `<worktree_root>/.mars-base-cache/<tree_oid>/` exclusively from Git's ODB
+    (never reading or mutating the primary checkout, bounded to 4 cached trees,
+    with per-file and directory `fsync` before atomic ready-marker publish and
+    stale `.build-*.tmp` directory cleanup), clones files with strict no-follow
+    semantics (`FICLONE` on Linux btrfs/xfs/bcachefs, `clonefile(CLONE_NOFOLLOW)`
+    on macOS APFS), verifies every cloned file's Git blob SHA-1 against
+    `blob_oid` before indexing (discarding the cache and falling back to
+    portable checkout on any mismatch), and writes a stat-populated Git index
+    so `git status`, `git diff`, and patch/commit recapture behave identically
+    to `git worktree`.
+- **Calibrated `auto` concurrency ceiling:**
+  - `SupervisorConcurrencyPolicy::Auto` uses an entrypoint ceiling of
+    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4, independent of raw
+    CPU core count). It acts strictly as an upper bound (never a fixed
+    minimum): downstream admission preflight composes it via `min(...)` with
+    `provider_inflight_limit` (conservative default 4 unless configured), live
+    quota bounds, measured host RAM/FD/disk guardrails
+    (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
+    breaker.
+- **Verification scope vs. measured Criterion baselines:**
+  - Deterministic concurrency stress tests exercise 8, 16, and 32 concurrent
+    disjoint managed-worktree admission/materialization/lifecycle threads
+    without lock timeouts, plus fault-injection and off-lock progress tests for
+    `create`, `remove`, `retire_run_lane`, and GC removal.
+  - Post-#1282 host Criterion benchmark numbers must be measured and recorded
+    separately per host/filesystem via `cargo bench --locked --bench coordination`
+    and `cargo bench --locked --bench envelope`; the numbers below remain the
+    historical pre-#1282 Linux ext4 baseline until a post-#1282 host run is
+    recorded.
+
+**Historical pre-#1282 measured host baseline (2026-09-22):** `cargo bench --locked --bench coordination`
 on Linux x86_64, `rustc 1.94.1 (e408947bf 2026-03-25)`, ext4 tempfile fixtures,
 inside a delegated systemd user manager (`systemd-run --user --scope -p
 Delegate=yes`). Native Windows cannot open these production APIs (verified
@@ -299,11 +392,9 @@ small):
 - Linux `ntfs3` filesystem-profile sweeps;
 - a standalone crate-private `classify_semantic_conflicts` microbench;
 - Continuity or any custom VCS;
-- KernelStateLock wait/hold instrumentation;
 - paid-provider benches;
 - brittle universal CI timing thresholds. OS/filesystem identity stays
-  attached to the local Criterion report instead;
-- 8-way managed-worktree lifecycle as a supported cell on this host.
+  attached to the local Criterion report instead.
 
 ### Provisional model-mix evaluation fixtures
 
@@ -526,12 +617,12 @@ and benchmark/snapshot date. An xhigh score cannot stand in for a low score.
 Grok 4.7 ACP writable admission
 stays off pending Linux credential-confined, account-bound managed acceptance
 in Issue #616, returning
-`writable_grok47_acp_qualification_required`. The sole exception is an explicit
-operator `run --qualify-grok47-acp` on a fresh Codex-supervised run:
-one 4.7/xhigh terminal Worker, at most 160,000 hard tokens, a 1,200-second child
+`writable_grok_acp_qualification_required`. The sole exception is an explicit
+operator `run --qualify-grok-acp` on a fresh Codex-supervised run:
+one terminal Worker with an explicit model and canonical effort from the plan, at most 160,000 hard tokens, a 1,200-second child
 timeout, and zero retries or gate corrections. The exception is process-local,
 bound to the repository/run/assignment, and becomes usable only after writing
-`qualification/grok47-acp.json` into authenticated run evidence. Plans, Worker
+`qualification/grok-acp.json` into authenticated run evidence. Plans, Worker
 text and environment variables cannot grant it; resumption cannot restore it.
 All existing selection, account, identity, schema, confinement and publication
 gates still apply. This does not change 4.6 ACP admission or qualify production
@@ -645,12 +736,43 @@ limit/outcome observability only; they do not execute Issue #22 or a real
 provider. Merely having credentials or real-looking model labels must never opt
 in.
 
-Phase B remains required: once the Issue #22 path is available, one command
-must rerun every profile and repetition from the bound goal and base through
-goal-to-integration, use the v1 outcome and dispatch-count fields, enforce
-the same limits and held-out grading contract, and emit schema-compatible run
-and Pareto results without replacing these phase-A fixtures. The phase-A
-fixtures do not claim that command exists.
+Phase B multi-module qualification scaffolding is integrated with
+`mars evaluation experiment` and `mars evaluation benchmark-fixture`:
+
+- `mars evaluation benchmark-fixture --out-dir <DIR> [--max-budget-usd <USD>] [--json]`
+  generates a reproducible medium-scale, 3-wave, multi-module Git repository
+  (18+ tracked files spanning Rust, TypeScript, and Go with cross-module imports
+  and interfaces) together with a validated `manifest.json` that persists an
+  optional `benchmark_budget` (`BenchmarkBudget`). The generator fails closed
+  without overwriting if `<DIR>/repo` already exists non-empty or
+  `<DIR>/manifest.json` already exists, and the untouched base commit contains
+  incomplete stubs so every declared held-out check fails until the target
+  benchmark edits are implemented.
+- `mars evaluation experiment` loads any persisted `benchmark_budget` from
+  `manifest.json` (while staying backward-compatible with manifests that omit
+  it) and accepts optional explicit `--max-budget-usd <USD>`,
+  `--max-wall-time-seconds <SECONDS>`, `--max-total-dispatches <COUNT>`, and
+  `--estimated-cost-per-dispatch-usd <USD>` without synthesizing ceilings from
+  `manifest.limits`. It refuses `--execution real-provider` unless explicit
+  operator opt-in (`--allow-real-provider`), an explicit cost ceiling, a
+  positive `--estimated-cost-per-dispatch-usd`, and the full
+  runtime/source/plan/retention tuple are supplied, and audits actual observed
+  spend against the budget post-execution.
+- Executed Phase B observation reports (`ExecutedExperimentResults`) collect
+  per-run governance telemetry from authenticated supervisor reports and
+  compute `economics_kpis` (`EmpiricalEconomicsKpis`) with fail-closed `Option`
+  semantics across profiles and overall: `cost_per_accepted_task_usd`,
+  `held_out_pass_rate`, `planner_to_worker_amplification_ratio`,
+  `churn_retry_rate`, `conflict_rate`,
+  `human_interventions_per_accepted_change`, and `budget_compliant`
+  (`Option<bool>`) plus `budget_violations`. Any KPI whose underlying cost,
+  governance telemetry, or budget evidence is absent remains `None` (never
+  inferring retries from `dispatches - 1` or fabricating `0.0` / `true`).
+- Deterministic unit tests verify the fixture generator (including non-empty
+  target refusal and base-commit held-out failures), budget persistence and
+  enforcement, KPI aggregation, and deterministic-fake Phase B dry-runs; live
+  paid-provider multi-hour runs remain strictly operator opt-in under an
+  explicit budget and are not claimed by deterministic harness checks.
 Gate-policy/classifier corpus experiments remain separate and depend on the
 Issue #28 production broker path.
 
@@ -1008,18 +1130,31 @@ resolved scheduler fan-out.
 strict JSON snapshot owned by the operator. Its top-level fields are
 `schema_version: 1`, `dataset_id`, `revision`, `published_on`, `models`, and
 `capability_policy`. Each `models` entry uses the `ModelPrior` shape shown in
-[`crates/mars/src/selection/data/priors-2026-08-07.json`](../../crates/mars/src/selection/data/priors-2026-08-07.json);
+the test-only sample
+[`crates/mars/tests/fixtures/model-data/priors-fixture.json`](../../crates/mars/tests/fixtures/model-data/priors-fixture.json);
 `capability_policy` uses the existing `ModelCapabilityPolicy` shape with `id`,
 `version`, `source`, and dated model evidence rows. The path must be inside
 `--repo`; symlinks, traversal, hard-linked leaves, oversized files, unknown
 fields, duplicate models, and malformed dates or evidence are refused.
 This feature requires Unix component-wise path confinement (including WSL);
 native Windows refuses `--prior-data` and continuation of a run containing
-prior data. Legacy runs without prior data retain their existing behavior.
+prior data. Runs without prior data use the empty production baseline described
+below: no model is admitted until the operator supplies `--prior-data`.
 
-The snapshot may add or update dated model priors. Bundled objective
-calibration, model prohibitions, role and long-context vetoes, and judgment
-effort floors remain binding. A newly advertised model needs both a dated
+The shipped baseline
+([`priors-baseline.json`](../../crates/mars/src/selection/data/priors-baseline.json))
+contains only the schema and `objective_profiles`; its `models` list,
+`model-capabilities.json`, and `seed-evidence-v0.json` are intentionally empty.
+No model, generation, or runtime is pinned in the product. Operators supply
+`--prior-data` and capability overlays when using judgment roles or
+legacy-strict authorization; unknown models fail closed until an active
+operator policy, routing policy, or measured prior admits them.
+
+The snapshot supplies the dated model priors and capability overlays; the
+empty baseline contributes none. Bundled objective calibration, role and
+long-context vetoes, and judgment effort floors remain binding, while model
+admission and any model prohibitions come only from the operator snapshot and
+capability overlays. A newly advertised model needs both a dated
 prior and an eligible operator capability row before execution admission;
 unknown models receive no inferred quality, cost, or authority. This source is
 operator-declared prior evidence, distinct from MARS's authenticated
@@ -1081,38 +1216,76 @@ effort is accepted identity, not evidence of served effort or cost/quality.
 Complete usage, applicable contract cost, held-out outcomes and independent
 acceptance evidence in #631 remain required before production qualification.
 
-### Same-run context-switch cost
+### Closed-loop attempt cost, planner-to-worker amplification, and transition calibration
 
-Automatic routing includes a conservative objective-profile cost when a role
-changes model or runtime after an earlier assignment in the same supervisor
-run. The built-in profile configures 10,000 microunits for a model change on
-the same runtime and 25,000 microunits for a runtime change. Initial selection,
-staying on the exact runtime/model pair, and changing only reasoning effort on
-that same pair configure and charge zero. The effort-only case is deliberately
-zero because this contract models runtime/model re-priming rather than every
-assignment parameter change.
+Authenticated attempt evidence under `selection-attempts/` now closes the
+empirical routing feedback loop while staying fail-closed on incomplete or
+unauthenticated records:
 
-These defaults are inferred operating policy, not measured transition
-telemetry. Operators can tune them through the existing versioned objective
-profile. The charged term is normalized inside the existing checked
-cost-per-accepted-task objective as
-`ceil(configured switch cost × 10,000 / candidate posterior-quality basis points)`.
-It therefore generally differs from the configured value unless candidate
-quality is 10,000 basis points. Malformed values, zero-quality normalization,
-intermediate or result overflow, and total-score overflow fail closed. The state
-boundary is the previous assignment for the same role in the current supervisor
-run, not process-global or cross-run mutable state.
+- **Attributable per-attempt cost:** `outcome_history` binds five-bucket
+  attributable cost (`execution`, `review`, `rework`, `rereview`, `environment`)
+  from explicit provider native cost (e.g., Grok ACP), settled budget-ledger
+  charges, dated plan `ModelPricing`, or observed token usage priced through
+  frozen catalog/operator `ApiTokenPricing` microunits (`1 USD = 100,000`
+  microunits). Records with missing/zero pricing, unverified execution,
+  mismatched observed vs requested identity, or missing parent review outcome
+  remain excluded from numeric scoring.
+- **Planner-to-worker amplification telemetry:** Companion authenticated
+  artifacts (`selection-attempts/<assignment>.lineage-<attempt>.json` and
+  `selection-attempts/<assignment>.amplification-<attempt>.json`) link
+  planner/coordinator attempts to their real descendant child worker attempts
+  via `parent_assignment_id` and schedule lineage across all runtimes, summing
+  only the linked children's observed tokens, attributable cost, retry/churn
+  counts, and observed conflict counts into `PlannerAmplificationTelemetry`
+  (with integer basis-point `amplification_ratio_bp` where `10_000 = 1.0x` and
+  synced `parent_review_outcome`). Unlinked leaf workers and childless planners
+  emit `None` (never self-counting a single attempt or double-counting its own
+  cost as downstream amplification), and invalid ratios or mismatched review
+  outcomes fail closed.
+- **Closed-loop numeric scoring:** Authenticated `OutcomeRecord`s with complete
+  costs, parent review outcomes, and optional linked amplification telemetry
+  feed into selector `LedgerSummary` and numeric scoring (`ScoreBreakdown`):
+  historical outcomes update posterior quality and expected cost per accepted
+  task, and observed downstream worker cost plus retry/churn/conflict overhead
+  add `downstream_amplification_cost_microunits` in both standard and
+  loaded-policy scoring.
 
-Serialized selection evidence records the previous choice in the normalized
-input and records each candidate's typed transition, configured switch cost,
-charged switch term, and checked total score. The selected choice and runner-up
-scores repeat the transition and charged term, so the finalized supervisor
-artifact can reconstruct why staying or switching won.
+### Same-run context-switch cost and measured transition fitting
 
-This bounded Issue #201 increment does not implement measured transition
-fitting, replay correction, oscillation telemetry or alarms, or safe-set policy
-promotion. It also does not recreate Issue #150's profile loader, repository
-override, or command-line override surface.
+Automatic routing includes a context-switch cost when a role changes model or
+runtime after an earlier assignment in the same supervisor run. The built-in
+objective profile retains conservative fallback constants of 10,000 microunits
+for a model change on the same runtime and 25,000 microunits for a runtime
+change. Initial selection, staying on the exact runtime/model pair, and changing
+only reasoning effort on that same pair configure and charge zero.
+
+When finalized authenticated `selection-attempts/` history is loaded for a run,
+MARS fits measured transition costs (`ModelChangeSameRuntime` and
+`RuntimeAdapterChange`) and oscillation telemetry (transition count, switch
+count, A->B->A oscillation count, per-class sample counts, and fitted class
+costs) strictly from consecutive same-assignment verified attempts
+(`attempt -> attempt + 1` on the same `(run_id, role, assignment_id)`) using
+independent leave-one-out non-switch destination baselines (skipping any switch
+whose destination lacks an independent baseline rather than synthesizing a zero
+delta), and seeds `LiveSwitchCostSession`:
+
+- Once a transition class reaches at least `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`
+  (`3`) measured authenticated samples, the selector applies the fitted
+  measured transition cost directly instead of clamping to the fixed inferred
+  `10,000` / `25,000` constants.
+- Below the calibration threshold (`< 3` samples) or when estimates are
+  inferred/cold-start, the selector falls back deterministically to the
+  conservative profile constants (`max(evidence_derived, configured)`).
+- Live switch-cost artifacts retain `oscillation_telemetry` alongside
+  invocations, four-arm comparisons, and oscillation alarms.
+
+The charged term is normalized inside the existing checked cost-per-accepted-task
+objective as
+`ceil(applied switch cost × 10,000 / candidate posterior-quality basis points)`.
+Malformed values, zero-quality normalization, intermediate or result overflow,
+and total-score overflow fail closed. Serialized selection evidence records the
+previous choice, each candidate's typed transition, configured fallback prior,
+applied switch cost, charged switch term, and checked total score.
 
 ### Platform boundary
 

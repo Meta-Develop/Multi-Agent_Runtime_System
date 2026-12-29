@@ -6071,3 +6071,102 @@ fn selected_merge_shared_completion_refuses_public_success_and_retains_original_
     assert!(qualified_selected_merge_output(&restored, &command).is_err());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contract_first_merge_preview_projects_only_the_lane_and_rejects_stale_inputs() -> Result<()> {
+    skip_without_containment!(ok);
+    use crate::worktree::FrozenContractBase;
+    let temp = tempfile::tempdir()?;
+    let repo_path = temp.path().join("repo");
+    WorktreeManager::init_repository(&repo_path, "main")?;
+    let repo = crate::git_repository::open(&repo_path)?;
+    fs::write(repo_path.join("contract.txt"), "old\n")?;
+    fs::write(repo_path.join("lane.txt"), "initial\n")?;
+    fs::write(repo_path.join("other.txt"), "initial\n")?;
+    let original = commit_all_for_semantic_test(&repo, "initial")?;
+    let parent = repo.find_commit(original)?;
+    let frozen_tree = {
+        let mut tree = repo.treebuilder(Some(&parent.tree()?))?;
+        tree.insert("contract.txt", repo.blob(b"frozen\n")?, 0o100644)?;
+        repo.find_tree(tree.write()?)?
+    };
+    let signature = Signature::now("Test Author", "test@example.com")?;
+    let frozen = repo.commit(
+        None,
+        &signature,
+        &signature,
+        "frozen",
+        &frozen_tree,
+        &[&parent],
+    )?;
+    let manager = WorktreeManager::new(&repo_path);
+    let lane = manager.create_for_test(WorktreeCreateOptions {
+        agent_id: "implementation".into(),
+        branch: None,
+        base: Some(frozen.to_string()),
+        worktree_root: None,
+    })?;
+    {
+        let lease = manager.acquire_write_execution_lease("implementation")?;
+        manager.bind_frozen_contract(
+            &lease,
+            FrozenContractBase {
+                run_id: "contract-run".into(),
+                commit: frozen.to_string(),
+                primary_head: original.to_string(),
+                paths: vec!["contract.txt".into()],
+                superseded: false,
+            },
+        )?;
+        fs::write(lane.path.join("lane.txt"), "implemented\n")?;
+    }
+    assert_eq!(fs::read(repo_path.join("contract.txt"))?, b"old\n");
+    assert_eq!(repo.head()?.target(), Some(original));
+    let preview = || {
+        preview_merge_apply(MergePreviewOptions {
+            collect: MergeCollectOptions {
+                repo: repo_path.clone(),
+                agent_id: "implementation".into(),
+                claimed_paths: vec!["lane.txt".into()],
+                include_full_diff: true,
+                diff_summary_char_limit: 4096,
+                validations: Vec::new(),
+            },
+            forces: MergeForceOptions::default(),
+            require_validation: false,
+            review_intent: MergeApplyReviewIntent::default(),
+        })
+    };
+    let error = preview().expect_err("the contract must be integrated first");
+    assert!(format!("{error:#}").contains("integrate the accepted contract wave"));
+    fs::write(repo_path.join("contract.txt"), "frozen\n")?;
+    fs::write(repo_path.join("other.txt"), "already integrated\n")?;
+    let integrated = commit_all_for_semantic_test(&repo, "integrate contract and another lane")?;
+    let observed = preview()?;
+    assert_eq!(
+        observed.candidate.changed_paths,
+        [PathBuf::from("lane.txt")]
+    );
+    assert!(observed.candidate.unclaimed_changed_paths.is_empty());
+    assert_eq!(observed.safety.stale_base.status, SafetyCheckStatus::Passed);
+    assert_eq!(
+        observed.safety.apply_check.status,
+        SafetyCheckStatus::Passed
+    );
+    assert_eq!(repo.head()?.target(), Some(integrated));
+    assert_eq!(fs::read(repo_path.join("lane.txt"))?, b"initial\n");
+
+    fs::write(lane.path.join("contract.txt"), "unauthorized\n")?;
+    let error = preview().expect_err("changed freeze must fail at candidate capture");
+    assert!(format!("{error:#}").contains("frozen contract path"));
+    fs::write(lane.path.join("contract.txt"), "frozen\n")?;
+    fs::write(
+        repo_path.join("lane.txt"),
+        "independent edit to the same file\n",
+    )?;
+    commit_all_for_semantic_test(&repo, "lane drift")?;
+    let error = preview().expect_err("overlapping primary change is stale");
+    assert!(format!("{error:#}").contains("implementation scope is stale"));
+    Ok(())
+}

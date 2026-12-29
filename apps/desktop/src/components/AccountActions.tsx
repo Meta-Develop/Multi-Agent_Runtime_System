@@ -121,7 +121,7 @@ export function Confirmation({
       className="space-y-2"
       onKeyDown={handleKeyDown}
     >
-      <p id={textId} className="text-sm text-ink">
+      <p id={textId} className="text-[13px] text-ink">
         {children}
       </p>
       <div className="flex flex-wrap gap-2">

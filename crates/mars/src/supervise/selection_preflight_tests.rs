@@ -255,6 +255,79 @@ fn compatible_selection_preserves_exact_choice_and_reachability() -> Result<()> 
 }
 
 #[test]
+fn authored_role_model_override_binds_pinned_account_across_two_pools() -> Result<()> {
+    use crate::optimizer::ids::RuntimeSlug;
+    use crate::optimizer::quota_pools::{
+        AccountId, ConsumptionSource, ExhaustionBehavior, PoolKind, PoolReference, ResetWindow,
+    };
+
+    let _policy = bind_fixture_routing_policy()?;
+    let mut plan = plan()?;
+    for value in plan.role_models.values_mut() {
+        value.reasoning_effort = Some("xhigh".to_string());
+    }
+    if let ReviewLensBackendConfig::Model {
+        reasoning_effort, ..
+    } = &mut plan.review_lenses[0].backend
+    {
+        *reasoning_effort = Some("xhigh".to_string());
+    }
+    let mut inputs = frozen_preflight_fixture(&plan)?;
+    for entry in inputs.roles.values_mut() {
+        let Some(template) = entry
+            .input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "codex")
+            .cloned()
+        else {
+            continue;
+        };
+        entry.input.pools.retain(|pool| pool.runtime != "codex");
+        for account in ["acct-a", "acct-b"] {
+            let mut pool = template.clone();
+            pool.account_id = Some(account.to_string());
+            pool.pool_reference = Some(PoolReference {
+                runtime: RuntimeSlug::new("codex")?,
+                account: AccountId::new(account)?,
+                window: ResetWindow::None,
+            });
+            pool.pool_kind = Some(PoolKind::SubscriptionIncluded);
+            pool.exhaustion_behavior = Some(ExhaustionBehavior::FailClosed);
+            pool.observation_source = Some(ConsumptionSource::LocalObserved);
+            entry.input.pools.push(pool);
+        }
+        // The launch already resolved (pinned) `acct-a`; sibling `acct-b` is
+        // merely configured.
+        entry.input.quota_source = Some(PoolReference {
+            runtime: RuntimeSlug::new("codex")?,
+            account: AccountId::new("acct-a")?,
+            window: ResetWindow::None,
+        });
+    }
+    let report = evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, inputs)?;
+    assert!(report.compatible, "{:?}", report.diagnostics);
+    let authored = report
+        .diagnostics
+        .iter()
+        .filter(|entry| entry.requested.is_some() && entry.lens_id.is_none())
+        .collect::<Vec<_>>();
+    assert!(!authored.is_empty());
+    for diagnostic in authored {
+        let choice = &diagnostic
+            .decision
+            .as_ref()
+            .context("decision")?
+            .choice
+            .as_ref()
+            .context("choice")?
+            .candidate;
+        assert_eq!(choice.account_id.as_deref(), Some("acct-a"));
+    }
+    Ok(())
+}
+
+#[test]
 fn distinguishes_model_availability_and_authority_rejection() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let mut plan = plan()?;
@@ -512,5 +585,275 @@ fn override_mismatch_fails_closed_without_runtime_mismatch_classification() -> R
         selected_choice_rejection(&decision),
         Some(SelectionPreflightRejection::InvalidContract)
     );
+    Ok(())
+}
+
+#[test]
+fn frozen_lens_preflight_binds_the_launch_account_and_keeps_the_quota_source() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let mut inputs = frozen_preflight_fixture(&plan)?;
+    let auditor = inputs
+        .roles
+        .get_mut(&AgentRole::Auditor)
+        .context("frozen Auditor input")?;
+    let template = auditor
+        .input
+        .pools
+        .iter()
+        .find(|pool| pool.runtime == "codex")
+        .cloned()
+        .context("codex pool")?;
+    auditor.input.pools.retain(|pool| pool.runtime != "codex");
+    for account in ["acct-a", "acct-b"] {
+        let mut pool = template.clone();
+        pool.account_id = Some(account.to_string());
+        auditor.input.pools.push(pool);
+    }
+    let quota_source = auditor.input.quota_source.clone();
+    let lens_decision = |report: &SupervisorSelectionPreflightReport| -> Result<Option<String>> {
+        let decision = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.lens_id.as_deref() == Some("authored"))
+            .and_then(|entry| entry.decision.as_ref())
+            .context("lens decision")?;
+        // The launch account never rewrites the quota source (exhaustion routing).
+        assert_eq!(decision.normalized_input.quota_source, quota_source);
+        Ok(decision
+            .normalized_input
+            .debug_override
+            .as_ref()
+            .and_then(|request| request.candidate.account_id.clone()))
+    };
+    // The run launched on `acct-a`: the lens override names that account's key.
+    let mut launched = inputs.clone();
+    launched.launch_accounts = BTreeMap::from([("codex".to_string(), "acct-a".to_string())]);
+    let report =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, launched)?;
+    assert_eq!(lens_decision(&report)?.as_deref(), Some("acct-a"));
+    // Without a frozen launch account two pools stay ambiguous (unbound).
+    let legacy =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, inputs.clone())?;
+    assert_eq!(lens_decision(&legacy)?, None);
+    // A launch account without a pool in the frozen input is refused, not rebound.
+    let mut ghost_inputs = inputs;
+    ghost_inputs.launch_accounts =
+        BTreeMap::from([("codex".to_string(), "acct-ghost".to_string())]);
+    let ghost =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, ghost_inputs)?;
+    let diagnostic = ghost
+        .diagnostics
+        .iter()
+        .find(|entry| entry.lens_id.as_deref() == Some("authored"))
+        .context("lens diagnostic")?;
+    assert_eq!(diagnostic.status, SelectionPreflightStatus::Rejected);
+    assert!(diagnostic.message.contains("acct-ghost"));
+    Ok(())
+}
+
+/// Frozen inputs whose Auditor has two named `codex` pools (`acct-a`,
+/// `acct-b`) and whose run launched on `acct-b` (a non-default sibling).
+fn two_account_lens_inputs(plan: &SupervisorPlan) -> Result<FrozenSupervisorSelectionInputs> {
+    let mut inputs = frozen_preflight_fixture(plan)?;
+    let auditor = inputs
+        .roles
+        .get_mut(&AgentRole::Auditor)
+        .context("frozen Auditor input")?;
+    let template = auditor
+        .input
+        .pools
+        .iter()
+        .find(|pool| pool.runtime == "codex")
+        .cloned()
+        .context("codex pool")?;
+    auditor.input.pools.retain(|pool| pool.runtime != "codex");
+    for account in ["acct-a", "acct-b"] {
+        let mut pool = template.clone();
+        pool.account_id = Some(account.to_string());
+        auditor.input.pools.push(pool);
+    }
+    inputs.launch_accounts = BTreeMap::from([("codex".to_string(), "acct-b".to_string())]);
+    Ok(inputs)
+}
+
+fn authored_lens_binding(
+    report: &SupervisorSelectionPreflightReport,
+) -> Result<(
+    Option<String>,
+    Option<crate::optimizer::quota_pools::PoolReference>,
+)> {
+    let decision = report
+        .diagnostics
+        .iter()
+        .find(|entry| entry.lens_id.as_deref() == Some("authored"))
+        .and_then(|entry| entry.decision.as_ref())
+        .context("lens decision")?;
+    Ok((
+        decision
+            .normalized_input
+            .debug_override
+            .as_ref()
+            .and_then(|request| request.candidate.account_id.clone()),
+        decision.normalized_input.quota_source.clone(),
+    ))
+}
+
+#[test]
+fn authored_role_override_binds_the_frozen_launch_account_in_selection_and_replay() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let inputs = two_account_lens_inputs(&plan)?;
+    let quota_source = inputs
+        .roles
+        .get(&AgentRole::Auditor)
+        .context("frozen Auditor input")?
+        .input
+        .quota_source
+        .clone();
+    let role_binding = |report: &SupervisorSelectionPreflightReport| -> Result<_> {
+        let decision = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.role == AgentRole::Auditor && entry.lens_id.is_none())
+            .and_then(|entry| entry.decision.as_ref())
+            .context("authored Auditor role decision")?;
+        Ok((
+            decision
+                .normalized_input
+                .debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.clone()),
+            decision.normalized_input.quota_source.clone(),
+        ))
+    };
+    // Initial (in-memory) selection and a saved-snapshot replay both bind the
+    // authored role override to the frozen launch account; the quota source
+    // (exhaustion routing) is preserved independently.
+    let saved: FrozenSupervisorSelectionInputs =
+        serde_json::from_value(serde_json::to_value(&inputs)?)?;
+    for frozen in [inputs.clone(), saved] {
+        let report =
+            evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, frozen)?;
+        assert_eq!(
+            role_binding(&report)?,
+            (Some("acct-b".to_string()), quota_source.clone())
+        );
+    }
+    // Without a frozen launch account two named pools stay unbound.
+    let mut legacy = inputs.clone();
+    legacy.launch_accounts.clear();
+    let report = evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, legacy)?;
+    assert_eq!(role_binding(&report)?.0, None);
+    // An override that already names an account is never rebound.
+    let mut named = inputs
+        .roles
+        .get(&AgentRole::Auditor)
+        .context("frozen Auditor input")?
+        .input
+        .clone();
+    named.debug_override = Some(selection::DebugOverride {
+        candidate: selection::CandidateKey {
+            runtime: "codex".to_string(),
+            account_id: Some("acct-a".to_string()),
+            model: "gpt-6.1-sol".to_string(),
+            effort: selection::ReasoningEffort::High,
+        },
+        requested_by: "test".to_string(),
+        reason: "explicit account".to_string(),
+    });
+    selection_bridge::selection_preflight::bind_role_override_to_launch_account(
+        &mut named,
+        &inputs.launch_accounts,
+    )?;
+    assert_eq!(
+        named
+            .debug_override
+            .and_then(|request| request.candidate.account_id),
+        Some("acct-a".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_preflight_inputs_round_trip_the_launch_account_and_keep_the_quota_source() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let inputs = two_account_lens_inputs(&plan)?;
+    let quota_source = inputs
+        .roles
+        .get(&AgentRole::Auditor)
+        .context("frozen Auditor input")?
+        .input
+        .quota_source
+        .clone();
+    let in_memory =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, inputs.clone())?;
+    // Serialization keeps the map; replaying the saved snapshot binds the lens
+    // to the same launch account and leaves the quota source untouched.
+    let saved = serde_json::to_value(&inputs)?;
+    assert_eq!(saved["launch_accounts"]["codex"], "acct-b");
+    let replayed: FrozenSupervisorSelectionInputs = serde_json::from_value(saved)?;
+    assert_eq!(replayed.launch_accounts, inputs.launch_accounts);
+    let replay =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, replayed)?;
+    assert_eq!(
+        authored_lens_binding(&replay)?,
+        (Some("acct-b".to_string()), quota_source.clone())
+    );
+    assert_eq!(
+        authored_lens_binding(&replay)?,
+        authored_lens_binding(&in_memory)?
+    );
+    // The report's own frozen inputs carry the map for a later file replay.
+    assert_eq!(replay.frozen_inputs.launch_accounts, inputs.launch_accounts);
+
+    // Older snapshots without the field still load (empty default) and an
+    // empty map is not serialized.
+    let mut legacy = serde_json::to_value(&inputs)?;
+    legacy
+        .as_object_mut()
+        .context("snapshot object")?
+        .remove("launch_accounts");
+    let legacy: FrozenSupervisorSelectionInputs = serde_json::from_value(legacy)?;
+    assert!(legacy.launch_accounts.is_empty());
+    assert!(serde_json::to_value(&legacy)?
+        .get("launch_accounts")
+        .is_none());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_preflight_replays_the_saved_launch_account_and_quota_source() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let inputs = two_account_lens_inputs(&plan)?;
+    let quota_source = inputs
+        .roles
+        .get(&AgentRole::Auditor)
+        .context("frozen Auditor input")?
+        .input
+        .quota_source
+        .clone();
+    let root = tempfile::tempdir()?;
+    let plan_file = root.path().join("plan.json");
+    std::fs::write(&plan_file, serde_json::to_vec(&plan)?)?;
+    let inputs_file = root.path().join("frozen-inputs.json");
+    std::fs::write(&inputs_file, serde_json::to_vec(&inputs)?)?;
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data)?;
+    let report = crate::doctor::with_catalog_data_dir(&data, || {
+        supervisor_selection_preflight_file(
+            &plan_file,
+            SupervisorRuntime::Codex,
+            Some(&inputs_file),
+        )
+    })?;
+    assert_eq!(
+        authored_lens_binding(&report)?,
+        (Some("acct-b".to_string()), quota_source)
+    );
+    assert_eq!(report.frozen_inputs.launch_accounts, inputs.launch_accounts);
     Ok(())
 }

@@ -145,3 +145,1122 @@
         )
         .context("commit descendant")
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_registry_admission_handles_8_16_32_concurrent_threads_without_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let state_root =
+                SafeRoot::open_or_create(temp.path().join("state")).expect("open state root");
+            let lock_path = state_root
+                .direct_child("managed_worktrees.lock")
+                .expect("lock path");
+            let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
+                    let state_root_ref = &state_root;
+                    let lock_path_ref = &lock_path;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        barrier.wait();
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        let admission = managed_registry_admission_queue(state_root_ref)?;
+                        let _permit = admission.acquire(deadline, lock_path_ref)?;
+                        let remaining = managed_registry_lock_remaining(deadline)
+                            .context("admission consumed full deadline")?;
+                        let lock = KernelStateLock::acquire_direct_with_timeout(
+                            state_root_ref,
+                            "managed_worktrees.lock",
+                            remaining,
+                        )?;
+                        drop(lock);
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("admission concurrency worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!("admission worker failed at concurrency {workers}: {error:#}")
+                        });
+                }
+            });
+            assert_eq!(
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "every worker must acquire and release managed_worktrees.lock without timeout at concurrency {workers}"
+            );
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
+            assert!(delta.managed_worktrees.acquisitions >= workers as u64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_8_16_32_materialize_worktrees_preserve_isolation_and_zero_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let repo_path = temp.path().join("repo");
+            let wt_root_path = temp.path().join("worktrees");
+            WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+            let repo = crate::git_repository::open(&repo_path).expect("open repo");
+            let base_oid = commit_readme(&repo).expect("initial commit");
+            let commit = repo.find_commit(base_oid).expect("find commit");
+            for idx in 0..workers {
+                repo.branch(&format!("mars/lane-{idx}"), &commit, false)
+                    .expect("create branch");
+            }
+            drop(commit);
+            drop(repo);
+
+            let wt_root = SafeRoot::open_or_create_managed(&wt_root_path).expect("worktree root");
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for idx in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
+                    let repo_path = repo_path.clone();
+                    let wt_root_path = wt_root_path.clone();
+                    let wt_root_ref = &wt_root;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        let name = format!("lane-{idx}");
+                        let branch = format!("mars/{name}");
+                        let stage_dir = wt_root_path.join(format!("stage-{idx}"));
+                        fs::create_dir_all(&stage_dir)?;
+                        let staging_path = stage_dir.join(&name);
+                        barrier.wait();
+                        let thread_repo = crate::git_repository::open(&repo_path)?;
+                        let _backend = materialize::materialize_staged_worktree(
+                            &thread_repo,
+                            wt_root_ref,
+                            &name,
+                            &branch,
+                            base_oid,
+                            &staging_path,
+                            false,
+                            materialize::WorktreeMaterializationMode::Auto,
+                        )?;
+                        let linked = crate::git_repository::open(&staging_path)?;
+                        let statuses = linked.statuses(None)?;
+                        if !statuses.is_empty() {
+                            bail!("materialized lane '{name}' was not clean");
+                        }
+                        fs::write(
+                            staging_path.join("README.md"),
+                            format!("# Lane {idx} isolated mutation\n"),
+                        )?;
+                        let diff = linked.diff_index_to_workdir(None, None)?;
+                        if diff.deltas().len() != 1 {
+                            bail!("lane '{name}' diff recapture count mismatch");
+                        }
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("materialize concurrency worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!("materialize worker failed at concurrency {workers}: {error:#}")
+                        });
+                }
+            });
+            assert_eq!(
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "all {workers} materialization workers must finish without lock timeout"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_path.join("README.md")).expect("primary README"),
+                "# Test\n",
+                "primary worktree must remain untouched after {workers}-way materialization"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_managed_worktree_lifecycle_8_16_32_completes_with_zero_lock_timeouts() {
+        for workers in [8_usize, 16, 32] {
+            let temp = TempDir::new().expect("tempdir");
+            let repo_path = temp.path().join("repo");
+            let worktree_root = temp.path().join("worktrees");
+            WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+            let repo = crate::git_repository::open(&repo_path).expect("open repo");
+            commit_readme(&repo).expect("initial commit");
+            drop(repo);
+
+            let before = crate::safe_state::kernel_lock_telemetry_snapshot();
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for index in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let completed = Arc::clone(&completed);
+                    let repo_path = repo_path.clone();
+                    let worktree_root = worktree_root.clone();
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        let agent_id = format!("stress-{workers}-{index}");
+                        let manager = WorktreeManager::new(&repo_path);
+                        barrier.wait();
+                        let created = manager.create_for_test(WorktreeCreateOptions {
+                            agent_id: agent_id.clone(),
+                            branch: None,
+                            base: None,
+                            worktree_root: Some(worktree_root),
+                        })?;
+                        let listed = manager.list_managed_verified()?;
+                        if !listed.iter().any(|record| record.name == created.name) {
+                            bail!("created lane '{}' missing from list_managed_verified", created.name);
+                        }
+                        manager.remove(&agent_id, true, true)?;
+                        completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .expect("lifecycle stress worker panicked")
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "managed worktree lifecycle failed at concurrency {workers}: {error:#}"
+                            )
+                        });
+                }
+            });
+
+            assert_eq!(
+                completed.load(std::sync::atomic::Ordering::SeqCst),
+                workers,
+                "all {workers} managed worktree lifecycle workers must complete without lock timeouts"
+            );
+            let delta = crate::safe_state::kernel_lock_telemetry_snapshot().delta_since(&before);
+            assert!(
+                delta.managed_worktrees.acquisitions >= (workers as u64) * 3,
+                "expected lock telemetry for {workers}-way lifecycle"
+            );
+            let final_listed = WorktreeManager::new(&repo_path)
+                .list_managed_verified()
+                .expect("final list");
+            assert!(
+                final_listed.is_empty(),
+                "all {workers} stress lanes must be retired cleanly"
+            );
+            let final_pending = WorktreeManager::new(&repo_path)
+                .pending_operations()
+                .expect("final pending ops");
+            assert!(
+                final_pending.is_empty(),
+                "no pending operations may remain after {workers}-way stress"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simulated_crash_between_phase1_reservation_and_phase2_activation_recovers_cleanly() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        // Abort inside the off-lock checkout gap right after Phase 1 persisted
+        // `CreatePrepared` and dropped `managed_worktrees.lock`, simulating a
+        // crash before Phase 2 activation.
+        let repo_path_crash = repo_path.clone();
+        let worktree_root_crash = worktree_root.clone();
+        let crash_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            set_create_checkout_gap_hook(|| {
+                panic!("simulated crash between phase 1 reservation and phase 2 activation");
+            });
+            let _ = WorktreeManager::new(&repo_path_crash).create_for_test(WorktreeCreateOptions {
+                agent_id: "crashed-phase1".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root_crash),
+            });
+        }));
+        assert!(crash_result.is_err(), "simulated crash must unwind");
+
+        // Verify the Phase 1 reservation survived durably in `CreatePrepared`.
+        let pending = WorktreeManager::new(&repo_path)
+            .pending_operations()
+            .expect("pending ops after crash");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "crashed-phase1");
+        assert_eq!(pending[0].kind, "create");
+        assert_eq!(pending[0].phase, "create_prepared");
+
+        // Subsequent operation must cleanly recover and retire the crashed Phase 1
+        // reservation, staging directory, and MARS-owned branch.
+        let recovered_peer = WorktreeManager::new(&repo_path)
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "post-crash-peer".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("peer create must recover crashed phase 1 reservation");
+        assert_eq!(recovered_peer.name, "post-crash-peer");
+        let pending_after = WorktreeManager::new(&repo_path)
+            .pending_operations()
+            .expect("pending ops after recovery");
+        assert!(pending_after.is_empty());
+        assert!(!worktree_root.join("crashed-phase1").exists());
+        assert!(repo
+            .find_branch("mars/crashed-phase1", BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_off_lock_gap_allows_peer_progress_and_recovers_simulated_crash() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create remove-owner");
+
+        // Part A: While `remove-owner` is in off-lock deletion (holding only its
+        // per-incarnation removal lease), `managed_worktrees.lock` is free and
+        // a peer can create, list, and remove without blocking.
+        let peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let peer_ran = Arc::clone(&peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                // Concurrent remove of the SAME lane must fail closed.
+                let dup_err = peer_mgr
+                    .remove("remove-owner", true, true)
+                    .expect_err("duplicate remove during off-lock gap must fail closed");
+                assert!(
+                    dup_err.to_string().contains("in-progress remove operation"),
+                    "unexpected duplicate remove error: {dup_err:#}"
+                );
+                // Peer lifecycle on a disjoint lane must succeed immediately.
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "remove-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create during remove off-lock gap");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list during remove off-lock gap");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed.iter().all(|record| record.name != "remove-owner"));
+                peer_mgr
+                    .remove("remove-peer", true, true)
+                    .expect("peer remove during remove off-lock gap");
+                peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        manager
+            .remove("remove-owner", true, true)
+            .expect("owner remove must finish cleanly");
+        assert!(peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Part B: Simulated crash inside the off-lock removal gap leaves
+        // `MetadataQuarantined` durable; the next operation recovers it cleanly.
+        manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-crash".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create remove-crash");
+        let repo_path_crash = repo_path.clone();
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            set_remove_off_lock_gap_hook(|| {
+                panic!("simulated crash during off-lock quarantine tree deletion");
+            });
+            let _ = WorktreeManager::new(&repo_path_crash).remove("remove-crash", true, true);
+        }));
+        assert!(crashed.is_err(), "simulated remove crash must unwind");
+
+        let pending = manager
+            .pending_operations()
+            .expect("pending ops after remove crash");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "remove-crash");
+        assert_eq!(pending[0].phase, "metadata_quarantined");
+
+        // Trigger recovery via a fresh peer create.
+        let survivor = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "remove-crash-survivor".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("peer create must recover crashed off-lock remove");
+        assert_eq!(survivor.name, "remove-crash-survivor");
+        assert!(manager
+            .pending_operations()
+            .expect("pending ops after recovery")
+            .is_empty());
+        assert!(repo
+            .find_branch("mars/remove-crash", BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn list_managed_verified_off_lock_fails_closed_on_tampered_worktree() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        let lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "tamper-list".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create lane");
+        fs::remove_dir_all(&lane.path).expect("tamper by deleting worktree path");
+
+        manager
+            .list_managed_verified()
+            .expect_err("off-lock verification must still fail closed on tampering");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_rejects_primary_branch_and_branches_reserved_by_pending_operations() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Creating a managed worktree targeting primary branch `main` must fail closed.
+        let main_err = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "primary-conflict".to_string(),
+                branch: Some("main".to_string()),
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect_err("must reject creating a lane on primary checked-out branch 'main'");
+        assert!(
+            main_err.to_string().contains("primary worktree"),
+            "unexpected error for main checkout: {main_err:#}"
+        );
+
+        // 2. While `lane-create-owner` is in its off-lock create gap, another
+        //    lane targeting the same branch must be rejected as reserved.
+        let create_conflict_checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_create_checkout_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let create_conflict_checked = Arc::clone(&create_conflict_checked);
+            move || {
+                let err = WorktreeManager::new(&repo_path)
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "branch-racer-create".to_string(),
+                        branch: Some("mars/lane-create-owner".to_string()),
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect_err("peer create targeting pending-create branch must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("reserved by an in-progress create operation"),
+                    "unexpected pending-create branch conflict error: {err:#}"
+                );
+                create_conflict_checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let created = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "lane-create-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create lane-create-owner");
+        assert!(create_conflict_checked.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3. While `lane-create-owner` is active, another lane targeting its
+        //    checked-out branch must be rejected.
+        let checked_out_err = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "branch-racer-active".to_string(),
+                branch: Some(created.branch.clone()),
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect_err("peer create targeting already checked-out branch must fail closed");
+        assert!(
+            checked_out_err
+                .to_string()
+                .contains("currently checked out in linked worktree"),
+            "unexpected active-branch conflict error: {checked_out_err:#}"
+        );
+
+        // 4. While `lane-create-owner` is in its off-lock remove gap (before
+        //    branch deletion finishes), a peer targeting that branch must be
+        //    rejected as reserved by the in-progress remove operation.
+        let remove_conflict_checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let branch = created.branch.clone();
+            let remove_conflict_checked = Arc::clone(&remove_conflict_checked);
+            move || {
+                let err = WorktreeManager::new(&repo_path)
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "branch-racer-remove".to_string(),
+                        branch: Some(branch),
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect_err("peer create targeting pending-remove branch must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("reserved by an in-progress remove operation"),
+                    "unexpected pending-remove branch conflict error: {err:#}"
+                );
+                remove_conflict_checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        manager
+            .remove("lane-create-owner", true, true)
+            .expect("remove lane-create-owner");
+        assert!(remove_conflict_checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(repo
+            .find_branch(&created.branch, BranchType::Local)
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_run_lane_and_gc_run_filesystem_deletion_off_lock_allowing_peer_progress() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // Part A: `retire_run_lane` drops `managed_worktrees.lock` before
+        // recursive filesystem deletion so a peer can create, list, and remove
+        // a disjoint lane concurrently without blocking.
+        let (retire_record, retire_incarnation) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-offlock-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-offlock-owner");
+        let retire_peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let retire_peer_ran = Arc::clone(&retire_peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "retire-offlock-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create must proceed while retire_run_lane deletes off-lock");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list must proceed while retire_run_lane deletes off-lock");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed
+                    .iter()
+                    .all(|record| record.name != "retire-offlock-owner"));
+                peer_mgr
+                    .remove("retire-offlock-peer", true, true)
+                    .expect("peer remove must proceed while retire_run_lane deletes off-lock");
+                retire_peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: retire_incarnation,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must succeed");
+        assert_eq!(
+            outcome.status,
+            RunLaneRetirementStatus::Retired,
+            "expected retire_run_lane to retire lane, got: {outcome:?}"
+        );
+        assert!(retire_peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!retire_record.path.exists());
+        assert!(repo
+            .find_branch(&retire_record.branch, BranchType::Local)
+            .is_err());
+
+        // Part B: GC removal drops `managed_worktrees.lock` before recursive
+        // filesystem deletion so a peer can create, list, and remove a disjoint
+        // lane concurrently without blocking.
+        let gc_record = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-offlock-owner".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-offlock-owner");
+        let gc_peer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let worktree_root = worktree_root.clone();
+            let gc_peer_ran = Arc::clone(&gc_peer_ran);
+            move || {
+                let peer_mgr = WorktreeManager::new(&repo_path);
+                let peer = peer_mgr
+                    .create_for_test(WorktreeCreateOptions {
+                        agent_id: "gc-offlock-peer".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: Some(worktree_root),
+                    })
+                    .expect("peer create must proceed while GC deletes off-lock");
+                let listed = peer_mgr
+                    .list_managed_verified()
+                    .expect("peer list must proceed while GC deletes off-lock");
+                assert!(listed.iter().any(|record| record.name == peer.name));
+                assert!(listed.iter().all(|record| record.name != "gc-offlock-owner"));
+                peer_mgr
+                    .remove("gc-offlock-peer", true, true)
+                    .expect("peer remove must proceed while GC deletes off-lock");
+                gc_peer_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-offlock-owner".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC off-lock removal must succeed");
+        assert_eq!(report.removed_count, 1);
+        assert!(gc_peer_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!gc_record.path.exists());
+        assert!(manager
+            .pending_operations()
+            .expect("final pending ops")
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_and_reserved_child_check_skip_leftover_reflink_probe_temp_files() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+        let _root_guard = SafeRoot::open_or_create_managed(&worktree_root).expect("wt root");
+
+        // Names exceed MAX_AGENT_ID_BYTES (64), matching real `random_temp_name` output.
+        let leftover_src =
+            ".mars-reflink-probe-src.12345678901234567890-98765432109876543210.tmp";
+        let leftover_dst =
+            ".mars-reflink-probe-dst.12345678901234567890-98765432109876543210.tmp";
+        assert!(leftover_src.len() > MAX_AGENT_ID_BYTES);
+        assert!(is_reserved_worktree_root_child(leftover_src));
+        assert!(is_reserved_worktree_root_child(leftover_dst));
+        assert!(!is_reserved_worktree_root_child(
+            "..mars-reflink-probe-src.123-456.tmp"
+        ));
+
+        let src_path = worktree_root.join(leftover_src);
+        let dst_path = worktree_root.join(leftover_dst);
+        fs::write(&src_path, b"x").expect("write leftover src probe");
+        fs::write(&dst_path, b"x").expect("write leftover dst probe");
+
+        let mut report = WorktreeGcReport {
+            dry_run: true,
+            remove_targets: false,
+            targets_only: false,
+            max_age_seconds: None,
+            max_count: None,
+            max_total_bytes: None,
+            allowed_untracked_paths: Vec::new(),
+            considered_count: 0,
+            removed_count: 0,
+            protected_count: 0,
+            retained_count: 0,
+            target_removed_count: 0,
+            orphan_removed_count: 0,
+            apparent_considered_bytes: 0,
+            estimated_reclaimable_bytes: 0,
+            estimated_reclaimed_bytes: 0,
+            entries: Vec::new(),
+        };
+        prune_unregistered_worktree_directories(
+            &repo,
+            &worktree_root,
+            &BTreeSet::new(),
+            true,
+            None,
+            &mut report,
+        )
+        .expect("orphan GC scan must skip leftover .mars-reflink-probe-*.tmp files");
+        assert_eq!(report.orphan_removed_count, 0);
+        assert!(report.entries.is_empty());
+        assert!(src_path.is_file() && dst_path.is_file());
+
+        let manager = WorktreeManager::new(&repo_path);
+        let gc_report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: true,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy::default(),
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: None,
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("WorktreeManager::gc must skip leftover .mars-reflink-probe-*.tmp files");
+        assert_eq!(gc_report.orphan_removed_count, 0);
+        assert!(src_path.is_file() && dst_path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_and_delete_local_branch_refuses_branch_checked_out_elsewhere() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let oid = commit_readme(&repo).expect("initial commit");
+        let commit = repo.find_commit(oid).expect("find commit");
+        repo.branch("mars/checked-out-guard", &commit, false)
+            .expect("create guarded branch");
+
+        // Primary worktree checked out on branch -> must refuse deletion and preserve branch.
+        repo.set_head("refs/heads/mars/checked-out-guard")
+            .expect("point primary HEAD at guarded branch");
+        let primary_err = compare_and_delete_local_branch(
+            &repo,
+            "mars/checked-out-guard",
+            oid,
+            false,
+            "managed worktree removal",
+        )
+        .expect_err("must refuse deleting branch checked out in primary worktree");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            primary_err.to_string().contains("primary worktree"),
+            "unexpected primary checkout error: {primary_err:#}"
+        );
+        assert!(repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .is_ok());
+
+        // Linked worktree checked out on branch -> must refuse deletion and preserve branch.
+        let linked_path = temp.path().join("linked-wt");
+        let branch_ref = repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .expect("reopen branch")
+            .into_reference();
+        let mut add_opts = git2::WorktreeAddOptions::new();
+        add_opts.reference(Some(&branch_ref));
+        repo.worktree("linked-guard", &linked_path, Some(&add_opts))
+            .expect("add linked worktree");
+        let linked_err = compare_and_delete_local_branch(
+            &repo,
+            "mars/checked-out-guard",
+            oid,
+            false,
+            "managed worktree removal",
+        )
+        .expect_err("must refuse deleting branch checked out in linked worktree");
+        assert!(
+            linked_err
+                .to_string()
+                .contains("linked worktree 'linked-guard'"),
+            "unexpected linked checkout error: {linked_err:#}"
+        );
+        assert!(repo
+            .find_branch("mars/checked-out-guard", BranchType::Local)
+            .is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retire_run_lane_preserves_lane_when_dirtiness_or_branch_state_changes_after_preflight() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let base_oid = commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Untracked file created after preflight before quarantine -> preserved as DirtyWorktree.
+        let (untracked_lane, untracked_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-untracked".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-untracked");
+        let late_file = untracked_lane.path.join("late-untracked.txt");
+        set_remove_pre_quarantine_hook({
+            let late_file = late_file.clone();
+            move || {
+                fs::write(&late_file, "unsaved work\n").expect("write late untracked file");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: untracked_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must fail closed without error");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(outcome.reason, Some(RunLanePreservationReason::DirtyWorktree));
+        assert!(late_file.is_file(), "late untracked file must be preserved");
+        assert!(repo
+            .find_branch(&untracked_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 2. Modified tracked file after preflight before quarantine -> preserved as DirtyWorktree.
+        let (modified_lane, modified_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-modified".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-modified");
+        let tracked_readme = modified_lane.path.join("README.md");
+        set_remove_pre_quarantine_hook({
+            let tracked_readme = tracked_readme.clone();
+            move || {
+                fs::write(&tracked_readme, "# modified after preflight\n")
+                    .expect("modify tracked file");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: modified_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must fail closed on late tracked edit");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(outcome.reason, Some(RunLanePreservationReason::DirtyWorktree));
+        assert_eq!(
+            fs::read_to_string(&tracked_readme).expect("read preserved edit"),
+            "# modified after preflight\n"
+        );
+        assert!(repo
+            .find_branch(&modified_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 3. Branch checked out elsewhere after preflight before quarantine -> preserved.
+        let (checked_out_lane, checked_out_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-checkout".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create retire-late-checkout");
+        set_remove_pre_quarantine_hook({
+            let repo_path = repo_path.clone();
+            let branch = checked_out_lane.branch.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.set_head(&format!("refs/heads/{branch}"))
+                    .expect("point primary HEAD at retiring branch");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: checked_out_inc,
+                integration_ref: None,
+            })
+            .expect("retire_run_lane must preserve when branch checked out elsewhere");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD to main");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchCheckedOutElsewhere)
+        );
+        assert!(checked_out_lane.path.is_dir());
+        assert!(repo
+            .find_branch(&checked_out_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 4. Integration ref reset after preflight so branch is no longer an ancestor -> preserved.
+        let (merged_lane, merged_inc) = manager
+            .create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-late-unmerged".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create retire-late-unmerged");
+        let lane_repo = crate::git_repository::open(&merged_lane.path).expect("open lane repo");
+        let lane_tip = commit_descendant(&lane_repo, "README.md", "# lane commit\n")
+            .expect("commit on lane");
+        repo.reference(
+            "refs/heads/integration-target",
+            lane_tip,
+            true,
+            "simulate merged integration ref",
+        )
+        .expect("create integration ref");
+        set_remove_pre_quarantine_hook({
+            let repo_path = repo_path.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.reference(
+                    "refs/heads/integration-target",
+                    base_oid,
+                    true,
+                    "rewind integration ref after preflight",
+                )
+                .expect("rewind integration ref");
+            }
+        });
+        let outcome = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation: merged_inc,
+                integration_ref: Some("refs/heads/integration-target".to_string()),
+            })
+            .expect("retire_run_lane must preserve when integration ref rewinds");
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor)
+        );
+        assert!(merged_lane.path.is_dir());
+        assert!(repo
+            .find_branch(&merged_lane.branch, BranchType::Local)
+            .is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gc_preserves_lane_when_dirtiness_appears_after_preflight() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+
+        // 1. Untracked file created after preflight before quarantine -> GC preserves lane.
+        let untracked_lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-late-untracked".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-late-untracked");
+        let late_file = untracked_lane.path.join("late-gc-untracked.txt");
+        set_remove_pre_quarantine_hook({
+            let late_file = late_file.clone();
+            move || {
+                fs::write(&late_file, "unsaved gc work\n").expect("write late untracked file");
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root.clone()),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-late-untracked".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC must fail closed and preserve dirty lane");
+        assert_eq!(report.removed_count, 0);
+        assert_eq!(report.protected_count, 1);
+        assert!(late_file.is_file(), "late untracked file must be preserved");
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // 2. Tracked file modified after preflight before quarantine -> GC preserves lane.
+        let modified_lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "gc-late-modified".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root.clone()),
+            })
+            .expect("create gc-late-modified");
+        let tracked_readme = modified_lane.path.join("README.md");
+        set_remove_pre_quarantine_hook({
+            let tracked_readme = tracked_readme.clone();
+            move || {
+                fs::write(&tracked_readme, "# edited before gc quarantine\n")
+                    .expect("modify tracked file");
+            }
+        });
+        let report = manager
+            .gc(WorktreeGcOptions {
+                worktree_root: Some(worktree_root),
+                dry_run: false,
+                remove_targets: false,
+                targets_only: false,
+                retention: WorktreeRetentionPolicy {
+                    max_count: Some(0),
+                    ..WorktreeRetentionPolicy::default()
+                },
+                allowed_untracked_paths: Vec::new(),
+                exclude_agent_id: None,
+                candidate_agent_ids: Some(BTreeSet::from(["gc-late-modified".to_string()])),
+                merged_into_reference: None,
+                superseded_by_agent_id: BTreeMap::new(),
+                machine_global_retention: None,
+            })
+            .expect("GC must fail closed on late tracked modification");
+        assert_eq!(report.removed_count, 0);
+        assert_eq!(report.protected_count, 1);
+        assert_eq!(
+            fs::read_to_string(&tracked_readme).expect("read preserved tracked file"),
+            "# edited before gc quarantine\n"
+        );
+        assert!(manager.pending_operations().expect("pending").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_remove_refuses_to_delete_branch_checked_out_elsewhere() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let worktree_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let manager = WorktreeManager::new(&repo_path);
+        let lane = manager
+            .create_for_test(WorktreeCreateOptions {
+                agent_id: "explicit-branch-guard".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: Some(worktree_root),
+            })
+            .expect("create explicit-branch-guard");
+
+        // Part A: Checked out in primary before `remove(..., true, true)` starts -> rejected before quarantine.
+        repo.set_head(&format!("refs/heads/{}", lane.branch))
+            .expect("point primary HEAD at lane branch");
+        let pre_err = manager
+            .remove(&lane.name, true, true)
+            .expect_err("explicit remove must refuse deleting branch checked out in primary");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            pre_err.to_string().contains("primary worktree"),
+            "unexpected pre-quarantine error: {pre_err:#}"
+        );
+        assert!(lane.path.is_dir(), "worktree must remain intact");
+        assert!(repo.find_branch(&lane.branch, BranchType::Local).is_ok());
+        assert!(manager.pending_operations().expect("pending").is_empty());
+
+        // Part B: Checked out in primary during the off-lock deletion gap -> Phase 2 branch deletion refuses and preserves branch.
+        set_remove_off_lock_gap_hook({
+            let repo_path = repo_path.clone();
+            let branch = lane.branch.clone();
+            move || {
+                let r = crate::git_repository::open(&repo_path).expect("reopen repo");
+                r.set_head(&format!("refs/heads/{branch}"))
+                    .expect("point primary HEAD at lane branch during off-lock gap");
+            }
+        });
+        let phase2_err = manager
+            .remove(&lane.name, true, true)
+            .expect_err("explicit remove Phase 2 must refuse deleting branch checked out in primary");
+        repo.set_head("refs/heads/main")
+            .expect("restore primary HEAD");
+        assert!(
+            phase2_err.to_string().contains("primary worktree"),
+            "unexpected Phase 2 branch guard error: {phase2_err:#}"
+        );
+        assert!(
+            repo.find_branch(&lane.branch, BranchType::Local).is_ok(),
+            "branch checked out in primary must be preserved"
+        );
+    }

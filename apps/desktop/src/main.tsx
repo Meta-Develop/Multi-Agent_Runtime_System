@@ -2,6 +2,7 @@ import { lazy, StrictMode, Suspense, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createHashRouter, RouterProvider } from 'react-router-dom'
 import App from '@/App'
+import { initTheme } from '@/lib/theme'
 import '@/index.css'
 
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
@@ -10,6 +11,7 @@ const Providers = lazy(() => import('@/pages/Providers'))
 const Relay = lazy(() => import('@/pages/Relay'))
 const RouterRules = lazy(() => import('@/pages/RouterRules'))
 const Settings = lazy(() => import('@/pages/Settings'))
+const LiveOrganization = lazy(() => import('@/pages/LiveOrganization'))
 const Sessions = lazy(() => import('@/pages/Sessions'))
 const Analytics = lazy(() => import('@/pages/Analytics'))
 
@@ -40,11 +42,15 @@ const router = createHashRouter([
       { path: 'relay', element: lazyPage(<Relay />) },
       { path: 'router', element: lazyPage(<RouterRules />) },
       { path: 'settings', element: lazyPage(<Settings />) },
+      { path: 'organization', element: lazyPage(<LiveOrganization />) },
       { path: 'sessions', element: lazyPage(<Sessions />) },
       { path: 'analytics', element: lazyPage(<Analytics />) },
     ],
   },
 ])
+
+// Apply the persisted theme before first paint to avoid a flash.
+initTheme()
 
 const container = document.getElementById('root')
 if (!container) {

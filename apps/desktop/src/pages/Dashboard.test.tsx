@@ -11,13 +11,17 @@ import {
 import { invoke } from '@tauri-apps/api/core'
 import {
   accountAuthorityState,
+  installMissingDependencies,
   listAccounts,
+  listDependencies,
   listProviders,
   listQuota,
   type AccountAuthorityState,
 } from '@/lib/tauri'
 import type {
   Account,
+  DependencyStatus,
+  InstallItemResult,
   ProviderAccountList,
   ProviderDescriptor,
   ProviderQuotaList,
@@ -29,7 +33,10 @@ vi.mock('@/lib/tauri', () => ({
     message: 'Account authority is ready.',
     checkGeneration: 1,
   })),
+  installBundledCliToPath: vi.fn(),
+  installMissingDependencies: vi.fn(async () => []),
   listAccounts: vi.fn(),
+  listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
   listQuota: vi.fn(),
   listAccountUsage: vi.fn(async () => []),
@@ -46,6 +53,7 @@ describe('Dashboard quota visibility', () => {
       checkGeneration: 1,
     })
     localStorage.clear()
+    vi.mocked(listDependencies).mockResolvedValue([])
     vi.mocked(listProviders).mockResolvedValue(PROVIDERS)
     vi.mocked(listAccounts).mockResolvedValue(
       PROVIDERS.map((item) => listing(item)),
@@ -645,8 +653,8 @@ describe('Dashboard quota visibility', () => {
 
   it('warns when a launch-tool provider has stored accounts but none selected', async () => {
     const launchProvider = provider(
-      'gemini-cli',
-      'Gemini CLI',
+      'antigravity-cli',
+      'Antigravity CLI',
       'experimental',
       ['launch-tool'],
     )
@@ -672,7 +680,7 @@ describe('Dashboard quota visibility', () => {
 
     const status = await screen.findByRole('list', { name: 'Adapter status' })
     expect(status).toHaveTextContent(
-      'Gemini CLI has stored accounts but none is selected for app launch.',
+      'Antigravity CLI has stored accounts but none is selected for app launch.',
     )
     expect(status).not.toHaveTextContent('Codex CLI has stored accounts')
   })
@@ -763,17 +771,18 @@ describe('Dashboard quota visibility', () => {
     render(<Dashboard />, { wrapper: MemoryRouter })
 
     const summary = await screen.findByRole('region', {
-      name: 'Account authority',
+      name: /Local credential store/,
     })
     expect(
       await within(summary).findByText(/Affected providers \(6\)/),
     ).toHaveTextContent(providers.map((item) => item.displayName).join(', '))
     expect(
-      screen.getAllByRole('heading', { name: 'Account authority' }),
+      screen.getAllByRole('heading', { name: /Local credential store/ }),
     ).toHaveLength(1)
+    expect(within(summary).getByText('Not set up')).toBeVisible()
     expect(
       within(summary).getByRole('link', {
-        name: 'Settings → Account authority',
+        name: 'Settings → Local credential store',
       }),
     ).toHaveAttribute('href', '/settings')
     expect(
@@ -793,9 +802,7 @@ describe('Dashboard quota visibility', () => {
     )
     expect(screen.getByText(message, { exact: false })).not.toBeVisible()
 
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    await user.click(within(summary).getByText('Technical details'))
     expect(
       within(summary).getByText(/Last completed check 12: setup-required/),
     ).toBeVisible()
@@ -893,7 +900,9 @@ describe('Dashboard quota visibility', () => {
       within(card).getByText(/current remaining quota is unverified/i),
     ).toBeVisible()
     expect(within(card).getByText(/Source: local-file/)).toBeVisible()
-    const summary = screen.getByRole('region', { name: 'Account authority' })
+    const summary = screen.getByRole('region', {
+      name: /Local credential store/,
+    })
     expect(
       within(summary).getByText(/Affected providers \(1\)/),
     ).toHaveTextContent(blocked.displayName)
@@ -918,9 +927,7 @@ describe('Dashboard quota visibility', () => {
     expect(
       within(retainedCard).queryByRole('progressbar'),
     ).not.toBeInTheDocument()
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    await user.click(within(summary).getByText('Technical details'))
     expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
   })
 
@@ -950,7 +957,7 @@ describe('Dashboard quota visibility', () => {
     await user.click(screen.getByRole('button', { name: 'List' }))
     expect(screen.getByRole('list', { name: 'Quota list' })).toBeVisible()
     expect(
-      screen.getAllByRole('heading', { name: 'Account authority' }),
+      screen.getAllByRole('heading', { name: /Local credential store/ }),
     ).toHaveLength(1)
     expect(screen.getAllByRole('article')).toHaveLength(PROVIDERS.length)
   })
@@ -1021,7 +1028,13 @@ describe('Dashboard quota visibility', () => {
     expect(
       await screen.findByRole('list', { name: 'Quota grid' }),
     ).toBeVisible()
-    expect(screen.getByText('Account authority is ready.')).toBeVisible()
+    // Once healthy, the local credential store notice is completely hidden.
+    expect(
+      screen.queryByRole('heading', { name: /Local credential store/ }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Account authority is ready.'),
+    ).not.toBeInTheDocument()
     expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
     expect(
       screen.queryByText(/Install the managed authority connection/),
@@ -1060,10 +1073,10 @@ describe('Dashboard quota visibility', () => {
     render(<Dashboard />, { wrapper: MemoryRouter })
     const affected = await screen.findByText(/Affected providers \(2\)/)
     expect(affected).toHaveTextContent('Claude Code, Codex CLI')
-    const summary = screen.getByRole('region', { name: 'Account authority' })
-    await user.click(
-      within(summary).getByText('Account authority technical details'),
-    )
+    const summary = screen.getByRole('region', {
+      name: /Local credential store/,
+    })
+    await user.click(within(summary).getByText('Technical details'))
     const diagnostics = within(summary).getAllByRole('listitem')
     expect(diagnostics).toHaveLength(2)
     expect(diagnostics[0]).toHaveTextContent(
@@ -1199,6 +1212,166 @@ describe('Dashboard quota visibility', () => {
     expect(screen.queryByText(/candidate pending/)).not.toBeInTheDocument()
     await screen.findByRole('list', { name: 'Quota grid' })
   })
+
+  it('shows Required environment setup banner when host prerequisites are missing, installs in one click, and hides once ready', async () => {
+    const user = userEvent.setup()
+    const missingDeps: DependencyStatus[] = [
+      {
+        id: 'git',
+        displayName: 'Git',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install git',
+        manualNote: null,
+        resolvedPath: null,
+      },
+      {
+        id: 'mars',
+        displayName: 'MARS CLI',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'Link bundled mars CLI to user PATH',
+        manualNote: null,
+        resolvedPath: null,
+        requiresReplaceConfirmation: false,
+      },
+      {
+        id: 'node',
+        displayName: 'Node.js & npm',
+        category: 'hostPrerequisite',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install node',
+        manualNote: null,
+        resolvedPath: null,
+      },
+      {
+        id: 'codex-cli',
+        displayName: 'Codex CLI',
+        category: 'providerCli',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'npm install -g @openai/codex',
+        manualNote: null,
+        resolvedPath: null,
+      },
+    ]
+    vi.mocked(listDependencies)
+      .mockResolvedValueOnce(missingDeps)
+      .mockResolvedValueOnce(
+        missingDeps.map((dep) =>
+          dep.category === 'hostPrerequisite'
+            ? { ...dep, installed: true, resolvedPath: `/usr/bin/${dep.id}` }
+            : dep,
+        ),
+      )
+    vi.mocked(installMissingDependencies).mockResolvedValue([
+      {
+        id: 'git',
+        displayName: 'Git',
+        commandDisplay: 'brew install git',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+      {
+        id: 'mars',
+        displayName: 'MARS CLI',
+        commandDisplay: 'Link bundled mars CLI to user PATH',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+      {
+        id: 'node',
+        displayName: 'Node.js & npm',
+        commandDisplay: 'brew install node',
+        succeeded: true,
+        installedAfter: true,
+        exitCode: 0,
+        outputSummary: '',
+        error: null,
+      },
+    ] satisfies InstallItemResult[])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
+    })
+    expect(
+      within(banner).getByRole('link', { name: 'Open Providers' }),
+    ).toHaveAttribute('href', '/providers')
+    expect(within(banner).queryByText('Codex CLI')).not.toBeInTheDocument()
+    const setupButton = within(banner).getByRole('button', {
+      name: 'Set up environment (3)',
+    })
+    await user.click(setupButton)
+
+    expect(installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
+      'git',
+      'mars',
+      'node',
+    ])
+    expect(
+      await screen.findByRole('status', { name: 'Install result' }),
+    ).toHaveTextContent('Installed 3 of 3')
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: 'Required environment setup' }),
+      ).not.toBeInTheDocument()
+    })
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(
+      screen.queryByRole('status', { name: 'Install result' }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('renders no setup banner when all required prerequisites are installed or listDependencies rejects', async () => {
+    vi.mocked(listDependencies).mockResolvedValueOnce([
+      {
+        id: 'git',
+        displayName: 'Git',
+        category: 'hostPrerequisite',
+        installed: true,
+        canAutoInstall: false,
+        installCommandDisplay: null,
+        manualNote: null,
+        resolvedPath: '/usr/bin/git',
+      },
+      {
+        id: 'github-cli',
+        displayName: 'GitHub CLI (gh)',
+        category: 'optionalIntegration',
+        installed: false,
+        canAutoInstall: true,
+        installCommandDisplay: 'brew install gh',
+        manualNote: null,
+        resolvedPath: null,
+      },
+    ])
+
+    const { unmount } = render(<Dashboard />, { wrapper: MemoryRouter })
+    await screen.findByRole('list', { name: 'Quota grid' })
+    expect(
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).not.toBeInTheDocument()
+    unmount()
+
+    vi.mocked(listDependencies).mockRejectedValueOnce(new Error('no tauri'))
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    await screen.findByRole('list', { name: 'Quota grid' })
+    expect(
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
 })
 
 describe('Dashboard native account authority errors', () => {
@@ -1216,7 +1389,7 @@ describe('Dashboard native account authority errors', () => {
   })
 
   it.each(['setup-required', 'invalid-configuration', 'unavailable'] as const)(
-    'groups typed native %s rejections and recovers through Retry account authority',
+    'groups typed native %s rejections and recovers through Retry connection',
     async (state) => {
       const user = userEvent.setup()
       let recovered = false
@@ -1248,17 +1421,19 @@ describe('Dashboard native account authority errors', () => {
       })
       render(<Dashboard />, { wrapper: MemoryRouter })
       expect(
-        await screen.findByText(/Account authority state could not be checked/),
+        await screen.findByText(/Could not check the local credential store/),
       ).toBeVisible()
       await waitFor(() =>
         expect(
-          screen.getByRole('button', { name: 'Retry account authority' }),
+          screen.getByRole('button', { name: 'Retry connection' }),
         ).toBeEnabled(),
       )
-      const summary = screen.getByRole('region', { name: 'Account authority' })
+      const summary = screen.getByRole('region', {
+        name: /Local credential store/,
+      })
       expect(
         within(summary).getByRole('link', {
-          name: 'Settings → Account authority',
+          name: 'Settings → Local credential store',
         }),
       ).toHaveAttribute('href', '/settings')
       expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
@@ -1269,9 +1444,7 @@ describe('Dashboard native account authority errors', () => {
         screen.queryByText(/No accounts are listed/),
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-      await user.click(
-        within(summary).getByText('Account authority technical details'),
-      )
+      await user.click(within(summary).getByText('Technical details'))
       const diagnostic = within(summary).getByRole('listitem')
       expect(diagnostic).toHaveTextContent(
         `account-authority-unavailable (${state})`,
@@ -1286,12 +1459,12 @@ describe('Dashboard native account authority errors', () => {
       expect(screen.queryByText(/Last completed check/)).not.toBeInTheDocument()
 
       recovered = true
-      await user.click(
-        screen.getByRole('button', { name: 'Retry account authority' }),
+      await user.click(screen.getByRole('button', { name: 'Retry connection' }))
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('heading', { name: /Local credential store/ }),
+        ).not.toBeInTheDocument(),
       )
-      expect(
-        await screen.findByText('Account authority is ready.'),
-      ).toBeVisible()
       expect(
         await screen.findByRole('article', {
           name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
@@ -1301,7 +1474,7 @@ describe('Dashboard native account authority errors', () => {
         screen.queryByText(cause.message, { exact: false }),
       ).not.toBeInTheDocument()
       expect(
-        screen.queryByText(/Account authority state could not be checked/),
+        screen.queryByText(/Could not check the local credential store/),
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
@@ -1325,7 +1498,7 @@ const PROVIDERS: ProviderDescriptor[] = [
   CODEX_PROVIDER,
   provider('cursor', 'Cursor', 'planned'),
   provider('grok-cli', 'Grok CLI'),
-  provider('gemini-cli', 'Gemini CLI'),
+  provider('antigravity-cli', 'Antigravity CLI'),
 ]
 
 function provider(

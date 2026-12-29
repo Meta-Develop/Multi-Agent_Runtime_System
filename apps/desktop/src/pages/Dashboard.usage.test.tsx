@@ -13,6 +13,7 @@ import type {
 vi.mock('@/lib/tauri', () => ({
   accountAuthorityState: vi.fn(),
   listAccounts: vi.fn(),
+  listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
   listQuota: vi.fn(),
   listAccountUsage: vi.fn(),
@@ -87,6 +88,7 @@ describe('Dashboard multi-account usage', () => {
       message: 'Account authority is ready.',
       checkGeneration: 1,
     })
+    vi.mocked(tauri.listDependencies).mockResolvedValue([])
     vi.mocked(tauri.listProviders).mockResolvedValue([PROVIDER])
     vi.mocked(tauri.listAccounts).mockResolvedValue([LISTING])
     vi.mocked(tauri.listQuota).mockResolvedValue([
@@ -101,12 +103,28 @@ describe('Dashboard multi-account usage', () => {
   })
 
   it('shows ranked accounts for every provider with its Auto default', async () => {
+    const user = userEvent.setup()
     render(<Dashboard />, { wrapper: MemoryRouter })
 
     const panel = await screen.findByRole('region', { name: 'Mistral Vibe' })
+    // Healthy credential store renders nothing on Dashboard
+    expect(screen.queryByText(/Account authority is ready/)).toBeNull()
+    expect(
+      screen.queryByRole('heading', { name: /Local credential store/i }),
+    ).toBeNull()
     expect(
       within(panel).getByRole('radio', { name: 'Auto (Usage + Reset)' }),
     ).toBeChecked()
+    // Reset override is collapsed by default and available for non-Codex providers
+    expect(
+      within(panel).queryByRole('combobox', { name: 'Reset scope' }),
+    ).toBeNull()
+    await user.click(
+      within(panel).getByRole('button', { name: 'Adjust reset…' }),
+    )
+    expect(
+      within(panel).getByRole('combobox', { name: 'Reset scope' }),
+    ).toBeVisible()
     const rows = within(
       within(panel).getByRole('list', {
         name: 'Mistral Vibe accounts by rank',

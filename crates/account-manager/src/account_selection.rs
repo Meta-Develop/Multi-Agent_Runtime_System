@@ -10,6 +10,13 @@
 //! account without a verified observation is ranked as unknown, behind healthy
 //! known accounts. [`SelectionPolicyStore`] persists only non-secret provider
 //! and account identifiers in `selection-policy.json`.
+//!
+//! Lock order (strict, deadlock-free): in-process registry guard → registry
+//! file lock → selection-policy file lock. A launch lease holds the policy
+//! lock (see [`locked_policy_for`]) across its policy check and the lease
+//! acquisition, so a policy write is serialized with every launch lease.
+//! Policy writers take only the policy lock and never acquire the registry
+//! lock while holding it.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -193,6 +200,22 @@ impl SelectionPolicyStore {
     }
 }
 
+/// Read `provider_id`'s effective policy while holding the selection-policy
+/// lock; no policy write lands until the returned guard is dropped. Callers
+/// may already hold the registry lock (registry → policy is the only allowed
+/// order) and must not acquire it while holding the returned guard.
+pub(crate) fn locked_policy_for(
+    data_dir: &Path,
+    provider_id: &str,
+) -> Result<(RegistryFileLock, ProviderSelectionPolicy)> {
+    let path = paths::selection_policy_path(data_dir);
+    let lock = RegistryFileLock::acquire(&path)?;
+    let policy = read_policies(&path)?
+        .remove(provider_id)
+        .unwrap_or_else(|| ProviderSelectionPolicy::auto(provider_id));
+    Ok((lock, policy))
+}
+
 fn read_policies(path: &Path) -> Result<BTreeMap<String, ProviderSelectionPolicy>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -242,6 +265,14 @@ pub enum AccountEligibility {
     Throttled,
     /// Verified utilization is at or above 100% and no overage is available.
     Exhausted,
+    /// Verified utilization reached the operator-configured hard threshold or
+    /// reserve floor. Paid overage never overrides it, and the account is never
+    /// auto-selected.
+    LimitReached,
+    /// A hard threshold or reserve floor is configured but the account has no
+    /// verified, unexpired utilization to check it against. The ceiling cannot
+    /// be enforced, so the account is never auto-selected.
+    LimitUnverifiable,
 }
 
 /// Verified, secret-free usage input for one candidate account.
@@ -256,9 +287,17 @@ pub struct AccountCandidateUsage {
     /// Provider-published window label (for example `5h`, `7d`, `1m`, `30d`).
     pub window_label: Option<String>,
     pub resets_at: Option<OffsetDateTime>,
+    pub manual_resets_at: Option<OffsetDateTime>,
+    pub learned_burn_rate_per_hour: Option<f64>,
+    pub burn_rate_samples: u32,
     pub throttled_until: Option<OffsetDateTime>,
     /// Whether usage beyond 100% remains available (paid overage).
     pub has_overage: bool,
+    /// Operator soft threshold: at or above it the account is deprioritized.
+    pub soft_threshold: Option<f64>,
+    /// Effective operator hard ceiling (hard threshold or `1 - reserve floor`):
+    /// at or above it the account is never auto-selected.
+    pub hard_ceiling: Option<f64>,
 }
 
 impl AccountCandidateUsage {
@@ -270,9 +309,21 @@ impl AccountCandidateUsage {
             utilization: None,
             window_label: None,
             resets_at: None,
+            manual_resets_at: None,
+            learned_burn_rate_per_hour: None,
+            burn_rate_samples: 0,
             throttled_until: None,
             has_overage: false,
+            soft_threshold: None,
+            hard_ceiling: None,
         }
+    }
+
+    /// Attach operator limits (verified-utilization thresholds only).
+    pub fn with_limits(mut self, limits: &crate::account_limits::AccountLimits) -> Self {
+        self.soft_threshold = limits.soft_threshold;
+        self.hard_ceiling = limits.hard_ceiling();
+        self
     }
 }
 
@@ -284,7 +335,9 @@ pub struct RankedAccount {
     pub eligibility: AccountEligibility,
     pub is_selected: bool,
     pub utilization: Option<f32>,
+    /// Earliest upcoming reset, or the reported reset for blocked recovery sorting.
     pub resets_at: Option<OffsetDateTime>,
+    pub manual_resets_at: Option<OffsetDateTime>,
     pub throttled_until: Option<OffsetDateTime>,
     /// Burn-down boost applied for surplus quota about to expire (0 when none).
     pub burn_down_boost: f64,
@@ -358,19 +411,28 @@ pub fn parse_window_duration_seconds(label: &str) -> Option<i64> {
     count.checked_mul(unit_seconds)
 }
 
-/// Fraction of the window that remains until `resets_at`, clamped to
-/// `0.0..=1.0`, or `None` when the reset time is unknown.
-fn reset_remaining_fraction(
-    resets_at: Option<OffsetDateTime>,
-    window: Duration,
+fn burn_down_boost(
+    candidate: &AccountCandidateUsage,
+    remaining: f64,
+    resets_at: OffsetDateTime,
     now: OffsetDateTime,
-) -> Option<f64> {
-    let remaining = (resets_at? - now).as_seconds_f64();
-    let total = window.as_seconds_f64();
-    if total <= 0.0 {
-        return None;
+) -> f64 {
+    let window = window_duration_from_label(candidate.window_label.as_deref());
+    let remaining_secs = (resets_at - now).as_seconds_f64().max(0.0);
+    let reset_remaining = (remaining_secs / window.as_seconds_f64()).clamp(0.0, 1.0);
+    let mut expected_burn = reset_remaining;
+    if let Some(rate) = candidate
+        .learned_burn_rate_per_hour
+        .filter(|rate| rate.is_finite() && *rate >= 0.0 && candidate.burn_rate_samples > 0)
+    {
+        let samples = f64::from(candidate.burn_rate_samples);
+        let weight = samples / (samples + 3.0);
+        let learned_expected_burn = (rate * (remaining_secs / 3600.0)).clamp(0.0, 1.0);
+        expected_burn = (1.0 - weight) * reset_remaining + weight * learned_expected_burn;
     }
-    Some((remaining / total).clamp(0.0, 1.0))
+    let waste = (remaining - expected_burn).max(0.0);
+    let urgency = -(-2.5 * waste / reset_remaining.max(0.01)).exp_m1();
+    (BURN_DOWN_WEIGHT * waste * urgency).clamp(0.0, BURN_DOWN_WEIGHT)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -392,9 +454,10 @@ enum Tier {
 ///    above 90% utilization (used only when nothing healthier is eligible).
 ///
 /// Within the healthy tier the score is remaining quota plus an expiring-quota
-/// burn-down boost: when the remaining fraction exceeds the fraction of the
-/// window left until reset, the surplus will be lost at reset, so the boost
-/// grows with that surplus and with how imminent the reset is. Ties break by
+/// burn-down boost for quota projected to go unused before the next reset.
+/// Expected usage blends the fraction of the window left with observed burn
+/// velocity when samples are available. The boost grows with projected waste
+/// and with how imminent the reset is. Ties break by
 /// sooner reset, lower utilization, the currently selected account, then
 /// account id.
 pub fn rank_accounts(
@@ -410,12 +473,20 @@ pub fn rank_accounts(
             .filter(|value| value.is_finite())
             .map(|value| value.max(0.0));
         let throttled_until = candidate.throttled_until.filter(|until| *until > now);
+        let future_manual_reset = candidate.manual_resets_at.filter(|reset| *reset > now);
+        let effective_reset = candidate
+            .resets_at
+            .filter(|reset| *reset > now)
+            .into_iter()
+            .chain(future_manual_reset)
+            .min();
         let mut ranked = RankedAccount {
             account_id: candidate.account_id.clone(),
             eligibility: AccountEligibility::Eligible,
             is_selected: candidate.is_selected,
             utilization,
-            resets_at: candidate.resets_at,
+            resets_at: effective_reset.or(candidate.resets_at),
+            manual_resets_at: candidate.manual_resets_at,
             throttled_until,
             burn_down_boost: 0.0,
             near_exhaustion: false,
@@ -433,25 +504,44 @@ pub fn rank_accounts(
             continue;
         }
 
+        if let Some(ceiling) = candidate.hard_ceiling {
+            match utilization {
+                Some(value) if crate::account_limits::widen_utilization(value) >= ceiling => {
+                    ranked.eligibility = AccountEligibility::LimitReached;
+                    blocked.push(ranked);
+                    continue;
+                }
+                // Missing or expired evidence must not leave a hard-limited
+                // account eligible: with a hard ceiling or reserve floor
+                // configured and no verified, unexpired signal, selection fails
+                // closed (`LimitUnverifiable`), never "unenforced".
+                None => {
+                    ranked.eligibility = AccountEligibility::LimitUnverifiable;
+                    blocked.push(ranked);
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let near_threshold = candidate
+            .soft_threshold
+            .map_or(f64::from(NEAR_EXHAUSTION_UTILIZATION), |soft| {
+                soft.min(f64::from(NEAR_EXHAUSTION_UTILIZATION))
+            });
+        ranked.resets_at = effective_reset;
         let tier = match utilization {
             None => Tier::Unknown,
-            Some(value) if value >= NEAR_EXHAUSTION_UTILIZATION => Tier::NearExhaustion,
+            Some(value) if crate::account_limits::widen_utilization(value) >= near_threshold => {
+                Tier::NearExhaustion
+            }
             Some(_) => Tier::Healthy,
         };
         ranked.near_exhaustion = tier == Tier::NearExhaustion;
         if let Some(value) = utilization {
             let remaining = f64::from((1.0 - value).clamp(0.0, 1.0));
-            let reset_remaining = reset_remaining_fraction(
-                candidate.resets_at,
-                window_duration_from_label(candidate.window_label.as_deref()),
-                now,
-            );
-            let boost = match reset_remaining {
-                Some(reset_remaining) if remaining > reset_remaining => {
-                    (remaining - reset_remaining) * (1.0 - reset_remaining) * BURN_DOWN_WEIGHT
-                }
-                _ => 0.0,
-            };
+            let boost = effective_reset.map_or(0.0, |reset| {
+                burn_down_boost(candidate, remaining, reset, now)
+            });
             ranked.burn_down_boost = boost;
             ranked.score = remaining + boost;
         }

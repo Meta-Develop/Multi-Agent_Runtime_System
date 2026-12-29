@@ -1,5 +1,16 @@
+import { Radio, RefreshCw, TriangleAlert } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardTitle,
+  Input,
+  Select,
+} from '@/components/ui'
 import {
   getRelaySettings,
   relayStatus,
@@ -13,10 +24,6 @@ import type {
   RelaySettings,
   RelayStatus,
 } from '@/types'
-
-const primaryButton = 'btn btn-primary'
-const dangerButton = 'btn btn-danger'
-const fieldClass = 'field mt-1'
 
 type ReasoningMode = 'none' | 'effort' | 'budget-tokens'
 const EFFORT_OPTIONS: readonly ReasoningEffort[] = [
@@ -161,7 +168,10 @@ export default function Relay() {
         title="Relay"
         description="Local HTTP endpoint that adapts between OpenAI, Anthropic, and Gemini wire formats."
       />
-      <p className="mb-4 text-sm text-ink-muted" data-relay-account-routing>
+      <p
+        className="surface-well mb-4 max-w-[880px] p-3 text-[13px] leading-5 text-ink-muted"
+        data-relay-account-routing
+      >
         Routing rules pick a provider; the relay then ranks every registered
         account of that provider by verified usage and reset timing and fails
         over to a sibling account automatically when one is rate limited (429).
@@ -169,52 +179,47 @@ export default function Relay() {
         Observed usage and cooldowns persist across restarts.
       </p>
       {loading && (
-        <p className="text-sm text-ink-muted" role="status">
+        <p className="text-[13px] text-ink-muted" role="status">
           Loading relay state…
         </p>
       )}
       {error !== null && (
-        <p className="notice notice-danger mb-4" role="alert">
-          Relay operation failed: {error}
-        </p>
+        <Alert className="mb-4" variant="danger" role="alert">
+          <TriangleAlert aria-hidden="true" />
+          <AlertDescription>Relay operation failed: {error}</AlertDescription>
+        </Alert>
       )}
       {!loading && status === null && (
-        <button
-          type="button"
-          className={primaryButton}
+        <Button
+          variant="primary"
           onClick={() => {
             setError(null)
             setLoading(true)
             setQueryEpoch((epoch) => epoch + 1)
           }}
         >
+          <RefreshCw aria-hidden="true" />
           Retry relay status
-        </button>
+        </Button>
       )}
       {status !== null && (
-        <div className="space-y-6">
-          <section
-            className="panel p-6"
+        <div className="max-w-[880px] space-y-4">
+          <Card
+            role="region"
             aria-labelledby="relay-status-heading"
             aria-busy={pending !== null}
           >
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2
-                  id="relay-status-heading"
-                  className="text-base font-semibold"
-                >
+                <CardTitle id="relay-status-heading">
+                  <Radio aria-hidden="true" className="size-4 text-ink-muted" />
                   Listener status
-                </h2>
-                <p className="mt-2 text-sm" aria-live="polite">
+                </CardTitle>
+                <p className="mt-1.5 text-[13px]" aria-live="polite">
                   {pending === null ? (
-                    <span
-                      className={
-                        status.running ? 'chip chip-ok' : 'chip chip-muted'
-                      }
-                    >
+                    <Badge variant={status.running ? 'ok' : 'secondary'}>
                       {status.running ? 'Running' : 'Stopped'}
-                    </span>
+                    </Badge>
                   ) : (
                     <span className="text-ink-muted">
                       {pending === 'start' ? 'Starting…' : 'Stopping…'}
@@ -222,10 +227,9 @@ export default function Relay() {
                   )}
                 </p>
               </div>
-              <button
-                type="button"
+              <Button
                 disabled={pending !== null}
-                className={status.running ? dangerButton : primaryButton}
+                variant={status.running ? 'destructive' : 'primary'}
                 onClick={() => {
                   void setRunning(!status.running)
                 }}
@@ -237,19 +241,21 @@ export default function Relay() {
                     : status.running
                       ? 'Stop relay'
                       : 'Start relay'}
-              </button>
+              </Button>
             </div>
 
-            <dl className="mt-6 grid gap-4 text-sm sm:grid-cols-2">
+            <dl className="surface-well grid gap-4 p-3 text-[13px] sm:grid-cols-2">
               <div>
-                <dt className="font-medium">Configured address</dt>
-                <dd className="mt-1 text-ink-muted">
-                  <code className="font-mono">{relayOrigin(status)}</code>
+                <dt className="text-xs text-ink-muted">Configured address</dt>
+                <dd className="mt-1">
+                  <code className="rounded-control border border-border-subtle bg-surface-sunken px-1.5 py-0.5 font-mono text-xs tabular-nums">
+                    {relayOrigin(status)}
+                  </code>
                 </dd>
               </div>
               <div>
-                <dt className="font-medium">Network exposure</dt>
-                <dd className="mt-1 text-ink-muted">
+                <dt className="text-xs text-ink-muted">Network exposure</dt>
+                <dd className="mt-1">
                   {isLoopback(status.bindAddress)
                     ? 'Loopback only'
                     : 'Non-loopback, authentication required by the relay core'}
@@ -257,35 +263,29 @@ export default function Relay() {
               </div>
             </dl>
 
-            <h3 className="mt-6 text-sm font-medium">
+            <h3 className="text-xs font-medium text-ink-muted">
               Configured path prefixes
             </h3>
             {status.prefixes.length === 0 ? (
-              <p className="mt-2 text-sm text-ink-muted">
+              <p className="mt-2 text-[13px] text-ink-muted">
                 No path prefixes are configured.
               </p>
             ) : (
-              <ul className="mt-2 space-y-2">
+              <ul className="space-y-1.5">
                 {status.prefixes.map((prefix) => (
                   <li key={prefix}>
-                    <code className="font-mono text-sm">{prefix}</code>
+                    <code className="font-mono text-xs">{prefix}</code>
                   </li>
                 ))}
               </ul>
             )}
-          </section>
+          </Card>
 
-          <section
-            className="panel p-6"
-            aria-labelledby="relay-reasoning-heading"
-          >
-            <h2
-              id="relay-reasoning-heading"
-              className="text-base font-semibold"
-            >
+          <Card role="region" aria-labelledby="relay-reasoning-heading">
+            <CardTitle id="relay-reasoning-heading">
               Default reasoning budget
-            </h2>
-            <p className="mt-1 text-sm text-ink-muted">
+            </CardTitle>
+            <p className="mt-1 text-[13px] text-ink-muted">
               Applied when neither the inbound request nor the matched routing
               rule sets a reasoning budget. Precedence: request field &gt;
               per-route override &gt; default.
@@ -301,13 +301,13 @@ export default function Relay() {
                 <div>
                   <label
                     htmlFor="relay-default-reasoning-mode"
-                    className="block text-sm font-medium"
+                    className="block text-[13px] font-medium"
                   >
                     Default mode
                   </label>
-                  <select
+                  <Select
                     id="relay-default-reasoning-mode"
-                    className={fieldClass}
+                    className="mt-1"
                     value={reasoningMode}
                     disabled={savingSettings}
                     onChange={(event) => {
@@ -319,20 +319,20 @@ export default function Relay() {
                     <option value="none">None (pass through)</option>
                     <option value="effort">Categorical effort</option>
                     <option value="budget-tokens">Token budget</option>
-                  </select>
+                  </Select>
                 </div>
 
                 {reasoningMode === 'effort' && (
                   <div>
                     <label
                       htmlFor="relay-default-reasoning-effort"
-                      className="block text-sm font-medium"
+                      className="block text-[13px] font-medium"
                     >
                       Effort level
                     </label>
-                    <select
+                    <Select
                       id="relay-default-reasoning-effort"
-                      className={fieldClass}
+                      className="mt-1"
                       value={reasoningEffort}
                       disabled={savingSettings}
                       onChange={(event) => {
@@ -348,7 +348,7 @@ export default function Relay() {
                           {effort}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
                 )}
 
@@ -356,17 +356,17 @@ export default function Relay() {
                   <div>
                     <label
                       htmlFor="relay-default-reasoning-tokens"
-                      className="block text-sm font-medium"
+                      className="block text-[13px] font-medium"
                     >
                       Thinking token budget
                     </label>
-                    <input
+                    <Input
                       id="relay-default-reasoning-tokens"
                       type="number"
                       min="0"
                       max={MAX_BUDGET_TOKENS}
                       step="1"
-                      className={fieldClass}
+                      className="mt-1"
                       value={reasoningTokens}
                       disabled={savingSettings}
                       onChange={(event) => {
@@ -379,10 +379,10 @@ export default function Relay() {
                 )}
               </div>
 
-              <div className="rounded-md border border-border p-4">
+              <div className="surface-well p-3">
                 <label
                   htmlFor="relay-allow-managed-api-keys"
-                  className="flex items-start gap-3 text-sm"
+                  className="flex items-start gap-3 text-[13px]"
                 >
                   <input
                     id="relay-allow-managed-api-keys"
@@ -403,25 +403,26 @@ export default function Relay() {
                     <span className="mt-1 block text-ink-muted">
                       Off by default (environment variables only). When enabled,
                       starting the desktop relay resolves uncovered routing
-                      rules from CredentialStore API-key accounts (Gemini CLI
-                      and Claude Code) pinned to each vendor&apos;s official
-                      HTTPS host. By default (Auto) every registered API-key
-                      account of a rule&apos;s provider is a relay target; a
-                      provider pinned on the Accounts page relays only its
-                      pinned account. Vendor OAuth homes are never extracted,
-                      and headless <code>cam-relay</code> refuses this setting.
+                      rules from CredentialStore API-key accounts (Claude Code,
+                      plus any previously stored Gemini API-key accounts) pinned
+                      to each vendor&apos;s official HTTPS host. By default
+                      (Auto) every registered API-key account of a rule&apos;s
+                      provider is a relay target; a provider pinned on the
+                      Accounts page relays only its pinned account. Vendor OAuth
+                      homes are never extracted, and headless{' '}
+                      <code>cam-relay</code> refuses this setting.
                     </span>
                   </span>
                 </label>
               </div>
 
-              <button
+              <Button
                 type="submit"
                 disabled={savingSettings || settingsLoadFailed}
-                className={primaryButton}
+                variant="primary"
               >
                 {savingSettings ? 'Saving…' : 'Save relay settings'}
-              </button>
+              </Button>
 
               {settingsError !== null && (
                 <p className="notice notice-danger" role="alert">
@@ -429,12 +430,12 @@ export default function Relay() {
                 </p>
               )}
               {settingsStatus !== null && (
-                <p className="text-sm text-ink-muted" role="status">
+                <p className="text-[13px] text-ink-muted" role="status">
                   {settingsStatus}
                 </p>
               )}
             </form>
-          </section>
+          </Card>
         </div>
       )}
     </>

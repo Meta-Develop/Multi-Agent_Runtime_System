@@ -1108,9 +1108,11 @@ stay on the host. The relay holds the existing access token for at most one
 hour and refuses expired or replaced material. An assignment must fit inside
 that deadline. The relay leaves refresh to the host CAM lifecycle and carries
 Claude Code's version header, capability header and native Messages query
-through both hops. The relay also allows `claude-haiku-4-5-20251001` even when
-it is absent from the host catalog, so the pinned native client can make its
-tool-free auxiliary request. The guest broker checks the auxiliary request's
+through both hops. The relay also allows the single auxiliary model the host
+catalog designates (an `overflow`-section entry with no thinking or effort
+levels) even when it is not selectable, so the pinned native client can make
+its tool-free auxiliary request; with no designated auxiliary model it admits
+only selectable models and never a hardcoded slug. The guest broker checks the auxiliary request's
 shape (including refusing tools); the host relay's model allowlist relies on
 that guest check and does not independently enforce the auxiliary shape.
 Primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
@@ -1633,17 +1635,18 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-26:
+Qualification evidence as of 2026-12-26, with the P0 plan marked separately:
 
 | Item | State |
 | --- | --- |
+| macOS P0 plan | Lima is the standard prerequisite. Desktop onboarding will install Lima and automatically provision `mars-runtime` with per-task systemd/cgroup v2 isolation and a host credential and proxy relay. Existing `mars-linux` VMs will remain discoverable and selectable with `--vm mars-linux`. |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
-| Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
+| Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | **Deferred beyond P0.** Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
 | Scripted Lima route (arm64 Mac) | **Qualified for Claude Code (`2.1.352`)** on `ba441f1a` (`2026-12-26`). `mars doctor` passed exit `0`; goal-driven run (`qual-macos-1222-r12`, Run 1) and bare-instruction dispatch (`o2-1798257566649-1599005-0`, Run 2) both finalized `succeeded` / `accepted` / `publishable`; 3-lens independent review accepted in both runs (`required_accepts: 3`, `validated_accepts: 3`, `rejected_lenses: 0`); candidate patches collected from macOS host; Run 1's candidate patch applied cleanly, `python3 -B -m unittest` passed `6/6` tests before and after `--no-ff` merge; host `.local-host-link` dangling symlink preserved untouched; zero residual `mars-*` systemd units after both runs. See receipt below. |
 | Scripted Lima route (arm64 Mac), Antigravity CLI | **Qualified for managed writable `agy` `1.6.0`** on `5cc00010` (`2026-12-26`). `qual-agy-693-5cc0-r1` succeeded with an accepted, publishable `calc.py` candidate, complete usage accounting, 3/3 independent read-only auditor accepts, and zero residual `mars-*` units. See the [Antigravity CLI run receipt](live-runtime-evidence.md#antigravity-cli-managed-writable-qualification-693). Cursor managed writable qualification remains pending (#693). |
 | Manual VM and SSH runbooks | Documented. Live evidence above covers scripted Lima. |
-| Embedded Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
+| Embedded Linux guest containment on a Mac (arm64 or x86_64) | **Optional future work outside P0 release gates.** Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 
@@ -1682,6 +1685,13 @@ Executed on `2026-12-26` against MARS `0.4.0` at commit `ba441f1a56aa022f1a34ef9
 - Residual units: `0 loaded units listed`.
 
 ### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
+
+**P0 scope.** macOS standardizes on [Lima](#scripted-lima-helpers). Until
+automatic provisioning adopts the shared `mars-runtime` default, both
+`mars-macos-setup.py` and `mars-macos-run.py` default to `mars-linux`.
+The embedded `Virtualization.framework` VM remains dormant. Phase 5v-e
+signing, notarization and live signed guest qualification are optional future
+work and do not gate P0.
 
 - Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
   `mars-linux` bridge (`crates/mars/src/macos_vm_bridge.rs`) is active or when

@@ -1256,12 +1256,12 @@ fn budget_integration_auditor_admission_refusal_reaches_typed_child_and_final_re
 
 #[test]
 fn budget_integration_cost_enforcement_refuses_missing_model_pricing_before_launch() {
-    assert_unpriced_dispatch_refused(FRONTIER_PROFILE_MODEL);
+    assert_unpriced_dispatch_refused(FRONTIER_PROFILE_MODEL, "budget-missing-pricing");
 }
 
 #[test]
 fn pricing_guard_required_codex_model_without_pricing_refuses_before_runner_invocation() {
-    assert_unpriced_dispatch_refused(FRONTIER_PROFILE_MODEL);
+    assert_unpriced_dispatch_refused(FRONTIER_PROFILE_MODEL, "pricing-guard-missing-pricing");
 }
 
 #[test]
@@ -1282,7 +1282,10 @@ fn operator_pricing_template_refuses_synthetic_placeholder_rates() {
     assert!(format!("{error:#}").contains("model_pricing is invalid"));
 }
 
-fn assert_unpriced_dispatch_refused(model: &str) {
+/// `run_id` must be unique per caller: frozen run account bindings are
+/// process-global and keyed by run id, and each call observes its own fixture
+/// registry (a distinct execution authority).
+fn assert_unpriced_dispatch_refused(model: &str, run_id: &str) {
     let _capability = install_budget_fixture_models();
     let (temp, repo_path) = injected_repository();
     let assignment = injected_assignment(false);
@@ -1312,7 +1315,7 @@ fn assert_unpriced_dispatch_refused(model: &str) {
         }
     }
     let budget = injected_run_budget(None, Some(100), None, Some(1.0), 50, 50);
-    let options = injected_options(&repo_path, temp.path(), "budget-missing-pricing");
+    let options = injected_options(&repo_path, temp.path(), run_id);
     let mut invocations = 0usize;
     let mut runner = |_command: &ExternalAgentCommand| {
         invocations = invocations.saturating_add(1);
@@ -1511,7 +1514,13 @@ fn exercise_researcher_parent_review_evidence_gate(case: &str) {
         AgentRole::Researcher,
         plan.role_models[&AgentRole::ChildOrchestrator].clone(),
     );
-    let options = injected_options(&repo_path, temp.path(), "research-evidence-gate");
+    // One run id per case: frozen run account bindings are process-global and
+    // keyed by run id, while each case observes its own fixture registry.
+    let options = injected_options(
+        &repo_path,
+        temp.path(),
+        &format!("research-evidence-gate-{case}"),
+    );
     let _prior = bind_priced_budget_fixture_prior(&repo_path).expect("bind fixture prior");
     let _selection = crate::supervise::scheduler::install_selected_researcher_budget_fixture(
         &plan,
@@ -3576,19 +3585,20 @@ fn placeholder_zero_catalog_fails_closed_for_paid_usd_ceilings() {
         crate::llm::provider::DEFAULT_MODEL_PRICING_CATALOG_NOTICE
     );
     assert!(catalog.notice.contains("not vendor list prices"));
-    for model in ["gpt-5.6-sol", "gpt-5.6-luna", "fake"] {
-        let resolved =
-            crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model).expect(model);
-        assert_eq!(resolved.pricing.input_usd_per_million_tokens, 0.0);
-        assert_eq!(resolved.pricing.output_usd_per_million_tokens, 0.0);
-        assert_eq!(
-            resolved.provenance,
-            crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
+    let resolved =
+        crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), "fake").expect("fake");
+    assert_eq!(resolved.pricing.input_usd_per_million_tokens, 0.0);
+    assert_eq!(resolved.pricing.output_usd_per_million_tokens, 0.0);
+    assert_eq!(
+        resolved.provenance,
+        crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
+    );
+    for model in ["gpt-5.6-sol", "gpt-5.6-luna", "unknown-model"] {
+        assert!(
+            crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model).is_none(),
+            "{model} must not have a built-in default price"
         );
     }
-    assert!(
-        crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), "unknown-model").is_none()
-    );
 
     let hard_ceiling = injected_run_budget(None, Some(100), None, Some(2.0), 50, 50);
     for runtime in [
@@ -3722,16 +3732,8 @@ fn assert_catalog_model_settlement(model: &str, rate: Option<f64>, expected_cost
         operator_pricing::synthetic_ledger(&plan, &mut ledger);
     }
     let catalog_default = crate::llm::provider::resolve_model_pricing(&BTreeMap::new(), model);
-    if model == "unknown-model" {
-        assert!(catalog_default.is_none());
-    } else {
-        let catalog_default = catalog_default.expect("catalog placeholder");
-        assert_eq!(catalog_default.pricing.input_usd_per_million_tokens, 0.0);
-        assert_eq!(
-            catalog_default.provenance,
-            crate::llm::provider::ModelPricingProvenance::ProjectPolicyDefault
-        );
-    }
+    // The built-in catalog carries only the deterministic fake placeholder.
+    assert_eq!(catalog_default.is_some(), model == "fake", "{model}");
     let temp = tempfile::tempdir().expect("command root");
     let mut command = ExternalAgentCommand::codex(
         "unused",

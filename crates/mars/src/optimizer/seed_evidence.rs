@@ -56,7 +56,23 @@ pub struct SeedObservation {
     pub note: Option<String>,
 }
 
+#[cfg(test)]
+fn shipped_seed_evidence_json() -> &'static str {
+    include_str!("../../tests/fixtures/model-data/seed-evidence-fixture.json")
+}
+
+#[cfg(not(test))]
+fn shipped_seed_evidence_json() -> &'static str {
+    SHIPPED_SEED_EVIDENCE_JSON
+}
+
 pub fn load_shipped_seed_evidence() -> Result<SeedEvidenceDocument, OptimizerError> {
+    parse_seed_evidence(shipped_seed_evidence_json())
+}
+
+/// Parses the shipped baseline directly so tests can guard the real JSON.
+#[cfg(test)]
+pub(crate) fn load_production_seed_evidence() -> Result<SeedEvidenceDocument, OptimizerError> {
     parse_seed_evidence(SHIPPED_SEED_EVIDENCE_JSON)
 }
 
@@ -77,11 +93,6 @@ impl SeedEvidenceDocument {
                 "unsupported seed evidence schema '{}'",
                 self.schema
             )));
-        }
-        if self.observations.is_empty() {
-            return Err(OptimizerError::invalid(
-                "seed evidence must contain at least one observation",
-            ));
         }
         for observation in &self.observations {
             observation.validate()?;
@@ -236,6 +247,14 @@ mod tests {
     }
 
     #[test]
+    fn production_seed_evidence_baseline_is_empty() {
+        let document = load_production_seed_evidence().expect("production seed evidence");
+        assert_eq!(document.schema, SEED_EVIDENCE_SCHEMA);
+        assert!(document.note.contains("Data, not policy"));
+        assert!(document.observations.is_empty());
+    }
+
+    #[test]
     fn role_model_table_fails_closed_as_seed_evidence() {
         let error = parse_seed_evidence(
             r#"{
@@ -263,8 +282,21 @@ mod tests {
                 "observations": []
             }"#,
         )
-        .expect_err("empty observations");
-        assert!(empty.to_string().contains("at least one observation"));
+        .expect("empty observations are a valid baseline");
+        assert!(empty.observations.is_empty());
+        assert!(empty.feature_bags().expect("feature bags").is_empty());
+
+        let empty_with_rules = parse_seed_evidence(
+            r#"{
+                "schema": "mars.optimizer.seed-evidence.v0",
+                "observations": [],
+                "role_models": {"worker": "any"}
+            }"#,
+        )
+        .expect_err("role_models must fail closed even when empty");
+        assert!(empty_with_rules
+            .to_string()
+            .contains("not a valid observation document"));
 
         let wrong_schema = parse_seed_evidence(
             r#"{

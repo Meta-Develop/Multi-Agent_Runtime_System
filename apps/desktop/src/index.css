@@ -1,49 +1,151 @@
 @import 'tailwindcss';
 
-@theme {
-  --color-surface: oklch(0.995 0 0);
-  --color-surface-raised: oklch(0.99 0.003 265);
-  --color-surface-sunken: oklch(0.97 0.004 265);
-  --color-border-subtle: oklch(0.86 0.01 265);
-  --color-ink: oklch(0.18 0.016 265);
-  --color-ink-muted: oklch(0.36 0.016 265);
-  --color-accent: oklch(0.48 0.14 255);
-  --color-danger: oklch(0.44 0.16 25);
-  --color-warn: oklch(0.42 0.12 75);
-  --color-ok: oklch(0.38 0.11 155);
-  --color-provider-claude-code: oklch(0.55 0.15 48);
-  --color-provider-codex-cli: oklch(0.48 0.12 165);
-  --color-provider-gemini-cli: oklch(0.5 0.15 260);
-  --color-provider-grok-cli: oklch(0.26 0.008 265);
-  --color-provider-cursor: oklch(0.42 0.12 300);
-  --radius-panel: 0.5rem;
-  --radius-control: 0.375rem;
+/*
+ * Design tokens: a near-achromatic, three-tier depth system (Linear / Cursor /
+ * macOS Pro discipline). Chrome (window frame + sidebar) sits recessed behind
+ * the elevated workspace sheet; cards and wells layer on top of the sheet with
+ * crisp hairlines. Colour is reserved for real semantics: OK, warning, danger,
+ * the restrained focus ring and provider identity. `accent` is the monochrome
+ * ink used by primary actions. Light values live in `@theme`; dark values
+ * re-assign the same custom properties for the OS preference and for an
+ * explicit `data-theme='dark'` (see src/lib/theme.ts).
+ */
+@theme static {
+  --color-surface: oklch(0.962 0.002 260);
+  --color-surface-chrome: oklch(0.962 0.002 260);
+  --color-surface-sheet: oklch(1 0 0);
+  --color-surface-card: oklch(1 0 0);
+  --color-surface-elevated: oklch(1 0 0);
+  --color-surface-raised: oklch(0.976 0.002 260);
+  --color-surface-sunken: oklch(0.96 0.002 260);
+  --color-surface-well: oklch(0.972 0.002 260);
+  --color-border-subtle: oklch(0 0 0 / 0.075);
+  --color-border-strong: oklch(0 0 0 / 0.14);
+  --color-border-sheet: oklch(0 0 0 / 0.075);
+  --color-nav-active: oklch(0 0 0 / 0.065);
+  --color-nav-active-border: transparent;
+  --color-ink: oklch(0.18 0 0);
+  --color-ink-muted: oklch(0.42 0 0);
+  --color-ink-subtle: oklch(0.5 0 0);
+  --color-accent: oklch(0.2 0 0);
+  --color-accent-foreground: oklch(0.99 0 0);
+  --color-focus: oklch(0.55 0.13 255);
+  --color-danger: oklch(0.5 0.2 25);
+  --color-warn: oklch(0.47 0.12 70);
+  --color-ok: oklch(0.45 0.13 155);
+  --color-provider-claude-code: oklch(0.58 0.17 45);
+  --color-provider-codex-cli: oklch(0.52 0.13 165);
+  --color-provider-grok-cli: oklch(0.3 0 0);
+  --color-provider-cursor: oklch(0.5 0.19 305);
+  --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.03);
+  --shadow-card: 0 1px 2px oklch(0 0 0 / 0.04), 0 0 0 1px oklch(0 0 0 / 0.055);
+  --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.04), 0 0 0 0.5px oklch(0 0 0 / 0.02);
+  --shadow-sheet:
+    0 1px 2px 0 oklch(0 0 0 / 0.05), 0 4px 16px -6px oklch(0 0 0 / 0.08);
+  --radius-sheet: 0.875rem;
+  --radius-panel: 0.75rem;
+  --radius-inner: 0.5rem;
+  --radius-control: 0.4375rem;
+  --font-mono:
+    ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono',
+    monospace;
+}
+
+/* Inline chevron used by native selects (stroke colour cannot read tokens). */
+:root {
+  --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%2371717a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
 }
 
 @media (prefers-color-scheme: dark) {
-  @theme {
-    --color-surface: oklch(0.2 0.01 265);
-    --color-surface-raised: oklch(0.24 0.012 265);
-    --color-surface-sunken: oklch(0.16 0.01 265);
-    --color-border-subtle: oklch(0.4 0.016 265);
-    --color-ink: oklch(0.96 0.008 265);
-    --color-ink-muted: oklch(0.8 0.014 265);
-    --color-accent: oklch(0.78 0.12 255);
-    --color-danger: oklch(0.8 0.12 25);
-    --color-warn: oklch(0.84 0.1 80);
-    --color-ok: oklch(0.8 0.1 155);
-    --color-provider-claude-code: oklch(0.78 0.12 48);
-    --color-provider-codex-cli: oklch(0.76 0.11 165);
-    --color-provider-gemini-cli: oklch(0.76 0.12 260);
-    --color-provider-grok-cli: oklch(0.82 0.008 265);
-    --color-provider-cursor: oklch(0.78 0.1 300);
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --color-surface: oklch(0.118 0.003 260);
+    --color-surface-chrome: oklch(0.118 0.003 260);
+    --color-surface-sheet: oklch(0.152 0.004 260);
+    --color-surface-card: oklch(0.185 0.004 260);
+    --color-surface-elevated: oklch(0.225 0.005 260);
+    --color-surface-raised: oklch(0.178 0.004 260);
+    --color-surface-sunken: oklch(0.138 0.004 260);
+    --color-surface-well: oklch(0.132 0.003 260);
+    --color-border-subtle: oklch(1 0 0 / 0.08);
+    --color-border-strong: oklch(1 0 0 / 0.15);
+    --color-border-sheet: oklch(1 0 0 / 0.08);
+    --color-nav-active: oklch(1 0 0 / 0.09);
+    --color-nav-active-border: transparent;
+    --color-ink: oklch(0.975 0 0);
+    --color-ink-muted: oklch(0.78 0 0);
+    --color-ink-subtle: oklch(0.68 0 0);
+    --color-accent: oklch(0.97 0 0);
+    --color-accent-foreground: oklch(0.18 0 0);
+    --color-focus: oklch(0.72 0.12 255);
+    --color-danger: oklch(0.76 0.16 25);
+    --color-warn: oklch(0.83 0.13 80);
+    --color-ok: oklch(0.79 0.15 155);
+    --color-provider-claude-code: oklch(0.78 0.13 48);
+    --color-provider-codex-cli: oklch(0.78 0.12 165);
+    --color-provider-grok-cli: oklch(0.85 0 0);
+    --color-provider-cursor: oklch(0.79 0.12 300);
+    --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
+    --shadow-card: 0 1px 2px oklch(0 0 0 / 0.3), 0 0 0 1px oklch(1 0 0 / 0.08);
+    --shadow-sm:
+      0 1px 2px 0 oklch(0 0 0 / 0.35), 0 0 0 0.5px oklch(1 0 0 / 0.03);
+    --shadow-sheet:
+      inset 0 1px 0 oklch(1 0 0 / 0.06), 0 1px 3px 0 oklch(0 0 0 / 0.4),
+      0 8px 24px -8px oklch(0 0 0 / 0.35);
+    --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a1a1aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
   }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-surface: oklch(0.118 0.003 260);
+  --color-surface-chrome: oklch(0.118 0.003 260);
+  --color-surface-sheet: oklch(0.152 0.004 260);
+  --color-surface-card: oklch(0.185 0.004 260);
+  --color-surface-elevated: oklch(0.225 0.005 260);
+  --color-surface-raised: oklch(0.178 0.004 260);
+  --color-surface-sunken: oklch(0.138 0.004 260);
+  --color-surface-well: oklch(0.132 0.003 260);
+  --color-border-subtle: oklch(1 0 0 / 0.08);
+  --color-border-strong: oklch(1 0 0 / 0.15);
+  --color-border-sheet: oklch(1 0 0 / 0.08);
+  --color-nav-active: oklch(1 0 0 / 0.09);
+  --color-nav-active-border: transparent;
+  --color-ink: oklch(0.975 0 0);
+  --color-ink-muted: oklch(0.78 0 0);
+  --color-ink-subtle: oklch(0.68 0 0);
+  --color-accent: oklch(0.97 0 0);
+  --color-accent-foreground: oklch(0.18 0 0);
+  --color-focus: oklch(0.72 0.12 255);
+  --color-danger: oklch(0.76 0.16 25);
+  --color-warn: oklch(0.83 0.13 80);
+  --color-ok: oklch(0.79 0.15 155);
+  --color-provider-claude-code: oklch(0.78 0.13 48);
+  --color-provider-codex-cli: oklch(0.78 0.12 165);
+  --color-provider-grok-cli: oklch(0.85 0 0);
+  --color-provider-cursor: oklch(0.79 0.12 300);
+  --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
+  --shadow-card: 0 1px 2px oklch(0 0 0 / 0.3), 0 0 0 1px oklch(1 0 0 / 0.08);
+  --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.35), 0 0 0 0.5px oklch(1 0 0 / 0.03);
+  --shadow-sheet:
+    inset 0 1px 0 oklch(1 0 0 / 0.06), 0 1px 3px 0 oklch(0 0 0 / 0.4),
+    0 8px 24px -8px oklch(0 0 0 / 0.35);
+  --chevron-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a1a1aa' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5l3-3'/%3E%3C/svg%3E");
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 html,
 body,
 #root {
   height: 100%;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
 }
 
 body {
@@ -53,10 +155,98 @@ body {
     ui-sans-serif,
     system-ui,
     -apple-system,
+    'Segoe UI Variable',
     'Segoe UI',
+    Inter,
     Roboto,
     'Noto Sans JP',
     sans-serif;
+  font-feature-settings:
+    'cv11' 1,
+    'ss01' 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: color-mix(in oklch, var(--color-focus) 24%, transparent);
+}
+
+/* Crisp, consistent keyboard focus. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  /*
+   * Programmatic focus targets (the main landmark, status and alert banners)
+   * use tabindex="-1" and are focused from script. Chromium reports those as
+   * :focus-visible, which painted a heavy box around the whole region. Interactive
+   * controls keep their ring; only non-interactive containers are exempt.
+   */
+  :where(
+      div,
+      section,
+      main,
+      article,
+      aside,
+      header,
+      p,
+      h1,
+      h2,
+      h3,
+      h4,
+      ul,
+      ol
+    )[tabindex='-1']:focus-visible {
+    outline: none;
+  }
+}
+
+/* Numbers align in metrics, tables and quota readouts. */
+.tnum,
+time,
+.data-table td,
+.accounts-table td,
+[role='progressbar'] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sleek custom scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--color-border-strong);
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ink-subtle);
+  background-clip: content-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }
 
 .skip-link {
@@ -65,20 +255,55 @@ body {
   left: 0.5rem;
   z-index: 50;
   transform: translateY(-200%);
-  border: 2px solid var(--color-accent);
+  border: 2px solid var(--color-focus);
   border-radius: var(--radius-control);
-  background: var(--color-surface);
+  background: var(--color-surface-card);
   padding: 0.5rem 0.75rem;
+  box-shadow: var(--shadow-sm);
 }
 
 .skip-link:focus {
   transform: translateY(0);
 }
 
-@media (max-width: 1024px) {
+@media (width < 64rem) {
   .app-page {
     padding: 1rem;
   }
+}
+
+/* Flat, theme-aware meters instead of the platform default gauge. */
+meter {
+  appearance: none;
+  height: 0.375rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-surface-sunken);
+}
+
+meter::-webkit-meter-bar {
+  height: 0.375rem;
+  border: 0;
+  border-radius: 999px;
+  background: var(--color-surface-sunken);
+}
+
+meter::-webkit-meter-optimum-value,
+meter::-webkit-meter-suboptimum-value,
+meter::-webkit-meter-even-less-good-value {
+  border-radius: 999px;
+  background: var(--color-ink-muted);
+}
+
+meter::-moz-meter-bar {
+  border-radius: 999px;
+  background: var(--color-ink-muted);
+}
+
+/* Tabular numerals with tight tracking for headline metrics. */
+.metric {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
 @layer components {
@@ -90,10 +315,6 @@ body {
     --provider-color: var(--color-provider-codex-cli);
   }
 
-  [data-provider='gemini-cli'] {
-    --provider-color: var(--color-provider-gemini-cli);
-  }
-
   [data-provider='grok-cli'] {
     --provider-color: var(--color-provider-grok-cli);
   }
@@ -103,20 +324,23 @@ body {
   }
 
   .app-canvas {
-    background: var(--color-surface);
+    background: var(--color-surface-sheet);
   }
 
   .app-page {
     box-sizing: border-box;
-    min-height: 100%;
+    flex: 1 0 auto;
     margin: 0;
-    padding: 1.75rem 2rem 2.5rem;
+    padding: 1.5rem 2rem 2.5rem;
     background: transparent;
   }
 
   .provider-block {
+    position: relative;
     padding-left: 1rem;
-    box-shadow: inset 3px 0 0 var(--provider-color, var(--color-border-subtle));
+    box-shadow:
+      inset 2px 0 0 var(--provider-color, var(--color-border-subtle)),
+      var(--shadow-xs);
   }
 
   .provider-mark {
@@ -129,63 +353,73 @@ body {
     border: 1px solid
       color-mix(
         in oklch,
-        var(--provider-color, var(--color-border-subtle)) 45%,
+        var(--provider-color, var(--color-border-subtle)) 40%,
         var(--color-border-subtle)
       );
     border-radius: var(--radius-control);
     background: color-mix(
       in oklch,
-      var(--provider-color, var(--color-surface)) 14%,
-      var(--color-surface)
+      var(--provider-color, var(--color-surface-card)) 13%,
+      var(--color-surface-card)
     );
     color: var(--provider-color, var(--color-ink));
     font-size: 0.75rem;
-    font-weight: 700;
+    font-weight: 600;
+    letter-spacing: -0.01em;
   }
 
   .provider-chip {
     display: inline-flex;
     align-items: center;
-    border: 1px solid
-      color-mix(
-        in oklch,
-        var(--provider-color, var(--color-border-subtle)) 42%,
-        var(--color-border-subtle)
-      );
+    border: 0;
     border-radius: 999px;
     background: color-mix(
       in oklch,
-      var(--provider-color, var(--color-surface)) 12%,
-      var(--color-surface)
+      var(--provider-color, var(--color-ink)) 12%,
+      transparent
     );
-    padding: 0.125rem 0.5rem;
+    padding: 0.0625rem 0.5rem;
     color: var(--provider-color, var(--color-ink));
     font-size: 0.75rem;
-    font-weight: 600;
+    font-weight: 500;
     line-height: 1.15;
     white-space: nowrap;
   }
 
   .provider-row {
-    box-shadow: inset 3px 0 0 var(--provider-color, var(--color-border-subtle));
+    box-shadow: inset 2px 0 0 var(--provider-color, var(--color-border-subtle));
   }
 
   .btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid var(--color-border-subtle);
+    gap: 0.375rem;
+    border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-control);
-    background: var(--color-surface);
-    padding: 0.375rem 0.75rem;
+    background: var(--color-surface-card);
+    padding: 0.3125rem 0.75rem;
     color: var(--color-ink);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
     line-height: 1.25rem;
     white-space: nowrap;
+    box-shadow: var(--shadow-xs);
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      box-shadow 120ms ease,
+      transform 120ms ease;
   }
 
   .btn:hover:not(:disabled) {
+    border-color: var(--color-ink-subtle);
     background: var(--color-surface-raised);
+  }
+
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+    box-shadow: none;
   }
 
   .btn:disabled {
@@ -193,31 +427,22 @@ body {
     opacity: 0.5;
   }
 
-  .btn:focus-visible,
-  .field:focus-visible {
-    outline: 2px solid var(--color-accent);
-    outline-offset: 2px;
-  }
-
   .btn-primary {
-    border-color: color-mix(
-      in oklch,
-      var(--color-accent) 42%,
-      var(--color-border-subtle)
-    );
-    background: color-mix(
-      in oklch,
-      var(--color-accent) 14%,
-      var(--color-surface)
-    );
-    color: var(--color-accent);
-    font-weight: 600;
+    border-color: var(--color-accent);
+    background: var(--color-accent);
+    color: var(--color-accent-foreground);
+    font-weight: 500;
   }
 
   .btn-primary:hover:not(:disabled) {
+    border-color: color-mix(
+      in oklch,
+      var(--color-accent) 85%,
+      var(--color-surface)
+    );
     background: color-mix(
       in oklch,
-      var(--color-accent) 20%,
+      var(--color-accent) 85%,
       var(--color-surface)
     );
   }
@@ -225,34 +450,49 @@ body {
   .btn-danger {
     border-color: color-mix(
       in oklch,
-      var(--color-danger) 40%,
+      var(--color-danger) 35%,
       var(--color-border-subtle)
     );
-    background: color-mix(
-      in oklch,
-      var(--color-danger) 10%,
-      var(--color-surface)
-    );
+    background: var(--color-surface-card);
     color: var(--color-danger);
   }
 
   .btn-danger:hover:not(:disabled) {
+    border-color: var(--color-danger);
     background: color-mix(
       in oklch,
-      var(--color-danger) 16%,
-      var(--color-surface)
+      var(--color-danger) 8%,
+      var(--color-surface-card)
     );
   }
 
   .field {
     width: 100%;
-    border: 1px solid var(--color-border-subtle);
+    border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-control);
-    background: var(--color-surface);
-    padding: 0.375rem 0.75rem;
+    background: var(--color-surface-card);
+    padding: 0.3125rem 0.625rem;
     color: var(--color-ink);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     line-height: 1.25rem;
+    box-shadow: var(--shadow-xs);
+    transition:
+      border-color 120ms ease,
+      box-shadow 120ms ease;
+  }
+
+  .field:hover:not(:disabled) {
+    border-color: var(--color-ink-subtle);
+  }
+
+  .field::placeholder {
+    color: var(--color-ink-subtle);
+  }
+
+  .field:focus-visible {
+    border-color: var(--color-focus);
+    outline: 2px solid color-mix(in oklch, var(--color-focus) 35%, transparent);
+    outline-offset: 0;
   }
 
   .field:disabled {
@@ -260,38 +500,56 @@ body {
     opacity: 0.5;
   }
 
+  /* Crisp, uniform chevron instead of the raw platform arrow. */
+  select.field {
+    appearance: none;
+    padding-right: 2rem;
+    background-image: var(--chevron-image);
+    background-repeat: no-repeat;
+    background-position: right 0.625rem center;
+    background-size: 0.75rem 0.75rem;
+    text-overflow: ellipsis;
+  }
+
+  select.field[multiple],
+  select.field[size]:not([size='1']) {
+    padding-right: 0.625rem;
+    background-image: none;
+  }
+
   .panel {
-    border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-panel);
-    background: var(--color-surface);
+    background: var(--color-surface-card);
+    box-shadow: var(--shadow-card);
   }
 
   .table-frame {
     overflow-x: auto;
-    border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-panel);
-    background: var(--color-surface);
+    background: var(--color-surface-card);
+    box-shadow: var(--shadow-card);
   }
 
   .notice {
     border: 1px solid var(--color-border-subtle);
     border-radius: var(--radius-control);
-    background: var(--color-surface-raised);
-    padding: 0.75rem;
-    font-size: 0.875rem;
-    line-height: 1.4;
+    background: var(--color-surface-card);
+    padding: 0.625rem 0.75rem;
+    font-size: 0.8125rem;
+    line-height: 1.5;
   }
 
   .notice-danger {
     border-color: color-mix(
       in oklch,
-      var(--color-danger) 38%,
+      var(--color-danger) 25%,
       var(--color-border-subtle)
     );
+    border-left: 3px solid var(--color-danger);
     background: color-mix(
       in oklch,
-      var(--color-danger) 8%,
-      var(--color-surface)
+      var(--color-danger) 6%,
+      var(--color-surface-card)
     );
     color: var(--color-ink);
   }
@@ -299,90 +557,92 @@ body {
   .notice-warn {
     border-color: color-mix(
       in oklch,
-      var(--color-warn) 38%,
+      var(--color-warn) 25%,
       var(--color-border-subtle)
     );
-    background: color-mix(in oklch, var(--color-warn) 8%, var(--color-surface));
+    border-left: 3px solid var(--color-warn);
+    background: color-mix(
+      in oklch,
+      var(--color-warn) 7%,
+      var(--color-surface-card)
+    );
   }
 
   .notice-empty {
     border-style: dashed;
+    border-color: var(--color-border-strong);
     background: transparent;
+    box-shadow: none;
     color: var(--color-ink-muted);
   }
 
   .chip {
     display: inline-flex;
     align-items: center;
-    border: 1px solid var(--color-border-subtle);
+    gap: 0.25rem;
+    border: 0;
     border-radius: 999px;
-    background: var(--color-surface);
-    padding: 0.125rem 0.5rem;
-    color: var(--color-ink);
+    background: color-mix(in oklch, var(--color-ink) 6%, transparent);
+    padding: 0.0625rem 0.5rem;
+    color: var(--color-ink-muted);
     font-size: 0.75rem;
-    font-weight: 600;
-    line-height: 1.15;
+    font-weight: 500;
+    line-height: 1.25;
     white-space: nowrap;
   }
 
   .chip-ok {
-    border-color: color-mix(
-      in oklch,
-      var(--color-ok) 35%,
-      var(--color-border-subtle)
-    );
-    background: color-mix(in oklch, var(--color-ok) 12%, var(--color-surface));
+    background: color-mix(in oklch, var(--color-ok) 12%, transparent);
     color: var(--color-ok);
   }
 
   .chip-warn {
-    border-color: color-mix(
-      in oklch,
-      var(--color-warn) 35%,
-      var(--color-border-subtle)
-    );
-    background: color-mix(
-      in oklch,
-      var(--color-warn) 12%,
-      var(--color-surface)
-    );
+    background: color-mix(in oklch, var(--color-warn) 14%, transparent);
     color: var(--color-warn);
   }
 
   .chip-accent {
-    border-color: color-mix(
-      in oklch,
-      var(--color-accent) 35%,
-      var(--color-border-subtle)
-    );
-    background: color-mix(
-      in oklch,
-      var(--color-accent) 12%,
-      var(--color-surface)
-    );
-    color: var(--color-accent);
+    background: var(--color-accent);
+    color: var(--color-accent-foreground);
   }
 
   .chip-muted {
+    background: color-mix(in oklch, var(--color-ink) 6%, transparent);
     color: var(--color-ink-muted);
     font-weight: 500;
+  }
+
+  /* Recessed well holding crisp, raised inner item cards. */
+  .surface-well {
+    border-radius: var(--radius-panel);
+    background: var(--color-surface-well);
+    padding: 0.375rem;
+    box-shadow: inset 0 0 0 1px var(--color-border-subtle);
+  }
+
+  .surface-well-item {
+    border: 1px solid
+      color-mix(in oklch, var(--color-border-subtle) 80%, transparent);
+    border-radius: var(--radius-inner);
+    background: var(--color-surface-card);
+    box-shadow: var(--shadow-xs);
   }
 
   .data-table {
     width: 100%;
     border-collapse: collapse;
     text-align: left;
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
   }
 
   .data-table thead th {
+    border-bottom: 1px solid var(--color-border-subtle);
     background: var(--color-surface-raised);
-    padding: 0.625rem 1rem 0.625rem 0;
+    padding: 0.5rem 1rem 0.5rem 0;
     color: var(--color-ink-muted);
     font-size: 0.75rem;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+    font-weight: 500;
+    letter-spacing: 0;
     white-space: nowrap;
   }
 
@@ -399,12 +659,21 @@ body {
 
   .data-table tbody th,
   .data-table tbody td {
-    padding: 0.7rem 1rem 0.7rem 0;
+    padding: 0.625rem 1rem 0.625rem 0;
     vertical-align: middle;
   }
 
   .data-table tbody tr {
     border-top: 1px solid var(--color-border-subtle);
+    transition: background-color 120ms ease;
+  }
+
+  .data-table tbody tr:first-child {
+    border-top: 0;
+  }
+
+  .data-table tbody tr:hover {
+    background: color-mix(in oklch, var(--color-ink) 2.5%, transparent);
   }
 }
 
@@ -457,13 +726,18 @@ body {
   white-space: nowrap;
 }
 
-.accounts-table tbody tr.is-active {
+.accounts-table tbody tr:hover {
+  background: color-mix(in oklch, var(--color-ink) 2.5%, transparent);
+}
+
+.accounts-table tbody tr.is-active,
+.accounts-table tbody tr.is-active:hover {
   background-color: color-mix(
     in oklch,
-    var(--provider-color, var(--color-ink)) 6%,
-    var(--color-surface)
+    var(--provider-color, var(--color-ink)) 5%,
+    var(--color-surface-card)
   );
-  box-shadow: inset 3px 0 0 var(--provider-color, var(--color-ink));
+  box-shadow: inset 2px 0 0 var(--provider-color, var(--color-ink));
 }
 
 .accounts-table tbody th {
@@ -487,8 +761,7 @@ body {
 }
 
 .fs-path {
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-family: var(--font-mono);
   overflow-wrap: anywhere;
   word-break: break-all;
   hyphens: none;

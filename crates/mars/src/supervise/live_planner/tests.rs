@@ -301,7 +301,8 @@ fn invalid_scopes_are_refused() {
 )]
 fn overlapping_deep_and_oversized_plans_are_refused() {
     const TWO_PARTS: &str = "- Fix foo.py.\n- Fix bar.py.";
-    let many = (0..=MAX_ASSIGNMENT_PATHS)
+    let many_count = MAX_ASSIGNMENT_PATHS.max(MAX_WORKERS);
+    let many = (0..=many_count)
         .map(|index| format!("many/file{index}.py"))
         .collect::<Vec<_>>();
     let extra = many
@@ -329,9 +330,20 @@ fn overlapping_deep_and_oversized_plans_are_refused() {
         ),
         "shared new file",
     );
-    let mut parent = node("parent", &["foo.py"], &[], &["fragment-001"]);
-    parent["child_assignments"] = json!([node("child", &["foo.py"], &[], &["fragment-001"])]);
-    refuse(BUG_GOAL, json!({"assignments": [parent]}), "too deep");
+    let exceeded_depth = planner_max_depth(&policy(&fixture.repo)) + 1;
+    let mut deep = node("leaf", &["foo.py"], &[], &["fragment-001"]);
+    for level in (1..exceeded_depth).rev() {
+        let mut ancestor = node(
+            &format!("level-{level}"),
+            &["foo.py"],
+            &[],
+            &["fragment-001"],
+        );
+        ancestor["child_assignments"] = json!([deep]);
+        deep = ancestor;
+    }
+    let depth_error = refuse(BUG_GOAL, json!({"assignments": [deep]}), "too deep");
+    assert!(depth_error.contains("max_depth"), "{depth_error}");
     let children = (0..=MAX_WORKERS)
         .map(|index| {
             node(
@@ -347,7 +359,10 @@ fn overlapping_deep_and_oversized_plans_are_refused() {
         json!({"assignments": children}),
         "too many Workers",
     );
-    let all = many.iter().map(String::as_str).collect::<Vec<_>>();
+    let all = many[..=MAX_ASSIGNMENT_PATHS]
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     let error = refuse(BUG_GOAL, reply(&all, &[]), "too many files");
     assert!(error.contains("more than 16 files"), "{error}");
 
@@ -646,7 +661,7 @@ fn with_planner<T>(
     limits: RunBudgetLimits,
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
-    use_planner: impl FnOnce(&mut CodexLivePlanner<'_>, &RunBudgetLedger) -> T,
+    use_planner: impl FnOnce(&mut RuntimeLivePlanner<'_>, &RunBudgetLedger) -> T,
 ) -> (T, RunBudgetReport) {
     let launch = LivePlannerLaunch {
         repo,
@@ -654,6 +669,7 @@ fn with_planner<T>(
         goal,
         runtime: Some(SupervisorRuntime::Codex),
         codex_bin: Path::new("codex"),
+        runtime_bin: None,
         budget_overrides: limits,
         budget_max_duration_seconds: None,
         rolling_quota: None,
@@ -663,17 +679,19 @@ fn with_planner<T>(
             owner: "mars-supervise-test".to_string(),
             correction_correlation_id: run_id.as_str().to_string(),
         },
+        max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
     };
     let ledger = RunBudgetLedger::new_composed(RunBudgetLimits::default(), limits, None, None)
         .expect("ledger");
     let policy = policy(repo);
-    let mut provider = CodexLivePlanner {
-        launch: &launch,
-        policy: &policy,
-        ledger: &ledger,
+    let mut provider = RuntimeLivePlanner::new(
+        SupervisorRuntime::Codex,
+        &launch,
+        &policy,
+        &ledger,
         model_selector,
         runner,
-    };
+    );
     let result = use_planner(&mut provider, &ledger);
     assert!(current_routing_policy().is_none());
     assert!(captured_selected_authorizations().is_empty());

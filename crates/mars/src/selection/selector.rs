@@ -6,11 +6,11 @@ use std::{
 use crate::objective_profile::ObjectiveProfile as RoutingObjectiveProfile;
 use serde::Serialize;
 
-use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolKind};
+use crate::optimizer::quota_pools::{ConsumptionSource, ExhaustionBehavior, PoolKind, ResetWindow};
 
 use super::types::*;
 
-const BUILT_IN_PRIORS: &str = include_str!("data/priors-2026-08-07.json");
+const BUILT_IN_PRIORS: &str = include_str!("data/priors-baseline.json");
 const PRIOR_DATASET_SCHEMA_VERSION: u32 = 2;
 const SELECTOR_CALIBRATION_VERSION: u32 = 3;
 const SELECTION_SCHEMA_VERSION: u32 = 4;
@@ -25,7 +25,24 @@ pub enum SelectionError {
     Serialization(String),
 }
 
+#[cfg(test)]
+fn built_in_priors_json() -> &'static str {
+    include_str!("../../tests/fixtures/model-data/priors-fixture.json")
+}
+
+#[cfg(not(test))]
+fn built_in_priors_json() -> &'static str {
+    BUILT_IN_PRIORS
+}
+
 pub fn built_in_prior_dataset() -> Result<PriorDataset, SelectionError> {
+    serde_json::from_str(built_in_priors_json())
+        .map_err(|error| SelectionError::Data(error.to_string()))
+}
+
+/// Parses the shipped baseline directly so tests can guard the real JSON.
+#[cfg(test)]
+pub(crate) fn production_built_in_prior_dataset() -> Result<PriorDataset, SelectionError> {
     serde_json::from_str(BUILT_IN_PRIORS).map_err(|error| SelectionError::Data(error.to_string()))
 }
 
@@ -60,12 +77,7 @@ pub fn effective_task_shape_ceiling(
         .models
         .into_iter()
         .find(|prior| prior.runtime == runtime && prior.model == model)
-        .and_then(|prior| prior.task_shape_ceiling)
-        .or_else(|| {
-            (runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
-                && model == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL)
-                .then(TaskShapeCeiling::bounded_terminal)
-        });
+        .and_then(|prior| prior.task_shape_ceiling);
     Ok(match (declared, bundled) {
         (Some(declared), Some(bundled)) => declared.intersect(&bundled),
         (Some(declared), None) => declared.clone(),
@@ -308,7 +320,7 @@ pub fn select_with_loaded_routing_policy(
     let catalogs_digest = &input_digests.catalogs.value;
     let mut triggers = selection_triggers(&normalized, catalogs_digest);
     let quota_source = quota_source_pool(&normalized)?;
-    let quota_exhausted = quota_source.is_some_and(|pool| pool.exhausted);
+    let quota_exhausted = quota_source.is_some_and(RuntimePoolState::source_unavailable);
     if quota_exhausted {
         triggers.push(SelectionTrigger::QuotaExhaustion);
         triggers.sort();
@@ -320,7 +332,8 @@ pub fn select_with_loaded_routing_policy(
     let decision_reason;
 
     if quota_source.is_some_and(|pool| {
-        pool.exhausted && pool.exhaustion_behavior == Some(ExhaustionBehavior::FailClosed)
+        pool.source_unavailable()
+            && pool.exhaustion_behavior == Some(ExhaustionBehavior::FailClosed)
     }) {
         if let Some(request) = &normalized.debug_override {
             debug_override = Some(DebugOverrideProvenance {
@@ -330,9 +343,12 @@ pub fn select_with_loaded_routing_policy(
                     .to_string(),
             });
         }
-        decision_reason =
+        decision_reason = if quota_source.is_some_and(|pool| pool.exhausted) {
             "configured source quota pool is exhausted and requires fail-closed refusal"
-                .to_string();
+        } else {
+            "configured source quota pool is closed by an operator limit and requires fail-closed refusal"
+        }
+        .to_string();
     } else if let Some(request) = &normalized.debug_override {
         let evaluation = candidate_set
             .iter()
@@ -398,7 +414,8 @@ pub fn select_with_loaded_routing_policy(
         automatic_choice(&normalized, &candidate_set)?
     } {
         if quota_source.is_some_and(|pool| {
-            pool.exhausted && pool.exhaustion_behavior == Some(ExhaustionBehavior::Degrade)
+            pool.source_unavailable()
+                && pool.exhaustion_behavior == Some(ExhaustionBehavior::Degrade)
         }) {
             selected.reason = ChoiceReason::AuthorizedQuotaDegrade;
         }
@@ -407,6 +424,9 @@ pub fn select_with_loaded_routing_policy(
                 "selected supported account-catalog candidate by frozen routing policy; absent quality/cost evidence remains explicitly unknown".to_string(),
             ChoiceReason::StrongestNoEvidenceJudgmentFallback =>
                 "no comparable exact judgment evidence was eligible; selected the strongest data-declared xhigh gate fallback"
+                    .to_string(),
+            ChoiceReason::AuthorizedQuotaDegrade if quota_source.is_some_and(|pool| !pool.exhausted) =>
+                "source quota pool is closed by an operator limit; selected the lowest-cost independently eligible operator-authorized alternative"
                     .to_string(),
             ChoiceReason::AuthorizedQuotaDegrade =>
                 "source quota pool is exhausted; selected the lowest-cost independently eligible operator-authorized alternative"
@@ -678,6 +698,15 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
                 pool.runtime
             ));
         }
+        if pool
+            .expected_burn_before_reset_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return invalid(format!(
+                "pool '{}' expected_burn_before_reset_basis_points exceeds 10000 basis points",
+                pool.runtime
+            ));
+        }
         if pool.entitlement_bounded
             && pool.entitlement_remaining_units > pool.entitlement_capacity_units
         {
@@ -708,6 +737,12 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         if has_configured_field && !has_complete_configured_fields {
             return invalid(format!(
                 "configured quota pool '{}' is missing typed identity, kind, behavior, or observation source",
+                pool.runtime
+            ));
+        }
+        if pool.limit_closed && (pool.pool_reference.is_none() || pool.admission_open) {
+            return invalid(format!(
+                "quota pool '{}' declares an operator limit closure without a configured pool or with admission still open",
                 pool.runtime
             ));
         }
@@ -953,6 +988,18 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
                 &relaunch.same_cause_fix_verification,
             )?;
         }
+        if let Some(amplification) = &outcome.amplification {
+            amplification.validate().map_err(|reason| {
+                SelectionError::InvalidInput(format!("outcome.amplification: {reason}"))
+            })?;
+            if let Some(review_outcome) = amplification.parent_review_outcome {
+                if review_outcome != outcome.result {
+                    return invalid(
+                        "outcome.amplification.parent_review_outcome must match outcome.result",
+                    );
+                }
+            }
+        }
     }
     if duplicate_by(&input.outcomes, |outcome| outcome.attempt_id.as_str()) {
         return invalid("outcome ledger contains a duplicate attempt_id");
@@ -1107,6 +1154,31 @@ fn candidate_accounts(input: &SelectionInput, runtime: &str) -> Vec<Option<Strin
     }
 }
 
+/// Candidate account entries of `runtime` as `(candidate key account, backing
+/// account identity)`. The key account is exactly what [`candidate_accounts`]
+/// puts into a [`CandidateKey`]; the identity is the account the backing pool
+/// names, from its `account_id` or its quota `pool_reference`. A sole pool that
+/// stays unnamed and has no quota reference has no recoverable identity.
+pub(crate) fn candidate_account_identities(
+    input: &SelectionInput,
+    runtime: &str,
+) -> Vec<(Option<String>, Option<String>)> {
+    let pools = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == runtime)
+        .collect::<Vec<_>>();
+    let identity = |pool: &RuntimePoolState| effective_account_id(pool).map(str::to_string);
+    match pools.as_slice() {
+        [] => vec![(None, None)],
+        [pool] => vec![(pool.account_id.clone(), identity(pool))],
+        many => many
+            .iter()
+            .map(|pool| (identity(pool), identity(pool)))
+            .collect(),
+    }
+}
+
 /// Resolve the pool backing a candidate. A named candidate matches its exact
 /// `(runtime, account)`; an unnamed candidate falls back to the runtime's sole
 /// pool and is an error when several pools make that ambiguous.
@@ -1176,7 +1248,7 @@ fn evaluate_candidate(
         reject(
             &mut reasons,
             IneligibilityCode::PolicyProhibited,
-            "shipped model capability policy marks the model ineligible",
+            "active model capability policy marks the model ineligible",
         );
     }
 
@@ -1496,6 +1568,7 @@ fn evaluate_candidate(
                 candidate: &candidate,
                 signals: &input.signals,
                 outcomes: &input.outcomes,
+                ledger: &ledger,
                 posterior_quality_basis_points: posterior_quality,
                 authority_quality_basis_points: authority_quality,
                 expected_total_cost_per_accepted_task_microunits: expected_cost,
@@ -1768,9 +1841,13 @@ fn evaluate_loaded_policy_candidate(
     let score = if reasons.is_empty() {
         let switch = resolve_switch_cost(input, &candidate, switch_evidence)?;
         let configured_switch_cost = switch.configured_profile_prior_microunits;
-        let applied_switch_cost = u64::try_from(switch.estimate.total_cost_micros)
-            .map_err(|_| SelectionError::InvalidInput("negative routing switch cost".into()))?
-            .max(configured_switch_cost);
+        let evidence_derived_switch_cost = u64::try_from(switch.estimate.total_cost_micros)
+            .map_err(|_| SelectionError::InvalidInput("negative routing switch cost".into()))?;
+        let applied_switch_cost = applied_switch_cost_microunits(
+            &switch,
+            evidence_derived_switch_cost,
+            configured_switch_cost,
+        );
         let pool = pool.ok_or_else(|| {
             SelectionError::InvalidInput("selected policy candidate lost pool".into())
         })?;
@@ -1960,22 +2037,31 @@ fn evaluate_loaded_policy_candidate(
             &input.outcomes,
             quality_for_pressure,
         )?;
+        let downstream_amplification_cost_microunits =
+            downstream_amplification_cost_microunits(profile, &ledger, quality_for_pressure)?;
         let cross_family_audit_discount_microunits =
             cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
-        let raw_baseline_score_microunits = checked_sum_costs(
+        let quota_cost_subtotal = checked_sum_costs(
             [
                 cycle_cost,
-                rejection_penalty,
-                effort_penalty,
-                evidence_penalty,
                 pool_pressure_cost_microunits,
                 entitlement_scarcity_cost_microunits,
                 observed_consumption_cost_microunits,
                 pool_opportunity_cost_microunits,
                 pool.marginal_cost_microunits,
+            ],
+            "loaded routing objective quota and monetary costs",
+        )?;
+        let raw_baseline_score_microunits = checked_sum_costs(
+            [
+                quota_cost_subtotal,
+                rejection_penalty,
+                effort_penalty,
+                evidence_penalty,
                 applied_switch_cost,
                 retry_cost_microunits,
                 trait_risk_cost_microunits,
+                downstream_amplification_cost_microunits,
             ],
             "loaded routing objective",
         )?;
@@ -1983,7 +2069,7 @@ fn evaluate_loaded_policy_candidate(
             raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
         let burndown_bp = expiring_quota_burndown_bp(pool)?;
         let expiring_quota_burndown_discount_microunits = scale_basis_points(
-            after_audit_microunits,
+            quota_cost_subtotal.min(after_audit_microunits),
             burndown_bp,
             "expiring-quota burn-down discount",
         )?;
@@ -2010,6 +2096,7 @@ fn evaluate_loaded_policy_candidate(
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
             trait_risk_cost_microunits,
+            downstream_amplification_cost_microunits,
             cross_family_audit_discount_microunits,
             expiring_quota_burndown_discount_microunits,
             switch_transition: switch.estimate.class,
@@ -2106,7 +2193,12 @@ fn quota_candidate_provenance(
             "configured quota source has no exhaustion behavior".to_string(),
         )
     })?;
-    let (authorized_alternative, disposition, reason) = if !source.exhausted {
+    let unavailable_cause = if source.exhausted {
+        "exhausted"
+    } else {
+        "closed by an operator limit"
+    };
+    let (authorized_alternative, disposition, reason) = if !source.source_unavailable() {
         (
             false,
             QuotaCandidateDisposition::SourceAvailable,
@@ -2117,13 +2209,12 @@ fn quota_candidate_provenance(
             ExhaustionBehavior::FailClosed => (
                 false,
                 QuotaCandidateDisposition::FailClosed,
-                "configured source pool is exhausted and fail-closed behavior forbids every target"
-                    .to_string(),
+                format!("configured source pool is {unavailable_cause} and fail-closed behavior forbids every target"),
             ),
             ExhaustionBehavior::Degrade if target_pool.as_ref() == Some(&source_pool) => (
                 false,
                 QuotaCandidateDisposition::SourceExhausted,
-                "source candidate belongs to the exhausted pool".to_string(),
+                format!("source candidate belongs to the {unavailable_cause} pool"),
             ),
             ExhaustionBehavior::Degrade
                 if target_pool
@@ -2189,7 +2280,7 @@ fn quota_decision_provenance(
         Some(ref target) => *target == source_pool,
         None => evaluation.candidate.runtime == source.runtime,
     };
-    if source.exhausted {
+    if source.source_unavailable() {
         for candidate in candidates
             .iter()
             .filter(|candidate| !in_source_pool(candidate))
@@ -2215,7 +2306,7 @@ fn quota_decision_provenance(
                 .is_none_or(|candidate| !in_source_pool(candidate))
         })
         .map(|choice| choice.candidate.clone());
-    if source.exhausted
+    if source.source_unavailable()
         && configured_behavior == ExhaustionBehavior::Degrade
         && selected_alternative.as_ref().is_some_and(|selected| {
             !candidates.iter().any(|candidate| {
@@ -2227,7 +2318,7 @@ fn quota_decision_provenance(
     {
         return invalid("quota degradation selected a target without exact authorization");
     }
-    let (disposition, reason) = if !source.exhausted {
+    let (disposition, reason) = if !source.source_unavailable() {
         (
             QuotaDecisionDisposition::SourceAvailable,
             "configured source pool remains available; ordinary selection applies".to_string(),
@@ -2241,8 +2332,12 @@ fn quota_decision_provenance(
         ) {
             (ExhaustionBehavior::FailClosed, _, _, _) => (
                 QuotaDecisionDisposition::FailClosed,
-                "configured fail-closed behavior refused the decision without considering unrelated alternatives"
-                    .to_string(),
+                if source.exhausted {
+                    "configured fail-closed behavior refused the decision without considering unrelated alternatives"
+                } else {
+                    "configured fail-closed behavior refused the decision because an operator limit closed the source pool, without considering unrelated alternatives"
+                }
+                .to_string(),
             ),
             (ExhaustionBehavior::Degrade, true, _, _) => (
                 QuotaDecisionDisposition::Degraded,
@@ -2290,6 +2385,7 @@ struct CandidateScoringInput<'a> {
     candidate: &'a CandidateKey,
     signals: &'a DynamicSignals,
     outcomes: &'a [OutcomeRecord],
+    ledger: &'a LedgerSummary,
     posterior_quality_basis_points: u16,
     authority_quality_basis_points: Option<u16>,
     expected_total_cost_per_accepted_task_microunits: u64,
@@ -2364,6 +2460,67 @@ fn resolve_switch_cost(
     })
 }
 
+fn is_calibrated_measured_switch_cost(switch: &ResolvedSwitchCost) -> bool {
+    switch.origin == SwitchCostEvidenceOrigin::OptimizerEstimate
+        && switch.estimate.status == crate::optimizer::switch_cost::SwitchEvidenceStatus::Measured
+        && switch.estimate.sample_count >= MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES
+}
+
+fn applied_switch_cost_microunits(
+    switch: &ResolvedSwitchCost,
+    evidence_derived_microunits: u64,
+    configured_fallback_microunits: u64,
+) -> u64 {
+    if !switch.estimate.class.is_switch() {
+        return 0;
+    }
+    if is_calibrated_measured_switch_cost(switch) {
+        evidence_derived_microunits
+    } else {
+        evidence_derived_microunits.max(configured_fallback_microunits)
+    }
+}
+
+fn downstream_amplification_cost_microunits(
+    profile: &SelectorCalibration,
+    ledger: &LedgerSummary,
+    posterior_quality_basis_points: u16,
+) -> Result<u64, SelectionError> {
+    if ledger.amplification_samples == 0 {
+        return Ok(0);
+    }
+    let samples = u128::from(ledger.amplification_samples);
+    let mean_downstream_cost = u128::from(ledger.downstream_worker_cost_microunits) / samples;
+    let friction_events = u128::from(ledger.downstream_retry_count)
+        .checked_add(u128::from(ledger.downstream_churn_count))
+        .and_then(|sum| sum.checked_add(u128::from(ledger.downstream_conflict_count)))
+        .ok_or_else(|| {
+            SelectionError::InvalidInput("downstream amplification friction overflowed".to_string())
+        })?;
+    let mean_friction_penalty = friction_events
+        .checked_mul(u128::from(profile.retry_penalty_microunits))
+        .ok_or_else(|| {
+            SelectionError::InvalidInput("downstream amplification penalty overflowed".to_string())
+        })?
+        / samples;
+    let raw_amplification_cost = u128_to_u64(
+        mean_downstream_cost
+            .checked_add(mean_friction_penalty)
+            .ok_or_else(|| {
+                SelectionError::InvalidInput("downstream amplification cost overflowed".to_string())
+            })?,
+        "downstream amplification cost",
+    )?;
+    if raw_amplification_cost == 0 {
+        return Ok(0);
+    }
+    normalize_cost_per_accepted(
+        raw_amplification_cost,
+        posterior_quality_basis_points,
+        "downstream amplification cost per accepted task",
+    )
+}
+
 fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, SelectionError> {
     let CandidateScoringInput {
         selection_input,
@@ -2377,6 +2534,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         candidate,
         signals,
         outcomes,
+        ledger,
         posterior_quality_basis_points,
         authority_quality_basis_points,
         expected_total_cost_per_accepted_task_microunits,
@@ -2456,11 +2614,11 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         switch.estimate.applied_objective_term_micros(true),
         "evidence-derived canonical context-switch estimate",
     )?;
-    let applied_switch_cost_microunits = if switch_transition.is_switch() {
-        evidence_derived_switch_cost_microunits.max(configured_switch_cost_microunits)
-    } else {
-        0
-    };
+    let applied_switch_cost_microunits = applied_switch_cost_microunits(
+        &switch,
+        evidence_derived_switch_cost_microunits,
+        configured_switch_cost_microunits,
+    );
     let switch_cost_microunits = normalize_cost_per_accepted(
         applied_switch_cost_microunits,
         posterior_quality_basis_points,
@@ -2475,9 +2633,11 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         outcomes,
         posterior_quality_basis_points,
     )?;
+    let downstream_amplification_cost_microunits =
+        downstream_amplification_cost_microunits(profile, ledger, posterior_quality_basis_points)?;
     let cross_family_audit_discount_microunits =
         cross_family_audit_discount(profile, task, candidate, signals);
-    let raw_baseline_score_microunits = checked_sum_costs(
+    let quota_cost_subtotal = checked_sum_costs(
         [
             expected_total_cost_per_accepted_task_microunits,
             pool_pressure_cost_microunits,
@@ -2485,9 +2645,16 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
             observed_consumption_cost_microunits,
             pool_opportunity_cost_microunits,
             marginal_cost_microunits,
+        ],
+        "total candidate score quota and monetary costs",
+    )?;
+    let raw_baseline_score_microunits = checked_sum_costs(
+        [
+            quota_cost_subtotal,
             retry_cost_microunits,
             degrade_cost_microunits,
             trait_risk_cost_microunits,
+            downstream_amplification_cost_microunits,
             switch_cost_microunits,
         ],
         "total candidate score",
@@ -2496,7 +2663,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
     let burndown_bp = expiring_quota_burndown_bp(pool)?;
     let expiring_quota_burndown_discount_microunits = scale_basis_points(
-        after_audit_microunits,
+        quota_cost_subtotal.min(after_audit_microunits),
         burndown_bp,
         "expiring-quota burn-down discount",
     )?;
@@ -2549,6 +2716,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         retry_cost_microunits,
         degrade_cost_microunits,
         trait_risk_cost_microunits,
+        downstream_amplification_cost_microunits,
         cross_family_audit_discount_microunits,
         expiring_quota_burndown_discount_microunits,
         switch_transition,
@@ -2677,9 +2845,12 @@ fn automatic_choice(
         if let Some(candidate) = eligible
             .filter(|candidate| candidate.strong_gate_fallback)
             .max_by(|left, right| {
-                strong_gate_burndown_tier(input, left)
-                    .cmp(&strong_gate_burndown_tier(input, right))
-                    .then_with(|| prior_strength(input, left).cmp(&prior_strength(input, right)))
+                prior_strength(input, left)
+                    .cmp(&prior_strength(input, right))
+                    .then_with(|| {
+                        soft_reached_rank(input, &right.candidate)
+                            .cmp(&soft_reached_rank(input, &left.candidate))
+                    })
                     .then_with(|| {
                         billing_pool_preference_rank(input, &right.candidate)
                             .cmp(&billing_pool_preference_rank(input, &left.candidate))
@@ -2823,6 +2994,9 @@ fn runner_ups(
             .total_score_microunits
             .cmp(&right.1.total_score_microunits)
             .then_with(|| {
+                soft_reached_rank(input, &left.0).cmp(&soft_reached_rank(input, &right.0))
+            })
+            .then_with(|| {
                 billing_pool_preference_rank(input, &left.0)
                     .cmp(&billing_pool_preference_rank(input, &right.0))
             })
@@ -2861,6 +3035,10 @@ fn candidate_score_order(
     evaluation_score(left)
         .cmp(&evaluation_score(right))
         .then_with(|| {
+            soft_reached_rank(input, &left.candidate)
+                .cmp(&soft_reached_rank(input, &right.candidate))
+        })
+        .then_with(|| {
             billing_pool_preference_rank(input, &left.candidate)
                 .cmp(&billing_pool_preference_rank(input, &right.candidate))
         })
@@ -2869,6 +3047,17 @@ fn candidate_score_order(
                 .cmp(&reset_remaining_tie_break(input, &right.candidate))
         })
         .then_with(|| left.candidate.cmp(&right.candidate))
+}
+
+/// `1` when the candidate's pool crossed its operator soft threshold, else
+/// `0`: a soft-reached pool ranks below an otherwise equal pool within limits.
+fn soft_reached_rank(input: &SelectionInput, candidate: &CandidateKey) -> u8 {
+    u8::from(
+        pool_for_candidate(input, candidate)
+            .ok()
+            .flatten()
+            .is_some_and(|pool| pool.soft_reached),
+    )
 }
 
 /// Exact total-score ties are broken by billing pool preference before the
@@ -2913,26 +3102,6 @@ fn prior_strength(input: &SelectionInput, candidate: &CandidateEvaluation) -> u1
         })
         .map(|prior| prior.strength_rank)
         .unwrap_or_default()
-}
-
-/// Minimum prior `strength_rank` for a candidate to be promoted by the
-/// expiring-quota burn-down tier under a frontier/strong gate.
-const FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK: u16 = 45;
-
-fn strong_gate_burndown_tier(input: &SelectionInput, candidate: &CandidateEvaluation) -> u8 {
-    if prior_strength(input, candidate) < FRONTIER_STRONG_GATE_BURNDOWN_MIN_STRENGTH_RANK {
-        return 0;
-    }
-    let Some(pool) = pool_for_candidate(input, &candidate.candidate)
-        .ok()
-        .flatten()
-    else {
-        return 0;
-    };
-    match expiring_quota_burndown_bp(pool) {
-        Ok(bp) if bp >= 5_000 => 1,
-        _ => 0,
-    }
 }
 
 /// Whether a recorded outcome counts as evidence for `candidate`. A past outcome
@@ -2994,6 +3163,68 @@ pub(super) fn ledger_summary(
     let rework = sum_cost(&matching, |record| record.rework_cost_microunits)?;
     let rereview = sum_cost(&matching, |record| record.rereview_cost_microunits)?;
     let environment = sum_cost(&matching, |record| record.environment_cost_microunits)?;
+    let mut amplification_samples = 0u32;
+    let mut downstream_worker_cost_microunits = 0u64;
+    let mut downstream_retry_count = 0u32;
+    let mut downstream_churn_count = 0u32;
+    let mut downstream_conflict_count = 0u32;
+    let mut planner_tokens_sum = 0u128;
+    let mut downstream_tokens_sum = 0u128;
+    for record in &matching {
+        if let Some(amplification) = &record.amplification {
+            amplification_samples = amplification_samples.checked_add(1).ok_or_else(|| {
+                SelectionError::InvalidInput("amplification sample count overflowed".to_string())
+            })?;
+            downstream_worker_cost_microunits = downstream_worker_cost_microunits
+                .checked_add(amplification.downstream_worker_cost_microunits)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput(
+                        "downstream worker cost sum overflowed".to_string(),
+                    )
+                })?;
+            downstream_retry_count = downstream_retry_count
+                .checked_add(amplification.retry_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream retry count overflowed".to_string())
+                })?;
+            downstream_churn_count = downstream_churn_count
+                .checked_add(amplification.churn_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream churn count overflowed".to_string())
+                })?;
+            downstream_conflict_count = downstream_conflict_count
+                .checked_add(amplification.conflict_count)
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("downstream conflict count overflowed".to_string())
+                })?;
+            planner_tokens_sum = planner_tokens_sum
+                .checked_add(u128::from(amplification.planner_tokens))
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput("planner token sum overflowed".to_string())
+                })?;
+            downstream_tokens_sum = downstream_tokens_sum
+                .checked_add(u128::from(amplification.downstream_worker_tokens))
+                .ok_or_else(|| {
+                    SelectionError::InvalidInput(
+                        "downstream worker token sum overflowed".to_string(),
+                    )
+                })?;
+        }
+    }
+    let mean_amplification_ratio_bp = if amplification_samples == 0 {
+        None
+    } else if planner_tokens_sum == 0 {
+        (downstream_tokens_sum == 0).then_some(0)
+    } else {
+        let scaled = downstream_tokens_sum
+            .checked_mul(10_000)
+            .and_then(|v| v.checked_add(planner_tokens_sum / 2))
+            .ok_or_else(|| {
+                SelectionError::InvalidInput("mean amplification ratio overflowed".to_string())
+            })?;
+        let ratio = scaled / planner_tokens_sum;
+        Some(u32::try_from(ratio.min(u128::from(u32::MAX))).unwrap_or(u32::MAX))
+    };
     Ok(LedgerSummary {
         matching_attempts: usize_to_u32(matching.len(), "matching attempt count")?,
         accepted: usize_to_u32(accepted, "accepted attempt count")?,
@@ -3013,6 +3244,12 @@ pub(super) fn ledger_summary(
             [execution, review, rework, rereview, environment],
             "outcome ledger total cycle cost",
         )?,
+        amplification_samples,
+        downstream_worker_cost_microunits,
+        downstream_retry_count,
+        downstream_churn_count,
+        downstream_conflict_count,
+        mean_amplification_ratio_bp,
     })
 }
 
@@ -3573,6 +3810,10 @@ pub(super) fn effective_entitlement_scarcity_bp(
 
 pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16, SelectionError> {
     if !is_windowed_subscription_pool(pool)
+        || pool
+            .pool_reference
+            .as_ref()
+            .is_some_and(|reference| reference.window == ResetWindow::None)
         || pool.exhausted
         || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
     {
@@ -3594,15 +3835,23 @@ pub(crate) fn expiring_quota_burndown_bp(pool: &RuntimePoolState) -> Result<u16,
     } else {
         pressure_rem_bp
     };
-    let surplus_bp = remaining_quota_bp.saturating_sub(reset_bp);
+    let expected_burn_bp = pool
+        .expected_burn_before_reset_basis_points
+        .map_or(reset_bp, |bp| bp.min(10_000));
+    let surplus_bp = remaining_quota_bp.saturating_sub(expected_burn_bp);
     if surplus_bp == 0 {
         return Ok(0);
     }
-    let imminence_bp = 10_000u16.saturating_sub(reset_bp);
-    let burn_rate_pressure_bp =
-        ((u128::from(surplus_bp) * 10_000) / u128::from(reset_bp.max(500))).min(10_000);
-    let raw_burndown_bp = ((burn_rate_pressure_bp * u128::from(imminence_bp)) / 10_000).min(10_000);
-    Ok(((raw_burndown_bp * 8_500) / 10_000).min(8_500) as u16)
+
+    const SENSITIVITY: f64 = 2.0;
+    const MAX_DISCOUNT_BP: f64 = 9_950.0;
+    let surplus = f64::from(surplus_bp) / 10_000.0;
+    let remaining_window = f64::from(reset_bp) / 10_000.0;
+    let tau = remaining_window.max(0.005);
+    let imminence = 1.0 - remaining_window;
+    let exponent = -SENSITIVITY * (surplus / tau) * (0.25 + 0.75 * imminence);
+    let discount_bp = -exponent.exp_m1() * 10_000.0;
+    Ok(discount_bp.round().min(MAX_DISCOUNT_BP) as u16)
 }
 
 fn expected_cost_per_accepted(

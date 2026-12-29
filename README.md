@@ -223,9 +223,10 @@ plus MARS's role selection, path claims and exact-candidate review.
 For Mac and Windows users, MARS is to be distributed with local execution first:
 writable tasks run isolated in Linux on the user's own machine. Persistent server
 compute offload and distributed remote execution are
-[future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
-shipped behavior; [Current Status](#current-status) describes the routes
-available today.
+[future work](docs/REMOTE_EXECUTOR_PLAN.md), alongside
+[asynchronous peer coordination](docs/ASYNC_PEER_COORDINATION_PLAN.md). This
+section states targets, not shipped behavior; [Current Status](#current-status)
+describes the routes available today.
 
 | Priority | Deliverable                                                                                                                                                                                                                                                      | Release evidence                                                                                                                                                                                                                                                                                |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -237,31 +238,41 @@ available today.
 
 - **Linux:** native delegated systemd user manager on unified cgroup v2, the
   existing qualified baseline.
-- **macOS:** an embedded Linux micro-VM on Apple `Virtualization.framework`
-  ([Swift helper](packaging/darwin-vm/Helper.swift), [host
-  contracts](crates/mars/src/darwin_vm/)), created and torn down for each task, with no
-  separate VM software for end users to install. A host-to-VM relay provides
-  provider credentials and proxied access; long-lived credentials stay on the
-  host. Guest runtime work and Phase 5v-e signed live qualification
-  [remain open](docs/qualification/macos.md), and the scripted Lima route above
-  is the current Mac route.
-- **Windows:** WSL2 as a documented prerequisite, set up with guidance in the
-  desktop app alongside agent CLI installation. MARS is to import its own minimal
-  distro (`wsl --import`), never modify user distros, and run each task in
-  ephemeral systemd/cgroup v2 isolation with a host-to-WSL credential and proxy
-  relay. The current WSL2 route above instead uses a distro the user has
-  installed.
+- **macOS:** Lima is a documented prerequisite installed alongside provider
+  CLIs during desktop onboarding. MARS will automatically initialize an isolated
+  Linux VM with `mounts: []` and `ssh.forwardAgent: false`.
+- **Windows:** desktop onboarding will guide users through the WSL2 prerequisite.
+  MARS will automatically import its dedicated `mars-runtime` distro with
+  `wsl --import`, leaving user distros untouched. The current route uses a
+  user-installed distro.
+
+On both platforms, MARS will manage the Linux guest and give each task ephemeral
+systemd/cgroup v2 isolation. A host-to-guest relay will provide credential and
+proxy access while long-lived credentials stay on the host.
+
+The planned default name for both the Lima VM and WSL2 distro is `mars-runtime`.
+The scripted Lima setup and run helpers still default to `mars-linux`. After the
+rename, MARS will continue to detect existing `mars-linux` VMs and support
+explicit selection with `--vm mars-linux`.
+
+**Deferred embedded VM work.** The embedded `Virtualization.framework` micro-VM
+[Swift helper](packaging/darwin-vm/Helper.swift) and [host
+contracts](crates/mars/src/darwin_vm/) remain in the repository for optional
+future work. Embedded VM delivery, [Phase 5v-e](docs/qualification/macos.md)
+signing, notarization and live signed guest qualification are outside P0 and
+its release gates.
 
 The initial workload boundary is projects that build and test on Linux.
 Isolated validation of builds that need native macOS or Windows toolchains
 (Xcode, or MSVC/Win32) is out of scope.
 
-**P0 delivery order.** Start with provider accounts, selection and quota, and
-CLI and WSL2 prerequisite onboarding, in the existing desktop app. Connect local
-task submission and resumable run status next, followed by questions, stop/retry
-and exact-candidate review. Each platform needs one qualified runtime on its
-local isolation route. The account screen is one slice of P0; the real-issue
-exercise above is the release gate.
+**P0 delivery order.** Start in the desktop app with provider account selection,
+quota and prerequisite onboarding for provider CLIs, Lima on macOS and WSL2
+on Windows. Connect local task submission and resumable run status next,
+followed by questions, stop/retry and exact-candidate review.
+Each platform needs one qualified runtime on its local isolation route. The
+account screen is one slice of P0. The real-issue exercise above is the release
+gate.
 
 Reuse compatible upstream components where they fit, pin the source revision
 and retain its notices. MARS owns run lifecycle, account authority, worktrees
@@ -292,6 +303,6 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
   - [CLI Examples and Operational Contracts](docs/reference/CLI_EXAMPLES.md) — end-to-end CLI examples, reviewed merge apply workflow, gate-denial contract, primary-worktree targets, duplex review, and autopilot safety ledger.
 - **Guides and Runbooks:**
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
-  - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
+  - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Async Peer Coordination Plan](docs/ASYNC_PEER_COORDINATION_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
   - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](.github/CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](.github/SECURITY.md)
