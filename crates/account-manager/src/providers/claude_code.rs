@@ -2137,7 +2137,7 @@ pub fn parse_claude_oauth_usage_snapshots(
 const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
 
 #[cfg(unix)]

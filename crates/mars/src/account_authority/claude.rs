@@ -12,7 +12,9 @@ use coding_agent_manager_lib::account_authority::{
     authority_id_for, SelectedAccountBinding, SelectedUseLease, StoredAccountRegistry,
 };
 use coding_agent_manager_lib::paths::{project_dirs, stored_accounts_path};
+use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::launch_lifecycle::CredentialEnvironmentInput;
+use coding_agent_manager_lib::providers::ProviderAdapter;
 use coding_agent_manager_lib::storage::Secret;
 
 use crate::artifacts::state_auth::sha256_hex;
@@ -51,6 +53,8 @@ pub(crate) struct ClaudeLaunchAuthority {
     child_config_home: tempfile::TempDir,
     source: ClaudeCredentialSource,
     child_oauth_grant: Option<Secret>,
+    /// Catalog-designated auxiliary model; `None` fails closed.
+    auxiliary_model: Option<String>,
 }
 
 enum ClaudeCredentialSource {
@@ -78,6 +82,10 @@ impl ClaudeLaunchAuthority {
             selection_revision: self.binding.selection_revision,
             authority_id: self.authority_id.clone(),
         }
+    }
+
+    pub(crate) fn auxiliary_model(&self) -> Option<&str> {
+        self.auxiliary_model.as_deref()
     }
 
     #[cfg(test)]
@@ -291,6 +299,7 @@ fn acquire_from_lima(
                 removed_environment(),
             ))
         })?;
+    let auxiliary_model = catalog.auxiliary_model_id().map(str::to_owned);
     Ok(ClaudeLaunchAuthority {
         binding: binding.clone(),
         authority_id: Some(catalog.authority_id.clone()),
@@ -301,6 +310,7 @@ fn acquire_from_lima(
         child_config_home,
         source: ClaudeCredentialSource::Lima(relay),
         child_oauth_grant: Some(child_oauth_grant),
+        auxiliary_model,
     })
 }
 
@@ -363,6 +373,7 @@ fn acquire_from_registry(
             oauth_expires_at_unix_millis,
             child_config_home,
             child_oauth_grant,
+            auxiliary_model,
         ),
     ) = SelectedLaunch::prepare_material(registry, &binding, admission, |account| {
         let managed_home = super::claude_readiness::managed_oauth_home(data_dir, account)?;
@@ -372,6 +383,11 @@ fn acquire_from_registry(
             read_oauth_grant(&mut credential_file, deadline_unix_millis)?;
         let (child_config_home, child_oauth_grant) =
             create_child_oauth_home(deadline_unix_millis, &std::env::temp_dir())?;
+        // Catalog attributes only; any absent, unreadable or ambiguous cache
+        // leaves the auxiliary model unset.
+        let auxiliary_model = ClaudeCodeAdapter::default()
+            .with_data_dir(data_dir)
+            .managed_auxiliary_model_id_for_account(account);
         Ok((
             (
                 managed_home,
@@ -382,6 +398,7 @@ fn acquire_from_registry(
                 oauth_expires_at_unix_millis,
                 child_config_home,
                 child_oauth_grant,
+                auxiliary_model,
             ),
             removed_environment(),
         ))
@@ -405,6 +422,7 @@ fn acquire_from_registry(
             oauth_grant: Some(oauth_grant),
         })),
         child_oauth_grant: Some(child_oauth_grant),
+        auxiliary_model,
     })
 }
 
@@ -563,6 +581,59 @@ mod tests {
             fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))?;
         }
         Ok((root, registry, data, deadline))
+    }
+
+    fn write_catalog_cache(data: &Path, models: serde_json::Value) -> Result<()> {
+        let dir = data
+            .join("accounts")
+            .join(CLAUDE_CODE_PROVIDER_ID)
+            .join("work/cache/model-catalog");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("catalog.json"),
+            serde_json::json!({
+                "version": 2,
+                "fetchedAt": 1_797_889_531_499i64,
+                "staleAt": 1_797_893_131_499i64,
+                "catalog": {"surface": "cc", "config": {"id": "catalog", "models": models}}
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_launch_authority_binds_catalog_auxiliary_model_and_fails_closed() -> Result<()> {
+        let main = serde_json::json!({
+            "id": "claude-main-fixture", "section": "main",
+            "thinking": {"type": "effort", "effort_options": [{"id": "low"}]},
+            "runtime": {"effort_levels": ["low"]}
+        });
+        let aux = serde_json::json!({
+            "id": "claude-aux-native", "section": "overflow", "thinking": {"type": "none"}
+        });
+        let acquire = |data: &Path, registry: &StoredAccountRegistry, deadline| {
+            acquire_claude_launch_authority_from(registry, data, None, deadline)
+        };
+
+        // Absent cache: fails closed.
+        let (_root, registry, data, deadline) = selected_fixture()?;
+        assert_eq!(acquire(&data, &registry, deadline)?.auxiliary_model(), None);
+
+        // Qualifying overflow entry: designated from catalog attributes.
+        write_catalog_cache(&data, serde_json::json!([main.clone(), aux.clone()]))?;
+        assert_eq!(
+            acquire(&data, &registry, deadline)?.auxiliary_model(),
+            Some("claude-aux-native")
+        );
+
+        // Ambiguous designation: fails closed.
+        let second = serde_json::json!({
+            "id": "claude-aux-second", "section": "overflow", "thinking": {"type": "none"}
+        });
+        write_catalog_cache(&data, serde_json::json!([main, aux, second]))?;
+        assert_eq!(acquire(&data, &registry, deadline)?.auxiliary_model(), None);
+        Ok(())
     }
 
     #[test]

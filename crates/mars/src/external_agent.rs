@@ -11893,8 +11893,14 @@ fn run_external_agent_runtime_inner(
         };
         // The auxiliary model is catalog-designated only; no model id is pinned
         // here. It is covered by the launch digest so the binding is sealed.
-        let auxiliary_model = crate::macos_vm_cam::active_catalog()
-            .and_then(|catalog| catalog.auxiliary_model_id().map(str::to_string));
+        let auxiliary_model = session
+            .authority
+            .auxiliary_model()
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::macos_vm_cam::active_catalog()
+                    .and_then(|catalog| catalog.auxiliary_model_id().map(str::to_owned))
+            });
         let launch_digest = sha256_hex(
             format!(
                 "{}\n{}\n{}\n{}\n{}\n{}",
