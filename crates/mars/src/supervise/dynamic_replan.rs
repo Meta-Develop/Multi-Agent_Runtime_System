@@ -2221,15 +2221,37 @@ fn commit_staged_isolated_worktree_changes(
         .context("failed to open index in isolated worktree")?;
     for rel_path in touched_paths {
         let full_path = worktree_path.join(rel_path);
-        if full_path.exists() {
-            index.add_path(rel_path).with_context(|| {
-                format!(
-                    "failed to stage validated breaking-change path '{}' in isolated worktree",
-                    rel_path.display()
-                )
-            })?;
-        } else {
-            let _ = index.remove_path(rel_path);
+        match std::fs::symlink_metadata(&full_path) {
+            Ok(_) => {
+                index.add_path(rel_path).with_context(|| {
+                    format!(
+                        "failed to stage validated breaking-change path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match index.remove_path(rel_path) {
+                    Ok(()) => {}
+                    Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to remove deleted breaking-change path '{}' from isolated worktree index",
+                                rel_path.display()
+                            )
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect validated breaking-change path '{}' in isolated worktree",
+                        rel_path.display()
+                    )
+                });
+            }
         }
     }
     index
@@ -4247,6 +4269,72 @@ mod tests {
                 .expect_err("production diagnostic runner must fail closed on unconfined host");
             assert!(format!("{err:#}").contains("verified Linux side-effect confinement"));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_staged_isolated_worktree_changes_preserves_dangling_symlinks_and_handles_removals(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        std::fs::write(repo_path.join("keep.txt"), "keep\n")?;
+        std::fs::write(repo_path.join("delete-me.txt"), "bye\n")?;
+        {
+            let mut index = repo.index()?;
+            index.add_path(Path::new("keep.txt"))?;
+            index.add_path(Path::new("delete-me.txt"))?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = repo.find_tree(tree_id)?;
+            let sig = git2::Signature::now("Test", "test@example.invalid")?;
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        }
+        let base_oid = repo.head()?.peel_to_commit()?.id();
+
+        // Create a dangling symlink, delete a tracked file, and include an absent untracked path.
+        std::os::unix::fs::symlink("nonexistent-target.txt", repo_path.join("dangling-link"))?;
+        std::fs::remove_file(repo_path.join("delete-me.txt"))?;
+        let touched = BTreeSet::from([
+            PathBuf::from("dangling-link"),
+            PathBuf::from("delete-me.txt"),
+            PathBuf::from("never-tracked-absent.txt"),
+        ]);
+
+        let (commit_oid, patch_bytes) = commit_staged_isolated_worktree_changes(
+            &repo_path,
+            base_oid,
+            &touched,
+            "stage dangling symlink and deletion",
+        )?;
+        assert_ne!(commit_oid, base_oid);
+        let committed = repo.find_commit(commit_oid)?;
+        let tree = committed.tree()?;
+        let link_entry = tree
+            .get_name("dangling-link")
+            .context("dangling symlink must be staged in commit tree")?;
+        assert_eq!(link_entry.filemode(), 0o120000);
+        assert!(
+            tree.get_name("delete-me.txt").is_none(),
+            "deleted tracked file must be removed from commit tree"
+        );
+        assert!(
+            String::from_utf8_lossy(&patch_bytes).contains("nonexistent-target.txt"),
+            "canonical patch must record the dangling symlink target"
+        );
+
+        // Non-NotFound metadata error (e.g. path traversing through a regular file -> ENOTDIR) must fail closed.
+        let invalid_touched = BTreeSet::from([PathBuf::from("keep.txt/child")]);
+        let err = commit_staged_isolated_worktree_changes(
+            &repo_path,
+            commit_oid,
+            &invalid_touched,
+            "must fail closed on metadata error",
+        )
+        .expect_err("non-NotFound symlink_metadata error must fail closed");
+        assert!(format!("{err:#}").contains("failed to inspect validated breaking-change path"));
         Ok(())
     }
 }

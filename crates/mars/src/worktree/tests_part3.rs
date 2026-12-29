@@ -1285,3 +1285,77 @@
             "branch checked out in primary must be preserved"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_snapshot_rollover_interval_and_registry_lock_cache_preserve_invariants() {
+        assert_eq!(MANAGED_SNAPSHOT_MAX_RECORDS, 4_096);
+        assert_eq!(
+            MANAGED_SNAPSHOT_MAX_RECORDS,
+            ManagedSnapshotSpec::MAX_RECORDS as u64
+        );
+        assert_eq!(
+            (ManagedSnapshotSpec::MAX_PHYSICAL_INSTANCES as u64) * MANAGED_SNAPSHOT_MAX_RECORDS,
+            528_384
+        );
+
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let store = ManagedWorktreeRegistryStore::open(&repo).expect("open store");
+        let lock = store.lock().expect("acquire managed_worktrees.lock");
+
+        assert!(lock.cached_active_incarnation("lane-a").is_none());
+        let empty = store.empty_registry();
+        assert!(lock.cached_registry_matches(&empty).is_none());
+
+        let mut incarnations = BTreeMap::new();
+        incarnations.insert(
+            "lane-a".to_string(),
+            ManagedIncarnation {
+                generation: 3,
+                nonce: "a".repeat(64),
+                active: true,
+            },
+        );
+        incarnations.insert(
+            "lane-inactive".to_string(),
+            ManagedIncarnation {
+                generation: 1,
+                nonce: "b".repeat(64),
+                active: false,
+            },
+        );
+        lock.set_verified_cache(&empty, &incarnations);
+        assert_eq!(lock.cached_registry_matches(&empty), Some(true));
+        let mut mutated = empty.clone();
+        mutated.checksum = "tampered".to_string();
+        assert_eq!(lock.cached_registry_matches(&mutated), Some(false));
+        assert_eq!(
+            lock.cached_active_incarnation("lane-a")
+                .expect("cache populated")
+                .expect("lane-a active")
+                .generation,
+            3
+        );
+        assert_eq!(
+            lock.cached_active_incarnation("lane-inactive"),
+            Some(None),
+            "inactive incarnation must not be returned as active"
+        );
+        assert_eq!(lock.cached_active_incarnation("lane-missing"), Some(None));
+
+        // verify_authenticated_registry still verifies the live lock and rejects stale in-memory registries.
+        store
+            .verify_authenticated_registry(&lock, &empty)
+            .expect("matching cached registry passes");
+        let err = store
+            .verify_authenticated_registry(&lock, &mutated)
+            .expect_err("mutated registry must fail closed");
+        assert!(err.to_string().contains("changed since"));
+
+        lock.clear_verified_cache();
+        assert!(lock.cached_registry_matches(&empty).is_none());
+        assert!(lock.cached_active_incarnation("lane-a").is_none());
+    }
