@@ -1813,3 +1813,184 @@ fn attach_planner_with_dependencies_binds_and_authenticates_internal_stage_depen
         dependencies
     );
 }
+
+#[test]
+fn mars_decision_verify_is_recognized_as_a_deterministic_check() {
+    let fixture = fixture();
+    assert!(is_real_check(
+        &words(&["mars", "decision", "verify", "--repo", "."]),
+        &fixture.repo,
+        0
+    ));
+    assert!(is_real_check(
+        &words(&[
+            "mars",
+            "decision",
+            "verify",
+            "--repo",
+            ".",
+            "--json",
+            "--paths",
+            "tools/report.py",
+            SCRIPT,
+        ]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "verify", "--repo", "../outside"]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "status", "--repo", "."]),
+        &fixture.repo,
+        0
+    ));
+    assert!(!is_real_check(
+        &words(&["mars", "decision", "verify", "--unknown-flag"]),
+        &fixture.repo,
+        0
+    ));
+}
+
+#[test]
+fn candidate_decision_citation_verification_rejects_malformed_and_missing_store_citations() {
+    use crate::decision_store::DecisionStore;
+
+    let fixture = fixture();
+
+    // 1. Clean edit without citations passes and creates no store.
+    assert!(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    )
+    .is_ok());
+    assert!(DecisionStore::open_existing(&fixture.repo)
+        .expect("query store")
+        .is_none());
+
+    // 2. Malformed citation fails closed even without a store.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed");
+    let malformed_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        malformed_err.contains("tools/report.py:1") && malformed_err.contains("malformed"),
+        "expected malformed citation error, got: {malformed_err}"
+    );
+    assert!(
+        !malformed_err.contains(&fixture.repo.display().to_string()),
+        "error must not leak absolute host path: {malformed_err}"
+    );
+
+    // 3. Well-formed citation without an authenticated DecisionStore fails closed.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "print('header')\n# MARS_DECISION_REF(api.transport=http_v2)\n",
+    )
+    .expect("write citation");
+    let missing_store_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        missing_store_err.contains("tools/report.py:2")
+            && missing_store_err.contains("api.transport")
+            && missing_store_err.contains("DecisionStore"),
+        "expected missing store error, got: {missing_store_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn candidate_decision_citation_verification_rejects_stale_and_malformed_citations() {
+    use crate::decision_claim::DecisionScope;
+    use crate::decision_store::DecisionStore;
+
+    let fixture = fixture();
+
+    // 1. Clean edit without citations passes and creates no store.
+    assert!(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    )
+    .is_ok());
+    assert!(DecisionStore::open_existing(&fixture.repo)
+        .expect("query store")
+        .is_none());
+
+    // 2. Malformed citation fails closed even without a store.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport)\nprint('report')\n",
+    )
+    .expect("write malformed");
+    let malformed_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        malformed_err.contains("tools/report.py:1") && malformed_err.contains("malformed"),
+        "expected malformed citation error, got: {malformed_err}"
+    );
+    assert!(
+        !malformed_err.contains(&fixture.repo.display().to_string()),
+        "error must not leak absolute host path: {malformed_err}"
+    );
+
+    // 3. Valid citation with resolved DecisionStore passes.
+    let store = DecisionStore::open(&fixture.repo).expect("open decision store");
+    store
+        .claim_open("api.transport", "Which transport?", "planner-a")
+        .expect("claim open");
+    let scope = DecisionScope::new(
+        ["api".to_string()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    )
+    .expect("scope");
+    store
+        .resolve_claim("api.transport", "planner-a", "http_v2", scope)
+        .expect("resolve");
+
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "# MARS_DECISION_REF(api.transport=http_v2)\nprint('report')\n",
+    )
+    .expect("write matching citation");
+    verify_candidate_decision_citations(&fixture.repo, &fixture.repo, &paths(&["tools/report.py"]))
+        .expect("matching citation must pass");
+
+    // 4. Stale resolution fails closed with exact repo-relative file, line, and store resolution.
+    fs::write(
+        fixture.repo.join("tools/report.py"),
+        "print('header')\n# MARS_DECISION_REF(api.transport=http_v1)\n",
+    )
+    .expect("write stale citation");
+    let stale_err = error(verify_candidate_decision_citations(
+        &fixture.repo,
+        &fixture.repo,
+        &paths(&["tools/report.py"]),
+    ));
+    assert!(
+        stale_err.contains("tools/report.py:2")
+            && stale_err.contains("api.transport")
+            && stale_err.contains("http_v1")
+            && stale_err.contains("http_v2"),
+        "expected stale citation diagnostic, got: {stale_err}"
+    );
+}

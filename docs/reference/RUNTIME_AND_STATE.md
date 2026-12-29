@@ -935,3 +935,58 @@ repo-relative finding locations, sorts by severity, path list, and message,
 and deduplicates exact findings. Incomplete waves yield an empty reduced
 findings list and an unsuccessful run. Repository shard targets are separate
 from operator-supplied `source_inputs` packets.
+
+## Authenticated design decisions and source-code citations
+
+Repository-wide architectural design decisions are persisted in the
+Git-common `authenticated-decision-registry-v1` snapshot namespace via
+`DecisionStore`, shared across primary and linked agent worktrees. Contradictory
+resolutions over overlapping `DecisionScope` keys fail closed before persist.
+
+Beyond plan-time (`decision_refs`) and merge-arbitration checks, source files
+may embed machine-checkable citations in comments using
+`MARS_DECISION_REF(question_key=resolution)`. The static scanner
+(`scan_source_decision_citations` / `verify_source_decision_citations`) enforces
+MARS's bounded, no-follow file-reading invariants:
+
+- Symlinks (directory or file), binary/non-UTF-8 files, oversized files
+  (> 1 MiB), and ignored VCS/build/agent directories (`.git`, `.maco`, `.mars`,
+  `.agents`, `.worktrees`, `target`, `node_modules`, Python caches/venvs) are
+  never followed or treated as citations.
+- Total scanned files (8,192), total scanned bytes (32 MiB), directory depth
+  (64), and parsed citation count (4,096) are strictly bounded and fail closed
+  if exceeded.
+- All verification failures and invalidation reports emit normalized
+  repository-relative paths and 1-based line numbers, never absolute host paths.
+- Repositories with zero citations and no `DecisionStore` pass cleanly without
+  creating store state; missing store state when citations exist fails closed.
+
+### Post-work verification integration
+
+`post_work_verification::check_candidate` automatically verifies
+`MARS_DECISION_REF(question_key=resolution)` citations across every modified or
+added file in an execution candidate's worktree against the repository's
+authenticated `DecisionStore`. Any malformed, unresolved, unknown, or stale
+citation rejects the candidate before parent review. `mars decision verify`
+(with worktree-bounded `--repo` and `--paths` options) is also recognized as a
+deterministic verification check command in post-work verification.
+
+### Automatic reconciliation propagation and downstream invalidation
+
+When an existing decision is resolved, reconciled, or superseded through
+`DecisionStore` (`resolve_claim_with_propagation`, `reconcile_decision`,
+`supersede_decision`) or the CLI (`mars decision resolve` /
+`mars decision supersede`), MARS scans tracked regular files in the repository's
+Git index for citations of that `question_key` whose resolution is now stale
+(or all citations when superseded without replacement) and emits:
+
+- A bounded `DecisionInvalidationReport` listing stale `path:line` sites, old
+  vs. new resolution, and sorted grouped target paths.
+- Deterministic, single-generation bounded `DecisionFollowUpCandidate` items
+  (`follow_up_queue::decision_invalidation_follow_up_candidates`) carrying the
+  reconciled `DecisionRef` and scoped repo-relative paths.
+- Deterministic, blocking `EscalationProposal` inputs
+  (`supervise::escalation::decision_invalidation_escalation_proposals` and
+  `RunEscalationLedger::ingest_decision_invalidation`) with kind
+  `architecture_conflict` so dependent lanes automatically receive targeted
+  update work.

@@ -265,6 +265,34 @@ pub struct DecisionReconciliationReport {
     pub contradictions: Vec<DecisionContradiction>,
 }
 
+/// Structured outcome of reconciling or replacing a decision to a new resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionReconciliationOutcome {
+    pub question_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_resolution: Option<String>,
+    pub new_resolution: String,
+    pub record: DecisionRecord,
+    pub superseded_record_count: usize,
+}
+
+/// Structured outcome of superseding an existing decision claim or record.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSupersessionOutcome {
+    pub question_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<DecisionClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<DecisionRecord>,
+    pub superseded_record_count: usize,
+}
+
 pub fn detect_decision_contradictions(records: &[DecisionRecord]) -> DecisionReconciliationReport {
     let mut contradictions = Vec::new();
 
@@ -556,6 +584,154 @@ impl DecisionRegistry {
         Ok(claim.clone())
     }
 
+    /// Reconciles an existing claim or resolved record for `question_key` to a
+    /// new authoritative resolution, replacing prior records for that key while
+    /// keeping contradiction detection active against all other keys.
+    pub fn reconcile_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: impl AsRef<str>,
+        scope: DecisionScope,
+    ) -> Result<DecisionReconciliationOutcome> {
+        let question_key = normalize_stable_key(
+            question_key.as_ref(),
+            DecisionInputField::QuestionKey,
+            MAX_DECISION_QUESTION_KEY_BYTES,
+        )?;
+        let deciding_assignment = normalize_stable_key(
+            deciding_assignment.as_ref(),
+            DecisionInputField::Assignment,
+            MAX_DECISION_ASSIGNMENT_BYTES,
+        )?;
+        let record =
+            DecisionRecord::new(&question_key, new_resolution, &deciding_assignment, scope)?;
+        let mut state = self.lock_state()?;
+
+        let has_claim = state.claims.contains_key(&question_key);
+        let prior_record_resolution = state
+            .records
+            .iter()
+            .rev()
+            .find(|existing| existing.question_key == question_key)
+            .map(|existing| existing.resolution.clone());
+        if !has_claim && prior_record_resolution.is_none() {
+            return Err(DecisionClaimError::ClaimNotFound { question_key });
+        }
+
+        let previous_resolution = state
+            .claims
+            .get(&question_key)
+            .and_then(|claim| claim.resolution.clone())
+            .or(prior_record_resolution);
+
+        let before_len = state.records.len();
+        state
+            .records
+            .retain(|existing| existing.question_key != question_key);
+        let superseded_record_count = before_len.saturating_sub(state.records.len());
+        state.records.push(record.clone());
+
+        if let Some(claim) = state.claims.get_mut(&question_key) {
+            claim.owning_assignment = deciding_assignment;
+            claim.status = DecisionClaimStatus::Resolved;
+            claim.resolution = Some(record.resolution.clone());
+        }
+
+        Ok(DecisionReconciliationOutcome {
+            question_key,
+            previous_resolution,
+            new_resolution: record.resolution.clone(),
+            record,
+            superseded_record_count,
+        })
+    }
+
+    /// Supersedes an existing claim or resolved record for `question_key`.
+    ///
+    /// When `new_resolution` is `Some`, `scope` must be non-empty and the
+    /// decision is reconciled directly to the replacement resolution. When
+    /// `new_resolution` is `None`, active records for `question_key` are
+    /// retired and the claim transitions to [`DecisionClaimStatus::Superseded`].
+    pub fn supersede_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: Option<&str>,
+        scope: Option<DecisionScope>,
+    ) -> Result<DecisionSupersessionOutcome> {
+        if let Some(replacement) = new_resolution {
+            let scope = scope.ok_or(DecisionClaimError::EmptyScope)?;
+            let outcome =
+                self.reconcile_decision(question_key, deciding_assignment, replacement, scope)?;
+            let claim = self
+                .lock_state()?
+                .claims
+                .get(&outcome.question_key)
+                .cloned();
+            return Ok(DecisionSupersessionOutcome {
+                question_key: outcome.question_key,
+                previous_resolution: outcome.previous_resolution,
+                new_resolution: Some(outcome.new_resolution),
+                claim,
+                record: Some(outcome.record),
+                superseded_record_count: outcome.superseded_record_count,
+            });
+        }
+
+        let question_key = normalize_stable_key(
+            question_key.as_ref(),
+            DecisionInputField::QuestionKey,
+            MAX_DECISION_QUESTION_KEY_BYTES,
+        )?;
+        let deciding_assignment = normalize_stable_key(
+            deciding_assignment.as_ref(),
+            DecisionInputField::Assignment,
+            MAX_DECISION_ASSIGNMENT_BYTES,
+        )?;
+        let mut state = self.lock_state()?;
+        let has_claim = state.claims.contains_key(&question_key);
+        let prior_record_resolution = state
+            .records
+            .iter()
+            .rev()
+            .find(|existing| existing.question_key == question_key)
+            .map(|existing| existing.resolution.clone());
+        if !has_claim && prior_record_resolution.is_none() {
+            return Err(DecisionClaimError::ClaimNotFound { question_key });
+        }
+
+        let previous_resolution = state
+            .claims
+            .get(&question_key)
+            .and_then(|claim| claim.resolution.clone())
+            .or(prior_record_resolution);
+
+        let before_len = state.records.len();
+        state
+            .records
+            .retain(|existing| existing.question_key != question_key);
+        let superseded_record_count = before_len.saturating_sub(state.records.len());
+
+        let claim = if let Some(claim) = state.claims.get_mut(&question_key) {
+            claim.owning_assignment = deciding_assignment;
+            claim.status = DecisionClaimStatus::Superseded;
+            claim.resolution = None;
+            Some(claim.clone())
+        } else {
+            None
+        };
+
+        Ok(DecisionSupersessionOutcome {
+            question_key,
+            previous_resolution,
+            new_resolution: None,
+            claim,
+            record: None,
+            superseded_record_count,
+        })
+    }
+
     pub fn snapshot(&self) -> Result<DecisionRegistrySnapshot> {
         let state = self.lock_state()?;
         Ok(DecisionRegistrySnapshot {
@@ -833,6 +1009,94 @@ mod tests {
                 field: DecisionInputField::Resolution,
                 max_bytes: MAX_DECISION_RESOLUTION_BYTES,
                 actual_bytes: MAX_DECISION_RESOLUTION_BYTES + 1,
+            }
+        );
+    }
+
+    #[test]
+    fn reconcile_decision_replaces_prior_records_without_self_contradiction() {
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+        registry
+            .resolve_claim(
+                "api.transport",
+                "planner-a",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("initial resolve");
+
+        let outcome = registry
+            .reconcile_decision(
+                "api.transport",
+                "planner-reconcile",
+                "http_v2",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("reconcile decision");
+
+        assert_eq!(outcome.question_key, "api.transport");
+        assert_eq!(outcome.previous_resolution.as_deref(), Some("http_v1"));
+        assert_eq!(outcome.new_resolution, "http_v2");
+        assert_eq!(outcome.superseded_record_count, 1);
+        assert!(
+            !registry
+                .reconciliation_report()
+                .expect("reconciliation report")
+                .reconciliation_needed
+        );
+        let snapshot = registry.snapshot().expect("snapshot");
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].resolution(), "http_v2");
+        assert_eq!(snapshot.claims[0].status(), DecisionClaimStatus::Resolved);
+        assert_eq!(snapshot.claims[0].resolution(), Some("http_v2"));
+    }
+
+    #[test]
+    fn supersede_decision_without_replacement_retires_active_record() {
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+        registry
+            .resolve_claim(
+                "api.transport",
+                "planner-a",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("initial resolve");
+
+        let outcome = registry
+            .supersede_decision("api.transport", "planner-b", None, None)
+            .expect("supersede without replacement");
+        assert_eq!(outcome.previous_resolution.as_deref(), Some("http_v1"));
+        assert_eq!(outcome.new_resolution, None);
+        assert_eq!(outcome.superseded_record_count, 1);
+        assert!(outcome.record.is_none());
+        let snapshot = registry.snapshot().expect("snapshot");
+        assert!(snapshot.records.is_empty());
+        assert_eq!(snapshot.claims[0].status(), DecisionClaimStatus::Superseded);
+        assert_eq!(snapshot.claims[0].resolution(), None);
+    }
+
+    #[test]
+    fn reconcile_decision_rejects_unregistered_question_key() {
+        let registry = DecisionRegistry::new();
+        let error = registry
+            .reconcile_decision(
+                "missing.key",
+                "planner-a",
+                "http_v2",
+                scope(&["api"], &[], &[]),
+            )
+            .expect_err("unregistered key must fail closed");
+        assert_eq!(
+            error,
+            DecisionClaimError::ClaimNotFound {
+                question_key: "missing.key".to_string(),
             }
         );
     }

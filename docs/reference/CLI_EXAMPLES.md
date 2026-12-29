@@ -2501,3 +2501,72 @@ Example `usage --json` account entry:
   "is_auto_selected": true, "is_pinned": false
 }
 ```
+
+### Design decisions and source-code citation verification
+
+`mars decision` binds architectural design decisions stored in the repository's
+authenticated `DecisionStore` to machine-checkable source-code comments using
+the language-agnostic syntax `MARS_DECISION_REF(question_key=resolution)`.
+
+Supported comment forms include `//`, `///`, `//!`, `/* ... */`, `#`, `--`,
+and `<!-- ... -->` across Rust, Python, TypeScript/JavaScript, Go, shell, YAML,
+SQL, and HTML/Markdown comments. String literals and fenced Markdown examples
+are ignored. Malformed directives (missing `(...)`, missing `=resolution`,
+empty key/resolution, padded whitespace, or invalid `question_key` characters)
+fail closed.
+
+```rust
+// MARS_DECISION_REF(api.transport=http_v2)
+pub fn connect() {}
+```
+
+```python
+# MARS_DECISION_REF(api.transport=http_v2)
+def connect():
+    pass
+```
+
+Verify citations statically across a repository (or selected repo-relative
+paths) in CI, build scripts, or post-work checks:
+
+```bash
+mars decision verify --repo .
+mars decision verify --repo . --json
+mars decision verify --repo . --paths src/api/client.rs src/api/server.rs
+mars decision status --repo . --json
+```
+
+When a repository contains zero citations and no `DecisionStore`,
+`mars decision verify` passes cleanly without creating any state. When one or
+more citations exist, a missing store, unknown `question_key`, open/superseded
+claim, malformed syntax, or stale resolution mismatch exits non-zero and
+reports exact repository-relative `path:line` locations without leaking host
+paths.
+
+Claim, resolve, reconcile, and supersede design decisions with automatic
+downstream invalidation propagation:
+
+```bash
+mars decision claim --repo . \
+  --question-key api.transport \
+  --question "Which wire transport should API clients use?" \
+  --assignment planner-a
+
+mars decision resolve --repo . \
+  --question-key api.transport \
+  --assignment planner-a \
+  --resolution http_v2 \
+  --module api
+
+mars decision supersede --repo . \
+  --question-key api.transport \
+  --assignment planner-reconcile \
+  --resolution grpc_v3 \
+  --module api \
+  --json
+```
+
+Resolving or superseding a decision automatically scans tracked source files
+citing that `question_key`, emits a bounded `DecisionInvalidationReport` of
+stale `path:line` targets, and generates deterministic bounded follow-up
+candidates and blocking `EscalationProposal` inputs for dependent lanes.
