@@ -125,16 +125,23 @@ export function vmReadinessSummary(readiness: VmCamReadiness): string {
   return parts.join(' ')
 }
 
+export const GUEST_LOGIN_PROVIDERS = [
+  'codex-cli',
+  'gemini-cli',
+  'grok-cli',
+  'cursor',
+  'antigravity-cli',
+  'vibe-cli',
+  'github-copilot',
+] as const
+
 /** Before an explicit check, state only the provider's execution contract. */
 export function vmExecutionRequirement(providerId: string): string {
-  switch (providerId) {
-    case BROKERED_PROVIDER:
-      return 'VM execution is brokered from this host account; check VM readiness to verify the selected account, catalog and Lima route.'
-    case 'codex-cli':
-    case 'grok-cli':
-    case 'cursor':
-      return 'VM execution not ready: a separately authenticated, CAM-managed guest account is required.'
-    default:
-      return 'VM execution is unsupported for this provider.'
+  if (providerId === BROKERED_PROVIDER) {
+    return 'VM execution is brokered from this host account; check VM readiness to verify the selected account, catalog and Lima route.'
   }
+  if ((GUEST_LOGIN_PROVIDERS as readonly string[]).includes(providerId)) {
+    return 'VM execution not ready: a separately authenticated, CAM-managed guest account is required.'
+  }
+  return 'VM execution is unsupported for this provider.'
 }

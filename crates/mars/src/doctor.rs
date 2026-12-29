@@ -297,7 +297,7 @@ struct Report {
     has_failures: bool,
     checks: Vec<Check>,
     storage: crate::host_storage::StorageReport,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     #[serde(skip_serializing_if = "Option::is_none")]
     lima_cam: Option<crate::macos_vm_cam::DoctorObservation>,
 }
@@ -507,7 +507,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             || storage.has_failures,
         checks,
         storage,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         lima_cam: None,
     }
 }
@@ -550,7 +550,7 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
             output,
             "{failures} FAIL rows; readiness incomplete: WARN rows were not checked"
         )?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         if let Some(cam) = &report.lima_cam {
             writeln!(
                 output,
@@ -564,8 +564,10 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
             if let Some(state) = cam.host_broker_state {
                 writeln!(
                     output,
-                    "Lima CAM host relay custody {:?}, guest relay route {}, VM execution {}",
+                    "Lima CAM host relay custody {:?} (host signed in: {}, catalog observed: {}), guest relay route {}, VM execution {}",
                     state,
+                    cam.host_signed_in,
+                    cam.catalog_observed,
                     if cam.relay_route_ready {
                         "ready"
                     } else {
@@ -576,6 +578,12 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
                     } else {
                         "not ready"
                     },
+                )?;
+            } else if cam.guest_login_required {
+                writeln!(
+                    output,
+                    "Lima CAM execution state {:?}: not host-brokered; sign in to a separately authenticated, CAM-managed guest account; VM execution not ready",
+                    cam.execution_state,
                 )?;
             }
         }
@@ -1225,5 +1233,115 @@ pub(crate) mod tests {
             encoded["storage"]["observations"]["macos_route"]["embedded_vm"]["route_state"],
             "not_provisioned"
         );
+    }
+
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    #[test]
+    fn doctor_renders_structured_lima_cam_readiness_for_brokered_and_guest_login_providers() {
+        use coding_agent_manager_lib::account_authority::vm_bridge::VmCamExecutionSupport;
+        use coding_agent_manager_lib::account_authority::vm_relay::{
+            VmExecutionState, VmHostBrokerState,
+        };
+
+        let digest = "a".repeat(64);
+        let catalog_digest = "b".repeat(64);
+
+        // 1. Host-brokered Claude Code: HostSignedIn vs VmExecutionReady.
+        for (route_ready, expected_state, expected_vm_ready, expected_line) in [
+            (
+                false,
+                VmExecutionState::HostSignedIn,
+                false,
+                "guest relay route unavailable, VM execution not ready",
+            ),
+            (
+                true,
+                VmExecutionState::VmExecutionReady,
+                true,
+                "guest relay route ready, VM execution ready",
+            ),
+        ] {
+            let mut report = evaluate(&healthy_doctor_snapshot());
+            report.lima_cam = Some(crate::macos_vm_cam::DoctorObservation {
+                provider_id: "claude-code".into(),
+                selection_revision: 4,
+                binding_sha256: digest.clone(),
+                catalog_sha256: Some(catalog_digest.clone()),
+                catalog_observed: true,
+                metadata_bridge_ready: true,
+                execution_support: VmCamExecutionSupport::HostBrokerRequired,
+                host_signed_in: true,
+                guest_login_required: false,
+                host_broker_state: Some(VmHostBrokerState::HostReady),
+                execution_state: expected_state,
+                relay_deadline_unix_millis: Some(1_800_000_000_000),
+                relay_route_ready: route_ready,
+                vm_execution_ready: expected_vm_ready,
+            });
+            let mut json = Vec::new();
+            render(&report, true, &mut json).unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let cam = &parsed["lima_cam"];
+            assert_eq!(cam["provider_id"], "claude-code");
+            assert_eq!(cam["host_signed_in"], true);
+            assert_eq!(cam["catalog_observed"], true);
+            assert_eq!(cam["guest_login_required"], false);
+            assert_eq!(cam["host_broker_state"], "host-ready");
+            assert_eq!(cam["relay_route_ready"], route_ready);
+            assert_eq!(cam["vm_execution_ready"], expected_vm_ready);
+            assert_eq!(
+                cam["execution_state"],
+                if route_ready {
+                    "vm-execution-ready"
+                } else {
+                    "host-signed-in"
+                }
+            );
+            let mut text = Vec::new();
+            render(&report, false, &mut text).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains(expected_line), "{text}");
+            assert!(text.contains("host signed in: true, catalog observed: true"));
+        }
+
+        // 2. Guest-login-required providers (including newly classified CAM providers).
+        for provider in ["codex-cli", "antigravity-cli", "vibe-cli", "github-copilot"] {
+            let mut report = evaluate(&healthy_doctor_snapshot());
+            report.lima_cam = Some(crate::macos_vm_cam::DoctorObservation {
+                provider_id: provider.into(),
+                selection_revision: 2,
+                binding_sha256: digest.clone(),
+                catalog_sha256: None,
+                catalog_observed: false,
+                metadata_bridge_ready: true,
+                execution_support: VmCamExecutionSupport::GuestLoginRequired,
+                host_signed_in: false,
+                guest_login_required: true,
+                host_broker_state: None,
+                execution_state: VmExecutionState::GuestLoginRequired,
+                relay_deadline_unix_millis: None,
+                relay_route_ready: false,
+                vm_execution_ready: false,
+            });
+            let mut json = Vec::new();
+            render(&report, true, &mut json).unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let cam = &parsed["lima_cam"];
+            assert_eq!(cam["provider_id"], provider);
+            assert_eq!(cam["host_signed_in"], false);
+            assert_eq!(cam["catalog_observed"], false);
+            assert_eq!(cam["guest_login_required"], true);
+            assert!(cam["host_broker_state"].is_null());
+            assert_eq!(cam["execution_state"], "guest-login-required");
+            assert_eq!(cam["relay_route_ready"], false);
+            assert_eq!(cam["vm_execution_ready"], false);
+            let mut text = Vec::new();
+            render(&report, false, &mut text).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(
+                text.contains("not host-brokered; sign in to a separately authenticated, CAM-managed guest account; VM execution not ready"),
+                "{provider}: {text}"
+            );
+        }
     }
 }

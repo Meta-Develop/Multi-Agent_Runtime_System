@@ -25,6 +25,9 @@ pub static HOST_PROVIDER_SECRET_ENV_VARS: &[&str] = &[
     "DEEPSEEK_API_KEY",
     "MISTRAL_API_KEY",
     "CURSOR_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
     "AZURE_OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -349,7 +352,7 @@ mod tests {
         assert_eq!(scrub_wslenv_value("PATH/l:OPENAI_API_KEY/u:anthropic_api_key:MARS_STATE/p:GEMINI_API_KEY/p:OpenAi_Base_Url:FOO"),"PATH/l:MARS_STATE/p:FOO");
         assert_eq!(
             scrub_wslenv_value(
-                "PATH/l:CODEX_ACCESS_TOKEN/u:DEEPSEEK_API_KEY:MISTRAL_API_KEY/u:CURSOR_API_KEY:AZURE_OPENAI_API_KEY:OPENROUTER_API_KEY:GOOGLE_APPLICATION_CREDENTIALS/p:FOO"
+                "PATH/l:CODEX_ACCESS_TOKEN/u:DEEPSEEK_API_KEY:MISTRAL_API_KEY/u:CURSOR_API_KEY:COPILOT_GITHUB_TOKEN/u:GH_TOKEN/u:GITHUB_TOKEN/u:AZURE_OPENAI_API_KEY:OPENROUTER_API_KEY:GOOGLE_APPLICATION_CREDENTIALS/p:FOO"
             ),
             "PATH/l:FOO"
         );
@@ -364,6 +367,9 @@ mod tests {
             ("DEEPSEEK_API_KEY".into(), "host-deepseek-secret".into()),
             ("MISTRAL_API_KEY".into(), "host-mistral-secret".into()),
             ("CURSOR_API_KEY".into(), "host-cursor-secret".into()),
+            ("COPILOT_GITHUB_TOKEN".into(), "host-copilot-secret".into()),
+            ("GH_TOKEN".into(), "host-gh-secret".into()),
+            ("GITHUB_TOKEN".into(), "host-github-secret".into()),
             ("AZURE_OPENAI_API_KEY".into(), "host-azure-secret".into()),
             ("OPENROUTER_API_KEY".into(), "host-openrouter-secret".into()),
             (
@@ -372,7 +378,7 @@ mod tests {
             ),
             (
                 "WSLENV".into(),
-                "CODEX_ACCESS_TOKEN/u:GOOGLE_APPLICATION_CREDENTIALS/p:KEEP/l".into(),
+                "CODEX_ACCESS_TOKEN/u:COPILOT_GITHUB_TOKEN/u:GOOGLE_APPLICATION_CREDENTIALS/p:KEEP/l".into(),
             ),
         ]);
         let host_paths = [
@@ -403,6 +409,9 @@ mod tests {
             "DEEPSEEK_API_KEY",
             "MISTRAL_API_KEY",
             "CURSOR_API_KEY",
+            "COPILOT_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
             "AZURE_OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
             "GOOGLE_APPLICATION_CREDENTIALS",

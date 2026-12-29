@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { readPending, savePending } from './sessions'
 import {
+  GUEST_LOGIN_PROVIDERS,
   hostBrokerSelection,
   validHostBrokerSelection,
+  vmExecutionLabel,
+  vmExecutionRequirement,
   type VmCamReadiness,
 } from './vmCamReadiness'
 
@@ -105,5 +108,36 @@ describe('pending brokered starts', () => {
       }),
     )
     expect(() => readPending()).toThrow('invalid pending host broker')
+  })
+})
+
+describe('provider VM execution contracts', () => {
+  it('classifies every supported CAM provider without falling back to unsupported', () => {
+    expect(vmExecutionRequirement('claude-code')).toContain(
+      'brokered from this host account',
+    )
+    expect(GUEST_LOGIN_PROVIDERS).toEqual([
+      'codex-cli',
+      'gemini-cli',
+      'grok-cli',
+      'cursor',
+      'antigravity-cli',
+      'vibe-cli',
+      'github-copilot',
+    ])
+    for (const provider of GUEST_LOGIN_PROVIDERS) {
+      expect(vmExecutionRequirement(provider)).toContain(
+        'separately authenticated, CAM-managed guest account is required',
+      )
+    }
+    expect(vmExecutionRequirement('future-runtime')).toContain(
+      'unsupported for this provider',
+    )
+    expect(vmExecutionLabel('guest-login-required')).toBe(
+      'Guest login required',
+    )
+    expect(vmExecutionLabel('host-sign-in-required')).toBe(
+      'Host sign-in required',
+    )
   })
 })
