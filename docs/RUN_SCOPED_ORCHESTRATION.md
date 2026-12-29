@@ -255,3 +255,11 @@ applies the existing parent review gates. The finalized report records every
 manifest shard, including assignments that never ran. Reduced findings are
 available once every shard is accepted. Coverage measures observed reads and
 accepted reports, while the quality of the analysis remains subject to review.
+
+## Future Work: Run-Scoped Asynchronous Peer Coordination
+
+Supervisor-mediated advisory peer channels over the existing authenticated
+messaging broker are P2 future work. The
+[Async Peer Coordination Plan](ASYNC_PEER_COORDINATION_PLAN.md) describes how
+concurrent lanes could share findings while preserving Run authority, exclusive
+claims and read-only audit gates.

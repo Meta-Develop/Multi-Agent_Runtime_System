@@ -223,9 +223,10 @@ plus MARS's role selection, path claims and exact-candidate review.
 For Mac and Windows users, MARS is to be distributed with local execution first:
 writable tasks run isolated in Linux on the user's own machine. Persistent server
 compute offload and distributed remote execution are
-[future work](docs/REMOTE_EXECUTOR_PLAN.md). This section states targets, not
-shipped behavior; [Current Status](#current-status) describes the routes
-available today.
+[future work](docs/REMOTE_EXECUTOR_PLAN.md), alongside
+[asynchronous peer coordination](docs/ASYNC_PEER_COORDINATION_PLAN.md). This
+section states targets, not shipped behavior; [Current Status](#current-status)
+describes the routes available today.
 
 | Priority | Deliverable                                                                                                                                                                                                                                                      | Release evidence                                                                                                                                                                                                                                                                                |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -302,6 +303,6 @@ Local read and planning commands run portably across Linux, macOS, and Windows. 
   - [CLI Examples and Operational Contracts](docs/reference/CLI_EXAMPLES.md) — end-to-end CLI examples, reviewed merge apply workflow, gate-denial contract, primary-worktree targets, duplex review, and autopilot safety ledger.
 - **Guides and Runbooks:**
   - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [Interactive Sessions](docs/INTERACTIVE_SESSIONS.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
-  - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
+  - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Async Peer Coordination Plan](docs/ASYNC_PEER_COORDINATION_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
   - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](.github/CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](.github/SECURITY.md)
