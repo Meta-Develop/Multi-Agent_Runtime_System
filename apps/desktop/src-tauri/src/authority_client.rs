@@ -129,6 +129,46 @@ pub struct AuthorityState {
     pub check_generation: u64,
 }
 
+fn format_credential_store_message(
+    state: &'static str,
+    detail: Option<&str>,
+    session_bound: bool,
+) -> String {
+    let mut message = match state {
+        "ready" => {
+            if cfg!(windows) {
+                "Local credential store is ready. Provider sign-ins stay bound to this validated connection for the current app session; restart the app to use a different credential store.".to_string()
+            } else {
+                "Local credential store is ready.".to_string()
+            }
+        }
+        "setup-required" => {
+            let reason = detail.unwrap_or("connection configuration is missing");
+            format!(
+                "Local credential store setup is required before storing provider sign-ins ({reason}). Open Settings to review configuration and retry. Live orgs and other pages remain available."
+            )
+        }
+        "invalid-configuration" => {
+            let reason = detail.unwrap_or("configuration could not be validated");
+            format!(
+                "Local credential store configuration is invalid ({reason}). Provider sign-ins cannot be read until the configuration is fixed. Open Settings and retry."
+            )
+        }
+        _ => {
+            let reason = detail.unwrap_or("credential store could not be reached");
+            format!(
+                "Local credential store is unavailable ({reason}). Provider sign-ins cannot be accessed right now. Open Settings and retry when the store is reachable."
+            )
+        }
+    };
+    if session_bound && state != "ready" {
+        message.push_str(
+            " This app session retains its original validated connection. Restore that credential store to recover pending work, or resolve pending work and restart the app to use a different store.",
+        );
+    }
+    message
+}
+
 /// Read-only operator retry: no service startup, configuration or credential writes.
 pub fn account_authority_state() -> AuthorityState {
     static COMPLETED_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -139,20 +179,27 @@ pub fn account_authority_state() -> AuthorityState {
         Ok(())
     });
     let (state, message) = match result {
-        Ok(()) => ("ready", if cfg!(windows) {
-            "Account authority is ready. The validated connection stays bound for this app session; restart the app to use a different authority identity."
-        } else { "Account authority is ready." }.into()),
+        Ok(()) => (
+            "ready",
+            format_credential_store_message("ready", None, false),
+        ),
         Err(error) => {
-            let message = error.to_string();
+            let (state, detail) = match &error {
+                Error::AccountAuthorityUnavailable { state, reason } => (*state, reason.clone()),
+                _ => ("unavailable", error.to_string()),
+            };
             #[cfg(windows)]
-            let message = if windows_authority().bound.lock().is_ok_and(|bound| bound.is_some()) {
-                format!("{message} This app session retains its original validated connection. Restore that authority to recover pending work; resolve pending work and restart the app to use a different authority identity.")
-            } else { message };
+            let session_bound = windows_authority()
+                .bound
+                .lock()
+                .is_ok_and(|bound| bound.is_some());
+            #[cfg(not(windows))]
+            let session_bound = false;
             (
-                match &error { Error::AccountAuthorityUnavailable { state, .. } => *state, _ => "unavailable" },
-                message,
+                state,
+                format_credential_store_message(state, Some(&detail), session_bound),
             )
-        },
+        }
     };
     AuthorityState {
         state,
@@ -369,7 +416,10 @@ impl AuthorityClient {
         }))?;
         let result = wire_result(response, "authority.describe")?;
         if required_string_field(&result, "authorityId")? != expected {
-            return Err(unavailable("unavailable", "authority identity changed; restore the original authority or restart the app after resolving pending operations"));
+            return Err(unavailable(
+                "unavailable",
+                "credential store identity changed; restore the original credential store or restart the app after resolving pending operations",
+            ));
         }
         Ok(())
     }
