@@ -833,6 +833,50 @@ impl SchedulerProgress<'_> {
     }
 }
 
+fn is_default_automatic_review_lens_set(
+    lenses: &[ReviewLensConfig],
+    initial_auditor: &RoleModelSelection,
+) -> bool {
+    let defaults = default_supervisor_review_lenses();
+    if lenses.len() != defaults.len() {
+        return false;
+    }
+    for (index, (lens, default_lens)) in lenses.iter().zip(defaults.iter()).enumerate() {
+        if lens.id != default_lens.id || lens.information_scope != default_lens.information_scope {
+            return false;
+        }
+        let ReviewLensBackendConfig::Model {
+            backend_id,
+            model,
+            model_provider,
+            reasoning_effort,
+        } = &lens.backend
+        else {
+            return false;
+        };
+        if model_provider.is_some() {
+            return false;
+        }
+        if index == 0 {
+            if backend_id != "automatic" {
+                return false;
+            }
+            let unbound_automatic =
+                model.eq_ignore_ascii_case("automatic") && reasoning_effort.is_none();
+            let bound_to_initial_auditor = initial_auditor.model.as_deref() == Some(model.as_str())
+                && initial_auditor.reasoning_effort.as_deref() == reasoning_effort.as_deref();
+            if !unbound_automatic && !bound_to_initial_auditor {
+                return false;
+            }
+        } else if backend_id != "automatic"
+            && super::selection_bridge::runtime_from_backend_id(backend_id).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AssignmentBudgetPolicy {
     /// Inner dispatch inherits the run bound, including provider, quota, host
@@ -844,6 +888,7 @@ pub(super) struct AssignmentBudgetPolicy {
     selector_state: Option<SupervisorAutomaticSelectionState>,
     selector_overrides: BTreeMap<AgentRole, RoleModelSelection>,
     selector_runtime_overrides: BTreeMap<AgentRole, SupervisorRuntime>,
+    reselected_auditor_provenance: Option<crate::selection::SelectionProvenance>,
     pub(super) selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) initial_selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) active_budget_signal: crate::selection::BudgetSignal,
@@ -896,22 +941,116 @@ impl AssignmentBudgetPolicy {
             }
         }
         if let Some(auditor) = self.selector_overrides.get(&AgentRole::Auditor) {
-            for lens in &mut effective.review_lenses {
-                if let ReviewLensBackendConfig::Model {
-                    model,
-                    reasoning_effort,
-                    ..
-                } = &mut lens.backend
-                {
-                    if initial_auditor.model.as_deref() == Some(model.as_str())
-                        && initial_auditor.reasoning_effort.as_deref()
-                            == reasoning_effort.as_deref()
-                    {
-                        if let (Some(selected_model), Some(selected_effort)) =
-                            (&auditor.model, &auditor.reasoning_effort)
+            if let (Some(selected_model), Some(selected_effort)) =
+                (&auditor.model, &auditor.reasoning_effort)
+            {
+                let initial_auditor_runtime = self
+                    .initial_selector_decisions
+                    .iter()
+                    .find(|event| event.role == AgentRole::Auditor)
+                    .and_then(|event| event.provenance.choice.as_ref())
+                    .and_then(|choice| {
+                        super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                    });
+                let selected_auditor_runtime = self
+                    .selector_runtime_overrides
+                    .get(&AgentRole::Auditor)
+                    .copied();
+                let is_default_automatic_lenses = self
+                    .selector_state
+                    .as_ref()
+                    .map(|state| state.uses_automatic_default_review_lenses())
+                    .unwrap_or_else(|| {
+                        is_default_automatic_review_lens_set(&plan.review_lenses, &initial_auditor)
+                    });
+                let model_or_effort_changed = initial_auditor.model.as_deref()
+                    != Some(selected_model.as_str())
+                    || initial_auditor.reasoning_effort.as_deref()
+                        != Some(selected_effort.as_str());
+                let runtime_changed = match (initial_auditor_runtime, selected_auditor_runtime) {
+                    (Some(initial), Some(selected)) => initial != selected,
+                    (None, Some(selected)) => plan.review_lenses.iter().any(|lens| {
+                        super::selection_bridge::runtime_from_backend_id(lens.backend.backend_id())
+                            == Some(selected)
+                    }),
+                    _ => false,
+                };
+                let auditor_changed = self.reselected_auditor_provenance.is_some()
+                    || model_or_effort_changed
+                    || runtime_changed;
+
+                if is_default_automatic_lenses {
+                    if auditor_changed {
+                        let rebound_from_provenance = self
+                            .reselected_auditor_provenance
+                            .as_ref()
+                            .is_some_and(|provenance| {
+                                let primary_runtime = selected_auditor_runtime
+                                    .or(initial_auditor_runtime)
+                                    .or_else(|| {
+                                        provenance.choice.as_ref().and_then(|choice| {
+                                            super::selection_bridge::runtime_from_name(
+                                                &choice.candidate.runtime,
+                                            )
+                                            .ok()
+                                        })
+                                    });
+                                let Some(primary_runtime) = primary_runtime else {
+                                    return false;
+                                };
+                                let launchable = self
+                                    .selector_state
+                                    .as_ref()
+                                    .map(|state| state.review_launchable_runtimes(primary_runtime))
+                                    .unwrap_or_else(|| {
+                                        BTreeSet::from([runtime_name(primary_runtime)])
+                                    });
+                                effective.review_lenses = default_supervisor_review_lenses();
+                                super::selection_bridge::bind_automatic_review_lenses_to_auditor_selection(
+                                    &mut effective,
+                                    Some(provenance),
+                                    primary_runtime,
+                                    &launchable,
+                                )
+                                .is_ok()
+                            });
+                        if !rebound_from_provenance {
+                            for lens in &mut effective.review_lenses {
+                                if let ReviewLensBackendConfig::Model {
+                                    backend_id,
+                                    model,
+                                    reasoning_effort,
+                                    ..
+                                } = &mut lens.backend
+                                {
+                                    *backend_id = "automatic".to_string();
+                                    *model = selected_model.clone();
+                                    *reasoning_effort = Some(selected_effort.clone());
+                                }
+                            }
+                        }
+                    }
+                } else if model_or_effort_changed || runtime_changed {
+                    for lens in &mut effective.review_lenses {
+                        if let ReviewLensBackendConfig::Model {
+                            backend_id,
+                            model,
+                            reasoning_effort,
+                            ..
+                        } = &mut lens.backend
                         {
-                            *model = selected_model.clone();
-                            *reasoning_effort = Some(selected_effort.clone());
+                            let explicit_lens_runtime =
+                                super::selection_bridge::runtime_from_backend_id(backend_id);
+                            let targets_other_runtime = explicit_lens_runtime.is_some()
+                                && explicit_lens_runtime != selected_auditor_runtime;
+                            if !targets_other_runtime
+                                && initial_auditor.model.as_deref() == Some(model.as_str())
+                                && initial_auditor.reasoning_effort.as_deref()
+                                    == reasoning_effort.as_deref()
+                            {
+                                *model = selected_model.clone();
+                                *reasoning_effort = Some(selected_effort.clone());
+                            }
                         }
                     }
                 }
@@ -1000,6 +1139,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(reselection.overrides);
         self.selector_runtime_overrides
             .extend(reselection.runtime_overrides);
+        if let Some((_, provenance)) = reselection
+            .decisions
+            .iter()
+            .find(|(role, _)| *role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(provenance.clone());
+        }
         Ok(reselection
             .decisions
             .into_iter()
@@ -1042,6 +1188,13 @@ impl AssignmentBudgetPolicy {
         self.selector_overrides.extend(bindings.model_overrides);
         self.selector_runtime_overrides
             .extend(bindings.runtime_overrides);
+        if let Some(event) = events
+            .iter()
+            .rev()
+            .find(|event| event.role == AgentRole::Auditor)
+        {
+            self.reselected_auditor_provenance = Some(event.provenance.clone());
+        }
         Ok(())
     }
 
@@ -1084,6 +1237,14 @@ impl AssignmentBudgetPolicy {
     ) {
         self.selector_overrides.insert(role, selection);
         self.selector_runtime_overrides.insert(role, runtime);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_reselected_auditor_provenance_for_test(
+        &mut self,
+        provenance: crate::selection::SelectionProvenance,
+    ) {
+        self.reselected_auditor_provenance = Some(provenance);
     }
 
     #[cfg(test)]
@@ -2272,7 +2433,21 @@ fn conservative_role_cost_usd(
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
     {
-        return conservative_model_cost_usd(tokens, explicit, plan, runtime, budget_ledger);
+        let role_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            selector_decisions
+                .iter()
+                .rev()
+                .chain(initial_selector_decisions.iter().rev())
+                .find(|event| event.role == role)
+                .and_then(|event| event.provenance.choice.as_ref())
+                .and_then(|choice| {
+                    super::selection_bridge::runtime_from_name(&choice.candidate.runtime).ok()
+                })
+                .unwrap_or(runtime)
+        };
+        return conservative_model_cost_usd(tokens, explicit, plan, role_runtime, budget_ledger);
     }
     let mut matched = false;
     let mut max_cost = 0.0_f64;
@@ -2281,16 +2456,20 @@ fn conservative_role_cost_usd(
         .chain(initial_selector_decisions.iter())
         .filter(|event| event.role == role)
     {
-        let Some(model) = event
-            .provenance
-            .choice
-            .as_ref()
-            .map(|choice| choice.candidate.model.trim())
-            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
-        else {
+        let Some(choice) = event.provenance.choice.as_ref() else {
             continue;
         };
-        let cost = conservative_model_cost_usd(tokens, model, plan, runtime, budget_ledger)?;
+        let model = choice.candidate.model.trim();
+        if model.is_empty() || model.eq_ignore_ascii_case("automatic") {
+            continue;
+        }
+        let decision_runtime = if runtime == SupervisorRuntime::Fake {
+            SupervisorRuntime::Fake
+        } else {
+            super::selection_bridge::runtime_from_name(&choice.candidate.runtime).unwrap_or(runtime)
+        };
+        let cost =
+            conservative_model_cost_usd(tokens, model, plan, decision_runtime, budget_ledger)?;
         matched = true;
         if cost > max_cost {
             max_cost = cost;
@@ -2345,17 +2524,42 @@ impl DynamicBudgetHeadroom {
                     selector_decisions,
                     initial_selector_decisions,
                 );
+                let default_auditor_runtime = if runtime == SupervisorRuntime::Fake {
+                    SupervisorRuntime::Fake
+                } else {
+                    selector_decisions
+                        .iter()
+                        .rev()
+                        .chain(initial_selector_decisions.iter().rev())
+                        .find(|event| event.role == AgentRole::Auditor)
+                        .and_then(|event| event.provenance.choice.as_ref())
+                        .and_then(|choice| {
+                            super::selection_bridge::runtime_from_name(&choice.candidate.runtime)
+                                .ok()
+                        })
+                        .unwrap_or(runtime)
+                };
                 for lens in &plan.review_lenses {
                     match &lens.backend {
-                        ReviewLensBackendConfig::Model { model, .. } => {
+                        ReviewLensBackendConfig::Model {
+                            backend_id, model, ..
+                        } => {
                             let lens_cost = if !model.trim().is_empty()
                                 && !model.trim().eq_ignore_ascii_case("automatic")
                             {
+                                let lens_runtime = if runtime == SupervisorRuntime::Fake {
+                                    SupervisorRuntime::Fake
+                                } else {
+                                    super::selection_bridge::runtime_from_backend_id(
+                                        backend_id.as_str(),
+                                    )
+                                    .unwrap_or(default_auditor_runtime)
+                                };
                                 conservative_model_cost_usd(
                                     auditor_tokens,
                                     model.as_str(),
                                     plan,
-                                    runtime,
+                                    lens_runtime,
                                     budget_ledger,
                                 )?
                             } else {
@@ -21779,6 +21983,355 @@ mod run_scoped_replan_scheduler_tests {
             &mut collected_empty,
         );
         assert_eq!(join_fatal_errors(&empty_errors), None);
+    }
+
+    #[test]
+    fn auditor_reselection_rebinds_heterogeneous_default_lenses_without_mismatched_pairs_and_preserves_custom_lenses(
+    ) -> Result<()> {
+        let make_role_selection = |model: &str, effort: &str| RoleModelSelection {
+            model: Some(model.to_string()),
+            reasoning_effort: Some(effort.to_string()),
+            ..RoleModelSelection::default()
+        };
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Heterogeneous default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        plan.role_models
+            .insert(AgentRole::Auditor, make_role_selection("gpt-5.4", "xhigh"));
+        plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "parent-acceptance".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("xhigh".to_string()),
+                },
+                information_scope: ReviewInformationScope::FullChildTranscript,
+            },
+            ReviewLensConfig {
+                id: "output-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "claude-opus-4-6".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+            ReviewLensConfig {
+                id: "diff-only".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "automatic".to_string(),
+                    model: "gpt-5.3-codex".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+        ];
+
+        let mut initial_auditor_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        if let Some(choice) = initial_auditor_prov.choice.as_mut() {
+            choice.candidate.runtime = "codex".to_string();
+            choice.candidate.model = "gpt-5.4".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::Xhigh;
+        }
+        let initial_auditor_event = SupervisorSelectionEvent {
+            assignment_id: None,
+            parent_assignment_id: None,
+            attempt: 0,
+            role: AgentRole::Auditor,
+            primary_cause: SupervisorSelectionEventCause::Initial,
+            provenance: initial_auditor_prov.clone(),
+        };
+
+        // 1. Before any Auditor change (initial policy mirrors initial Auditor),
+        // heterogeneous default lenses must stay intact.
+        let mut unchanged_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        unchanged_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let unchanged = unchanged_policy.apply(&plan);
+        assert_eq!(unchanged.review_lenses, plan.review_lenses);
+
+        // 2. Auditor reselection switches runtime and model without full re-bind provenance:
+        // ALL default lenses collapse cleanly to ("automatic", new_model, new_effort) so
+        // diff-only never keeps "gpt-5.3-codex" under Claude and output-only never keeps a
+        // mismatched (backend_id, model) pair.
+        let mut collapsed_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        collapsed_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-sonnet-4-6", "high"),
+        );
+        let collapsed = collapsed_policy.apply(&plan);
+        assert_eq!(collapsed.review_lenses.len(), 3);
+        for lens in &collapsed.review_lenses {
+            assert_eq!(lens.backend.backend_id(), "automatic");
+            assert_eq!(lens.backend.model(), "claude-sonnet-4-6");
+            assert_eq!(lens.backend.reasoning_effort(), Some("high"));
+        }
+
+        // 3. Auditor reselection with full SelectionProvenance re-binds all default lenses as
+        // complete (backend_id, model, effort) triples from the new Auditor provenance.
+        let mut reselected_prov = initial_auditor_prov.clone();
+        reselected_prov.normalized_input.debug_override = None;
+        reselected_prov
+            .normalized_input
+            .constraints
+            .allowed_runtimes = BTreeSet::from(["claude-code".to_string()]);
+        let template = reselected_prov
+            .candidate_set
+            .first()
+            .cloned()
+            .context("provenance candidate template")?;
+        let mut primary_candidate = template.clone();
+        primary_candidate.candidate.runtime = "claude-code".to_string();
+        primary_candidate.candidate.model = "claude-opus-4-6".to_string();
+        primary_candidate.candidate.effort = crate::selection::ReasoningEffort::High;
+        primary_candidate.eligible = true;
+        if let Some(score) = primary_candidate.score.as_mut() {
+            score.total_score_microunits = 1_500;
+        }
+        let mut secondary_candidate = template;
+        secondary_candidate.candidate.runtime = "claude-code".to_string();
+        secondary_candidate.candidate.model = "claude-sonnet-4-6".to_string();
+        secondary_candidate.candidate.effort = crate::selection::ReasoningEffort::Medium;
+        secondary_candidate.eligible = true;
+        if let Some(score) = secondary_candidate.score.as_mut() {
+            score.total_score_microunits = 900;
+        }
+        reselected_prov.candidate_set = vec![primary_candidate, secondary_candidate];
+        if let Some(choice) = reselected_prov.choice.as_mut() {
+            choice.candidate.runtime = "claude-code".to_string();
+            choice.candidate.model = "claude-opus-4-6".to_string();
+            choice.candidate.effort = crate::selection::ReasoningEffort::High;
+        }
+        let mut rebound_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event.clone()],
+            ..Default::default()
+        };
+        rebound_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::ClaudeCode,
+            make_role_selection("claude-opus-4-6", "high"),
+        );
+        rebound_policy.set_reselected_auditor_provenance_for_test(reselected_prov);
+        let rebound = rebound_policy.apply(&plan);
+        assert_eq!(rebound.review_lenses[0].backend.backend_id(), "automatic");
+        assert_eq!(rebound.review_lenses[0].backend.model(), "claude-opus-4-6");
+        assert_eq!(
+            rebound.review_lenses[0].backend.reasoning_effort(),
+            Some("high")
+        );
+        assert_eq!(rebound.review_lenses[1].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[1].backend.model(),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            rebound.review_lenses[1].backend.reasoning_effort(),
+            Some("medium")
+        );
+        assert_eq!(rebound.review_lenses[2].backend.backend_id(), "automatic");
+        assert_eq!(
+            rebound.review_lenses[2].backend.model(),
+            "claude-sonnet-4-6"
+        );
+
+        // 4. Custom user-authored non-default lenses are preserved untouched even if a custom
+        // cross-runtime lens happens to share the initial Auditor's (model, effort).
+        let mut custom_plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Custom non-default lens reselection test",
+            "assignments": [{
+                "id": "impl-1",
+                "phase": "execution",
+                "task": "Implement change",
+                "assigned_paths": ["src/lib.rs"]
+            }]
+        }))?;
+        custom_plan.role_models.insert(
+            AgentRole::Auditor,
+            make_role_selection("shared-model", "high"),
+        );
+        custom_plan.review_lenses = vec![
+            ReviewLensConfig {
+                id: "custom-claude-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "claude-code".to_string(),
+                    model: "shared-model".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("high".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            },
+            ReviewLensConfig {
+                id: "custom-fixed-lens".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "custom-provider".to_string(),
+                    model: "fixed-auditor".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("medium".to_string()),
+                },
+                information_scope: ReviewInformationScope::OutputReportOnly,
+            },
+        ];
+        let mut custom_policy = AssignmentBudgetPolicy {
+            initial_selector_decisions: vec![initial_auditor_event],
+            ..Default::default()
+        };
+        custom_policy.set_selector_binding_for_test(
+            AgentRole::Auditor,
+            SupervisorRuntime::Codex,
+            make_role_selection("gpt-5.4", "xhigh"),
+        );
+        let custom_effective = custom_policy.apply(&custom_plan);
+        assert_eq!(custom_effective.review_lenses, custom_plan.review_lenses);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_budget_headroom_resolves_cross_runtime_lens_pricing_from_backend_id() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Cross-runtime lens cost estimation test",
+            "model_pricing": {
+                "codex-o1": {
+                    "input_usd_per_million_tokens": 10.0,
+                    "output_usd_per_million_tokens": 20.0
+                },
+                "codex-auditor": {
+                    "input_usd_per_million_tokens": 5.0,
+                    "output_usd_per_million_tokens": 10.0
+                },
+                "codex-secondary": {
+                    "input_usd_per_million_tokens": 2.0,
+                    "output_usd_per_million_tokens": 5.0
+                }
+            },
+            "review_lenses": [
+                {
+                    "id": "parent-acceptance",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "codex-cli",
+                        "model": "codex-auditor",
+                        "reasoning_effort": "xhigh"
+                    },
+                    "information_scope": "full_child_transcript"
+                },
+                {
+                    "id": "diff-only",
+                    "backend": {
+                        "kind": "model",
+                        "backend_id": "automatic",
+                        "model": "codex-secondary",
+                        "reasoning_effort": "high"
+                    },
+                    "information_scope": "diff_only"
+                }
+            ],
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let budget_config = SupervisorBudgetConfig {
+            limits: crate::supervise_budget::RunBudgetLimits {
+                hard_cost_usd: Some(0.50),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::ChildOrchestrator, 10_000),
+                (AgentRole::Auditor, 10_000),
+            ]),
+            ..Default::default()
+        };
+        let mut ledger = RunBudgetLedger::new(budget_config.limits)?;
+        super::operator_pricing::synthetic_ledger(&plan, &mut ledger);
+
+        let base_prov =
+            crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+        let make_sel = |role: AgentRole, rt: &str, model: &str| {
+            let mut prov = base_prov.clone();
+            if let Some(choice) = prov.choice.as_mut() {
+                choice.candidate.runtime = rt.to_string();
+                choice.candidate.model = model.to_string();
+            }
+            SupervisorSelectionEvent {
+                assignment_id: None,
+                parent_assignment_id: None,
+                attempt: 0,
+                role,
+                primary_cause: SupervisorSelectionEventCause::Initial,
+                provenance: prov,
+            }
+        };
+        let initial_sel = vec![
+            make_sel(AgentRole::ChildOrchestrator, "codex", "codex-o1"),
+            make_sel(AgentRole::Auditor, "codex", "codex-auditor"),
+        ];
+
+        // Primary runtime is ClaudeCode (no Claude pricing scope), while the lenses target
+        // Codex via explicit backend_id="codex-cli" and "automatic" (falling back to the
+        // Auditor's selected runtime Codex). Per-O1 cost = $0.20 + $0.10 + $0.05 = $0.35.
+        let headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::ClaudeCode,
+            &[],
+            &initial_sel,
+        );
+        let estimated = headroom
+            .per_o1_estimated_cost_usd
+            .context("cross-runtime lens cost estimate must resolve via lens backend_id")?;
+        assert!((estimated - 0.35).abs() < 1e-9, "got {estimated}");
+        assert!(headroom.allows_wave(1));
+        assert!(!headroom.allows_wave(2));
+
+        // Conversely, a lens explicitly targeting claude-code on a Codex primary run must
+        // look up ClaudeCode pricing (not falsely reuse Codex pricing) and fail closed when
+        // ClaudeCode has no pricing scope.
+        plan.review_lenses[0].backend = ReviewLensBackendConfig::Model {
+            backend_id: "claude-code".to_string(),
+            model: "codex-auditor".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("high".to_string()),
+        };
+        let missing_claude_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+            &ledger,
+            &budget_config,
+            &plan,
+            SupervisorRuntime::Codex,
+            &[],
+            &initial_sel,
+        );
+        assert!(
+            missing_claude_headroom.per_o1_estimated_cost_usd.is_none(),
+            "claude-code lens must look up ClaudeCode pricing rather than primary Codex pricing"
+        );
+        assert!(!missing_claude_headroom.allows_wave(1));
+        Ok(())
     }
 }
 

@@ -11,7 +11,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react'
-import { useContext, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import { planLabelForAccount, snapshotMatchesAccount } from '@/lib/quotaExpiry'
@@ -24,6 +24,7 @@ import {
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
+import RequiredEnvironmentBanner from '@/components/RequiredEnvironmentBanner'
 import {
   alertVariants,
   Badge,
@@ -40,12 +41,14 @@ import { cn } from '@/lib/utils'
 import {
   accountAuthorityState,
   listAccounts,
+  listDependencies,
   listProviders,
   listQuota,
   type AccountAuthorityError,
   type AccountAuthorityState,
 } from '@/lib/tauri'
 import type {
+  DependencyStatus,
   ProviderAccountList,
   ProviderAccountUsage,
   ProviderDescriptor,
@@ -69,6 +72,41 @@ export default function Dashboard() {
   const [authority, setAuthority] = useState<AccountAuthorityState | null>(null)
   const [authorityLoading, setAuthorityLoading] = useState(true)
   const [authorityFailed, setAuthorityFailed] = useState(false)
+  const [dependencies, setDependencies] = useState<DependencyStatus[] | null>(
+    null,
+  )
+  const mounted = useRef(true)
+  const dependencyCheck = useRef(0)
+
+  const refreshDependencies = useCallback(async () => {
+    let fetchDependencies: typeof listDependencies | undefined
+    try {
+      fetchDependencies = listDependencies
+    } catch {
+      fetchDependencies = undefined
+    }
+    if (typeof fetchDependencies !== 'function') {
+      setDependencies(null)
+      return
+    }
+    const generation = ++dependencyCheck.current
+    const result = await Promise.resolve()
+      .then(fetchDependencies)
+      .catch(() => null)
+    if (!mounted.current || generation !== dependencyCheck.current) return
+    setDependencies(
+      Array.isArray(result)
+        ? result.filter((dep) => dep.id !== 'gemini-cli')
+        : null,
+    )
+  }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -77,6 +115,7 @@ export default function Dashboard() {
     setQuotaError(null)
     setAuthorityLoading(true)
     setAuthorityFailed(false)
+    void refreshDependencies()
 
     Promise.resolve()
       .then(accountAuthorityState)
@@ -137,7 +176,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true
     }
-  }, [retryVersion])
+  }, [refreshDependencies, retryVersion])
 
   const rows = accountQuotaRows(providers, listings)
   const currentListings = summaryErrors.some(
@@ -235,6 +274,12 @@ export default function Dashboard() {
             </Button>
           </>
         }
+      />
+      <RequiredEnvironmentBanner
+        dependencies={dependencies}
+        onRefresh={refreshDependencies}
+        showProvidersLink
+        className="mb-4"
       />
       <WorkOverview />
       {showCredentialStoreNotice && (

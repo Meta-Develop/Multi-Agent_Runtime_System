@@ -47,6 +47,7 @@ const REVIEW_JSON_LIMIT_BYTES: usize = 256 * 1024;
 pub const REVIEW_LENS_REQUEST_LIMIT_BYTES: usize = 640 * 1024;
 const REVIEW_EXTERNAL_INPUT_LIMIT_BYTES: usize = 256 * 1024;
 const REVIEW_INPUT_LIMIT_BYTES: usize = REVIEW_LENS_REQUEST_LIMIT_BYTES;
+const REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES: usize = 16 * 1024;
 const REVIEW_CONFIG_LIMIT_BYTES: usize = 64 * 1024;
 const REVIEW_COMMAND_LIMIT_BYTES: usize = 16 * 1024;
 const REVIEW_ARG_LIMIT: usize = 128;
@@ -926,9 +927,12 @@ pub fn build_review_lens_request(
 /// Constructs the bounded full-transcript representation used at the parent
 /// review boundary. Required report, diff, candidate, path, and validation
 /// material is never shortened. If that material plus transcript
-/// authentication metadata cannot fit, construction fails closed. A complete
-/// raw transcript is preferred, then a complete compacted transcript, then the
-/// largest balanced UTF-8 head/tail excerpt of that compacted text that fits.
+/// authentication metadata cannot fit, construction fails closed. Transcripts
+/// larger than [`REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES`] are proactively
+/// compacted when removable provider telemetry or superseded records exist and
+/// the compacted request fits; otherwise a complete raw transcript is
+/// preferred, followed by a complete compacted transcript, then the largest
+/// balanced UTF-8 head/tail excerpt of that compacted text that fits.
 pub(crate) fn build_bounded_review_lens_request(
     lens: &ReviewLensConfig,
     sources: BoundedReviewLensRequestSources<'_>,
@@ -953,6 +957,33 @@ pub(crate) fn build_bounded_review_lens_request(
     )?;
     validate_review_lens_binding_material(sources.bindings)?;
     let sha256 = sha256_hex(sources.child_transcript.as_bytes());
+    let original_bytes = u64::try_from(sources.child_transcript.len())
+        .context("authoritative review transcript byte length overflow")?;
+
+    let mut precomputed_compaction: Option<(String, Option<ReviewTranscriptCompaction>)> = None;
+    let mut tried_complete_compacted = false;
+    if sources.child_transcript.len() > REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES {
+        let (compacted, compaction) = compact_review_transcript(sources.child_transcript);
+        if compaction.is_some() {
+            tried_complete_compacted = true;
+            let mut transcript = bounded_review_transcript(
+                &compacted,
+                sources.authoritative_transcript_path,
+                &sha256,
+                compacted.len(),
+                false,
+            )?;
+            transcript.original_bytes = original_bytes;
+            transcript.compaction = compaction.clone();
+            transcript.truncation_marker = REVIEW_TRANSCRIPT_COMPACTED_MARKER.to_string();
+            if let Ok(request) =
+                build_bounded_review_lens_request_with_transcript(lens, sources, transcript)
+            {
+                return Ok(request);
+            }
+        }
+        precomputed_compaction = Some((compacted, compaction));
+    }
 
     let complete = bounded_review_transcript(
         sources.child_transcript,
@@ -966,7 +997,10 @@ pub(crate) fn build_bounded_review_lens_request(
         return Ok(request);
     }
 
-    let (compacted, compaction) = compact_review_transcript(sources.child_transcript);
+    let (compacted, compaction) = match precomputed_compaction {
+        Some(already) => already,
+        None => compact_review_transcript(sources.child_transcript),
+    };
     let make_transcript = |budget, truncated| -> Result<BoundedReviewTranscript> {
         let mut transcript = bounded_review_transcript(
             &compacted,
@@ -975,14 +1009,14 @@ pub(crate) fn build_bounded_review_lens_request(
             budget,
             truncated,
         )?;
-        transcript.original_bytes = sources.child_transcript.len() as u64;
+        transcript.original_bytes = original_bytes;
         transcript.compaction = compaction.clone();
         if !truncated && compaction.is_some() {
             transcript.truncation_marker = REVIEW_TRANSCRIPT_COMPACTED_MARKER.to_string();
         }
         Ok(transcript)
     };
-    if compaction.is_some() {
+    if !tried_complete_compacted && compaction.is_some() {
         let complete = make_transcript(compacted.len(), false)?;
         if let Ok(request) =
             build_bounded_review_lens_request_with_transcript(lens, sources, complete)
@@ -4858,6 +4892,239 @@ mod transcript_compaction_tests {
         assert_eq!(
             serde_json::from_slice::<ReviewLensRequest>(&bytes).unwrap(),
             actual
+        );
+    }
+
+    #[test]
+    fn proactive_compaction_shrinks_large_transcript_even_when_raw_fits_request_limit() {
+        let telemetry = jsonl(&[json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"padding": "t".repeat(REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES + 4096)}
+        })]);
+        let started = item(
+            "item/started",
+            "cmd-1",
+            json!({"type": "commandExecution", "command": ["cargo", "test"], "status": "inProgress"}),
+        );
+        let completed = item(
+            "item/completed",
+            "cmd-1",
+            json!({"type": "commandExecution", "command": ["cargo", "test"], "status": "completed", "aggregatedOutput": "ok"}),
+        );
+        let retained = jsonl(std::slice::from_ref(&completed));
+        let raw = format!("{}{}{}", telemetry, jsonl(&[started]), retained);
+        assert!(raw.len() > REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES);
+        assert!(raw.len() < REVIEW_INPUT_LIMIT_BYTES / 4);
+
+        let (lens, bindings, transcript) = request_fixture(&raw);
+        assert!(!transcript.truncated);
+        assert_eq!(transcript.omitted_bytes, 0);
+        assert_eq!(transcript.head_excerpt, retained);
+        assert_eq!(transcript.tail_excerpt, "");
+        assert_eq!(transcript.original_bytes, raw.len() as u64);
+        assert_eq!(transcript.sha256, sha256_hex(raw.as_bytes()));
+        assert_eq!(
+            transcript.truncation_marker,
+            REVIEW_TRANSCRIPT_COMPACTED_MARKER
+        );
+        let metadata = transcript.compaction.as_ref().unwrap();
+        assert_eq!(metadata.compacted_bytes, retained.len() as u64);
+        assert_eq!(metadata.compacted_sha256, sha256_hex(retained.as_bytes()));
+        assert_eq!(
+            metadata.removed_records,
+            BTreeMap::from([
+                ("provider_telemetry".into(), 1),
+                ("superseded_item_started".into(), 1),
+            ])
+        );
+
+        let sources = BoundedReviewLensRequestSources {
+            child_transcript: &raw,
+            authoritative_transcript_path: Path::new("logs/child.jsonl"),
+            diff: "diff",
+            output_report: "report",
+            bindings: &bindings,
+        };
+        let raw_transcript = bounded_review_transcript(
+            &raw,
+            sources.authoritative_transcript_path,
+            &sha256_hex(raw.as_bytes()),
+            raw.len(),
+            false,
+        )
+        .unwrap();
+        let uncompacted_request =
+            build_bounded_review_lens_request_with_transcript(&lens, sources, raw_transcript)
+                .unwrap();
+        let compacted_request = build_bounded_review_lens_request(&lens, sources).unwrap();
+        assert!(
+            serde_json::to_vec(&compacted_request).unwrap().len()
+                < serde_json::to_vec(&uncompacted_request).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn clean_transcript_above_proactive_compaction_threshold_stays_complete_uncompacted() {
+        let raw = format!(
+            "{}\n",
+            "retained clean evidence line; "
+                .repeat(REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES / 16)
+        );
+        assert!(raw.len() > REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES);
+        assert!(raw.len() < REVIEW_INPUT_LIMIT_BYTES / 2);
+
+        let (_, _, transcript) = request_fixture(&raw);
+        assert!(!transcript.truncated);
+        assert_eq!(transcript.omitted_bytes, 0);
+        assert_eq!(transcript.head_excerpt, raw);
+        assert_eq!(transcript.tail_excerpt, "");
+        assert_eq!(transcript.original_bytes, raw.len() as u64);
+        assert_eq!(transcript.sha256, sha256_hex(raw.as_bytes()));
+        assert!(transcript.compaction.is_none());
+        assert_eq!(
+            transcript.truncation_marker,
+            REVIEW_TRANSCRIPT_COMPLETE_MARKER
+        );
+    }
+
+    #[test]
+    fn small_transcript_at_or_below_proactive_compaction_threshold_stays_uncompacted() {
+        let prefix = jsonl(&[json!({"method": "account/updated", "params": {}})]);
+        let padding_len = REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES - prefix.len();
+        let raw = format!("{}{}", prefix, "a".repeat(padding_len));
+        assert_eq!(raw.len(), REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES);
+
+        let (_, _, transcript) = request_fixture(&raw);
+        assert!(!transcript.truncated);
+        assert_eq!(transcript.omitted_bytes, 0);
+        assert_eq!(transcript.head_excerpt, raw);
+        assert_eq!(transcript.tail_excerpt, "");
+        assert_eq!(transcript.original_bytes, raw.len() as u64);
+        assert_eq!(transcript.sha256, sha256_hex(raw.as_bytes()));
+        assert!(transcript.compaction.is_none());
+        assert_eq!(
+            transcript.truncation_marker,
+            REVIEW_TRANSCRIPT_COMPLETE_MARKER
+        );
+    }
+
+    #[test]
+    fn proactive_compaction_overflow_near_limit_falls_back_to_complete_raw_before_truncation() {
+        let lens = ReviewLensConfig {
+            id: "parent-acceptance".to_string(),
+            backend: ReviewLensBackendConfig::Model {
+                backend_id: "automatic".to_string(),
+                model: "automatic".to_string(),
+                model_provider: None,
+                reasoning_effort: None,
+            },
+            information_scope: ReviewInformationScope::FullChildTranscript,
+        };
+        let bindings = ReviewLensBindingMaterial {
+            candidate_binding: json!({"candidate_commit": "abc123"}),
+            path_bindings: json!({}),
+            validation_bindings: json!({}),
+        };
+        // A tiny removable telemetry line removes fewer bytes (~31 bytes) than
+        // ReviewTranscriptCompaction metadata adds (~160+ bytes).
+        let tiny_telemetry = jsonl(&[json!({"method": "account/updated"})]);
+        assert!(tiny_telemetry.len() < 64);
+
+        // Measure envelope overhead for a raw request with a small dummy transcript,
+        // then size the retained payload so raw fits just inside REVIEW_INPUT_LIMIT_BYTES
+        // while the compacted request with compaction metadata exceeds the limit.
+        let probe_raw = format!("{tiny_telemetry}x");
+        let probe_sha = sha256_hex(probe_raw.as_bytes());
+        let probe_transcript = bounded_review_transcript(
+            &probe_raw,
+            Path::new("logs/child.jsonl"),
+            &probe_sha,
+            probe_raw.len(),
+            false,
+        )
+        .unwrap();
+        let probe_sources = BoundedReviewLensRequestSources {
+            child_transcript: &probe_raw,
+            authoritative_transcript_path: Path::new("logs/child.jsonl"),
+            diff: "diff",
+            output_report: "report",
+            bindings: &bindings,
+        };
+        let probe_request = build_bounded_review_lens_request_with_transcript(
+            &lens,
+            probe_sources,
+            probe_transcript,
+        )
+        .unwrap();
+        let probe_len = serde_json::to_vec(&probe_request).unwrap().len().max(
+            review_lens_request_binding_payload_len_for_test(&lens, &probe_request.information)
+                .unwrap(),
+        );
+        let base_overhead = probe_len - probe_raw.len();
+        // Leave ~20 bytes of headroom for raw (taking original_bytes digit count into account),
+        // which is far smaller than the ~160+ bytes of compaction metadata.
+        let retained_len = REVIEW_INPUT_LIMIT_BYTES - base_overhead - tiny_telemetry.len() - 20;
+        let raw = format!("{}{}", tiny_telemetry, "a".repeat(retained_len));
+        assert!(raw.len() > REVIEW_PROACTIVE_COMPACTION_THRESHOLD_BYTES);
+
+        let sources = BoundedReviewLensRequestSources {
+            child_transcript: &raw,
+            authoritative_transcript_path: Path::new("logs/child.jsonl"),
+            diff: "diff",
+            output_report: "report",
+            bindings: &bindings,
+        };
+        let raw_sha = sha256_hex(raw.as_bytes());
+        let raw_transcript = bounded_review_transcript(
+            &raw,
+            sources.authoritative_transcript_path,
+            &raw_sha,
+            raw.len(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            build_bounded_review_lens_request_with_transcript(&lens, sources, raw_transcript)
+                .is_ok(),
+            "complete raw request must fit within REVIEW_INPUT_LIMIT_BYTES"
+        );
+
+        let (compacted, compaction) = compact_review_transcript(&raw);
+        assert!(compaction.is_some());
+        let mut compacted_transcript = bounded_review_transcript(
+            &compacted,
+            sources.authoritative_transcript_path,
+            &raw_sha,
+            compacted.len(),
+            false,
+        )
+        .unwrap();
+        compacted_transcript.original_bytes = raw.len() as u64;
+        compacted_transcript.compaction = compaction;
+        compacted_transcript.truncation_marker = REVIEW_TRANSCRIPT_COMPACTED_MARKER.to_string();
+        assert!(
+            build_bounded_review_lens_request_with_transcript(&lens, sources, compacted_transcript)
+                .is_err(),
+            "compacted request with metadata must exceed REVIEW_INPUT_LIMIT_BYTES"
+        );
+
+        let request = build_bounded_review_lens_request(&lens, sources).unwrap();
+        let ReviewLensScopedInformation::BoundedFullChildTranscript {
+            child_transcript, ..
+        } = request.information
+        else {
+            panic!("bounded transcript")
+        };
+        assert!(!child_transcript.truncated);
+        assert_eq!(child_transcript.omitted_bytes, 0);
+        assert_eq!(child_transcript.head_excerpt, raw);
+        assert_eq!(child_transcript.tail_excerpt, "");
+        assert_eq!(child_transcript.original_bytes, raw.len() as u64);
+        assert_eq!(child_transcript.sha256, raw_sha);
+        assert!(child_transcript.compaction.is_none());
+        assert_eq!(
+            child_transcript.truncation_marker,
+            REVIEW_TRANSCRIPT_COMPLETE_MARKER
         );
     }
 }
