@@ -1331,6 +1331,86 @@ fn tool_allowed_in_mode(tool_name: &str, mode: AntigravityStreamMode) -> bool {
             && WRITABLE_WORKTREE_EXTRA_TOOLS.contains(&tool_name))
 }
 
+/// Tracks `agent_response` `text_delta` fragments per step so multi-turn streams
+/// that resume after a `system_message` wakeup can isolate the final response turn.
+/// Retained text is strictly bounded by `MAX_STREAM_BYTES` because each delta is a
+/// decoded substring of the size-checked NDJSON stream.
+#[derive(Default)]
+struct AgentResponseTracker {
+    indexed: BTreeMap<u64, String>,
+    unindexed: Vec<String>,
+    in_unindexed_step: bool,
+    last_was_indexed: bool,
+}
+
+impl AgentResponseTracker {
+    fn on_non_agent_step(&mut self) {
+        self.in_unindexed_step = false;
+    }
+
+    fn record_delta(&mut self, step_index: Option<u64>, state: Option<&str>, delta: Option<&str>) {
+        if let Some(delta) = delta.filter(|delta| !delta.is_empty()) {
+            if let Some(index) = step_index {
+                self.indexed.entry(index).or_default().push_str(delta);
+                self.last_was_indexed = true;
+                self.in_unindexed_step = false;
+            } else {
+                if !self.in_unindexed_step {
+                    self.unindexed.push(String::new());
+                    self.in_unindexed_step = true;
+                }
+                if let Some(buf) = self.unindexed.last_mut() {
+                    buf.push_str(delta);
+                }
+                self.last_was_indexed = false;
+            }
+        }
+        if step_index.is_none() && state == Some("DONE") {
+            self.in_unindexed_step = false;
+        }
+    }
+
+    fn last_non_empty(&self) -> Option<&str> {
+        let last_indexed = || {
+            self.indexed
+                .values()
+                .rev()
+                .map(String::as_str)
+                .find(|text| !text.trim().is_empty())
+        };
+        let last_unindexed = || {
+            self.unindexed
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .find(|text| !text.trim().is_empty())
+        };
+        if self.last_was_indexed {
+            last_indexed().or_else(last_unindexed)
+        } else {
+            last_unindexed().or_else(last_indexed)
+        }
+    }
+}
+
+fn resolve_final_response(
+    response: &str,
+    saw_system_message: bool,
+    last_agent_response: Option<&str>,
+) -> String {
+    if saw_system_message {
+        if let Some(last) = last_agent_response
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if response.trim() != last && response.trim_end().ends_with(last) {
+                return last.to_string();
+            }
+        }
+    }
+    response.to_string()
+}
+
 /// Parse an Antigravity `--output-format stream-json` NDJSON capture fail-closed
 /// under strict read-only custody.
 pub(crate) fn parse_event_stream(
@@ -1364,6 +1444,8 @@ pub(crate) fn parse_event_stream_with_mode(
     let mut mutated_paths = Vec::new();
     let mut usage = None;
     let mut line_count = 0usize;
+    let mut saw_system_message = false;
+    let mut agent_responses = AgentResponseTracker::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1444,11 +1526,23 @@ pub(crate) fn parse_event_stream_with_mode(
                     .context("Antigravity step_update is missing string step_type")?;
                 let has_tool_fields =
                     update.get("tool_name").is_some() || update.get("tool_info").is_some();
+                if step_type != "agent_response" {
+                    agent_responses.on_non_agent_step();
+                }
                 match step_type {
-                    "user_input" | "agent_response" => {
+                    "user_input" | "agent_response" | "system_message" => {
                         if has_tool_fields {
                             bail!(
                                 "Antigravity non-tool step_type '{step_type}' must not carry tool fields"
+                            );
+                        }
+                        if step_type == "system_message" {
+                            saw_system_message = true;
+                        } else if step_type == "agent_response" {
+                            agent_responses.record_delta(
+                                update.get("step_index").and_then(Value::as_u64),
+                                update.get("state").and_then(Value::as_str),
+                                update.get("text_delta").and_then(Value::as_str),
                             );
                         }
                     }
@@ -1539,10 +1633,10 @@ pub(crate) fn parse_event_stream_with_mode(
                     .and_then(Value::as_str)
                     .context("Antigravity result event is missing status")?;
                 completed = status == "SUCCESS";
-                final_text = result
-                    .get("response")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let last_agent_response = agent_responses.last_non_empty();
+                final_text = result.get("response").and_then(Value::as_str).map(|resp| {
+                    resolve_final_response(resp, saw_system_message, last_agent_response)
+                });
                 usage = parse_result_usage(result)?;
                 result_seen = true;
             }
@@ -2116,6 +2210,204 @@ mod tests {
         assert_eq!(
             parsed.mutated_paths,
             vec![PathBuf::from("/work/repo/src/main.rs")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn system_message_step_is_allowed_without_tool_fields_and_rejected_with_tool_fields(
+    ) -> Result<()> {
+        let cwd = Path::new("/work/repo");
+        let model = "gemini-4-carbon-medium";
+        let system_msg = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-sys1",
+                "step_index": 16,
+                "state": "DONE",
+                "step_type": "system_message",
+                "duration_seconds": 0.00027121
+            }
+        })
+        .to_string();
+        let valid_stream = [
+            init_line("conv-sys1", model, cwd),
+            system_msg,
+            result_line("conv-sys1", "SUCCESS", "{\"status\":\"succeeded\"}"),
+        ]
+        .join("\n");
+
+        for mode in [
+            AntigravityStreamMode::ReadOnly,
+            AntigravityStreamMode::WritableWorktree,
+        ] {
+            let parsed = parse_event_stream_with_mode(valid_stream.as_bytes(), Some(model), mode)?;
+            assert!(parsed.completed);
+            assert_eq!(
+                parsed.final_text.as_deref(),
+                Some("{\"status\":\"succeeded\"}")
+            );
+        }
+
+        // system_message carrying tool_name or tool_info must still be rejected fail-closed.
+        let with_tool_name = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-sys1",
+                "step_index": 16,
+                "state": "DONE",
+                "step_type": "system_message",
+                "tool_name": "read_file"
+            }
+        })
+        .to_string();
+        let with_tool_info = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-sys1",
+                "step_index": 16,
+                "state": "DONE",
+                "step_type": "system_message",
+                "tool_info": { "name": "run_command" }
+            }
+        })
+        .to_string();
+
+        for bad_step in [with_tool_name, with_tool_info] {
+            let bad_stream = [
+                init_line("conv-sys1", model, cwd),
+                bad_step,
+                result_line("conv-sys1", "SUCCESS", "ok"),
+            ]
+            .join("\n");
+            for mode in [
+                AntigravityStreamMode::ReadOnly,
+                AntigravityStreamMode::WritableWorktree,
+            ] {
+                assert!(
+                    parse_event_stream_with_mode(bad_stream.as_bytes(), Some(model), mode).is_err(),
+                    "system_message with tool fields must be rejected in {mode:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_turn_system_message_isolates_final_agent_response_and_single_turn_preserves_response(
+    ) -> Result<()> {
+        let cwd = Path::new("/work/repo");
+        let model = "gemini-4-carbon-medium";
+        let agent_step = |conv: &str, step_index: u64, state: &str, delta: Option<&str>| {
+            let mut body = json!({
+                "conversation_id": conv,
+                "step_index": step_index,
+                "state": state,
+                "step_type": "agent_response",
+            });
+            if let Some(text) = delta {
+                body["text_delta"] = Value::String(text.to_string());
+            }
+            json!({
+                "event": "step_update",
+                "step_update": body,
+            })
+            .to_string()
+        };
+        let system_step = |conv: &str, step_index: u64| {
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv,
+                    "step_index": step_index,
+                    "state": "DONE",
+                    "step_type": "system_message",
+                    "duration_seconds": 0.00027121
+                }
+            })
+            .to_string()
+        };
+
+        // Multi-turn stream: earlier waiting prose + system_message wakeup + chunked final JSON.
+        let multi_turn_stream = [
+            init_line("conv-mt1", model, cwd),
+            agent_step("conv-mt1", 5, "RUNNING", Some("Waiting for command...\n")),
+            agent_step("conv-mt1", 5, "DONE", None),
+            system_step("conv-mt1", 16),
+            agent_step("conv-mt1", 17, "RUNNING", Some("{\"status\":")),
+            agent_step("conv-mt1", 17, "RUNNING", Some("\"succeeded\"}")),
+            agent_step("conv-mt1", 17, "DONE", None),
+            result_line(
+                "conv-mt1",
+                "SUCCESS",
+                "Waiting for command...\n{\"status\":\"succeeded\"}",
+            ),
+        ]
+        .join("\n");
+
+        let parsed = parse_event_stream_with_mode(
+            multi_turn_stream.as_bytes(),
+            Some(model),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            parsed.final_text,
+            Some("{\"status\":\"succeeded\"}".to_string())
+        );
+        assert_eq!(
+            capture_report_text_with_mode(
+                multi_turn_stream.as_bytes(),
+                Some(model),
+                AntigravityStreamMode::WritableWorktree,
+            )?,
+            b"{\"status\":\"succeeded\"}"
+        );
+
+        // If last captured delta does not match the suffix of result.response, keep response verbatim.
+        let mismatched_suffix_stream = [
+            init_line("conv-mt2", model, cwd),
+            agent_step("conv-mt2", 5, "RUNNING", Some("Waiting for command...\n")),
+            system_step("conv-mt2", 16),
+            agent_step("conv-mt2", 17, "RUNNING", Some("stale chunk")),
+            result_line(
+                "conv-mt2",
+                "SUCCESS",
+                "Waiting for command...\n{\"status\":\"succeeded\"}",
+            ),
+        ]
+        .join("\n");
+        let mismatched_parsed = parse_event_stream_with_mode(
+            mismatched_suffix_stream.as_bytes(),
+            Some(model),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            mismatched_parsed.final_text.as_deref(),
+            Some("Waiting for command...\n{\"status\":\"succeeded\"}")
+        );
+
+        // Normal single-turn stream without system_message preserves result.response verbatim.
+        let single_turn_stream = [
+            init_line("conv-st1", model, cwd),
+            agent_step("conv-st1", 2, "RUNNING", Some("Leading note.\n")),
+            agent_step("conv-st1", 2, "DONE", None),
+            agent_step("conv-st1", 4, "RUNNING", Some("{\"status\":\"succeeded\"}")),
+            agent_step("conv-st1", 4, "DONE", None),
+            result_line(
+                "conv-st1",
+                "SUCCESS",
+                "Leading note.\n{\"status\":\"succeeded\"}",
+            ),
+        ]
+        .join("\n");
+        let single_parsed = parse_event_stream_with_mode(
+            single_turn_stream.as_bytes(),
+            Some(model),
+            AntigravityStreamMode::ReadOnly,
+        )?;
+        assert_eq!(
+            single_parsed.final_text.as_deref(),
+            Some("Leading note.\n{\"status\":\"succeeded\"}")
         );
         Ok(())
     }
