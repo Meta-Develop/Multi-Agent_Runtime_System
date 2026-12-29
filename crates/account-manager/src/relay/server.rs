@@ -1691,16 +1691,19 @@ async fn handle_routed_request(
             // restored from the durable usage ledger) rank accounts out before
             // any upstream I/O.
             for (provider_id, account_id, incarnation) in &bound_incarnations {
-                if let Some(until) = routed.observed_quotas.throttle_until_for_incarnation_at(
-                    provider_id,
-                    account_id,
-                    incarnation.as_deref(),
-                    now,
-                ) {
-                    router.record_account_throttle(provider_id, account_id, until);
+                if let Some(observation) = routed
+                    .observed_quotas
+                    .throttle_observation_for_incarnation_at(
+                        provider_id,
+                        account_id,
+                        incarnation.as_deref(),
+                        now,
+                    )
+                {
+                    router.record_throttle_observation(provider_id, account_id, observation);
                 }
             }
-            router.select_next_excluding(
+            router.select_next_excluding_with_overrides(
                 &routed.rules,
                 &routed.accounts,
                 &quotas,
@@ -1708,6 +1711,8 @@ async fn handle_routed_request(
                 start_index,
                 now,
                 &tried,
+                None,
+                Some(&routed.observed_quotas),
             )
         };
         let selection = match selection {
@@ -1829,16 +1834,22 @@ async fn handle_routed_request(
         );
         routed
             .observed_quotas
-            .record_throttle_until_for_incarnation(
+            .record_throttle_until_for_incarnation_at(
                 &selection.provider_id,
                 &selection.account_id,
                 incarnation,
                 deadline,
+                observed_at,
             );
         let response = upstream_error(upstream.status(), upstream.headers());
         {
             let mut router = routed.router.lock().await;
-            router.record_rate_limit(&selection, deadline);
+            router.record_account_throttle_at(
+                &selection.provider_id,
+                &selection.account_id,
+                deadline,
+                observed_at,
+            );
         }
         tried.insert((selection.provider_id.clone(), selection.account_id.clone()));
         last_rate_limit = Some(response);
