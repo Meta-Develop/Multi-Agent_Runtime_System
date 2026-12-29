@@ -241,7 +241,10 @@ export function missingAutoInstallable(
   dependencies: readonly DependencyStatus[],
 ): DependencyStatus[] {
   return dependencies.filter(
-    (dependency) => !dependency.installed && dependency.canAutoInstall,
+    (dependency) =>
+      dependency.category !== 'optionalIntegration' &&
+      !dependency.installed &&
+      dependency.canAutoInstall,
   )
 }
 

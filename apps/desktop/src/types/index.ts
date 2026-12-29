@@ -393,9 +393,10 @@ export interface ProviderAccountUsage {
   resetOverrides?: ManualResetOverride[]
 }
 
-export type DependencyCategory = 'providerCli' | 'hostPrerequisite'
+export type DependencyCategory =
+  'providerCli' | 'hostPrerequisite' | 'optionalIntegration'
 
-/** Live detection of a provider CLI or host prerequisite the installer knows. */
+/** Live detection of a provider CLI, host prerequisite, or optional integration the installer knows. */
 export interface DependencyStatus {
   /** Matches the provider id for provider CLIs (e.g. `codex-cli`). */
   id: string
@@ -408,6 +409,12 @@ export interface DependencyStatus {
   /** Set only when `canAutoInstall` is false. */
   manualNote: string | null
   resolvedPath: string | null
+  /** Optional auth/connection summary for optional integrations (e.g. GitHub/GitLab). */
+  connectionStatus?: 'connected' | 'not-signed-in' | 'unavailable' | null
+  /** Optional concise non-secret identity/detail (e.g. "Signed in on github.com"). */
+  connectionDetail?: string | null
+  /** True when a non-bundled conflicting binary exists at the target install path (e.g. mars). */
+  requiresReplaceConfirmation?: boolean
 }
 
 export interface InstallItemResult {
