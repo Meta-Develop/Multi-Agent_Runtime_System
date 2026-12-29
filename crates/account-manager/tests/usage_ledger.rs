@@ -106,7 +106,7 @@ fn burn_velocity_learns_in_cycle_and_survives_cache_write_through() {
     );
     assert_eq!(
         ledger.learned_burn_rate("provider", "new", Some("7d")),
-        Some(learned)
+        None
     );
     assert_eq!(ledger.learned_burn_rate("other", "work", Some("5h")), None);
 
@@ -140,6 +140,34 @@ fn burn_velocity_learns_in_cycle_and_survives_cache_write_through() {
     assert_eq!(
         reloaded.learned_burn_rate("provider", "work", Some("5h")),
         Some(learned)
+    );
+}
+
+#[test]
+fn provider_burn_rate_fallback_keeps_window_lengths_separate() {
+    let now = OffsetDateTime::now_utc();
+    let reset = now + Duration::days(5);
+    let mut ledger = UsageLedger::new();
+    for (elapsed, utilization) in [(2, 0.10), (1, 0.105)] {
+        assert!(ledger.record_snapshot(
+            "provider",
+            QuotaSnapshot {
+                window_label: Some("7d".to_owned()),
+                ..cycle_snapshot("work", utilization, now - Duration::hours(elapsed), reset)
+            },
+        ));
+    }
+
+    assert!(ledger
+        .learned_burn_rate("provider", "new", Some(" 7D "))
+        .is_some());
+    assert_eq!(
+        ledger.learned_burn_rate("provider", "new", Some("5h")),
+        None
+    );
+    assert_eq!(
+        ledger.learned_burn_rate("provider", "work", Some("5h")),
+        None
     );
 }
 

@@ -167,16 +167,26 @@ impl BurnVelocityTracker {
             .0
             .iter()
             .filter(|(key, _)| key.provider_id == provider_id);
-        let window = provider
-            .clone()
-            .filter(|(key, _)| key.window_label.as_deref() == window_label);
+        let window_label = window_label.map(str::trim);
+        let window = provider.clone().filter(|(key, _)| match window_label {
+            Some(label) => key
+                .window_label
+                .as_deref()
+                .is_some_and(|stored| stored.trim().eq_ignore_ascii_case(label)),
+            None => key.window_label.is_none(),
+        });
         window
             .clone()
             .filter(|(key, _)| key.account_id == account_id)
             .max_by_key(|(_, stat)| stat.updated_at)
             .map(|(_, stat)| stat.rate)
             .or_else(|| aggregate_rates(window.map(|(_, stat)| stat.rate)))
-            .or_else(|| aggregate_rates(provider.map(|(_, stat)| stat.rate)))
+            .or_else(|| {
+                if window_label.is_some() {
+                    return None;
+                }
+                aggregate_rates(provider.map(|(_, stat)| stat.rate))
+            })
     }
 
     pub(crate) fn retain_incarnations(

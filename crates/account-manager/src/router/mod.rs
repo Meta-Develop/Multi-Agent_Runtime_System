@@ -208,12 +208,10 @@ impl RouterState {
     ) -> Result<RouteSelection, RouteError> {
         validate_rules(rules)?;
         self.throttled_until
-            .retain(|(provider, account), observation| {
-                observation.until > now
-                    && overrides
-                        .and_then(|store| store.latest_passed_reset_at(provider, account, now))
-                        .is_none_or(|boundary| !observation.precedes_reset(boundary))
-            });
+            .retain(|_, observation| observation.until > now);
+        if let Some(store) = overrides {
+            self.apply_reset_overrides(store, now);
+        }
 
         let any_pattern_matches = rules
             .iter()
@@ -317,7 +315,8 @@ impl RouterState {
         self.record_account_throttle_at(provider_id, account_id, until, OffsetDateTime::now_utc());
     }
 
-    pub(crate) fn record_account_throttle_at(
+    /// Record a deadline with its original observation time.
+    pub fn record_account_throttle_at(
         &mut self,
         provider_id: &str,
         account_id: &str,
@@ -341,6 +340,18 @@ impl RouterState {
             .entry((provider_id.to_owned(), account_id.to_owned()))
             .and_modify(|current| current.extend(observation))
             .or_insert(observation);
+    }
+
+    /// Release cooldowns superseded by a passed manual reset.
+    pub fn apply_reset_overrides(&mut self, overrides: &ResetOverrideStore, now: OffsetDateTime) {
+        for (boundary, entry) in overrides.passed_overrides(now) {
+            self.throttled_until
+                .retain(|(provider, account), observation| {
+                    provider != &entry.provider_id
+                        || entry.account_id.as_ref().is_some_and(|id| id != account)
+                        || !observation.precedes_reset(boundary)
+                });
+        }
     }
 
     /// Record only an observed rate-limit deadline for the selected account.

@@ -14,6 +14,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::fsx;
 use crate::model::{QuotaSnapshot, QuotaSource};
+use crate::paths;
 use crate::reset_override::ResetOverrideStore;
 use crate::usage_ledger::{BurnVelocityTracker, LearnedBurnRate, ThrottleObservation, UsageLedger};
 
@@ -81,6 +82,7 @@ struct CacheState {
 pub struct ObservedQuotaCache {
     state: Mutex<CacheState>,
     persist_path: Option<PathBuf>,
+    reset_overrides_dir: Option<PathBuf>,
 }
 
 /// Mutable cache lock that writes the usage ledger through when released.
@@ -300,6 +302,19 @@ impl ObservedQuotaCache {
         Self {
             state: Mutex::new(state),
             persist_path: Some(path),
+            reset_overrides_dir: None,
+        }
+    }
+
+    /// Path to the backing usage ledger, if configured.
+    pub fn persistence_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
+    }
+
+    pub(crate) fn reset_overrides_dir(&self) -> Option<&Path> {
+        match self.persistence_path() {
+            Some(path) => path.parent(),
+            None => self.reset_overrides_dir.as_deref(),
         }
     }
 
@@ -1163,7 +1178,12 @@ pub fn parse_retry_after_deadline(
 /// Shared process-wide disposable cache linking the local relay and dashboard.
 pub fn global_observed_quota_cache() -> Arc<ObservedQuotaCache> {
     static CACHE: OnceLock<Arc<ObservedQuotaCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(ObservedQuotaCache::new())))
+    Arc::clone(CACHE.get_or_init(|| {
+        Arc::new(ObservedQuotaCache {
+            reset_overrides_dir: paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf()),
+            ..ObservedQuotaCache::new()
+        })
+    }))
 }
 
 /// Merge primary adapter snapshots with observed header snapshots, keeping the

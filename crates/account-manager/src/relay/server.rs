@@ -45,6 +45,7 @@ use crate::quota_cache::{
     classify_rate_limit_headers, global_observed_quota_cache, parse_rate_limit_reset_deadline,
     parse_retry_after_deadline, ObservedQuotaCache, ParsedRateLimitHeaders,
 };
+use crate::reset_override::ResetOverrideStore;
 use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
     RouterState,
@@ -1673,9 +1674,11 @@ async fn handle_routed_request(
         Err(error) => return translation_error(error),
     };
     let bound_incarnations = routed.bound_accounts_with_incarnations();
-    let quotas = routed
-        .quota_source
-        .snapshot_for_incarnations(&bound_incarnations);
+    let overrides = routed
+        .observed_quotas
+        .reset_overrides_dir()
+        .and_then(|dir| ResetOverrideStore::load(dir).ok());
+    let mut quotas = None;
     let start_index = 0;
     let mut last_rate_limit = None;
     // Accounts already attempted for this request. After an upstream 429 the
@@ -1685,8 +1688,19 @@ async fn handle_routed_request(
 
     loop {
         let now = OffsetDateTime::now_utc();
+        if let Some(store) = overrides.as_ref() {
+            routed.observed_quotas.apply_reset_overrides(store, now);
+        }
+        let quotas = quotas.get_or_insert_with(|| {
+            routed
+                .quota_source
+                .snapshot_for_incarnations(&bound_incarnations)
+        });
         let selection = {
             let mut router = routed.router.lock().await;
+            if let Some(store) = overrides.as_ref() {
+                router.apply_reset_overrides(store, now);
+            }
             // Cooldowns shared through the observed-quota cache (for example
             // restored from the durable usage ledger) rank accounts out before
             // any upstream I/O.
@@ -1706,12 +1720,12 @@ async fn handle_routed_request(
             router.select_next_excluding_with_overrides(
                 &routed.rules,
                 &routed.accounts,
-                &quotas,
+                quotas,
                 &inbound_model,
                 start_index,
                 now,
                 &tried,
-                None,
+                overrides.as_ref(),
                 Some(&routed.observed_quotas),
             )
         };
@@ -1727,16 +1741,20 @@ async fn handle_routed_request(
                 "selected routing target is unavailable",
             );
         };
-        if let Some(throttle_until) = routed.observed_quotas.throttle_until_for_incarnation_at(
-            &selection.provider_id,
-            &selection.account_id,
-            incarnation,
-            now,
-        ) {
-            {
-                let mut router = routed.router.lock().await;
-                router.record_rate_limit(&selection, throttle_until);
-            }
+        if let Some(observation) = routed
+            .observed_quotas
+            .throttle_observation_for_incarnation_at(
+                &selection.provider_id,
+                &selection.account_id,
+                incarnation,
+                now,
+            )
+        {
+            routed.router.lock().await.record_throttle_observation(
+                &selection.provider_id,
+                &selection.account_id,
+                observation,
+            );
             tried.insert((selection.provider_id.clone(), selection.account_id.clone()));
             continue;
         }
