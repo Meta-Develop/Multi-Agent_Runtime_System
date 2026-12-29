@@ -43,20 +43,27 @@ struct SnapshotKey {
 
 type ThrottleKey = (String, String, String);
 
+/// A cooldown deadline and the timestamp of the upstream observation, if known.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ThrottleObservation {
+pub struct ThrottleObservation {
     pub until: OffsetDateTime,
     pub recorded_at: Option<OffsetDateTime>,
 }
 
 impl ThrottleObservation {
-    pub fn extend(&mut self, observation: Self) {
-        if (observation.until, observation.recorded_at) > (self.until, self.recorded_at) {
+    pub(crate) fn extend(&mut self, observation: Self) {
+        if observation.until > self.until {
             *self = observation;
+        } else if observation.until == self.until {
+            // Copies of the same deadline retain its earliest known observation time.
+            self.recorded_at = match (self.recorded_at, observation.recorded_at) {
+                (Some(current), Some(incoming)) => Some(current.min(incoming)),
+                (current, incoming) => current.or(incoming),
+            };
         }
     }
 
-    pub fn precedes_reset(self, reset_boundary: OffsetDateTime) -> bool {
+    pub(crate) fn precedes_reset(self, reset_boundary: OffsetDateTime) -> bool {
         // Legacy deadlines carry no proof of a post-reset observation.
         self.recorded_at.is_none_or(|at| at < reset_boundary)
     }
@@ -515,13 +522,14 @@ impl UsageLedger {
             })
     }
 
-    /// Remove snapshots and throttles superseded by a reset that has occurred.
+    /// Remove snapshots and throttles superseded by a reset, returning whether any were removed.
     pub fn invalidate_before_reset(
         &mut self,
         provider_id: &str,
         account_id: Option<&str>,
         reset_boundary: OffsetDateTime,
-    ) {
+    ) -> bool {
+        let count = self.entries.len() + self.throttles.len();
         let matches = |provider: &str, account: &str| {
             provider == provider_id && account_id.is_none_or(|id| id == account)
         };
@@ -533,6 +541,7 @@ impl UsageLedger {
             .retain(|(provider, account, _), observation| {
                 !matches(provider, account) || !observation.precedes_reset(reset_boundary)
             });
+        count != self.entries.len() + self.throttles.len()
     }
 
     /// Drop expired snapshots (`resets_at <= now`, or older than 15 minutes

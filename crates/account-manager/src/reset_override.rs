@@ -202,9 +202,10 @@ impl ResetOverrideStore {
         &self,
         now: OffsetDateTime,
     ) -> impl Iterator<Item = (OffsetDateTime, &ManualResetOverride)> {
+        let retained = now.saturating_sub(RETENTION)..=now;
         self.overrides
             .values()
-            .filter_map(move |(reset, entry)| (*reset <= now).then_some((*reset, entry)))
+            .filter_map(move |(reset, entry)| retained.contains(reset).then_some((*reset, entry)))
     }
 }
 

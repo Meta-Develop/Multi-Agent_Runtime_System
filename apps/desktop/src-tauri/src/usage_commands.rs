@@ -188,17 +188,18 @@ pub(crate) fn absorb_relay_observations(
         if !snapshots.is_empty() {
             desktop.record_all_for_incarnation(provider_id, incarnation, snapshots);
         }
-        if let Some(until) = relay_cache.throttle_until_for_incarnation_at(
+        if let Some(observation) = relay_cache.throttle_observation_for_incarnation_at(
             provider_id,
             &account.id,
             incarnation,
             now,
         ) {
-            desktop.record_throttle_until_for_incarnation(
+            desktop.record_throttle_observation_for_incarnation(
                 provider_id,
                 &account.id,
                 incarnation,
-                until,
+                observation.until,
+                observation.recorded_at,
             );
         }
     }
@@ -234,16 +235,33 @@ pub(crate) fn absorb_relay_for_provider(registry: &StoredAccountRegistry, provid
 /// Seed the relay cache from the persistent desktop cache for every provider
 /// named by the relay's rules (best effort).
 pub(crate) fn seed_relay_for_provider(registry: &StoredAccountRegistry, provider_id: &str) {
+    let overrides = data_dir().and_then(|dir| ResetOverrideStore::load(&dir));
+    seed_relay_for_provider_with(
+        registry,
+        provider_id,
+        desktop_usage_cache().as_ref(),
+        quota_cache::global_observed_quota_cache().as_ref(),
+        overrides.as_ref().ok(),
+        OffsetDateTime::now_utc(),
+    );
+}
+
+fn seed_relay_for_provider_with(
+    registry: &StoredAccountRegistry,
+    provider_id: &str,
+    desktop: &ObservedQuotaCache,
+    relay_cache: &ObservedQuotaCache,
+    overrides: Option<&ResetOverrideStore>,
+    now: OffsetDateTime,
+) {
     let Ok(accounts) = registry.list_complete_accounts(provider_id) else {
         return;
     };
-    seed_relay_cache(
-        desktop_usage_cache().as_ref(),
-        quota_cache::global_observed_quota_cache().as_ref(),
-        provider_id,
-        &accounts,
-        OffsetDateTime::now_utc(),
-    );
+    if let Some(overrides) = overrides {
+        desktop.apply_reset_overrides(overrides, now);
+        relay_cache.apply_reset_overrides(overrides, now);
+    }
+    seed_relay_cache(desktop, relay_cache, provider_id, &accounts, now);
 }
 
 fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
@@ -1432,6 +1450,86 @@ mod tests {
             Some(&inc),
             now
         ));
+    }
+
+    #[test]
+    fn relay_restart_preserves_throttle_observation_time_and_honors_passed_reset() {
+        let fx = fixture(&["a", "b"]);
+        let inc_a = incarnation(&fx, "a");
+        let inc_b = incarnation(&fx, "b");
+        let accounts = fx
+            .registry
+            .list_complete_accounts("gemini-cli")
+            .expect("accounts");
+        let seed_at = OffsetDateTime::now_utc();
+        let reset_at = seed_at - time::Duration::minutes(1);
+        let recorded_at = reset_at - time::Duration::minutes(1);
+        let until = seed_at + time::Duration::minutes(5);
+        let mut overrides = ResetOverrideStore::load(fx.dir.path()).expect("load overrides");
+        overrides
+            .set_override(reset_entry(None, recorded_at, reset_at), recorded_at)
+            .expect("set override");
+
+        let ledger_path = paths::usage_ledger_path(fx.dir.path());
+        let desktop = ObservedQuotaCache::with_persistence(ledger_path.clone());
+        desktop.record_throttle_observation_for_incarnation(
+            "gemini-cli",
+            "a",
+            Some(&inc_a),
+            until,
+            Some(recorded_at),
+        );
+        desktop.record_throttle_observation_for_incarnation(
+            "gemini-cli",
+            "b",
+            Some(&inc_b),
+            until,
+            Some(seed_at),
+        );
+        drop(desktop);
+        let desktop = ObservedQuotaCache::with_persistence(ledger_path);
+        let relay_cache = ObservedQuotaCache::new();
+        let observation = |cache: &ObservedQuotaCache, account, inc: &str| {
+            cache
+                .throttle_observation_for_incarnation_at("gemini-cli", account, Some(inc), seed_at)
+                .map(|observation| (observation.until, observation.recorded_at))
+        };
+
+        seed_relay_cache(&desktop, &relay_cache, "gemini-cli", &accounts, seed_at);
+        assert_eq!(
+            observation(&relay_cache, "a", &inc_a),
+            Some((until, Some(recorded_at)))
+        );
+        // The same deadline in the destination may already carry a later timestamp.
+        relay_cache.record_throttle_until_for_incarnation_at(
+            "gemini-cli",
+            "a",
+            Some(&inc_a),
+            until,
+            seed_at,
+        );
+        assert_eq!(
+            observation(&relay_cache, "a", &inc_a),
+            Some((until, Some(recorded_at)))
+        );
+        relay_cache.apply_reset_overrides(&overrides, seed_at);
+        assert_eq!(observation(&relay_cache, "a", &inc_a), None);
+
+        let restarted_relay = ObservedQuotaCache::new();
+        seed_relay_for_provider_with(
+            &fx.registry,
+            "gemini-cli",
+            &desktop,
+            &restarted_relay,
+            Some(&overrides),
+            seed_at,
+        );
+        assert_eq!(observation(&desktop, "a", &inc_a), None);
+        assert_eq!(observation(&restarted_relay, "a", &inc_a), None);
+        assert_eq!(
+            observation(&restarted_relay, "b", &inc_b),
+            Some((until, Some(seed_at)))
+        );
     }
 
     fn gemini_rules() -> Vec<RouteRule> {

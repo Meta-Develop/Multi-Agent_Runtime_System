@@ -247,7 +247,8 @@ fn invalidate_before_reset_locked(
     provider_id: &str,
     account_id: Option<&str>,
     reset_boundary: OffsetDateTime,
-) {
+) -> bool {
+    let count = state.entries.len() + state.throttles.len();
     let matches = |provider: &str, account: &str| {
         provider == provider_id && account_id.is_none_or(|id| id == account)
     };
@@ -260,6 +261,7 @@ fn invalidate_before_reset_locked(
         .retain(|(provider, account, _), observation| {
             !matches(provider, account) || !observation.precedes_reset(reset_boundary)
         });
+    count != state.entries.len() + state.throttles.len()
 }
 
 impl ObservedQuotaCache {
@@ -375,17 +377,23 @@ impl ObservedQuotaCache {
         )
     }
 
-    /// Drop observations and cooldowns from before a reset that has occurred.
+    /// Drop observations and cooldowns from before a reset and report whether any were removed.
     /// Pass `None` for `account_id` to invalidate the whole provider.
     pub fn invalidate_before_reset(
         &self,
         provider_id: &str,
         account_id: Option<&str>,
         reset_boundary: OffsetDateTime,
-    ) {
-        if let Some(mut state) = self.lock_persisting() {
+    ) -> bool {
+        let Some(mut state) = self.lock_persisting() else {
+            return false;
+        };
+        let changed =
             invalidate_before_reset_locked(&mut state, provider_id, account_id, reset_boundary);
+        if !changed {
+            state.path = None;
         }
+        changed
     }
 
     /// Drop stale observations and cooldowns for all stored, passed resets.
@@ -395,13 +403,17 @@ impl ObservedQuotaCache {
             return;
         }
         if let Some(mut state) = self.lock_persisting() {
+            let mut changed = false;
             for (boundary, entry) in passed {
-                invalidate_before_reset_locked(
+                changed |= invalidate_before_reset_locked(
                     &mut state,
                     &entry.provider_id,
                     entry.account_id.as_deref(),
                     boundary,
                 );
+            }
+            if !changed {
+                state.path = None;
             }
         }
     }
@@ -774,6 +786,24 @@ impl ObservedQuotaCache {
         resets_at: OffsetDateTime,
         recorded_at: OffsetDateTime,
     ) {
+        self.record_throttle_observation_for_incarnation(
+            provider_id,
+            account_id,
+            account_incarnation,
+            resets_at,
+            Some(recorded_at),
+        );
+    }
+
+    /// Record a cooldown with its original observation timestamp, if known.
+    pub fn record_throttle_observation_for_incarnation(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+        recorded_at: Option<OffsetDateTime>,
+    ) {
         if provider_id.trim().is_empty() || account_id.trim().is_empty() {
             return;
         }
@@ -787,7 +817,7 @@ impl ObservedQuotaCache {
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
         let observation = ThrottleObservation {
             until: resets_at,
-            recorded_at: Some(recorded_at),
+            recorded_at,
         };
         state
             .throttles
@@ -825,7 +855,8 @@ impl ObservedQuotaCache {
         .map(|observation| observation.until)
     }
 
-    pub(crate) fn throttle_observation_for_incarnation_at(
+    /// Return the active cooldown and its original observation timestamp, if known.
+    pub fn throttle_observation_for_incarnation_at(
         &self,
         provider_id: &str,
         account_id: &str,
@@ -1659,6 +1690,63 @@ mod tests {
 
     fn fixed_time() -> OffsetDateTime {
         OffsetDateTime::parse("2026-12-20T00:00:00Z", &Rfc3339).expect("valid timestamp")
+    }
+
+    #[test]
+    fn reset_invalidation_writes_only_when_a_retained_override_removes_an_observation() {
+        use crate::reset_override::{ManualResetOverride, ResetOverrideSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = paths::usage_ledger_path(dir.path());
+        let cache = ObservedQuotaCache::with_persistence(path.clone());
+        let boundary = OffsetDateTime::now_utc();
+        let recorded_at = boundary - TimeDuration::seconds(1);
+        let mut overrides = ResetOverrideStore::load(dir.path()).expect("load overrides");
+        overrides
+            .set_override(
+                ManualResetOverride {
+                    provider_id: "provider".to_owned(),
+                    account_id: None,
+                    resets_at: boundary.format(&Rfc3339).expect("reset time"),
+                    created_at: recorded_at.format(&Rfc3339).expect("creation time"),
+                    source: ResetOverrideSource::Manual,
+                    note: None,
+                },
+                recorded_at,
+            )
+            .expect("set override");
+
+        assert!(!cache.invalidate_before_reset("provider", None, boundary));
+        cache.apply_reset_overrides(&overrides, boundary);
+        assert!(!path.exists());
+
+        let last_retained = boundary + TimeDuration::days(7);
+        let stale = last_retained + TimeDuration::seconds(1);
+        cache.record_throttle_until_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            stale + TimeDuration::hours(1),
+            recorded_at,
+        );
+        let before = std::fs::read(&path).expect("ledger with throttle");
+        cache.apply_reset_overrides(&overrides, stale);
+        assert_eq!(std::fs::read(&path).expect("unchanged ledger"), before);
+        assert!(cache.is_throttled_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            stale
+        ));
+
+        cache.apply_reset_overrides(&overrides, last_retained);
+        let reloaded = ObservedQuotaCache::with_persistence(path);
+        assert!(!reloaded.is_throttled_for_incarnation_at(
+            "provider",
+            "account",
+            Some("incarnation"),
+            last_retained
+        ));
     }
 
     #[test]
