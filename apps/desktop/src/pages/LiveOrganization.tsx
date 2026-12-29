@@ -1,3 +1,4 @@
+import { Network, Pause, Play, RefreshCw, TriangleAlert } from 'lucide-react'
 import {
   useCallback,
   useEffect,
@@ -7,11 +8,19 @@ import {
   type FormEvent,
 } from 'react'
 import OrganizationTree, {
-  topologyButton,
   TopologyStatusBadge,
 } from '@/components/OrganizationTree'
 import PageHeader from '@/components/PageHeader'
 import TopologyInspector from '@/components/TopologyInspector'
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  Input,
+  Select,
+} from '@/components/ui'
 import {
   discoverSessionRoutes,
   sameSessionBinding,
@@ -181,7 +190,7 @@ function TopologyBody({
     ) ??
     snapshot.nodes[0]
   return (
-    <div className="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(16rem,2fr)]">
+    <div className="grid min-w-0 gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(16rem,2fr)]">
       <OrganizationTree
         snapshot={snapshot}
         selectedId={node?.id ?? null}
@@ -240,55 +249,72 @@ function TopologyMonitor({
       : live
         ? 'Live'
         : 'Paused'
+  const lifecycle = snapshot && (
+    <>
+      {' · '}
+      <TopologyStatusBadge
+        status={snapshot.lifecycle}
+        live={live && !stale && !complete}
+      />
+    </>
+  )
   return (
     <section
-      className="space-y-3 border-t border-border-subtle pt-4"
+      className="surface-well min-w-0 space-y-3 p-3"
       aria-labelledby={heading}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id={heading} className="font-semibold">
+        <h2
+          id={heading}
+          className="flex items-center gap-2 text-[13px] font-semibold"
+        >
+          <Network aria-hidden="true" className="size-4 text-ink-muted" />
           Live Organization
         </h2>
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            className={topologyButton}
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => setLive(!live)}
             disabled={complete}
           >
+            {live ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
             {live ? 'Pause live updates' : 'Resume live updates'}
-          </button>
-          <button
-            type="button"
-            className={topologyButton}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => refresh.current()}
             disabled={!connected}
           >
+            <RefreshCw aria-hidden="true" />
             Refresh topology
-          </button>
+          </Button>
         </div>
       </div>
-      <p
-        role="status"
-        className={
-          stale ? 'notice notice-warn text-sm' : 'text-xs text-ink-muted'
-        }
-      >
-        {label}
-        {snapshot && (
-          <>
-            {' '}
-            ·{' '}
-            <TopologyStatusBadge
-              status={snapshot.lifecycle}
-              live={live && !stale && !complete}
-            />
-          </>
+      <div role="status">
+        {stale ? (
+          <Alert variant="warn">
+            <TriangleAlert aria-hidden="true" />
+            <AlertDescription>
+              <p>
+                {label}
+                {lifecycle}
+                {!connected
+                  ? ' · Disconnected'
+                  : observation?.error && ` · ${observation.error}`}
+              </p>
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <p className="flex flex-wrap items-center gap-1 text-xs text-ink-muted">
+            <Badge variant={live && !complete ? 'default' : 'secondary'}>
+              {label}
+            </Badge>
+            {lifecycle}
+          </p>
         )}
-        {!connected
-          ? ' · Disconnected'
-          : observation?.error && ` · ${observation.error}`}
-      </p>
+      </div>
       {snapshot ? (
         <TopologyBody
           key={identity}
@@ -464,9 +490,6 @@ async function workbenchInventory(
   }
 }
 
-const fieldClass =
-  'w-full rounded-md border border-border-subtle bg-surface px-2.5 py-1.5 text-sm'
-
 export default function LiveOrganization() {
   const [kind, setKind] = useState<SourceKind>('local_repo')
   const [routes, setRoutes] = useState<RouteDiscovery>()
@@ -586,12 +609,14 @@ export default function LiveOrganization() {
         description="Observe the teams, models and review coverage of a MARS run."
         compact
       />
-      <section className="panel space-y-4 p-4" aria-label="Observation source">
-        <form className="flex flex-wrap items-end gap-3" onSubmit={connect}>
-          <label className="grid gap-1 text-xs font-medium">
+      <Card role="region" aria-label="Observation source">
+        <form
+          className="surface-well flex flex-wrap items-end gap-3 p-3"
+          onSubmit={connect}
+        >
+          <label className="grid gap-1 text-xs font-medium text-ink-muted">
             Source type
-            <select
-              className={fieldClass}
+            <Select
               value={kind}
               onChange={(event) =>
                 void chooseSource(event.target.value as SourceKind)
@@ -601,13 +626,12 @@ export default function LiveOrganization() {
               <option value="lima_guest">Lima Guest</option>
               <option value="scope_http">Scope HTTP</option>
               <option value="workbench">Workbench route</option>
-            </select>
+            </Select>
           </label>
           {kind === 'workbench' ? (
-            <label className="grid gap-1 text-xs font-medium">
+            <label className="grid gap-1 text-xs font-medium text-ink-muted">
               Workbench route
-              <select
-                className={fieldClass}
+              <Select
                 value={route}
                 onChange={(event) => setRoute(event.target.value)}
                 required
@@ -620,63 +644,53 @@ export default function LiveOrganization() {
                     {item.label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
           ) : kind === 'scope_http' ? (
-            <label className="grid min-w-52 flex-1 gap-1 text-xs font-medium">
+            <label className="grid min-w-52 flex-1 gap-1 text-xs font-medium text-ink-muted">
               Numeric loopback URL
-              <input
-                className={fieldClass}
-                name="url"
-                defaultValue="http://127.0.0.1:7878"
-                required
-              />
+              <Input name="url" defaultValue="http://127.0.0.1:7878" required />
             </label>
           ) : (
             <div key={kind} className="flex flex-1 flex-wrap items-end gap-3">
               {kind === 'lima_guest' && (
-                <label className="grid gap-1 text-xs font-medium">
+                <label className="grid gap-1 text-xs font-medium text-ink-muted">
                   Lima instance
-                  <input
-                    className={fieldClass}
-                    name="instance"
-                    defaultValue="mars-linux"
-                    required
-                  />
+                  <Input name="instance" defaultValue="mars-linux" required />
                 </label>
               )}
-              <label className="grid min-w-48 flex-1 gap-1 text-xs font-medium">
+              <label className="grid min-w-48 flex-1 gap-1 text-xs font-medium text-ink-muted">
                 {kind === 'lima_guest'
                   ? 'Guest repository path'
                   : 'Repository path'}
-                <input className={fieldClass} name="repo" required />
+                <Input name="repo" required />
               </label>
-              <label className="grid flex-1 gap-1 text-xs font-medium">
+              <label className="grid flex-1 gap-1 text-xs font-medium text-ink-muted">
                 {kind === 'lima_guest' ? 'Guest MARS binary' : 'MARS binary'}{' '}
                 (optional)
-                <input className={fieldClass} name="mars" />
+                <Input name="mars" />
               </label>
             </div>
           )}
-          <button
+          <Button
             type="submit"
-            className="btn btn-primary"
+            variant="primary"
             disabled={loading || (kind === 'workbench' && !route)}
           >
             {loading ? 'Loading…' : 'Connect'}
-          </button>
+          </Button>
         </form>
         {error && (
-          <p role="alert" className="notice notice-warn text-sm">
-            {error}
-          </p>
+          <Alert role="alert" variant="warn">
+            <TriangleAlert aria-hidden="true" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
         )}
         {inventory && (
           <div className="flex flex-wrap items-end gap-3">
-            <label className="grid min-w-52 flex-1 gap-1 text-xs font-medium">
+            <label className="grid min-w-52 flex-1 gap-1 text-xs font-medium text-ink-muted">
               Observed run
-              <select
-                className={fieldClass}
+              <Select
                 value={selected}
                 onChange={(event) => setSelected(event.target.value)}
               >
@@ -688,11 +702,10 @@ export default function LiveOrganization() {
                     {label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
-            <button
-              type="button"
-              className="btn"
+            <Button
+              variant="secondary"
               disabled={loading}
               onClick={() =>
                 void updateInventory(
@@ -704,17 +717,17 @@ export default function LiveOrganization() {
                 )
               }
             >
+              <RefreshCw aria-hidden="true" />
               Refresh runs
-            </button>
+            </Button>
             {inventory.kind === 'workbench' && inventory.nextAfter !== null && (
-              <button
-                type="button"
-                className="btn"
+              <Button
+                variant="ghost"
                 disabled={loading}
                 onClick={() => loadMoreRuns(inventory)}
               >
                 Load more runs
-              </button>
+              </Button>
             )}
           </div>
         )}
@@ -723,15 +736,18 @@ export default function LiveOrganization() {
             {inventory.source.label}
           </p>
         )}
+        {inventory?.kind === 'workbench' && !inventory.supported && (
+          <Alert variant="warn">
+            <TriangleAlert aria-hidden="true" />
+            <AlertDescription>
+              This Workbench service does not advertise topology. Connect
+              through Local Repository, Lima Guest, or Scope HTTP to inspect the
+              run directly.
+            </AlertDescription>
+          </Alert>
+        )}
         {inventory?.kind === 'direct' && directRun && (
           <DirectOrganization source={inventory.source} run={directRun} />
-        )}
-        {inventory?.kind === 'workbench' && !inventory.supported && (
-          <p className="notice notice-warn text-sm">
-            This Workbench service does not advertise topology. Connect through
-            Local Repository, Lima Guest, or Scope HTTP to inspect the run
-            directly.
-          </p>
         )}
         {inventory?.kind === 'workbench' &&
           inventory.supported &&
@@ -743,7 +759,7 @@ export default function LiveOrganization() {
               connected
             />
           )}
-      </section>
+      </Card>
     </div>
   )
 }

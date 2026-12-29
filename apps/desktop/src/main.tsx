@@ -2,6 +2,7 @@ import { lazy, StrictMode, Suspense, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createHashRouter, RouterProvider } from 'react-router-dom'
 import App from '@/App'
+import { initTheme } from '@/lib/theme'
 import '@/index.css'
 
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
@@ -47,6 +48,9 @@ const router = createHashRouter([
     ],
   },
 ])
+
+// Apply the persisted theme before first paint to avoid a flash.
+initTheme()
 
 const container = document.getElementById('root')
 if (!container) {

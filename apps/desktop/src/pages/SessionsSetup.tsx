@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import { TriangleAlert } from 'lucide-react'
+import { Alert, AlertDescription, Badge, Button } from '@/components/ui'
 import {
   checkWslReadiness,
   isValidRepoPathInput,
@@ -101,20 +103,21 @@ export default function SessionsSetup({
       className="mt-4 border-t border-border-subtle pt-4"
       aria-label={isLima ? 'Lima project setup' : 'WSL project setup'}
     >
-      <h3 className="font-semibold">
+      <h3 className="text-sm font-semibold tracking-tight">
         {isLima
           ? 'Set up an existing Lima Linux VM project'
           : 'Set up an existing WSL project'}
       </h3>
-      <p className="mt-2 text-sm">
+      <p className="mt-2 text-xs leading-5 text-ink-muted">
         {label}. Preview checks your existing repository, installed MARS and
         Linux prerequisites. Confirming creates a private persistent Sessions
         entry outside the project. Existing installations and account settings
         are retained. No model starts during setup.
       </p>
-      <button
+      <Button
         type="button"
-        className="btn mt-3"
+        size="sm"
+        className="mt-3"
         disabled={disabled}
         onClick={() => {
           if (disabled) return
@@ -132,7 +135,7 @@ export default function SessionsSetup({
         }}
       >
         {isLima ? 'Check Lima readiness' : 'Check WSL readiness'}
-      </button>
+      </Button>
       {readiness && (
         <WslReadiness
           readiness={readiness}
@@ -161,7 +164,7 @@ export default function SessionsSetup({
           })
         }}
       >
-        <label className="mt-3 block text-sm">
+        <label className="mt-3 block text-xs font-medium text-ink-muted">
           {isLima
             ? 'Existing guest-private Linux repository path'
             : 'Existing repository path (Linux or local Windows drive)'}
@@ -183,7 +186,7 @@ export default function SessionsSetup({
             }}
           />
         </label>
-        <label className="mt-3 block text-sm">
+        <label className="mt-3 block text-xs font-medium text-ink-muted">
           Exact GitHub owner/repository
           <input
             className="field mt-1"
@@ -255,20 +258,25 @@ export default function SessionsSetup({
             />
           </label>
         ))}
-        <button className="btn mt-3" disabled={disabled || !valid}>
+        <Button
+          type="submit"
+          size="sm"
+          className="mt-3"
+          disabled={disabled || !valid}
+        >
           Preview project setup
-        </button>
+        </Button>
       </form>
       {preview && (
         <div
-          className="notice mt-3"
+          className="mt-3 space-y-2 rounded-control border border-border-subtle bg-surface-raised px-4 py-3"
           role="region"
           aria-label="Project setup preview"
         >
-          <p className="text-sm">
+          <p className="text-sm font-medium">
             Review this setup in {label} before confirming.
           </p>
-          <dl className="mt-2 break-all text-sm">
+          <dl className="mt-2 divide-y divide-border-subtle break-all text-sm">
             {(
               [
                 ['Repository', preview.repo],
@@ -291,14 +299,21 @@ export default function SessionsSetup({
                 ['Preview identity', preview.preview_id],
               ] as const
             ).map(([name, value]) => (
-              <div key={name}>
-                <dt className="inline font-medium">{name}: </dt>
-                <dd className="inline">{value}</dd>
+              <div
+                key={name}
+                className="grid grid-cols-[minmax(6rem,10rem)_minmax(0,1fr)] gap-x-3 py-1"
+              >
+                <dt className="text-xs font-medium text-ink-muted">{name}: </dt>
+                <dd className="min-w-0 break-words font-mono text-xs">
+                  {value}
+                </dd>
               </div>
             ))}
           </dl>
-          <button
-            className="btn btn-primary mt-3"
+          <Button
+            variant="primary"
+            size="sm"
+            className="mt-3"
             disabled={disabled}
             onClick={() => {
               if (disabled) return
@@ -329,7 +344,7 @@ export default function SessionsSetup({
             }}
           >
             Confirm project setup
-          </button>
+          </Button>
           {prepared && (
             <p role="status" className="mt-2">
               Project prepared; sessions loaded from its verified service.
@@ -379,26 +394,33 @@ function WslReadiness({
   ] as const
   return (
     <div
-      className="notice mt-3"
+      className="mt-3 space-y-4 rounded-control border border-border-subtle bg-surface-raised px-4 py-3"
       role="region"
       aria-label={limaRoute ? 'Lima readiness' : 'WSL readiness'}
     >
       <section aria-label="Host prerequisites">
-        <h4 className="font-semibold">Host prerequisites</h4>
+        <h4 className="text-sm font-semibold tracking-tight">
+          Host prerequisites
+        </h4>
         <p className="mt-1">
-          <span className={readiness.ready ? 'chip chip-ok' : 'chip chip-warn'}>
+          <Badge variant={readiness.ready ? 'ok' : 'warn'}>
             {readiness.ready ? 'Ready' : 'Setup required'}
-          </span>
+          </Badge>
         </p>
-        <p className="mt-1 text-sm">
+        <p className="mt-1 text-xs leading-5 text-ink-muted">
           Read-only check for Linux user {readiness.user} (uid {readiness.uid}).
           No setup changes were made. Guest checks require a running{' '}
           {limaRoute ? 'Lima VM' : 'distribution'}.
         </p>
         {readiness.running_state_guard && (
-          <p className="mt-1 text-sm">{readiness.running_state_guard}</p>
+          <p className="mt-1 text-xs leading-5 text-ink-muted">
+            {readiness.running_state_guard}
+          </p>
         )}
-        <ul className="mt-2 text-sm" aria-label="Readiness checklist">
+        <ul
+          className="mt-2 grid gap-x-4 gap-y-0.5 font-mono text-xs sm:grid-cols-2"
+          aria-label="Readiness checklist"
+        >
           {checks.map(([name, ok]) => (
             <li key={name}>
               {ok ? '✓' : '✗'} {name}: {ok ? 'OK' : 'Missing'}
@@ -406,32 +428,40 @@ function WslReadiness({
           ))}
         </ul>
         {detected ? (
-          <dl className="mt-2 break-all text-sm">
-            <div>
-              <dt className="inline font-medium">Detected MARS: </dt>
-              <dd className="inline">{detected.physical_path}</dd>
+          <dl className="mt-2 divide-y divide-border-subtle break-all text-sm">
+            <div className="grid grid-cols-[minmax(6rem,10rem)_minmax(0,1fr)] gap-x-3 py-1">
+              <dt className="text-xs font-medium text-ink-muted">
+                Detected MARS:{' '}
+              </dt>
+              <dd className="min-w-0 break-words font-mono text-xs">
+                {detected.physical_path}
+              </dd>
             </div>
-            <div>
-              <dt className="inline font-medium">Version: </dt>
-              <dd className="inline">{detected.version ?? 'Unknown'}</dd>
+            <div className="grid grid-cols-[minmax(6rem,10rem)_minmax(0,1fr)] gap-x-3 py-1">
+              <dt className="text-xs font-medium text-ink-muted">Version: </dt>
+              <dd className="min-w-0 break-words font-mono text-xs">
+                {detected.version ?? 'Unknown'}
+              </dd>
             </div>
-            <div>
-              <dt className="inline font-medium">Source revision: </dt>
-              <dd className="inline">
+            <div className="grid grid-cols-[minmax(6rem,10rem)_minmax(0,1fr)] gap-x-3 py-1">
+              <dt className="text-xs font-medium text-ink-muted">
+                Source revision:{' '}
+              </dt>
+              <dd className="min-w-0 break-words font-mono text-xs">
                 {detected.source_revision ?? 'Unknown'}
               </dd>
             </div>
-            <div>
-              <dt className="inline font-medium">Compatibility: </dt>
-              <dd className="inline">
-                <span className="chip chip-ok">
-                  Compatible · steer · merge preview
-                </span>
+            <div className="grid grid-cols-[minmax(6rem,10rem)_minmax(0,1fr)] gap-x-3 py-1">
+              <dt className="text-xs font-medium text-ink-muted">
+                Compatibility:{' '}
+              </dt>
+              <dd className="min-w-0 break-words font-mono text-xs">
+                <Badge variant="ok">Compatible · steer · merge preview</Badge>
               </dd>
             </div>
           </dl>
         ) : (
-          <p className="mt-2 text-sm">
+          <p className="mt-2 text-xs leading-5 text-ink-muted">
             No compatible installed MARS with steer and merge preview support
             was detected at the fixed locations
             {readiness.mars_candidates.length > 0 &&
@@ -440,32 +470,37 @@ function WslReadiness({
           </p>
         )}
         {recommended && !limaRoute && (
-          <button
+          <Button
             type="button"
-            className="btn mt-2"
+            size="sm"
+            className="mt-2"
             disabled={disabled}
             onClick={() => {
               if (!disabled) onUseMars(recommended)
             }}
           >
             Use detected MARS path
-          </button>
+          </Button>
         )}
         {readiness.machine_global_tmpfs_warning && (
-          <p className="notice notice-warn mt-2 text-sm">
-            The existing machine-global state root is on tmpfs (for example
-            under /run/user) and is lost when{' '}
-            {limaRoute ? 'the Lima VM' : 'WSL'} restarts. Review the
-            machine-global configuration before relying on persistent sessions.
-          </p>
+          <Alert variant="warn" className="mt-2">
+            <TriangleAlert />
+            <AlertDescription>
+              The existing machine-global state root is on tmpfs (for example
+              under /run/user) and is lost when{' '}
+              {limaRoute ? 'the Lima VM' : 'WSL'} restarts. Review the
+              machine-global configuration before relying on persistent
+              sessions.
+            </AlertDescription>
+          </Alert>
         )}
         {readiness.workbench_prepared && (
-          <p className="mt-2 text-sm">
+          <p className="mt-2 text-xs leading-5 text-ink-muted">
             This Linux user already has a prepared Sessions entry.
           </p>
         )}
         {!readiness.ready && (
-          <label className="mt-3 block text-sm">
+          <label className="mt-3 block text-xs font-medium text-ink-muted">
             {limaRoute
               ? 'Host setup command (run in macOS Terminal from the MARS repository root, then check again)'
               : 'One-shot host setup command (run in Windows PowerShell from the portable Windows bundle folder containing the executable and mars-wsl-setup.ps1, then check again)'}
@@ -479,14 +514,19 @@ function WslReadiness({
         )}
       </section>
       <StorageReadiness readiness={readiness} />
-      <section className="mt-4" aria-label="Live execution qualification">
-        <h4 className="font-semibold">Live execution qualification</h4>
-        <p className="mt-1 text-sm">
+      <section
+        className="border-t border-border-subtle pt-3"
+        aria-label="Live execution qualification"
+      >
+        <h4 className="text-sm font-semibold tracking-tight">
+          Live execution qualification
+        </h4>
+        <p className="mt-1 text-xs leading-5 text-ink-muted">
           Unknown:{' '}
           {readiness.live_execution?.reason ??
             'Not qualified by this read-only check.'}
         </p>
-        <p className="mt-1 text-sm">
+        <p className="mt-1 text-xs leading-5 text-ink-muted">
           A running systemd user manager does not establish delegated cgroup
           qualification or prove live execution. Host prerequisites and storage
           observations do not qualify an execution route.
@@ -578,9 +618,14 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
       ? footprint
       : null
   return (
-    <section className="mt-4" aria-label="Storage-policy compliance">
-      <h4 className="font-semibold">Storage-policy compliance</h4>
-      <p className="mt-1 text-sm">
+    <section
+      className="border-t border-border-subtle pt-3"
+      aria-label="Storage-policy compliance"
+    >
+      <h4 className="text-sm font-semibold tracking-tight">
+        Storage-policy compliance
+      </h4>
+      <p className="mt-1 text-xs leading-5 text-ink-muted">
         {storage
           ? storage.has_failures
             ? 'Storage-policy failures reported'
@@ -589,13 +634,13 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
               : 'Storage-policy compliance unknown or incomplete; review observations'
           : 'Unknown: storage not reported by binary (older schema or unavailable doctor).'}
       </p>
-      <p className="mt-1 text-sm">
+      <p className="mt-1 text-xs leading-5 text-ink-muted">
         Storage observation scope: {readiness.storage_repo ?? 'Unknown'}. Choose
         an existing repository and check again for project-specific
         observations.
       </p>
       {readiness.storage_repo_windows && (
-        <p className="mt-1 text-sm">
+        <p className="mt-1 text-xs leading-5 text-ink-muted">
           Windows path: {readiness.storage_repo_windows}
         </p>
       )}
@@ -662,7 +707,7 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
         )}
       </dl>
       {readiness.route.kind !== 'lima' && (
-        <p className="mt-1 text-sm">
+        <p className="mt-1 text-xs leading-5 text-ink-muted">
           Guest filesystem usage and the Windows VHD file and allocated sizes
           measure different storage layers; freeing guest files may leave host
           allocation unchanged. This check only observes these sizes.

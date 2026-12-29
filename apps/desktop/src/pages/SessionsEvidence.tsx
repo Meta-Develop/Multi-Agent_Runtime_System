@@ -1,3 +1,5 @@
+import { TriangleAlert } from 'lucide-react'
+import { Alert, AlertDescription } from '@/components/ui'
 import type { SessionRun } from '@/lib/sessions'
 
 const nextActions = {
@@ -17,7 +19,7 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
   const denial = run.mars.resume_gate_denial
   return (
     <section
-      className="mt-3 space-y-3 text-sm"
+      className="mt-3 space-y-3 rounded-control border border-border-subtle bg-surface-raised px-3 py-3 text-sm leading-5"
       aria-label="Native operator evidence"
     >
       <p>
@@ -38,15 +40,23 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
       ) : (
         <>
           {evidence.weekly_quota_warnings?.map((warning) => (
-            <p key={warning} className="notice notice-warn" role="status">
-              <strong>Warning</strong> {warning}
-            </p>
+            <Alert key={warning} variant="warn" role="status">
+              <TriangleAlert />
+              <AlertDescription>
+                <p>
+                  <strong>Warning</strong> {warning}
+                </p>
+              </AlertDescription>
+            </Alert>
           ))}
           {evidence.truncated && (
-            <p className="notice notice-warn">
-              Evidence is truncated. These rows are incomplete; no overall
-              progress or review acceptance is inferred.
-            </p>
+            <Alert variant="warn">
+              <TriangleAlert />
+              <AlertDescription>
+                Evidence is truncated. These rows are incomplete; no overall
+                progress or review acceptance is inferred.
+              </AlertDescription>
+            </Alert>
           )}
           {evidence.progress === null ? (
             <p>Authenticated assignment progress unavailable.</p>
@@ -62,7 +72,7 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
               ) : (
                 <ul
                   aria-label="Assignment progress"
-                  className="space-y-1 break-all"
+                  className="space-y-1 break-all font-mono text-xs"
                 >
                   {evidence.progress.assignments.map((a) => (
                     <li key={a.assignment_id}>
@@ -86,9 +96,9 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
               unconfirmed.
             </p>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="table-frame">
               <table
-                className="w-full text-left"
+                className="data-table"
                 aria-label="Independent review verdicts"
               >
                 <thead>
@@ -125,13 +135,16 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
         </>
       )}
       {denial && (
-        <p className="notice notice-warn">
-          Native refusal:{' '}
-          {denial.reason.family === 'resume_checkpoint'
-            ? denial.reason.denial.replaceAll('_', ' ')
-            : 'ambiguous external side effect'}
-          . Not retryable. {nextActions[denial.next_safe_operation]}
-        </p>
+        <Alert variant="warn">
+          <TriangleAlert />
+          <AlertDescription>
+            Native refusal:{' '}
+            {denial.reason.family === 'resume_checkpoint'
+              ? denial.reason.denial.replaceAll('_', ' ')
+              : 'ambiguous external side effect'}
+            . Not retryable. {nextActions[denial.next_safe_operation]}
+          </AlertDescription>
+        </Alert>
       )}
       {!denial && run.mars.supported_next_action && (
         <p>

@@ -156,7 +156,7 @@ export default function Analytics() {
   const hasObservedRuns = !runsLoading && runSource.kind !== 'unavailable'
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
         title="Analytics"
         description="Observed runtime selection share, run and independent-review outcomes, and contract quota pressure with reset timing."
@@ -165,7 +165,7 @@ export default function Analytics() {
       {/* Observation source & sample-size disclosure */}
       <section
         aria-label="Observation scope"
-        className="rounded-lg border border-border-subtle bg-surface-raised px-4 py-3 text-xs text-ink-muted"
+        className="panel px-3.5 py-2.5 text-xs text-ink-muted"
       >
         {runsLoading ? (
           <span role="status">Loading session observations…</span>
@@ -189,17 +189,17 @@ export default function Analytics() {
         )}
       </section>
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         {/* Runtime Selection Share Donut */}
         <section
           aria-labelledby="analytics-runtime-heading"
-          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+          className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <div>
               <h2
                 id="analytics-runtime-heading"
-                className="text-sm font-semibold text-ink"
+                className="text-[13px] font-semibold text-ink"
               >
                 Runtime Selection Share
               </h2>
@@ -208,23 +208,23 @@ export default function Analytics() {
               </p>
             </div>
             {hasObservedRuns && (
-              <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+              <span className="rounded-full bg-ink/[0.06] px-2 py-px text-xs text-ink-muted tabular-nums">
                 {runtimeShare.totalRuns} runs
               </span>
             )}
           </div>
 
           {runsLoading ? (
-            <p className="mt-6 text-sm text-ink-muted" role="status">
+            <p className="mt-5 text-[13px] text-ink-muted" role="status">
               Loading runtime observations…
             </p>
           ) : !hasObservedRuns ? (
-            <p className="mt-6 text-sm text-ink-muted">
+            <p className="mt-5 text-[13px] text-ink-muted">
               Runtime selection share is unavailable until a session route is
               observed.
             </p>
           ) : runtimeShare.totalRuns === 0 ? (
-            <p className="mt-6 text-sm text-ink-muted">
+            <p className="mt-5 text-[13px] text-ink-muted">
               No observed runs yet. Start a MARS run to populate runtime
               selection share.
             </p>
@@ -243,7 +243,7 @@ export default function Analytics() {
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="14"
-                  className="text-surface"
+                  className="text-surface-sunken"
                 />
                 {donutSegments.map((seg, idx) => (
                   <circle
@@ -260,7 +260,7 @@ export default function Analytics() {
                   />
                 ))}
               </svg>
-              <ul className="w-full space-y-2 text-sm">
+              <ul className="w-full space-y-1.5 text-[13px]">
                 {runtimeShare.slices.map((slice, idx) => (
                   <li
                     key={slice.id}
@@ -286,25 +286,27 @@ export default function Analytics() {
         {/* Run & Independent Review Outcomes */}
         <section
           aria-labelledby="analytics-outcomes-heading"
-          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+          className="panel p-4"
         >
-          <h2
-            id="analytics-outcomes-heading"
-            className="text-sm font-semibold text-ink"
-          >
-            Run &amp; Independent Review Outcomes
-          </h2>
-          <p className="mt-0.5 text-xs text-ink-muted">
-            Confirmed report success is separated from unconfirmed exits and
-            unqualified or procedural reviews.
-          </p>
+          <div className="border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
+            <h2
+              id="analytics-outcomes-heading"
+              className="text-[13px] font-semibold text-ink"
+            >
+              Run &amp; Independent Review Outcomes
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Confirmed report success is separated from unconfirmed exits and
+              unqualified or procedural reviews.
+            </p>
+          </div>
 
           {runsLoading ? (
-            <p className="mt-4 text-sm text-ink-muted" role="status">
+            <p className="mt-4 text-[13px] text-ink-muted" role="status">
               Loading run and review outcomes…
             </p>
           ) : !hasObservedRuns ? (
-            <p className="mt-4 text-sm text-ink-muted">
+            <p className="mt-4 text-[13px] text-ink-muted">
               Run and independent-review outcomes are unavailable until a
               session route is observed.
             </p>
@@ -382,16 +384,16 @@ export default function Analytics() {
       </div>
 
       {/* Model Selection Share & API-Equivalent Cost/Token Usage */}
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <section
           aria-labelledby="analytics-model-heading"
-          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+          className="panel p-4"
         >
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
             <div>
               <h2
                 id="analytics-model-heading"
-                className="text-sm font-semibold text-ink"
+                className="text-[13px] font-semibold text-ink"
               >
                 Model Selection Share
               </h2>
@@ -402,7 +404,7 @@ export default function Analytics() {
               </p>
             </div>
             {hasObservedRuns && modelShare.observedRuns > 0 && (
-              <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+              <span className="rounded-full bg-ink/[0.06] px-2 py-px text-xs text-ink-muted tabular-nums">
                 {modelShare.totalOccurrences} role-model{' '}
                 {modelShare.totalOccurrences === 1
                   ? 'occurrence'
@@ -412,16 +414,16 @@ export default function Analytics() {
           </div>
 
           {runsLoading ? (
-            <p className="mt-6 text-sm text-ink-muted" role="status">
+            <p className="mt-5 text-[13px] text-ink-muted" role="status">
               Loading model observations…
             </p>
           ) : !hasObservedRuns ? (
-            <p className="mt-6 text-sm text-ink-muted">
+            <p className="mt-5 text-[13px] text-ink-muted">
               Model selection share is unavailable until a session route is
               observed.
             </p>
           ) : modelShare.observedRuns === 0 ? (
-            <p className="mt-6 text-sm text-ink-muted">
+            <p className="mt-5 text-[13px] text-ink-muted">
               Model selection telemetry is unavailable for the observed runs.
             </p>
           ) : (
@@ -440,7 +442,7 @@ export default function Analytics() {
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="14"
-                    className="text-surface"
+                    className="text-surface-sunken"
                   />
                   {modelDonutSegments.map((seg, idx) => (
                     <circle
@@ -490,27 +492,26 @@ export default function Analytics() {
           )}
         </section>
 
-        <section
-          aria-labelledby="analytics-cost-heading"
-          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
-        >
-          <h2
-            id="analytics-cost-heading"
-            className="text-sm font-semibold text-ink"
-          >
-            API-Equivalent Cost &amp; Token Usage
-          </h2>
-          <p className="mt-0.5 text-xs text-ink-muted">
-            Run-level totals reflect reported finalized figures only; withheld
-            aggregate costs are never reconstructed from role rows.
-          </p>
+        <section aria-labelledby="analytics-cost-heading" className="panel p-4">
+          <div className="border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
+            <h2
+              id="analytics-cost-heading"
+              className="text-[13px] font-semibold text-ink"
+            >
+              API-Equivalent Cost &amp; Token Usage
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Run-level totals reflect reported finalized figures only; withheld
+              aggregate costs are never reconstructed from role rows.
+            </p>
+          </div>
 
           {runsLoading ? (
-            <p className="mt-4 text-sm text-ink-muted" role="status">
+            <p className="mt-4 text-[13px] text-ink-muted" role="status">
               Loading cost and token observations…
             </p>
           ) : !hasObservedRuns ? (
-            <p className="mt-4 text-sm text-ink-muted">
+            <p className="mt-4 text-[13px] text-ink-muted">
               Cost and token usage are unavailable until a session route is
               observed.
             </p>
@@ -519,15 +520,15 @@ export default function Analytics() {
             costSummary.roleBreakdown.length === 0 &&
             costSummary.completeUsageRuns === 0 &&
             costSummary.incompleteUsageRuns === 0 ? (
-            <p className="mt-4 text-sm text-ink-muted">
+            <p className="mt-4 text-[13px] text-ink-muted">
               Cost and token telemetry are unavailable for the observed runs.
             </p>
           ) : (
             <div className="mt-4 space-y-4">
               <dl className="grid gap-2 text-xs sm:grid-cols-2">
-                <div className="min-w-0 rounded border border-border-subtle bg-surface px-3 py-2">
+                <div className="min-w-0 rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
                   <dt className="text-ink-muted">Observed Cost (USD)</dt>
-                  <dd className="mt-0.5 break-all font-mono text-base font-semibold text-ink">
+                  <dd className="mt-0.5 break-all font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
                     {costSummary.totalCostUsd !== null
                       ? formatUsd(costSummary.totalCostUsd)
                       : 'Unavailable'}
@@ -537,9 +538,9 @@ export default function Analytics() {
                     run(s) observed
                   </p>
                 </div>
-                <div className="min-w-0 rounded border border-border-subtle bg-surface px-3 py-2">
+                <div className="min-w-0 rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
                   <dt className="text-ink-muted">Observed Tokens</dt>
-                  <dd className="mt-0.5 break-all font-mono text-base font-semibold text-ink">
+                  <dd className="mt-0.5 break-all font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
                     {costSummary.totalTokens !== null
                       ? costSummary.totalTokens.toLocaleString('en-US')
                       : 'Unavailable'}
@@ -566,7 +567,7 @@ export default function Analytics() {
                     {costSummary.roleBreakdown.map((role) => (
                       <li
                         key={role.role}
-                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5"
+                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-inner bg-surface-well px-2.5 py-1.5"
                       >
                         <span className="font-mono font-medium text-ink">
                           {role.role}
@@ -591,15 +592,12 @@ export default function Analytics() {
       </div>
 
       {/* Contract Quota Utilization & Reset Timing */}
-      <section
-        aria-labelledby="analytics-quota-heading"
-        className="rounded-lg border border-border-subtle bg-surface-raised p-5"
-      >
-        <div className="flex items-start justify-between gap-2">
+      <section aria-labelledby="analytics-quota-heading" className="panel p-4">
+        <div className="flex items-start justify-between gap-2 border-b border-border-subtle bg-surface-well px-4 py-3 -mx-4 -mt-4 mb-3 rounded-t-[12px]">
           <div>
             <h2
               id="analytics-quota-heading"
-              className="text-sm font-semibold text-ink"
+              className="text-[13px] font-semibold text-ink"
             >
               Contract Quota Utilization &amp; Reset Timing
             </h2>
@@ -611,11 +609,11 @@ export default function Analytics() {
         </div>
 
         {quotaLoading ? (
-          <p className="mt-4 text-sm text-ink-muted" role="status">
+          <p className="mt-4 text-[13px] text-ink-muted" role="status">
             Loading quota snapshots…
           </p>
         ) : quotaError ? (
-          <p className="mt-4 text-sm text-danger" role="alert">
+          <p className="mt-4 text-[13px] text-danger" role="alert">
             {quotaError}
           </p>
         ) : (
@@ -661,7 +659,7 @@ export default function Analytics() {
                       aria-valuenow={entry.usedPercent}
                       aria-valuemin={0}
                       aria-valuemax={100}
-                      className="h-2 w-full overflow-hidden rounded-full bg-surface"
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-surface-well ring-1 ring-border-subtle ring-inset"
                     >
                       <div
                         className={
@@ -669,7 +667,7 @@ export default function Analytics() {
                             ? 'h-full bg-danger'
                             : entry.usedPercent >= 60
                               ? 'h-full bg-warn'
-                              : 'h-full bg-accent'
+                              : 'h-full bg-ok'
                         }
                         style={{ width: `${entry.usedPercent}%` }}
                       />
@@ -698,9 +696,9 @@ export default function Analytics() {
 
 function MetricTile({ label, value }: { label: string; value: number }) {
   return (
-    <div className="rounded-md border border-border-subtle bg-surface px-3 py-2">
+    <div className="rounded-inner bg-surface-well px-3 py-2 ring-1 ring-border-subtle ring-inset">
       <dt className="text-ink-muted">{label}</dt>
-      <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+      <dd className="mt-0.5 font-mono text-lg font-semibold tracking-[-0.02em] text-ink tabular-nums">
         {value}
       </dd>
     </div>

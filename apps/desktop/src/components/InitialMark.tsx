@@ -2,7 +2,7 @@
 export default function InitialMark({ name }: { name: string }) {
   const initial = (name.trim().charAt(0) || '?').toLocaleUpperCase()
   return (
-    <span aria-hidden="true" className="provider-mark">
+    <span aria-hidden="true" className="provider-mark select-none">
       {initial}
     </span>
   )
