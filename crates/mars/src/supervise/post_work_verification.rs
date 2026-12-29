@@ -646,11 +646,6 @@ pub(super) fn check_candidate(
     report: &mut OrchestratorReviewReport,
 ) -> bool {
     let assignment = &preflight.assignment;
-    let contract = match declaration(assignment) {
-        Ok(None) => return true,
-        Ok(Some(contract)) => Ok(contract),
-        Err(error) => Err(error),
-    };
     // A simulation cannot execute or publish. A failed report is already
     // rejected and keeps its own evidence and review handling.
     if context.execution_runtime == SupervisorExecutionRuntime::NonpublishableSimulation
@@ -658,19 +653,28 @@ pub(super) fn check_candidate(
     {
         return true;
     }
+    let worktree = match (&preflight.worktree_write_lease, context.execution_target) {
+        (Some(lease), _) => Some(lease.path()),
+        (None, Some(_)) => Some(context.repo),
+        (None, None) => None,
+    };
+    let contract = match declaration(assignment) {
+        Ok(None) => {
+            return check_candidate_without_contract(worktree, context.repo, candidate, report);
+        }
+        Ok(Some(contract)) => Ok(contract),
+        Err(error) => Err(error),
+    };
     let result = contract.and_then(|contract| {
         let candidate = candidate.context("candidate evidence is missing")?;
         authenticate(context.repo, &contract)?;
-        let worktree = match (&preflight.worktree_write_lease, context.execution_target) {
-            (Some(lease), _) => lease.path(),
-            (None, Some(_)) => context.repo,
-            (None, None) => bail!("candidate has no bound worktree"),
-        };
-        verify_candidate(
+        let worktree = worktree.context("candidate has no bound worktree")?;
+        verify_candidate_with_store_repo(
             &contract,
             &context.requested_plan.assignments,
             assignment,
             worktree,
+            context.repo,
             &candidate.changed_paths,
             journals.get(&assignment.id),
             &report.validation_results,
@@ -679,11 +683,55 @@ pub(super) fn check_candidate(
     enforce(result, &assignment.assigned_paths, report)
 }
 
+fn check_candidate_without_contract(
+    worktree: Option<&Path>,
+    store_repo: &Path,
+    candidate: Option<&SupervisorCandidateInspection>,
+    report: &mut OrchestratorReviewReport,
+) -> bool {
+    let Some(candidate) = candidate else {
+        return true;
+    };
+    if candidate.changed_paths.is_empty() {
+        return true;
+    }
+    let Some(worktree) = worktree else {
+        return true;
+    };
+    let result =
+        verify_candidate_decision_citations(worktree, store_repo, &candidate.changed_paths);
+    enforce(result, &candidate.changed_paths, report)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify_candidate(
     contract: &Contract,
     requested_assignments: &[OrchestratorAssignment],
     assignment: &OrchestratorAssignment,
     worktree: &Path,
+    changed: &[PathBuf],
+    journal: Option<&WorkerExecutionJournalEvidence>,
+    validations: &[ValidationResult],
+) -> Result<()> {
+    verify_candidate_with_store_repo(
+        contract,
+        requested_assignments,
+        assignment,
+        worktree,
+        worktree,
+        changed,
+        journal,
+        validations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_candidate_with_store_repo(
+    contract: &Contract,
+    requested_assignments: &[OrchestratorAssignment],
+    assignment: &OrchestratorAssignment,
+    worktree: &Path,
+    store_repo: &Path,
     changed: &[PathBuf],
     journal: Option<&WorkerExecutionJournalEvidence>,
     validations: &[ValidationResult],
@@ -704,7 +752,45 @@ fn verify_candidate(
         validations,
         journal,
         |path| Ok(observed_path_digest(&binding, path)?.0),
+    )?;
+    verify_candidate_decision_citations(worktree, store_repo, changed)
+}
+
+/// Verifies source-code decision citations across `changed` candidate files
+/// inside `worktree` against `store_repo`'s authenticated [`DecisionStore`].
+pub(super) fn verify_candidate_decision_citations(
+    worktree: &Path,
+    store_repo: &Path,
+    changed: &[PathBuf],
+) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let report = crate::decision_ref::verify_source_decision_citations_in_worktree(
+        worktree,
+        store_repo,
+        Some(changed),
+        crate::decision_ref::ScanFilterPolicy::AllowDeleted,
     )
+    .context("candidate source decision citation verification failed")?;
+    if report.verified {
+        return Ok(());
+    }
+    const MAX_RENDERED_FAILURES: usize = 5;
+    let rendered = report
+        .failures
+        .iter()
+        .take(MAX_RENDERED_FAILURES)
+        .map(|failure| failure.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let remaining = report.failures.len().saturating_sub(MAX_RENDERED_FAILURES);
+    if remaining > 0 {
+        bail!(
+            "candidate introduced or retained invalid/stale decision citations: {rendered} (+{remaining} more)"
+        );
+    }
+    bail!("candidate introduced or retained invalid/stale decision citations: {rendered}");
 }
 
 /// A Worker must create every file that its planner scope adds. The floor below
@@ -1588,6 +1674,11 @@ const REPOSITORY_SCRIPT: ToolOptions = ToolOptions {
     switches: &["--quiet", "--verbose"],
     valued: &[],
 };
+const MARS_DECISION_VERIFY: ToolOptions = ToolOptions {
+    letters: "",
+    switches: &["--json"],
+    valued: &["--repo", "--paths", "--path"],
+};
 const NO_OPTIONS: ToolOptions = ToolOptions {
     letters: "",
     switches: &[],
@@ -1636,6 +1727,7 @@ fn tool_runs_check(name: &str, args: &[String], worktree: &Path) -> bool {
     };
     match name {
         "cargo" => cargo_runs_check(args, worktree),
+        "mars" => mars_runs_check(args, worktree),
         "go" => go_runs_check(args, worktree),
         "make" | "gmake" => make_runs_check(args, worktree),
         "npm" | "pnpm" | "yarn" | "bun" => package_script_runs_check(name, args, worktree),
@@ -1686,6 +1778,64 @@ fn is_python(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
     })
+}
+
+fn mars_runs_check(args: &[String], worktree: &Path) -> bool {
+    match args {
+        [group, subcommand, rest @ ..] if group == "decision" && subcommand == "verify" => {
+            let Some(operands) = MARS_DECISION_VERIFY.operands(rest, worktree) else {
+                return false;
+            };
+            let mut explicit_paths: Vec<&str> = Vec::new();
+            let mut idx = 0usize;
+            while let Some(arg) = rest.get(idx) {
+                if arg == "--paths" || arg == "--path" {
+                    let Some(value) = rest.get(idx + 1) else {
+                        return false;
+                    };
+                    explicit_paths.push(value.as_str());
+                    idx += 2;
+                    continue;
+                }
+                if let Some(value) = arg
+                    .strip_prefix("--paths=")
+                    .or_else(|| arg.strip_prefix("--path="))
+                {
+                    explicit_paths.push(value);
+                    idx += 1;
+                    continue;
+                }
+                idx += 1;
+            }
+            for operand in &operands {
+                explicit_paths.push(operand);
+            }
+            for raw_path in explicit_paths {
+                let rel = Path::new(raw_path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return false;
+                }
+                let mut current = worktree.to_path_buf();
+                for component in rel.components() {
+                    if let std::path::Component::Normal(part) = component {
+                        current.push(part);
+                        let Ok(meta) = fs::symlink_metadata(&current) else {
+                            return false;
+                        };
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn cargo_runs_check(args: &[String], worktree: &Path) -> bool {

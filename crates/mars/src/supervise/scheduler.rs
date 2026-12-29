@@ -4879,6 +4879,73 @@ fn apply_in_run_merge_arbitration_queue_result(
     }
 }
 
+fn snapshot_existing_decision_resolutions(repo: &Path) -> Result<BTreeMap<String, Option<String>>> {
+    let Some(store) = crate::decision_store::DecisionStore::open_existing(repo)? else {
+        return Ok(BTreeMap::new());
+    };
+    let snapshot = store.load_registry()?.snapshot()?;
+    Ok(decision_resolution_map(&snapshot))
+}
+
+fn decision_resolution_map(
+    snapshot: &crate::decision_claim::DecisionRegistrySnapshot,
+) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for record in &snapshot.records {
+        map.insert(
+            record.question_key().to_string(),
+            Some(record.resolution().to_string()),
+        );
+    }
+    for claim in &snapshot.claims {
+        match claim.status() {
+            crate::decision_claim::DecisionClaimStatus::Open
+            | crate::decision_claim::DecisionClaimStatus::Superseded => {
+                map.insert(claim.question_key().to_string(), None);
+            }
+            crate::decision_claim::DecisionClaimStatus::Resolved => {
+                if let Some(resolution) = claim.resolution() {
+                    map.insert(
+                        claim.question_key().to_string(),
+                        Some(resolution.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+
+fn ingest_reconciled_decision_invalidations(
+    repo: &Path,
+    observed_resolutions: &mut BTreeMap<String, Option<String>>,
+    ledger: &mut super::escalation::RunEscalationLedger,
+) -> Result<Vec<String>> {
+    let Some(store) = crate::decision_store::DecisionStore::open_existing(repo)? else {
+        return Ok(Vec::new());
+    };
+    let snapshot = store.load_registry()?.snapshot()?;
+    let current = decision_resolution_map(&snapshot);
+    let mut changed_keys = Vec::new();
+    for (key, new_resolution) in &current {
+        match observed_resolutions.get(key) {
+            Some(previous) if previous == new_resolution => {}
+            _ => changed_keys.push(key.clone()),
+        }
+    }
+    let mut ingested_ids = Vec::new();
+    for key in changed_keys {
+        let propagation = store.recompute_invalidation_for_question(&key, AgentRole::Supervisor)?;
+        if !propagation.invalidation.targets.is_empty() {
+            let ids = ledger
+                .ingest_decision_invalidation(&propagation.invalidation, AgentRole::Supervisor)?;
+            ingested_ids.extend(ids);
+        }
+    }
+    *observed_resolutions = current;
+    Ok(ingested_ids)
+}
+
 fn should_pause_for_human(
     failed: bool,
     contract: Option<&contract_first::ContractFirst>,
@@ -14927,6 +14994,12 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             })
             .transpose()?;
         let mut live_escalation_ledger = super::escalation::RunEscalationLedger::new();
+        let mut observed_decision_resolutions =
+            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation {
+                snapshot_existing_decision_resolutions(&repo)?
+            } else {
+                BTreeMap::new()
+            };
         let mut dynamic_escalation_failed = false;
         let (scheduler_result, mut progress) = {
             let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
@@ -15232,6 +15305,16 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                             }
                         }
                     }
+                }
+                if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation
+                    && ingest_reconciled_decision_invalidations(
+                        &repo,
+                        &mut observed_decision_resolutions,
+                        &mut live_escalation_ledger,
+                    )
+                    .is_err()
+                {
+                    dynamic_escalation_failed = true;
                 }
                 let megafile_reconcile = match reconcile_completed_megafile_decomposition_wave(
                     &repo,
@@ -15549,7 +15632,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         field_guide_mutation_failed_mid_run = progress.field_guide_mutation_failed;
         field_guide_mutation_errors = progress.field_guide_mutation_errors;
 
-        if dynamic_controller.is_some() {
+        if dynamic_controller.is_some() || !live_escalation_ledger.records().is_empty() {
             collected.escalation_ledger = live_escalation_ledger;
         }
         collected.assignment_execution_failed |= dynamic_escalation_failed;

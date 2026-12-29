@@ -15,15 +15,21 @@ use super::{
     MAX_LICENSED_BREAKAGE_INTERFACES_PER_DEPENDENT, MAX_LICENSED_BREAKAGE_PATHS_PER_DEPENDENT,
     MAX_LICENSED_BREAKAGE_RATIONALE_BYTES,
 };
-use crate::sync::normalize_repo_relative_path;
+use crate::{decision_ref::DecisionInvalidationReport, sync::normalize_repo_relative_path};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum number of escalation proposals tracked within a single Run.
 pub const MAX_RUN_ESCALATION_PROPOSALS: usize = 128;
+/// Maximum decision-invalidation escalation proposals emitted per reconciliation.
+pub const MAX_DECISION_ESCALATION_PROPOSALS: usize = 16;
+/// Maximum suggested repo-relative paths attached to one decision-invalidation proposal.
+pub const MAX_DECISION_ESCALATION_PATHS_PER_PROPOSAL: usize = 16;
+/// Maximum evidence lines attached to one decision-invalidation proposal.
+pub const MAX_DECISION_ESCALATION_EVIDENCE_ITEMS: usize = 32;
 
 /// Schema version for authenticated operator decisions resolving `AwaitingHuman`
 /// Run-scoped escalations inside the same Run.
@@ -990,6 +996,185 @@ impl RunEscalationLedger {
     pub fn records(&self) -> Vec<EscalationRecord> {
         self.records.values().cloned().collect()
     }
+
+    /// Converts a [`DecisionInvalidationReport`] into bounded escalation
+    /// proposals and idempotently ingests them into this Run-scoped ledger.
+    pub fn ingest_decision_invalidation(
+        &mut self,
+        report: &DecisionInvalidationReport,
+        origin_role: AgentRole,
+    ) -> Result<Vec<String>> {
+        let proposals = decision_invalidation_escalation_proposals(report, origin_role)?;
+        let mut ids = Vec::with_capacity(proposals.len());
+        for proposal in proposals {
+            let id = proposal.proposal_id.clone();
+            self.ingest_idempotent(proposal)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`EscalationProposal`] inputs targeting the affected repository-relative paths.
+pub fn decision_invalidation_escalation_proposals(
+    report: &DecisionInvalidationReport,
+    origin_role: AgentRole,
+) -> Result<Vec<EscalationProposal>> {
+    Ok(decision_invalidation_escalation_proposals_with_truncation(report, origin_role)?.0)
+}
+
+/// Converts a [`DecisionInvalidationReport`] into bounded, deterministic
+/// [`EscalationProposal`] inputs together with a `truncated` flag that is
+/// `true` whenever input truncation, the [`MAX_DECISION_ESCALATION_PROPOSALS`]
+/// cap, or the per-proposal evidence cap drops items.
+pub fn decision_invalidation_escalation_proposals_with_truncation(
+    report: &DecisionInvalidationReport,
+    origin_role: AgentRole,
+) -> Result<(Vec<EscalationProposal>, bool)> {
+    if report.targets.is_empty() {
+        return Ok((Vec::new(), report.truncated));
+    }
+    if report.question_key.trim().is_empty() {
+        bail!("decision invalidation report question_key must not be empty");
+    }
+    if report.deciding_assignment.trim().is_empty() {
+        bail!("decision invalidation report deciding_assignment must not be empty");
+    }
+
+    let mut sites_by_path: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
+    for site in &report.stale_sites {
+        sites_by_path
+            .entry(site.path.as_str())
+            .or_default()
+            .push((site.line, site.cited_resolution.as_str()));
+    }
+
+    let mut grouped_paths: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for target in &report.targets {
+        let normalized = normalize_repo_relative_path(Path::new(&target.path))?;
+        let group_key = decision_escalation_group_key(&normalized);
+        grouped_paths.entry(group_key).or_default().push(normalized);
+    }
+
+    let mut proposals = Vec::new();
+    let mut truncated = report.truncated;
+    for (_group, mut paths) in grouped_paths {
+        paths.sort();
+        paths.dedup();
+        for chunk in paths.chunks(MAX_DECISION_ESCALATION_PATHS_PER_PROPOSAL) {
+            if proposals.len() >= MAX_DECISION_ESCALATION_PROPOSALS {
+                truncated = true;
+                break;
+            }
+            let path_strings: Vec<String> = chunk
+                .iter()
+                .map(|path| {
+                    path.components()
+                        .filter_map(|component| match component {
+                            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .collect();
+
+            let mut payload = Vec::new();
+            payload.extend_from_slice(b"MACO\0decision-invalidation-escalation\0v1\0");
+            payload.extend_from_slice(report.question_key.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(
+                report
+                    .new_resolution
+                    .as_deref()
+                    .unwrap_or("<superseded>")
+                    .as_bytes(),
+            );
+            payload.push(0);
+            payload.extend_from_slice(report.deciding_assignment.as_bytes());
+            for path_str in &path_strings {
+                payload.push(0);
+                payload.extend_from_slice(path_str.as_bytes());
+            }
+            let digest = crate::artifacts::state_auth::sha256_hex(&payload);
+            let short_digest: String = digest.chars().take(16).collect();
+            let proposal_id = format!("decision-invalidation-{short_digest}");
+
+            let mut evidence = Vec::new();
+            for path_str in &path_strings {
+                if let Some(sites) = sites_by_path.get(path_str.as_str()) {
+                    for (line, cited) in sites {
+                        if evidence.len() >= MAX_DECISION_ESCALATION_EVIDENCE_ITEMS {
+                            truncated = true;
+                            break;
+                        }
+                        evidence.push(format!(
+                            "{path_str}:{line} cites {}={cited}",
+                            report.question_key
+                        ));
+                    }
+                }
+            }
+
+            let summary = match (&report.previous_resolution, &report.new_resolution) {
+                (Some(prev), Some(next)) => format!(
+                    "Decision '{}' reconciled from '{}' to '{}'; {} citing file(s) require update",
+                    report.question_key,
+                    prev,
+                    next,
+                    chunk.len()
+                ),
+                (None, Some(next)) => format!(
+                    "Decision '{}' resolved to '{}'; {} citing file(s) carry stale citations",
+                    report.question_key,
+                    next,
+                    chunk.len()
+                ),
+                (Some(prev), None) => format!(
+                    "Decision '{}' superseded from '{}' without replacement; {} citing file(s) require reconciliation",
+                    report.question_key,
+                    prev,
+                    chunk.len()
+                ),
+                (None, None) => format!(
+                    "Decision '{}' superseded; {} citing file(s) require reconciliation",
+                    report.question_key,
+                    chunk.len()
+                ),
+            };
+
+            let proposal = EscalationProposal {
+                proposal_id,
+                origin_assignment_id: report.deciding_assignment.clone(),
+                origin_role,
+                kind: EscalationProposalKind::ArchitectureConflict,
+                summary,
+                evidence,
+                suggested_paths: chunk.to_vec(),
+                blocking: true,
+            };
+            proposal.validate()?;
+            proposals.push(proposal);
+        }
+    }
+
+    Ok((proposals, truncated))
+}
+
+fn decision_escalation_group_key(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        [first, second, _, ..] => format!("{first}/{second}"),
+        [first, _] => first.clone(),
+        _ => ".".to_string(),
+    }
 }
 
 /// Collects all escalation proposals emitted across O1 orchestrator reports and
@@ -1267,6 +1452,126 @@ mod tests {
         };
         assert!(bad_reject.validate_for("run-1", &awaiting_record).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn decision_invalidation_converts_to_idempotent_blocking_escalation_proposals() -> Result<()> {
+        use crate::decision_ref::{build_decision_invalidation_report, SourceDecisionCitation};
+
+        let citations = vec![
+            SourceDecisionCitation {
+                path: "src/api/client.rs".to_string(),
+                line: 14,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+            SourceDecisionCitation {
+                path: "src/api/server.rs".to_string(),
+                line: 29,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+            SourceDecisionCitation {
+                path: "src/worker/runner.rs".to_string(),
+                line: 7,
+                column: 4,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            },
+        ];
+        let report = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "o1-reconcile",
+            &citations,
+        );
+
+        let proposals =
+            decision_invalidation_escalation_proposals(&report, AgentRole::ChildOrchestrator)?;
+        assert_eq!(proposals.len(), 2);
+        assert!(proposals.iter().all(|proposal| {
+            proposal.kind == EscalationProposalKind::ArchitectureConflict && proposal.blocking
+        }));
+        assert_eq!(
+            proposals[0].suggested_paths,
+            vec![
+                PathBuf::from("src/api/client.rs"),
+                PathBuf::from("src/api/server.rs"),
+            ]
+        );
+        assert_eq!(
+            proposals[0].evidence,
+            vec![
+                "src/api/client.rs:14 cites api.transport=http_v1".to_string(),
+                "src/api/server.rs:29 cites api.transport=http_v1".to_string(),
+            ]
+        );
+
+        let mut ledger = RunEscalationLedger::new();
+        let ids_first =
+            ledger.ingest_decision_invalidation(&report, AgentRole::ChildOrchestrator)?;
+        let ids_second =
+            ledger.ingest_decision_invalidation(&report, AgentRole::ChildOrchestrator)?;
+        assert_eq!(ids_first, ids_second);
+        assert_eq!(ledger.records().len(), 2);
+        assert!(ledger.has_unresolved());
+
+        // Truncation above MAX_DECISION_ESCALATION_PROPOSALS (16) is explicitly signaled.
+        let many: Vec<SourceDecisionCitation> = (0..32)
+            .map(|idx| SourceDecisionCitation {
+                path: format!("src/mod_{idx:02}/file.rs"),
+                line: 1,
+                column: 1,
+                question_key: "api.transport".to_string(),
+                resolution: "http_v1".to_string(),
+            })
+            .collect();
+        let big_report = build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "o1-reconcile",
+            &many,
+        );
+        let (bounded, truncated) = decision_invalidation_escalation_proposals_with_truncation(
+            &big_report,
+            AgentRole::ChildOrchestrator,
+        )?;
+        assert_eq!(bounded.len(), MAX_DECISION_ESCALATION_PROPOSALS);
+        assert!(truncated, "truncation above 16 proposals must be signaled");
+        assert!(
+            !decision_invalidation_escalation_proposals_with_truncation(
+                &report,
+                AgentRole::ChildOrchestrator
+            )?
+            .1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decision_invalidation_escalation_rejects_non_repo_relative_path() {
+        let mut report = crate::decision_ref::build_decision_invalidation_report(
+            "api.transport",
+            Some("http_v1"),
+            Some("http_v2"),
+            "o1-reconcile",
+            &[],
+        );
+        report
+            .targets
+            .push(crate::decision_ref::DecisionInvalidationTarget {
+                path: "/etc/passwd".to_string(),
+                lines: vec![1],
+                cited_resolutions: vec!["http_v1".to_string()],
+            });
+        assert!(
+            decision_invalidation_escalation_proposals(&report, AgentRole::ChildOrchestrator)
+                .is_err()
+        );
     }
 
     #[test]

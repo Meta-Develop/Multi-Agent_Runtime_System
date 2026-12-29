@@ -3390,3 +3390,505 @@ fn owner_checks_are_an_explicit_option_of_every_model_bearing_supervise_command(
     // A resume that only reads the status starts no check.
     assert!(owner_checks(&["resume", "paused-run"]).is_err());
 }
+
+#[test]
+fn decision_verify_cli_parses_and_reports_text_and_json_pass_and_fail() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path();
+    git2::Repository::init(repo).expect("git init");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(repo.join("src/clean.rs"), "pub fn ok() {}\n").expect("write clean");
+
+    // 1. Zero citations + no store passes cleanly (exit 0) and creates no store.
+    let parsed_clean = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--json",
+    ])
+    .expect("parse clean decision verify");
+    let Command::Decision(DecisionCommand {
+        command: DecisionSubcommand::Verify(args_clean),
+    }) = parsed_clean.command
+    else {
+        panic!("expected decision verify command");
+    };
+    let (clean_json, clean_report) = execute_decision_verify(&args_clean).expect("execute clean");
+    assert!(clean_report.verified);
+    assert!(!clean_report.store_present);
+    let clean_val: serde_json::Value =
+        serde_json::from_str(&clean_json).expect("valid clean verification JSON");
+    assert_eq!(clean_val["verified"], serde_json::Value::Bool(true));
+
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+    ])
+    .expect("parse decision verify")
+    .run()
+    .expect("zero citations must exit 0");
+
+    // 2. Citation with missing store fails closed (non-zero CLI exit) without leaking host paths.
+    fs::write(
+        repo.join("src/api.rs"),
+        "// MARS_DECISION_REF(api.transport=http_v2)\npub fn call() {}\n",
+    )
+    .expect("write source");
+
+    let parsed_fail = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--paths",
+        "src/api.rs",
+        "--json",
+    ])
+    .expect("parse decision verify");
+    let Command::Decision(DecisionCommand {
+        command: DecisionSubcommand::Verify(args_fail),
+    }) = parsed_fail.command
+    else {
+        panic!("expected decision verify command");
+    };
+    let (json_out, report_fail) = execute_decision_verify(&args_fail).expect("execute verify");
+    assert!(!report_fail.verified);
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&json_out).expect("valid verification JSON");
+    assert_eq!(parsed_json["verified"], serde_json::Value::Bool(false));
+    assert_eq!(parsed_json["failures"][0]["path"], "src/api.rs");
+    assert_eq!(parsed_json["failures"][0]["line"], 1);
+    assert!(
+        !json_out.contains(repo.to_str().expect("utf8 path")),
+        "JSON output must never leak absolute host paths"
+    );
+
+    let text_out =
+        render_decision_verify_report(&report_fail, false).expect("render text failure report");
+    assert!(text_out.contains("FAILED") && text_out.contains("src/api.rs:1"));
+
+    let cli_fail = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+    ])
+    .expect("parse decision verify");
+    assert!(
+        cli_fail.run().is_err(),
+        "stale or missing-store citations must exit non-zero"
+    );
+
+    // 3. Explicit --paths nonexistent fails closed (cannot pass as a vacuous check).
+    let cli_missing_path = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--paths",
+        "nonexistent.rs",
+    ])
+    .expect("parse decision verify with missing path");
+    assert!(
+        cli_missing_path.run().is_err(),
+        "mars decision verify --paths nonexistent must fail closed"
+    );
+
+    // 4. Status, claim, resolve, reconcile, supersede, and invalidations subcommands parse cleanly.
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "status",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--json",
+    ])
+    .expect("parse decision status")
+    .run()
+    .expect("status on absent store exits 0");
+
+    // Read-only invalidations fails closed when store is absent and creates no store.
+    assert!(Cli::try_parse_from([
+        "mars",
+        "decision",
+        "invalidations",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--json",
+    ])
+    .expect("parse decision invalidations")
+    .run()
+    .is_err());
+
+    assert!(Cli::try_parse_from([
+        "mars",
+        "decision",
+        "resolve",
+        "--repo",
+        ".",
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-a",
+        "--resolution",
+        "http_v2",
+        "--module",
+        "api",
+        "--emit-follow-up-queue",
+        "follow-ups.json",
+        "--emit-escalations",
+        "escalations.json",
+        "--json",
+    ])
+    .is_ok());
+
+    assert!(Cli::try_parse_from([
+        "mars",
+        "decision",
+        "reconcile",
+        "--repo",
+        ".",
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-reconcile",
+        "--resolution",
+        "grpc_v3",
+        "--emit-follow-up-queue",
+        "follow-ups.json",
+        "--emit-escalations",
+        "escalations.json",
+        "--json",
+    ])
+    .is_ok());
+
+    assert!(Cli::try_parse_from([
+        "mars",
+        "decision",
+        "supersede",
+        "--repo",
+        ".",
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-b",
+        "--resolution",
+        "grpc_v3",
+        "--emit-follow-up-queue",
+        "follow-ups.json",
+        "--emit-escalations",
+        "escalations.json",
+        "--json",
+    ])
+    .is_ok());
+
+    // 5. Propagation artifact emission persists bounded follow-ups and RunEscalationLedger records.
+    let invalidation = crate::decision_ref::build_decision_invalidation_report(
+        "api.transport",
+        Some("http_v1"),
+        Some("http_v2"),
+        "planner-reconcile",
+        &[crate::decision_ref::SourceDecisionCitation {
+            path: "src/api.rs".to_string(),
+            line: 1,
+            column: 4,
+            question_key: "api.transport".to_string(),
+            resolution: "http_v1".to_string(),
+        }],
+    );
+    let (follow_ups, follow_ups_truncated) =
+        crate::follow_up_queue::decision_invalidation_follow_up_candidates_with_truncation(
+            &invalidation,
+        )
+        .expect("follow-up candidates");
+    let (escalations, escalations_truncated) =
+        crate::supervise::escalation::decision_invalidation_escalation_proposals_with_truncation(
+            &invalidation,
+            supervise::AgentRole::Supervisor,
+        )
+        .expect("escalation proposals");
+    let propagation = DecisionPropagationReport {
+        truncated: invalidation.truncated || follow_ups_truncated || escalations_truncated,
+        invalidation,
+        follow_up_candidates: follow_ups,
+        follow_up_candidates_truncated: follow_ups_truncated,
+        escalation_proposals: escalations,
+        escalation_proposals_truncated: escalations_truncated,
+    };
+    let out_dir = tempfile::tempdir().expect("artifact temp dir");
+    let follow_up_artifact = out_dir.path().join("follow-ups.json");
+    let escalations_artifact = out_dir.path().join("escalations.json");
+    emit_decision_propagation_artifacts(
+        &propagation,
+        Some(&follow_up_artifact),
+        Some(&escalations_artifact),
+    )
+    .expect("emit propagation artifacts");
+    let fu_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&follow_up_artifact).expect("read follow-ups"))
+            .expect("parse follow-ups JSON");
+    assert_eq!(fu_json["question_key"], "api.transport");
+    assert_eq!(fu_json["truncated"], serde_json::Value::Bool(false));
+    assert_eq!(
+        fu_json["follow_up_candidates"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let esc_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&escalations_artifact).expect("read escalations"))
+            .expect("parse escalations JSON");
+    assert_eq!(esc_json["question_key"], "api.transport");
+    assert_eq!(
+        esc_json["escalation_records"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        esc_json["ingested_proposal_ids"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn decision_verify_cli_parses_and_verifies_text_and_json_pass_and_fail() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path();
+    git2::Repository::init(repo).expect("git init");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(
+        repo.join("src/api.rs"),
+        "// MARS_DECISION_REF(api.transport=http_v2)\npub fn call() {}\n",
+    )
+    .expect("write source");
+
+    // 1. Missing store fails closed (non-zero CLI exit).
+    let parsed_fail = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--json",
+    ])
+    .expect("parse decision verify");
+    let Command::Decision(DecisionCommand {
+        command: DecisionSubcommand::Verify(args_fail),
+    }) = parsed_fail.command
+    else {
+        panic!("expected decision verify command");
+    };
+    let (json_out, report_fail) = execute_decision_verify(&args_fail).expect("execute verify");
+    assert!(!report_fail.verified);
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&json_out).expect("valid verification JSON");
+    assert_eq!(parsed_json["verified"], serde_json::Value::Bool(false));
+    assert_eq!(parsed_json["failures"][0]["path"], "src/api.rs");
+    assert_eq!(parsed_json["failures"][0]["line"], 1);
+    assert!(
+        !json_out.contains(repo.to_str().expect("utf8 path")),
+        "JSON output must never leak absolute host paths"
+    );
+
+    let cli_fail = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+    ])
+    .expect("parse decision verify");
+    assert!(
+        cli_fail.run().is_err(),
+        "stale or missing-store citations must exit non-zero"
+    );
+
+    // 2. Claim and resolve via CLI, then verify passes with exit 0.
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "claim",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--question",
+        "Which transport?",
+        "--assignment",
+        "planner-a",
+    ])
+    .expect("parse decision claim")
+    .run()
+    .expect("run decision claim");
+
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "resolve",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-a",
+        "--resolution",
+        "http_v2",
+        "--module",
+        "api",
+    ])
+    .expect("parse decision resolve")
+    .run()
+    .expect("run decision resolve");
+
+    let parsed_pass = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--paths",
+        "src/api.rs",
+    ])
+    .expect("parse filtered decision verify");
+    let Command::Decision(DecisionCommand {
+        command: DecisionSubcommand::Verify(args_pass),
+    }) = parsed_pass.command
+    else {
+        panic!("expected decision verify command");
+    };
+    let (text_out, report_pass) = execute_decision_verify(&args_pass).expect("execute pass");
+    assert!(report_pass.verified);
+    assert_eq!(report_pass.valid_citations, 1);
+    assert!(text_out.contains("OK"));
+
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--paths",
+        "src/api.rs",
+    ])
+    .expect("parse decision verify")
+    .run()
+    .expect("matching citations must exit 0");
+
+    // 3. Supersede decision via CLI without explicit --module/--symbol/--topic preserves `module=api`.
+    let git_repo = git2::Repository::open(repo).expect("open git repo");
+    let mut index = git_repo.index().expect("index");
+    index.add_path(Path::new("src/api.rs")).expect("stage file");
+    index.write().expect("write index");
+
+    let artifact_dir = tempfile::tempdir().expect("artifact dir");
+    let follow_up_path = artifact_dir.path().join("follow-ups.json");
+    let escalations_path = artifact_dir.path().join("escalations.json");
+
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "supersede",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-b",
+        "--resolution",
+        "grpc_v3",
+        "--emit-follow-up-queue",
+        follow_up_path.to_str().expect("utf8 path"),
+        "--emit-escalations",
+        escalations_path.to_str().expect("utf8 path"),
+        "--json",
+    ])
+    .expect("parse decision supersede")
+    .run()
+    .expect("run decision supersede");
+
+    let store = DecisionStore::open_existing(repo)
+        .expect("query store")
+        .expect("store exists");
+    let snap = store
+        .load_registry()
+        .expect("load")
+        .snapshot()
+        .expect("snapshot");
+    let expected_scope = DecisionScope::new(
+        ["api".to_string()],
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    )
+    .expect("expected api scope");
+    assert_eq!(snap.records.len(), 1);
+    assert_eq!(
+        snap.records[0].scope(),
+        &expected_scope,
+        "supersede without explicit scope flags must preserve prior module=api scope"
+    );
+
+    // 4. Read-only invalidations recomputation succeeds without mutating store.
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "invalidations",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--json",
+    ])
+    .expect("parse decision invalidations")
+    .run()
+    .expect("run decision invalidations");
+
+    // 5. Reconcile via CLI preserves scope when omitted and verifies cleanly once updated.
+    Cli::try_parse_from([
+        "mars",
+        "decision",
+        "reconcile",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+        "--question-key",
+        "api.transport",
+        "--assignment",
+        "planner-c",
+        "--resolution",
+        "quic_v4",
+    ])
+    .expect("parse decision reconcile")
+    .run()
+    .expect("run decision reconcile");
+
+    let snap_after_reconcile = store
+        .load_registry()
+        .expect("load after reconcile")
+        .snapshot()
+        .expect("snapshot after reconcile");
+    assert_eq!(snap_after_reconcile.records[0].resolution(), "quic_v4");
+    assert_eq!(snap_after_reconcile.records[0].scope(), &expected_scope);
+
+    let cli_stale = Cli::try_parse_from([
+        "mars",
+        "decision",
+        "verify",
+        "--repo",
+        repo.to_str().expect("utf8 path"),
+    ])
+    .expect("parse decision verify after supersede");
+    assert!(
+        cli_stale.run().is_err(),
+        "citations rendered stale by supersede must fail closed"
+    );
+}

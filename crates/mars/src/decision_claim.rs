@@ -265,6 +265,34 @@ pub struct DecisionReconciliationReport {
     pub contradictions: Vec<DecisionContradiction>,
 }
 
+/// Structured outcome of reconciling or replacing a decision to a new resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionReconciliationOutcome {
+    pub question_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_resolution: Option<String>,
+    pub new_resolution: String,
+    pub record: DecisionRecord,
+    pub superseded_record_count: usize,
+}
+
+/// Structured outcome of superseding an existing decision claim or record.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSupersessionOutcome {
+    pub question_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<DecisionClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<DecisionRecord>,
+    pub superseded_record_count: usize,
+}
+
 pub fn detect_decision_contradictions(records: &[DecisionRecord]) -> DecisionReconciliationReport {
     let mut contradictions = Vec::new();
 
@@ -556,6 +584,209 @@ impl DecisionRegistry {
         Ok(claim.clone())
     }
 
+    /// Reconciles an existing claim or resolved record for `question_key` to a
+    /// new authoritative resolution, replacing prior records for that key while
+    /// keeping contradiction detection active against all other keys.
+    ///
+    /// When `scope` is `None`, the previous active record's [`DecisionScope`]
+    /// is preserved; if no prior active record exists, `None` fails closed with
+    /// [`DecisionClaimError::EmptyScope`]. An [`DecisionClaimStatus::Open`]
+    /// claim can only be reconciled by its owning assignment.
+    pub fn reconcile_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: impl AsRef<str>,
+        scope: Option<DecisionScope>,
+    ) -> Result<DecisionReconciliationOutcome> {
+        let mut state = self.lock_state()?;
+        Self::reconcile_decision_locked(
+            &mut state,
+            question_key.as_ref(),
+            deciding_assignment.as_ref(),
+            new_resolution.as_ref(),
+            scope,
+        )
+    }
+
+    fn reconcile_decision_locked(
+        state: &mut DecisionRegistryState,
+        question_key: &str,
+        deciding_assignment: &str,
+        new_resolution: &str,
+        scope: Option<DecisionScope>,
+    ) -> Result<DecisionReconciliationOutcome> {
+        let question_key = normalize_stable_key(
+            question_key,
+            DecisionInputField::QuestionKey,
+            MAX_DECISION_QUESTION_KEY_BYTES,
+        )?;
+        let deciding_assignment = normalize_stable_key(
+            deciding_assignment,
+            DecisionInputField::Assignment,
+            MAX_DECISION_ASSIGNMENT_BYTES,
+        )?;
+
+        let existing_claim = state.claims.get(&question_key);
+        let prior_record = state
+            .records
+            .iter()
+            .rev()
+            .find(|existing| existing.question_key == question_key);
+        if existing_claim.is_none() && prior_record.is_none() {
+            return Err(DecisionClaimError::ClaimNotFound { question_key });
+        }
+
+        if let Some(claim) = existing_claim {
+            if claim.status == DecisionClaimStatus::Open
+                && claim.owning_assignment != deciding_assignment
+            {
+                return Err(DecisionClaimError::AssignmentMismatch {
+                    question_key,
+                    requested_assignment: deciding_assignment,
+                    owning_assignment: claim.owning_assignment.clone(),
+                });
+            }
+        }
+
+        let effective_scope = match scope {
+            Some(explicit) => explicit,
+            None => prior_record
+                .map(|existing| existing.scope.clone())
+                .ok_or(DecisionClaimError::EmptyScope)?,
+        };
+        let record = DecisionRecord::new(
+            &question_key,
+            new_resolution,
+            &deciding_assignment,
+            effective_scope,
+        )?;
+
+        let previous_resolution = existing_claim
+            .and_then(|claim| claim.resolution.clone())
+            .or_else(|| prior_record.map(|existing| existing.resolution.clone()));
+
+        let before_len = state.records.len();
+        state
+            .records
+            .retain(|existing| existing.question_key != question_key);
+        let superseded_record_count = before_len.saturating_sub(state.records.len());
+        state.records.push(record.clone());
+
+        if let Some(claim) = state.claims.get_mut(&question_key) {
+            claim.owning_assignment = deciding_assignment;
+            claim.status = DecisionClaimStatus::Resolved;
+            claim.resolution = Some(record.resolution.clone());
+        }
+
+        Ok(DecisionReconciliationOutcome {
+            question_key,
+            previous_resolution,
+            new_resolution: record.resolution.clone(),
+            record,
+            superseded_record_count,
+        })
+    }
+
+    /// Supersedes an existing claim or resolved record for `question_key`.
+    ///
+    /// When `new_resolution` is `Some`, the decision is reconciled directly to
+    /// the replacement resolution, preserving the previous active record's
+    /// [`DecisionScope`] whenever `scope` is `None` (failing closed with
+    /// [`DecisionClaimError::EmptyScope`] if no prior active record exists).
+    /// When `new_resolution` is `None`, active records for `question_key` are
+    /// retired and the claim transitions to [`DecisionClaimStatus::Superseded`].
+    /// An [`DecisionClaimStatus::Open`] claim can only be superseded by its
+    /// owning assignment.
+    pub fn supersede_decision(
+        &self,
+        question_key: impl AsRef<str>,
+        deciding_assignment: impl AsRef<str>,
+        new_resolution: Option<&str>,
+        scope: Option<DecisionScope>,
+    ) -> Result<DecisionSupersessionOutcome> {
+        let mut state = self.lock_state()?;
+        if let Some(replacement) = new_resolution {
+            let outcome = Self::reconcile_decision_locked(
+                &mut state,
+                question_key.as_ref(),
+                deciding_assignment.as_ref(),
+                replacement,
+                scope,
+            )?;
+            let claim = state.claims.get(&outcome.question_key).cloned();
+            return Ok(DecisionSupersessionOutcome {
+                question_key: outcome.question_key,
+                previous_resolution: outcome.previous_resolution,
+                new_resolution: Some(outcome.new_resolution),
+                claim,
+                record: Some(outcome.record),
+                superseded_record_count: outcome.superseded_record_count,
+            });
+        }
+
+        let question_key = normalize_stable_key(
+            question_key.as_ref(),
+            DecisionInputField::QuestionKey,
+            MAX_DECISION_QUESTION_KEY_BYTES,
+        )?;
+        let deciding_assignment = normalize_stable_key(
+            deciding_assignment.as_ref(),
+            DecisionInputField::Assignment,
+            MAX_DECISION_ASSIGNMENT_BYTES,
+        )?;
+        let existing_claim = state.claims.get(&question_key);
+        let prior_record_resolution = state
+            .records
+            .iter()
+            .rev()
+            .find(|existing| existing.question_key == question_key)
+            .map(|existing| existing.resolution.clone());
+        if existing_claim.is_none() && prior_record_resolution.is_none() {
+            return Err(DecisionClaimError::ClaimNotFound { question_key });
+        }
+
+        if let Some(claim) = existing_claim {
+            if claim.status == DecisionClaimStatus::Open
+                && claim.owning_assignment != deciding_assignment
+            {
+                return Err(DecisionClaimError::AssignmentMismatch {
+                    question_key,
+                    requested_assignment: deciding_assignment,
+                    owning_assignment: claim.owning_assignment.clone(),
+                });
+            }
+        }
+
+        let previous_resolution = existing_claim
+            .and_then(|claim| claim.resolution.clone())
+            .or(prior_record_resolution);
+
+        let before_len = state.records.len();
+        state
+            .records
+            .retain(|existing| existing.question_key != question_key);
+        let superseded_record_count = before_len.saturating_sub(state.records.len());
+
+        let claim = if let Some(claim) = state.claims.get_mut(&question_key) {
+            claim.owning_assignment = deciding_assignment;
+            claim.status = DecisionClaimStatus::Superseded;
+            claim.resolution = None;
+            Some(claim.clone())
+        } else {
+            None
+        };
+
+        Ok(DecisionSupersessionOutcome {
+            question_key,
+            previous_resolution,
+            new_resolution: None,
+            claim,
+            record: None,
+            superseded_record_count,
+        })
+    }
+
     pub fn snapshot(&self) -> Result<DecisionRegistrySnapshot> {
         let state = self.lock_state()?;
         Ok(DecisionRegistrySnapshot {
@@ -834,6 +1065,215 @@ mod tests {
                 max_bytes: MAX_DECISION_RESOLUTION_BYTES,
                 actual_bytes: MAX_DECISION_RESOLUTION_BYTES + 1,
             }
+        );
+    }
+
+    #[test]
+    fn reconcile_decision_replaces_prior_records_without_self_contradiction() {
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+        registry
+            .resolve_claim(
+                "api.transport",
+                "planner-a",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("initial resolve");
+
+        let outcome = registry
+            .reconcile_decision(
+                "api.transport",
+                "planner-reconcile",
+                "http_v2",
+                Some(scope(&["api"], &[], &[])),
+            )
+            .expect("reconcile decision");
+
+        assert_eq!(outcome.question_key, "api.transport");
+        assert_eq!(outcome.previous_resolution.as_deref(), Some("http_v1"));
+        assert_eq!(outcome.new_resolution, "http_v2");
+        assert_eq!(outcome.superseded_record_count, 1);
+        assert!(
+            !registry
+                .reconciliation_report()
+                .expect("reconciliation report")
+                .reconciliation_needed
+        );
+        let snapshot = registry.snapshot().expect("snapshot");
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].resolution(), "http_v2");
+        assert_eq!(snapshot.claims[0].status(), DecisionClaimStatus::Resolved);
+        assert_eq!(snapshot.claims[0].resolution(), Some("http_v2"));
+    }
+
+    #[test]
+    fn supersede_decision_without_replacement_retires_active_record() {
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+        registry
+            .resolve_claim(
+                "api.transport",
+                "planner-a",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("initial resolve");
+
+        let outcome = registry
+            .supersede_decision("api.transport", "planner-b", None, None)
+            .expect("supersede without replacement");
+        assert_eq!(outcome.previous_resolution.as_deref(), Some("http_v1"));
+        assert_eq!(outcome.new_resolution, None);
+        assert_eq!(outcome.superseded_record_count, 1);
+        assert!(outcome.record.is_none());
+        let snapshot = registry.snapshot().expect("snapshot");
+        assert!(snapshot.records.is_empty());
+        assert_eq!(snapshot.claims[0].status(), DecisionClaimStatus::Superseded);
+        assert_eq!(snapshot.claims[0].resolution(), None);
+    }
+
+    #[test]
+    fn reconcile_decision_rejects_unregistered_question_key() {
+        let registry = DecisionRegistry::new();
+        let error = registry
+            .reconcile_decision(
+                "missing.key",
+                "planner-a",
+                "http_v2",
+                Some(scope(&["api"], &[], &[])),
+            )
+            .expect_err("unregistered key must fail closed");
+        assert_eq!(
+            error,
+            DecisionClaimError::ClaimNotFound {
+                question_key: "missing.key".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn reconcile_and_supersede_enforce_open_claim_ownership() {
+        let registry = DecisionRegistry::new();
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+
+        let reconcile_err = registry
+            .reconcile_decision(
+                "api.transport",
+                "planner-hijack",
+                "http_v2",
+                Some(scope(&["api"], &[], &[])),
+            )
+            .expect_err("unrelated assignment must not hijack an open claim via reconcile");
+        assert_eq!(
+            reconcile_err,
+            DecisionClaimError::AssignmentMismatch {
+                question_key: "api.transport".to_string(),
+                requested_assignment: "planner-hijack".to_string(),
+                owning_assignment: "planner-a".to_string(),
+            }
+        );
+
+        let supersede_replace_err = registry
+            .supersede_decision(
+                "api.transport",
+                "planner-hijack",
+                Some("http_v2"),
+                Some(scope(&["api"], &[], &[])),
+            )
+            .expect_err("unrelated assignment must not hijack an open claim via supersede");
+        assert_eq!(
+            supersede_replace_err,
+            DecisionClaimError::AssignmentMismatch {
+                question_key: "api.transport".to_string(),
+                requested_assignment: "planner-hijack".to_string(),
+                owning_assignment: "planner-a".to_string(),
+            }
+        );
+
+        let supersede_retire_err = registry
+            .supersede_decision("api.transport", "planner-hijack", None, None)
+            .expect_err("unrelated assignment must not retire another owner's open claim");
+        assert_eq!(
+            supersede_retire_err,
+            DecisionClaimError::AssignmentMismatch {
+                question_key: "api.transport".to_string(),
+                requested_assignment: "planner-hijack".to_string(),
+                owning_assignment: "planner-a".to_string(),
+            }
+        );
+
+        // Claim remains Open under planner-a, and planner-a can resolve/reconcile it.
+        let snapshot = registry.snapshot().expect("snapshot");
+        assert_eq!(snapshot.claims[0].status(), DecisionClaimStatus::Open);
+        assert_eq!(snapshot.claims[0].owning_assignment(), "planner-a");
+        assert!(snapshot.records.is_empty());
+
+        registry
+            .reconcile_decision(
+                "api.transport",
+                "planner-a",
+                "http_v2",
+                Some(scope(&["api"], &[], &[])),
+            )
+            .expect("owning assignment can reconcile its own open claim");
+    }
+
+    #[test]
+    fn supersede_and_reconcile_without_scope_preserve_previous_active_scope() {
+        let registry = DecisionRegistry::new();
+        let api_scope = scope(&["api"], &["client::send"], &["wire"]);
+        registry
+            .claim_open("api.transport", "Which transport?", "planner-a")
+            .expect("open claim");
+        registry
+            .resolve_claim("api.transport", "planner-a", "http_v1", api_scope.clone())
+            .expect("resolve with module=api");
+
+        // Supersede with new resolution and scope=None -> preserves api_scope.
+        let superseded = registry
+            .supersede_decision("api.transport", "planner-reconcile", Some("grpc_v3"), None)
+            .expect("supersede preserving scope");
+        let record = superseded.record.expect("replacement record");
+        assert_eq!(record.scope(), &api_scope);
+        assert_eq!(record.resolution(), "grpc_v3");
+
+        // Contradiction detection against overlapping module=api record still triggers!
+        registry
+            .claim_open("api.protocol", "Which protocol?", "planner-b")
+            .expect("second open claim");
+        registry
+            .resolve_claim(
+                "api.protocol",
+                "planner-b",
+                "http_v1",
+                scope(&["api"], &[], &[]),
+            )
+            .expect("overlapping record in memory");
+        assert!(
+            registry
+                .reconciliation_report()
+                .expect("reconciliation report")
+                .reconciliation_needed,
+            "preserved module=api scope must continue enforcing contradiction detection"
+        );
+
+        // Reconcile with scope=None also preserves prior scope.
+        let reconciled = registry
+            .reconcile_decision("api.transport", "planner-c", "http_v1", None)
+            .expect("reconcile preserving scope");
+        assert_eq!(reconciled.record.scope(), &api_scope);
+        assert!(
+            !registry
+                .reconciliation_report()
+                .expect("reconciled report")
+                .reconciliation_needed
         );
     }
 }

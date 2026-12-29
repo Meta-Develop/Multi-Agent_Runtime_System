@@ -9,7 +9,12 @@ use crate::{
     },
     autopilot,
     consult::{self, ConsultAskOptions, ConsultantRuntime, DEFAULT_CONSULT_TIMEOUT_SECONDS},
-    decision_ref::{parse_decision_ref_cli, DecisionRef, DecisionRefError},
+    decision_claim::DecisionScope,
+    decision_ref::{
+        parse_decision_ref_cli, verify_source_decision_citations, DecisionRef, DecisionRefError,
+        SourceCitationVerificationReport,
+    },
+    decision_store::{DecisionPropagationReport, DecisionStore},
     hierarchy_ledger::{is_coordinator_role_label, observe_hierarchy, ObservedHierarchyNode},
     inbox::{
         self, InboxMachineGlobalInput, InboxPermissionMode, InboxRunOptions, InboxScanOptions,
@@ -520,6 +525,7 @@ impl Cli {
             Command::MachineGlobal(command) => command.run(),
             Command::Peer(command) => command.run(),
             Command::Coord(command) => command.run(),
+            Command::Decision(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
             Command::Run(args) => run_supervise(SuperviseSubcommand::Run(*args)),
             Command::Plan(args) => run_supervise(SuperviseSubcommand::Plan(args)),
@@ -821,6 +827,10 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | [
                 "coord",
                 "preview" | "claim" | "release" | "release-agent" | "status"
+            ]
+            | [
+                "decision",
+                "verify" | "status" | "claim" | "resolve" | "supersede"
             ]
             | ["repo", "megafile", "seed" | "query"]
             | ["repo", "query", "risk"]
@@ -1946,6 +1956,8 @@ enum Command {
     Peer(PeerCapacityCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
+    /// Manage authenticated design decisions and verify source-code decision citations.
+    Decision(DecisionCommand),
     /// Start a run from a plan or goal file.
     #[command(
         after_help = "Pass a plan file or --from-goal <FILE>. Use mars run --dry-run <FILE> to validate without starting a runtime. For a literal instruction, use mars <instruction>."
@@ -8192,6 +8204,604 @@ struct StatusCoordArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionCommand {
+    #[command(subcommand)]
+    command: DecisionSubcommand,
+}
+
+impl DecisionCommand {
+    fn run(self) -> Result<()> {
+        match self.command {
+            DecisionSubcommand::Verify(args) => {
+                let (rendered, report) = execute_decision_verify(&args)?;
+                println!("{rendered}");
+                if !report.verified {
+                    bail!(
+                        "decision citation verification failed with {} issue(s)",
+                        report.failures.len()
+                    );
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Status(args) => {
+                let Some(store) = DecisionStore::open_existing(&args.repo)? else {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "store_present": false,
+                                "claims": [],
+                                "records": [],
+                            }))?
+                        );
+                    } else {
+                        println!("decision store: absent (0 claims, 0 records)");
+                    }
+                    return Ok(());
+                };
+                let snapshot = store.load_registry()?.snapshot()?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "store_present": true,
+                            "claims": snapshot.claims,
+                            "records": snapshot.records,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "decision store: present ({} claim(s), {} record(s))",
+                        snapshot.claims.len(),
+                        snapshot.records.len()
+                    );
+                    for claim in &snapshot.claims {
+                        println!(
+                            "  claim {} [{:?}] owner={} resolution={}",
+                            claim.question_key(),
+                            claim.status(),
+                            claim.owning_assignment(),
+                            claim.resolution().unwrap_or("<none>")
+                        );
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Claim(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let claim =
+                    store.claim_open(&args.question_key, &args.question, &args.assignment)?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&claim)?);
+                } else {
+                    println!(
+                        "claimed decision {} under assignment {}",
+                        claim.question_key(),
+                        claim.owning_assignment()
+                    );
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Resolve(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope = build_cli_decision_scope(
+                    &args.question_key,
+                    args.modules,
+                    args.symbols,
+                    args.topics,
+                )?;
+                let resolved = store.resolve_claim_with_propagation(
+                    &args.question_key,
+                    &args.assignment,
+                    &args.resolution,
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &resolved.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&resolved)?);
+                } else {
+                    println!(
+                        "resolved decision {}={} (assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        resolved.record.question_key(),
+                        resolved.record.resolution(),
+                        resolved.record.deciding_assignment(),
+                        resolved.propagation.invalidation.total_stale_citations,
+                        resolved.propagation.follow_up_candidates.len(),
+                        resolved.propagation.escalation_proposals.len(),
+                        if resolved.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &resolved.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Reconcile(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope =
+                    build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?;
+                let reconciled = store.reconcile_decision(
+                    &args.question_key,
+                    &args.assignment,
+                    &args.resolution,
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &reconciled.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&reconciled)?);
+                } else {
+                    println!(
+                        "reconciled decision {} (previous={}, new={}, assignment={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        reconciled.outcome.question_key,
+                        reconciled
+                            .outcome
+                            .previous_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        reconciled.outcome.new_resolution,
+                        reconciled.outcome.record.deciding_assignment(),
+                        reconciled.propagation.invalidation.total_stale_citations,
+                        reconciled.propagation.follow_up_candidates.len(),
+                        reconciled.propagation.escalation_proposals.len(),
+                        if reconciled.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &reconciled.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Supersede(args) => {
+                let store = DecisionStore::open(&args.repo)?;
+                let scope = match args.resolution.as_deref() {
+                    Some(_) => {
+                        build_optional_cli_decision_scope(args.modules, args.symbols, args.topics)?
+                    }
+                    None => None,
+                };
+                let superseded = store.supersede_decision(
+                    &args.question_key,
+                    &args.assignment,
+                    args.resolution.as_deref(),
+                    scope,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &superseded.propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&superseded)?);
+                } else {
+                    println!(
+                        "superseded decision {} (previous={}, new={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        superseded.outcome.question_key,
+                        superseded
+                            .outcome
+                            .previous_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        superseded
+                            .outcome
+                            .new_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        superseded.propagation.invalidation.total_stale_citations,
+                        superseded.propagation.follow_up_candidates.len(),
+                        superseded.propagation.escalation_proposals.len(),
+                        if superseded.propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &superseded.propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+            DecisionSubcommand::Invalidations(args) => {
+                let Some(store) = DecisionStore::open_existing(&args.repo)? else {
+                    bail!(
+                        "no authenticated DecisionStore exists in repository for question '{}'",
+                        args.question_key
+                    );
+                };
+                let propagation = store.recompute_invalidation_for_question(
+                    &args.question_key,
+                    supervise::AgentRole::Supervisor,
+                )?;
+                emit_decision_propagation_artifacts(
+                    &propagation,
+                    args.emit_follow_up_queue.as_deref(),
+                    args.emit_escalations.as_deref(),
+                )?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&propagation)?);
+                } else {
+                    println!(
+                        "decision invalidations {} (current={}, stale_citations={}, follow_ups={}, escalations={}{})",
+                        propagation.invalidation.question_key,
+                        propagation
+                            .invalidation
+                            .new_resolution
+                            .as_deref()
+                            .unwrap_or("<none>"),
+                        propagation.invalidation.total_stale_citations,
+                        propagation.follow_up_candidates.len(),
+                        propagation.escalation_proposals.len(),
+                        if propagation.truncated {
+                            ", truncated"
+                        } else {
+                            ""
+                        },
+                    );
+                    for path in &propagation.invalidation.target_paths {
+                        println!("  invalidated: {path}");
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DecisionSubcommand {
+    /// Statically verify source-code `MARS_DECISION_REF(question_key=resolution)` citations.
+    Verify(DecisionVerifyArgs),
+    /// Inspect existing authenticated design-decision claims and records without creating state.
+    Status(DecisionStatusArgs),
+    /// Claim ownership of an open design-decision question.
+    Claim(DecisionClaimArgs),
+    /// Resolve an open design decision and emit downstream invalidation targets for stale citations.
+    Resolve(DecisionResolveArgs),
+    /// Reconcile an existing design decision to a new resolution and emit downstream invalidation targets.
+    Reconcile(DecisionReconcileArgs),
+    /// Supersede or reconcile an existing design decision and emit downstream invalidation targets.
+    Supersede(DecisionSupersedeArgs),
+    /// Recompute downstream invalidation targets, follow-ups, and escalations without mutating state.
+    Invalidations(DecisionInvalidationsArgs),
+}
+
+#[derive(Debug, Args)]
+struct DecisionVerifyArgs {
+    /// Repository path to scan and verify.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Optional repository-relative files or directories to verify instead of the full repository.
+    #[arg(long = "paths", alias = "path", num_args = 1..)]
+    paths: Vec<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionStatusArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionClaimArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key for the design decision.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Human-readable design question statement.
+    #[arg(long)]
+    question: String,
+    /// Owning assignment identifier.
+    #[arg(long)]
+    assignment: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionResolveArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to resolve.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Owning assignment identifier resolving the claim.
+    #[arg(long)]
+    assignment: String,
+    /// Authoritative resolution string.
+    #[arg(long)]
+    resolution: String,
+    /// Module scope key. Repeat for multiple modules.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Symbol scope key. Repeat for multiple symbols.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Topic scope key. Repeat for multiple topics.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionReconcileArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to reconcile.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Assignment identifier performing the reconciliation.
+    #[arg(long)]
+    assignment: String,
+    /// New authoritative resolution string.
+    #[arg(long)]
+    resolution: String,
+    /// Optional replacement module scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Optional replacement symbol scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Optional replacement topic scope key. Omit all scope flags to preserve the active scope.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionSupersedeArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key to supersede or reconcile.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Assignment identifier performing the supersession or reconciliation.
+    #[arg(long)]
+    assignment: String,
+    /// Optional replacement resolution. When omitted, the decision is marked superseded.
+    #[arg(long)]
+    resolution: Option<String>,
+    /// Module scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Symbol scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "symbol")]
+    symbols: Vec<String>,
+    /// Topic scope key for the replacement record. Omit all scope flags to preserve the active scope.
+    #[arg(long = "topic")]
+    topics: Vec<String>,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DecisionInvalidationsArgs {
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Stable question key whose downstream invalidations should be recomputed.
+    #[arg(long = "question-key")]
+    question_key: String,
+    /// Optional JSON output path to persist bounded FollowUp candidates.
+    #[arg(long = "emit-follow-up-queue")]
+    emit_follow_up_queue: Option<PathBuf>,
+    /// Optional JSON output path to persist RunEscalationLedger records.
+    #[arg(long = "emit-escalations")]
+    emit_escalations: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn build_cli_decision_scope(
+    question_key: &str,
+    modules: Vec<String>,
+    symbols: Vec<String>,
+    mut topics: Vec<String>,
+) -> Result<DecisionScope> {
+    if modules.is_empty() && symbols.is_empty() && topics.is_empty() {
+        topics.push(question_key.to_string());
+    }
+    DecisionScope::new(modules, symbols, topics).map_err(Into::into)
+}
+
+fn build_optional_cli_decision_scope(
+    modules: Vec<String>,
+    symbols: Vec<String>,
+    topics: Vec<String>,
+) -> Result<Option<DecisionScope>> {
+    if modules.is_empty() && symbols.is_empty() && topics.is_empty() {
+        return Ok(None);
+    }
+    DecisionScope::new(modules, symbols, topics)
+        .map(Some)
+        .map_err(Into::into)
+}
+
+fn emit_decision_propagation_artifacts(
+    propagation: &DecisionPropagationReport,
+    follow_up_path: Option<&Path>,
+    escalations_path: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = follow_up_path {
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.follow_up_candidates_truncated,
+            "follow_up_candidates": propagation.follow_up_candidates,
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    if let Some(path) = escalations_path {
+        let mut ledger = supervise::escalation::RunEscalationLedger::new();
+        let ingested_proposal_ids = ledger.ingest_decision_invalidation(
+            &propagation.invalidation,
+            supervise::AgentRole::Supervisor,
+        )?;
+        let payload = serde_json::json!({
+            "version": 1,
+            "question_key": propagation.invalidation.question_key,
+            "previous_resolution": propagation.invalidation.previous_resolution,
+            "new_resolution": propagation.invalidation.new_resolution,
+            "deciding_assignment": propagation.invalidation.deciding_assignment,
+            "truncated": propagation.invalidation.truncated || propagation.escalation_proposals_truncated,
+            "ingested_proposal_ids": ingested_proposal_ids,
+            "escalation_records": ledger.records(),
+        });
+        write_json_artifact_no_symlink(path, &payload)?;
+    }
+    Ok(())
+}
+
+fn write_json_artifact_no_symlink(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            bail!(
+                "refusing to write decision propagation artifact to symlink or directory '{}'",
+                path.display()
+            );
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to write decision propagation artifact through symlinked parent '{}'",
+                        parent.display()
+                    );
+                }
+            } else {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create parent directory for decision propagation artifact '{}'",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let encoded = serde_json::to_string_pretty(value)
+        .context("failed to serialize decision propagation artifact as JSON")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "failed to open decision propagation artifact '{}' for writing",
+            path.display()
+        )
+    })?;
+    use std::io::Write as _;
+    file.write_all(encoded.as_bytes()).with_context(|| {
+        format!(
+            "failed to write decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    file.write_all(b"\n").with_context(|| {
+        format!(
+            "failed to finish writing decision propagation artifact '{}'",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn execute_decision_verify(
+    args: &DecisionVerifyArgs,
+) -> Result<(String, SourceCitationVerificationReport)> {
+    let filter = (!args.paths.is_empty()).then_some(args.paths.as_slice());
+    let report = verify_source_decision_citations(&args.repo, filter)?;
+    let rendered = render_decision_verify_report(&report, args.json)?;
+    Ok((rendered, report))
+}
+
+fn render_decision_verify_report(
+    report: &SourceCitationVerificationReport,
+    json: bool,
+) -> Result<String> {
+    if json {
+        return serde_json::to_string_pretty(report)
+            .context("failed to serialize decision verification report as JSON");
+    }
+    let mut lines = Vec::new();
+    let status = if report.verified { "OK" } else { "FAILED" };
+    lines.push(format!(
+        "decision citations: {status} ({}/{} valid, {} failure(s), {} file(s) scanned)",
+        report.valid_citations,
+        report.total_citations,
+        report.failures.len(),
+        report.summary.scanned_files
+    ));
+    for failure in &report.failures {
+        lines.push(format!("  - {}", failure.message));
+    }
+    Ok(lines.join("\n"))
 }
 
 #[derive(Debug, Args)]
