@@ -7598,18 +7598,12 @@ fn vibe_lane_absence_for_ledger(
 
 #[cfg(target_os = "linux")]
 fn runtime_from_account_provider(provider_id: &str) -> Result<&'static str> {
-    match provider_id {
-        "grok-cli" => Ok("grok"),
-        "cursor" => Ok("cursor"),
-        "codex-cli" => Ok("codex"),
-        "claude-code" => Ok("claude-code"),
-        "gemini-cli" => Ok("gemini-cli"),
-        "antigravity-cli" => Ok("antigravity"),
-        "vibe-cli" => Ok("vibe"),
-        _ => {
-            bail!("account observation provider '{provider_id}' has no fail-closed runtime mapping")
-        }
-    }
+    crate::selection::routing_policy::runtime_protocol_for_account_provider(provider_id)
+        .with_context(|| {
+            format!(
+                "account observation provider '{provider_id}' has no fail-closed runtime mapping"
+            )
+        })
 }
 
 #[cfg(target_os = "linux")]
