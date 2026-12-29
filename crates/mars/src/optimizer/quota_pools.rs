@@ -409,6 +409,9 @@ pub struct LedgerEntry {
     /// 10_000 = full window remaining), derived from the window boundary and observation clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
 }
 
 impl LedgerEntry {
@@ -419,6 +422,7 @@ impl LedgerEntry {
             observation_revision: observation_revision.into(),
             source: ConsumptionSource::LocalObserved,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
         }
     }
 
@@ -427,6 +431,14 @@ impl LedgerEntry {
         reset_remaining_basis_points: Option<u16>,
     ) -> Self {
         self.reset_remaining_basis_points = reset_remaining_basis_points;
+        self
+    }
+
+    pub fn with_expected_burn_before_reset_basis_points(
+        mut self,
+        expected_burn_before_reset_basis_points: Option<u16>,
+    ) -> Self {
+        self.expected_burn_before_reset_basis_points = expected_burn_before_reset_basis_points;
         self
     }
 
@@ -458,6 +470,14 @@ impl LedgerEntry {
         {
             return Err(OptimizerError::invalid(
                 "ledger reset_remaining_basis_points exceeds 10000 basis points",
+            ));
+        }
+        if self
+            .expected_burn_before_reset_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return Err(OptimizerError::invalid(
+                "ledger expected_burn_before_reset_basis_points exceeds 10000 basis points",
             ));
         }
         Ok(())
@@ -547,6 +567,9 @@ pub struct QuotaPoolSelectorState {
     pub pool_pressure_basis_points: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_remaining_basis_points: Option<u16>,
+    /// Forecast fraction of total quota to be consumed before reset, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_burn_before_reset_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub observed_requests: u64,
     pub marginal_cost_microunits: u64,
@@ -700,6 +723,7 @@ fn project_pool(
         remaining_units,
         pool_pressure_basis_points: pressure,
         reset_remaining_basis_points: entry.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: entry.expected_burn_before_reset_basis_points,
         observed_consumption_units: entry.tokens,
         observed_requests: entry.requests,
         marginal_cost_microunits,
@@ -963,6 +987,46 @@ mod tests {
     }
 
     #[test]
+    fn ledger_expected_burn_is_optional_and_validated() -> Result<(), Box<dyn std::error::Error>> {
+        let entitlement = included();
+        let mut ledger = ConsumptionLedger::new();
+        let legacy = LedgerEntry::local(20, 1, "local-observation");
+        let wire = serde_json::to_value(&legacy)?;
+        assert!(wire
+            .get("expected_burn_before_reset_basis_points")
+            .is_none());
+        let entry: LedgerEntry = serde_json::from_value(wire)?;
+        assert_eq!(entry.expected_burn_before_reset_basis_points, None);
+
+        let invalid = entry
+            .clone()
+            .with_expected_burn_before_reset_basis_points(Some(10_001));
+        let error = ledger
+            .insert_snapshot(entitlement.key(), invalid.clone())
+            .expect_err("invalid forecast must be rejected");
+        assert!(error
+            .to_string()
+            .contains("expected_burn_before_reset_basis_points"));
+        ledger.entries.insert(entitlement.key(), invalid);
+        let error = build_quota_selector_input(std::slice::from_ref(&entitlement), &ledger)
+            .expect_err("persisted invalid forecast must also be rejected");
+        assert!(error
+            .to_string()
+            .contains("expected_burn_before_reset_basis_points"));
+
+        ledger.insert_snapshot(
+            entitlement.key(),
+            entry.with_expected_burn_before_reset_basis_points(Some(10_000)),
+        )?;
+        let projected = build_quota_selector_input(&[entitlement], &ledger)?;
+        assert_eq!(
+            projected.pools[0].expected_burn_before_reset_basis_points,
+            Some(10_000)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn provider_reported_consumption_fails_closed() {
         let entitlement = included();
         let mut ledger = ConsumptionLedger::new();
@@ -975,6 +1039,7 @@ mod tests {
                     observation_revision: "provider-header".to_string(),
                     source: ConsumptionSource::ProviderReported,
                     reset_remaining_basis_points: None,
+                    expected_burn_before_reset_basis_points: None,
                 },
             )
             .expect_err("provider snapshot rejected");
@@ -987,6 +1052,7 @@ mod tests {
                 observation_revision: "provider-header".to_string(),
                 source: ConsumptionSource::ProviderReported,
                 reset_remaining_basis_points: None,
+                expected_burn_before_reset_basis_points: None,
             },
         );
         let error = build_quota_selector_input(&[entitlement], &accepted).expect_err("provider");

@@ -1850,6 +1850,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
             "entitlement_remaining_units": {"type": "integer", "minimum": 0},
             "pool_pressure_basis_points": {"type": "integer", "minimum": 0, "maximum": 10000},
             "reset_remaining_basis_points": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
+            "expected_burn_before_reset_basis_points": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
             "observed_consumption_units": {"type": "integer", "minimum": 0},
             "marginal_cost_microunits": {"type": "integer", "minimum": 0},
             "exhausted": {"type": "boolean"},

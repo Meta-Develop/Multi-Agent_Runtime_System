@@ -17835,6 +17835,14 @@
                           "degrade"
                         ]
                       },
+                      "expected_burn_before_reset_basis_points": {
+                        "maximum": 10000,
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
                       "failover_provenance": {
                         "minLength": 1,
                         "type": [
@@ -22114,6 +22122,18 @@
                                     }
                                   ]
                                 },
+                                "expected_burn_before_reset_basis_points": {
+                                  "oneOf": [
+                                    {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "failover_provenance": {
                                   "oneOf": [
                                     {
@@ -25766,6 +25786,18 @@
                                     "degrade"
                                   ],
                                   "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "expected_burn_before_reset_basis_points": {
+                              "oneOf": [
+                                {
+                                  "maximum": 10000,
+                                  "minimum": 0,
+                                  "type": "integer"
                                 },
                                 {
                                   "type": "null"

@@ -43,6 +43,8 @@ use crate::selection::{
 use coding_agent_manager_lib::account_authority::{
     ModelsObservation, ObservationOutcome, ObservedModel, QuotaObservation,
 };
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+use coding_agent_manager_lib::{model::QuotaSnapshot, usage_ledger::LearnedBurnRate};
 use std::path::Path;
 
 #[path = "selection_preflight.rs"]
@@ -1113,6 +1115,7 @@ fn live_catalog_selection_input(
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -3511,15 +3514,10 @@ pub(super) fn select_authored_review_lens(
             .iter_mut()
             .find(|pool| pool.runtime == runtime.as_str()),
     ) {
-        let (pressure_bp, reset_bp) = observation
-            .quota
-            .as_ref()
-            .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
-            .and_then(|category| category.content.as_ref())
-            .and_then(observed_quota_pressure_and_reset_basis_points)
-            .unwrap_or((0, None));
-        pool.pool_pressure_basis_points = pressure_bp;
-        pool.reset_remaining_basis_points = reset_bp;
+        let quota = observed_account_quota(observation).unwrap_or_default();
+        pool.pool_pressure_basis_points = quota.pressure_bp;
+        pool.reset_remaining_basis_points = quota.reset_bp;
+        pool.expected_burn_before_reset_basis_points = quota.expected_burn_bp;
         pool.observation_revision = account_observation_revision(observation)?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
@@ -6676,6 +6674,7 @@ pub(crate) fn managed_account_pool(
             usage.pressure_basis_points
         },
         reset_remaining_basis_points: usage.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6898,6 +6897,7 @@ fn primary_pool_for_selection(
         entitlement_remaining_units: capacity,
         pool_pressure_basis_points: 0,
         reset_remaining_basis_points: None,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6923,31 +6923,18 @@ fn account_observation_primary_pool(
     admission: &SupervisorAdmissionPolicyInput,
     observation: &AccountObserveResult,
 ) -> Result<RuntimePoolState> {
-    let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
+    let observed_quota = observed_account_quota(observation);
+    let provenance = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            match category
-                .content
-                .as_ref()
-                .and_then(observed_quota_pressure_and_reset_basis_points)
-            {
-                Some((pressure, reset_remaining)) => (
-                    pressure,
-                    reset_remaining,
-                    "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
-                ),
-                None => (
-                    0,
-                    None,
-                    "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired",
-                ),
+            if observed_quota.is_some() {
+                "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected"
+            } else {
+                "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired"
             }
         }
-        _ => (
-            0,
-            None,
-            "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
-        ),
+        _ => "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
     };
+    let quota = observed_quota.unwrap_or_default();
     Ok(RuntimePoolState {
         // Named by the multi-account merge when several accounts compete.
         account_id: None,
@@ -6958,8 +6945,9 @@ fn account_observation_primary_pool(
         entitlement_bounded: false,
         entitlement_capacity_units: 0,
         entitlement_remaining_units: 0,
-        pool_pressure_basis_points: pressure,
-        reset_remaining_basis_points: reset_remaining,
+        pool_pressure_basis_points: quota.pressure_bp,
+        reset_remaining_basis_points: quota.reset_bp,
+        expected_burn_before_reset_basis_points: quota.expected_burn_bp,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -6980,18 +6968,26 @@ fn quota_snapshot_is_fresh_at(
     resets_at: Option<&str>,
     captured_at: &str,
     now_unix_secs: i64,
+    passed_manual_reset_secs: Option<i64>,
 ) -> bool {
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at);
+    if passed_manual_reset_secs
+        .filter(|&reset| reset <= now_unix_secs)
+        .is_some_and(|reset| captured_secs.is_none_or(|captured| captured < reset))
+    {
+        return false;
+    }
     if let Some(raw_reset) = resets_at {
         return parse_quota_rfc3339_seconds(raw_reset)
             .is_some_and(|reset_secs| reset_secs > now_unix_secs);
     }
-    let Some(captured_secs) = parse_quota_rfc3339_seconds(captured_at) else {
+    let Some(captured_secs) = captured_secs else {
         return false;
     };
     now_unix_secs.saturating_sub(captured_secs) <= MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn observed_quota_pressure_and_reset_basis_points(
     quota: &QuotaObservation,
 ) -> Option<(u16, Option<u16>)> {
@@ -7002,30 +6998,123 @@ fn observed_quota_pressure_and_reset_basis_points(
     observed_quota_pressure_and_reset_basis_points_at(quota, now_unix_secs)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn observed_quota_pressure_and_reset_basis_points_at(
     quota: &QuotaObservation,
     now_unix_secs: i64,
 ) -> Option<(u16, Option<u16>)> {
-    struct FreshWindow {
+    let quota = project_observed_quota(&quota.snapshots, now_unix_secs, None, None, |_| None)?;
+    Some((quota.pressure_bp, quota.reset_bp))
+}
+
+#[cfg(target_os = "linux")]
+fn observed_account_quota(observation: &AccountObserveResult) -> Option<ObservedQuotaPressure> {
+    let quota: &QuotaObservation = observation
+        .quota
+        .as_ref()
+        .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))?
+        .content
+        .as_ref()?;
+    let dirs = coding_agent_manager_lib::paths::project_dirs();
+    let binding = &observation.binding;
+    project_persisted_quota(
+        &quota.snapshots,
+        &binding.provider_id,
+        &binding.account_id,
+        dirs.as_ref().map(|dirs| dirs.data_dir()),
+        SystemTime::now(),
+    )
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn project_persisted_quota(
+    snapshots: &[QuotaSnapshot],
+    provider_id: &str,
+    account_id: &str,
+    data_dir: Option<&Path>,
+    wall_time: SystemTime,
+) -> Option<ObservedQuotaPressure> {
+    use coding_agent_manager_lib::{
+        paths, reset_override::ResetOverrideStore, usage_ledger::UsageLedger,
+    };
+
+    let now_secs = wall_time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs() as i64);
+    let now = wall_time.into();
+    let overrides = data_dir.and_then(|dir| ResetOverrideStore::load(dir).ok());
+    let ledger =
+        data_dir.and_then(|dir| UsageLedger::load(&paths::usage_ledger_path(dir), now).ok());
+    let manual = overrides
+        .as_ref()
+        .and_then(|store| store.effective_manual_reset_at(provider_id, account_id, now));
+    let passed = overrides
+        .as_ref()
+        .and_then(|store| store.latest_passed_reset_at(provider_id, account_id, now));
+    project_observed_quota(
+        snapshots,
+        now_secs,
+        manual.map(|at| at.unix_timestamp()),
+        passed.map(|at| at.unix_timestamp()),
+        |label| {
+            ledger
+                .as_ref()?
+                .learned_burn_rate(provider_id, account_id, label)
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ObservedQuotaPressure {
+    pressure_bp: u16,
+    reset_bp: Option<u16>,
+    expected_burn_bp: Option<u16>,
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn project_observed_quota(
+    snapshots: &[QuotaSnapshot],
+    now_unix_secs: i64,
+    active_manual_reset_secs: Option<i64>,
+    passed_manual_reset_secs: Option<i64>,
+    learned_rate: impl Fn(Option<&str>) -> Option<LearnedBurnRate>,
+) -> Option<ObservedQuotaPressure> {
+    struct FreshWindow<'a> {
         raw_bp: u16,
         remaining_bp: u16,
         reset_secs: Option<i64>,
         reset_bp: Option<u16>,
         window_secs: Option<i64>,
+        label: Option<&'a str>,
     }
+    let project = |pressure_bp, window: Option<&FreshWindow<'_>>| {
+        let reset_bp = window.and_then(|window| window.reset_bp);
+        let expected_burn_bp = window.and_then(|window| {
+            expected_burn_before_reset_basis_points(
+                learned_rate(window.label),
+                window.reset_secs?,
+                now_unix_secs,
+                reset_bp?,
+            )
+        });
+        ObservedQuotaPressure {
+            pressure_bp,
+            reset_bp,
+            expected_burn_bp,
+        }
+    };
 
     let mut max_expired_window_secs: Option<i64> = None;
     let mut fresh: Vec<FreshWindow> = Vec::new();
-    for snapshot in &quota.snapshots {
-        let window_secs = snapshot
-            .window_label
-            .as_deref()
-            .and_then(parse_quota_window_seconds);
+    for snapshot in snapshots {
+        let label = snapshot.window_label.as_deref();
+        let window_secs = label.and_then(parse_quota_window_seconds);
         if !quota_snapshot_is_fresh_at(
             snapshot.resets_at.as_deref(),
             &snapshot.captured_at,
             now_unix_secs,
+            passed_manual_reset_secs,
         ) {
             // Any stale window (expired reset or resetless and too old) proves
             // its horizon renewed or is unknown, so it suppresses burn-down
@@ -7042,20 +7131,24 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         } else {
             0
         };
+        let observed_reset = snapshot.resets_at.as_deref();
         fresh.push(FreshWindow {
             raw_bp,
             remaining_bp: 10_000 - raw_bp,
-            reset_secs: snapshot
-                .resets_at
-                .as_deref()
-                .and_then(parse_quota_rfc3339_seconds),
-            reset_bp: snapshot_reset_remaining_basis_points_at(
-                snapshot.resets_at.as_deref(),
-                &snapshot.captured_at,
-                snapshot.window_label.as_deref(),
+            reset_secs: effective_quota_reset_secs(
+                observed_reset,
+                active_manual_reset_secs,
                 now_unix_secs,
             ),
+            reset_bp: snapshot_reset_remaining_basis_points_at(
+                observed_reset,
+                &snapshot.captured_at,
+                label,
+                now_unix_secs,
+                active_manual_reset_secs,
+            ),
             window_secs,
+            label,
         });
     }
     if fresh.is_empty() {
@@ -7066,7 +7159,7 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         .filter(|window| window.raw_bp >= 10_000)
         .max_by_key(|window| window.reset_secs.unwrap_or(i64::MAX))
     {
-        return Some((10_000, latest_exhausted.reset_bp));
+        return Some(project(10_000, Some(latest_exhausted)));
     }
     // Break window-length ties on the most constrained window so a scarce
     // sibling bucket (for example `codex:7d` beside `codex_mini:7d`) is never
@@ -7091,7 +7184,7 @@ fn observed_quota_pressure_and_reset_basis_points_at(
     // masked. Only the reset horizon is anchored to the longest window so an
     // expiring weekly surplus is burned down while an already-renewed longer
     // window never lets a short one trigger it.
-    let reset_bp = if longer_window_expired {
+    let reset_window = if longer_window_expired {
         None
     } else if tightest.remaining_bp < 1_000 {
         // A critically tight short window dominates; its reset horizon is
@@ -7099,11 +7192,36 @@ fn observed_quota_pressure_and_reset_basis_points_at(
         tightest
             .reset_bp
             .zip(longest.reset_bp)
-            .map(|(tight, long)| tight.max(long))
+            .map(|(tight, long)| if tight > long { tightest } else { longest })
     } else {
-        longest.reset_bp
+        Some(longest)
     };
-    Some((10_000 - tightest.remaining_bp, reset_bp))
+    Some(project(10_000 - tightest.remaining_bp, reset_window))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn expected_burn_before_reset_basis_points(
+    learned_burn_rate: Option<LearnedBurnRate>,
+    effective_reset_secs: i64,
+    now_unix_secs: i64,
+    reset_bp: u16,
+) -> Option<u16> {
+    let rate = learned_burn_rate.filter(|rate| {
+        rate.sample_count > 0
+            && rate.utilization_per_hour.is_finite()
+            && rate.utilization_per_hour >= 0.0
+    })?;
+    let remaining_hours =
+        effective_reset_secs.saturating_sub(now_unix_secs).max(0) as f64 / 3_600.0;
+    let learned = (rate.utilization_per_hour * remaining_hours).clamp(0.0, 1.0);
+    let samples = f64::from(rate.sample_count);
+    let weight = samples / (samples + 3.0);
+    let nominal = f64::from(reset_bp) / 10_000.0;
+    Some(
+        (((1.0 - weight) * nominal + weight * learned) * 10_000.0)
+            .round()
+            .clamp(0.0, 10_000.0) as u16,
+    )
 }
 
 #[cfg(test)]
@@ -7121,7 +7239,26 @@ fn snapshot_reset_remaining_basis_points(
     window_label: Option<&str>,
 ) -> Option<u16> {
     let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
-    snapshot_reset_remaining_basis_points_at(resets_at, captured_at, window_label, captured_secs)
+    snapshot_reset_remaining_basis_points_at(
+        resets_at,
+        captured_at,
+        window_label,
+        captured_secs,
+        None,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_quota_reset_secs(
+    observed_resets_at: Option<&str>,
+    active_manual_reset_secs: Option<i64>,
+    now_unix_secs: i64,
+) -> Option<i64> {
+    observed_resets_at
+        .and_then(parse_quota_rfc3339_seconds)
+        .into_iter()
+        .chain(active_manual_reset_secs.filter(|&reset| reset > now_unix_secs))
+        .min()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -7130,16 +7267,30 @@ fn snapshot_reset_remaining_basis_points_at(
     captured_at: &str,
     window_label: Option<&str>,
     now_unix_secs: i64,
+    active_manual_reset_secs: Option<i64>,
 ) -> Option<u16> {
-    let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
-    let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
-    let window_seconds = parse_quota_window_seconds(window_label?)?;
-    if window_seconds <= 0 {
-        return None;
+    let reset_secs =
+        effective_quota_reset_secs(resets_at, active_manual_reset_secs, now_unix_secs)?;
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
+    let effective_now = now_unix_secs.max(captured_secs);
+    let remaining = reset_secs.saturating_sub(effective_now).max(0);
+    let mut window_seconds = window_label.and_then(parse_quota_window_seconds);
+    if window_seconds.is_none()
+        && active_manual_reset_secs.is_some_and(|reset| reset > now_unix_secs)
+    {
+        // Keep the provider's original horizon when it can be inferred. A
+        // reset announced on short notice should not look like a full window.
+        window_seconds = Some(
+            resets_at
+                .and_then(parse_quota_rfc3339_seconds)
+                .filter(|&observed| observed > effective_now)
+                .map_or(7 * 86_400, |observed| {
+                    observed.saturating_sub(captured_secs)
+                })
+                .max(remaining),
+        );
     }
-    let effective_now = now_unix_secs.max(captured_at);
-    let remaining = resets_at.saturating_sub(effective_now).max(0);
-    let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
+    let ratio = (remaining as f64 / window_seconds? as f64) * 10_000.0;
     ratio
         .is_finite()
         .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
@@ -7375,6 +7526,7 @@ fn pools_for_constructed_catalogs(
                     entitlement_remaining_units: 0,
                     pool_pressure_basis_points: 0,
                     reset_remaining_basis_points: None,
+                    expected_burn_before_reset_basis_points: None,
                     observed_consumption_units: 0,
                     marginal_cost_microunits: 0,
                     exhausted: false,
@@ -7617,6 +7769,7 @@ fn live_usage_pool_state(
             entitlement_remaining_units: 0,
             pool_pressure_basis_points: 10_000,
             reset_remaining_basis_points: None,
+            expected_burn_before_reset_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -7639,6 +7792,7 @@ fn live_usage_pool_state(
         entitlement_remaining_units: u64::from(summary.remaining_basis_points),
         pool_pressure_basis_points: summary.pressure_basis_points,
         reset_remaining_basis_points: summary.reset_remaining_basis_points,
+        expected_burn_before_reset_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: summary.exhausted,
@@ -18802,6 +18956,7 @@ pub(super) mod tests {
             "2026-12-19T00:00:00Z",
             Some("codex:5h"),
             four_hours_later,
+            None,
         );
         assert_eq!(decayed, Some(2_000));
         assert_eq!(
@@ -18828,21 +18983,25 @@ pub(super) mod tests {
             Some("2026-12-19T00:19:59Z"),
             "2026-12-19T00:19:00Z",
             now,
+            None,
         ));
         assert!(quota_snapshot_is_fresh_at(
             Some("2026-12-19T00:20:01Z"),
             "2026-12-19T00:00:00Z",
             now,
+            None,
         ));
         assert!(!quota_snapshot_is_fresh_at(
             None,
             "2026-12-19T00:04:59Z",
             now,
+            None,
         ));
         assert!(quota_snapshot_is_fresh_at(
             None,
             "2026-12-19T00:05:00Z",
             now,
+            None,
         ));
     }
 
@@ -23392,6 +23551,162 @@ pub(super) mod tests {
                 Some(*runtime),
                 "{runtime} overage pool must select {runtime}"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reset_test_snapshot(utilization: f32) -> QuotaSnapshot {
+        QuotaSnapshot {
+            account_id: "work".into(),
+            model: None,
+            utilization,
+            window_label: Some("7d".into()),
+            resets_at: Some("2026-12-26T00:00:00Z".into()),
+            captured_at: "2026-12-19T00:00:00Z".into(),
+            source: coding_agent_manager_lib::model::QuotaSource::Api,
+            account_incarnation: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn manual_provider_and_account_resets_shorten_the_observed_horizon() -> Result<()> {
+        use coding_agent_manager_lib::reset_override::{
+            ManualResetOverride, ResetOverrideSource, ResetOverrideStore,
+        };
+        use coding_agent_manager_lib::{paths, usage_ledger::UsageLedger};
+
+        let data = tempfile::tempdir()?;
+        let mut store = ResetOverrideStore::load(data.path())?;
+        let mut snapshot = reset_test_snapshot(0.3);
+        snapshot.account_incarnation = Some("test-incarnation".into());
+        let now_secs =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let wall_time = UNIX_EPOCH + std::time::Duration::from_secs(now_secs.try_into()?);
+        let now = wall_time.into();
+        for (account, resets_at) in [
+            (None, "2026-12-19T05:00:00Z"),
+            (Some("work"), "2026-12-19T01:00:00Z"),
+        ] {
+            store.set_override(
+                ManualResetOverride {
+                    provider_id: "codex-cli".into(),
+                    account_id: account.map(str::to_owned),
+                    resets_at: resets_at.into(),
+                    created_at: snapshot.captured_at.clone(),
+                    source: ResetOverrideSource::Manual,
+                    note: None,
+                },
+                now,
+            )?;
+        }
+
+        let mut ledger = UsageLedger::new();
+        let previous = QuotaSnapshot {
+            captured_at: "2026-12-18T23:00:00Z".into(),
+            utilization: 0.25,
+            ..snapshot.clone()
+        };
+        assert!(ledger.record_snapshot("codex-cli", previous));
+        assert!(ledger.record_snapshot("codex-cli", snapshot.clone()));
+        ledger.save(&paths::usage_ledger_path(data.path()), now)?;
+
+        for (provider, account, expected) in [
+            ("codex-cli", "work", 60),
+            ("codex-cli", "personal", 298),
+            ("claude-code", "work", 10_000),
+        ] {
+            let quota = project_persisted_quota(
+                std::slice::from_ref(&snapshot),
+                provider,
+                account,
+                Some(data.path()),
+                wall_time,
+            )
+            .context("fresh quota")?;
+            assert_eq!(quota.reset_bp, Some(expected), "{provider}/{account}");
+            if account == "work" && provider == "codex-cli" {
+                assert_eq!(quota.expected_burn_bp, Some(170));
+            }
+        }
+
+        let hour = now_secs + 3_600;
+        assert_eq!(
+            effective_quota_reset_secs(Some("2026-12-19T00:30:00Z"), Some(hour), now_secs),
+            Some(now_secs + 1_800)
+        );
+        for observed in [snapshot.resets_at.as_deref(), None] {
+            assert_eq!(
+                snapshot_reset_remaining_basis_points_at(
+                    observed,
+                    &snapshot.captured_at,
+                    None,
+                    now_secs,
+                    Some(hour)
+                ),
+                Some(60)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn passed_manual_reset_releases_pre_reset_exhaustion() -> Result<()> {
+        let mut snapshot = reset_test_snapshot(1.0);
+        let captured =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let boundary = captured + 3_600;
+        let now = boundary + 60;
+        let project = |snapshot: &QuotaSnapshot, passed| {
+            project_observed_quota(std::slice::from_ref(snapshot), now, None, passed, |_| None)
+        };
+        assert_eq!(
+            project(&snapshot, None).context("fresh quota")?.pressure_bp,
+            10_000
+        );
+        assert_eq!(project(&snapshot, Some(boundary)), None);
+        assert!(project(&snapshot, Some(now + 60)).is_some());
+
+        snapshot.captured_at = "2026-12-19T01:00:00Z".into();
+        snapshot.utilization = 0.2;
+        assert_eq!(
+            project(&snapshot, Some(boundary))
+                .context("post-reset quota")?
+                .pressure_bp,
+            2_000
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn learned_burn_forecast_shrinks_slow_and_fast_rates_toward_nominal() -> Result<()> {
+        let mut snapshot = reset_test_snapshot(0.3);
+        snapshot.resets_at = Some("2026-12-19T05:00:00Z".into());
+        snapshot.window_label = Some("5h".into());
+        let captured =
+            parse_quota_rfc3339_seconds(&snapshot.captured_at).context("capture time")?;
+        let now = captured + 3 * 3_600;
+        for (rate, samples, expected) in [
+            (0.05, 0, None),
+            (0.05, 1, Some(3_250)),
+            (0.05, 3, Some(2_500)),
+            (0.4, 3, Some(6_000)),
+            (0.8, 3, Some(7_000)),
+        ] {
+            let quota =
+                project_observed_quota(std::slice::from_ref(&snapshot), now, None, None, |label| {
+                    assert_eq!(label, Some("5h"));
+                    Some(LearnedBurnRate {
+                        utilization_per_hour: rate,
+                        sample_count: samples,
+                    })
+                })
+                .context("fresh quota")?;
+            assert_eq!(quota.reset_bp, Some(4_000));
+            assert_eq!(quota.expected_burn_bp, expected);
         }
         Ok(())
     }
