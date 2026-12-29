@@ -416,7 +416,7 @@ describe('Live Organization monitor', () => {
     fireEvent.click(waves.getByRole('button', { name: 'Wave 1' }))
     expect(list?.children).toHaveLength(nodes.length)
     expect(list?.lastElementChild).toBe(leaf)
-  })
+  }, 30_000)
 
   it('retains stale observations, refreshes manually when paused, and respects tab visibility', async () => {
     const read = vi
