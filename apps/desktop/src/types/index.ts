@@ -345,6 +345,15 @@ export interface ProviderSelectionPolicy {
 /** Why an account can or cannot be selected right now (Rust `AccountEligibility`). */
 export type AccountEligibility = 'eligible' | 'throttled' | 'exhausted'
 
+export interface ManualResetOverride {
+  providerId: string
+  accountId: string | null
+  resetsAt: string
+  createdAt: string
+  source: 'manual'
+  note: string | null
+}
+
 /** One registered account with its rank and verified usage. */
 export interface RankedAccountUsage {
   accountId: string
@@ -361,6 +370,11 @@ export interface RankedAccountUsage {
   isSelected: boolean
   /** RFC 3339 end of an observed 429 cooldown, when active. */
   throttledUntil: string | null
+  effectiveResetsAt?: string | null
+  manualResetOverride?: ManualResetOverride | null
+  learnedBurnRatePerHour?: number | null
+  burnRateSamples?: number
+  burnDownBoost?: number
   /** Verified, non-expired snapshots only; empty means no signal. */
   quota: QuotaSnapshot[]
   /** The latest refresh probe for this account failed. */
@@ -375,4 +389,6 @@ export interface ProviderAccountUsage {
   /** Set only in `auto` mode when an eligible account exists. */
   autoSelectedAccountId: string | null
   accounts: RankedAccountUsage[]
+  providerResetOverride?: ManualResetOverride | null
+  resetOverrides?: ManualResetOverride[]
 }
