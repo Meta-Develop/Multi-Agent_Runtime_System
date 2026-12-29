@@ -8872,6 +8872,66 @@ fn parent_auditor_spawn_payload(
     )
 }
 
+fn resolve_review_lens_launch_runtime(
+    lens: &ReviewLensConfig,
+    default_auditor_runtime: SupervisorRuntime,
+    budget_policy: &AssignmentBudgetPolicy,
+) -> Result<SupervisorRuntime> {
+    let backend_id = lens.backend.backend_id();
+    if backend_id == "automatic" {
+        return Ok(default_auditor_runtime);
+    }
+    let Some(target_runtime) = super::selection_bridge::runtime_from_backend_id(backend_id) else {
+        return Ok(default_auditor_runtime);
+    };
+    if target_runtime == default_auditor_runtime {
+        return Ok(default_auditor_runtime);
+    }
+    if default_auditor_runtime == SupervisorRuntime::Fake {
+        return Ok(SupervisorRuntime::Fake);
+    }
+    if target_runtime == SupervisorRuntime::Fake {
+        bail!(
+            "review lens '{}' cannot target Fake runtime (backend_id '{}') in a '{}' run",
+            lens.id,
+            backend_id,
+            runtime_name(default_auditor_runtime),
+        );
+    }
+    if target_runtime == SupervisorRuntime::DeepSeek {
+        bail!(
+            "review lens '{}' cannot target DeepSeek runtime (backend_id '{}'): DeepSeek is admitted only as a read-only Researcher",
+            lens.id,
+            backend_id,
+        );
+    }
+    if let Some(baseline) = budget_policy
+        .initial_selector_decisions
+        .iter()
+        .find(|event| event.role == AgentRole::Auditor)
+    {
+        let admitted = baseline
+            .provenance
+            .normalized_input
+            .constraints
+            .allowed_runtimes
+            .iter()
+            .any(|allowed| {
+                super::selection_bridge::runtime_from_name(allowed).ok() == Some(target_runtime)
+            });
+        if admitted {
+            return Ok(target_runtime);
+        }
+        bail!(
+            "review lens '{}' targets runtime '{}' (backend_id '{}'), which is outside the assessed Auditor allowed_runtimes",
+            lens.id,
+            runtime_name(target_runtime),
+            backend_id,
+        );
+    }
+    Ok(default_auditor_runtime)
+}
+
 fn prepare_parent_auditor<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
     outcome: &mut AssignmentExecutionOutcome,
@@ -8904,9 +8964,11 @@ fn prepare_parent_auditor<'a>(
     } = context;
     let assignment = &preflight.assignment;
     let worktree = &preflight.worktree;
-    let launch_runtime = budget_policy
+    let default_auditor_launch_runtime = budget_policy
         .selected_runtime_for(AgentRole::Auditor)
         .unwrap_or(options.runtime);
+    let launch_runtime =
+        resolve_review_lens_launch_runtime(lens, default_auditor_launch_runtime, budget_policy)?;
     if let Some(finding) = weekly_launch_refusal(budget_ledger, AgentRole::Auditor, launch_runtime)
     {
         outcome.findings.push(finding);
@@ -11579,7 +11641,7 @@ fn execute_supervisor_assignment_inner(
                 let required_coverage =
                     supervisor_review_coverage_requirement(assignment, &child_report);
                 let active_plan = active_budget_policy.apply(plan);
-                let auditor_launch_runtime = active_budget_policy
+                let default_auditor_launch_runtime = active_budget_policy
                     .selected_runtime_for(AgentRole::Auditor)
                     .unwrap_or(options.runtime);
                 review_cost_binding
@@ -11589,15 +11651,20 @@ fn execute_supervisor_assignment_inner(
                     sources,
                     required_coverage,
                     |lens_index, lens, expected_request, required_coverage| {
-                        let auditor_catalog = runtime_model_catalog_for_launch(
-                            runtime_model_catalog,
-                            options.runtime,
-                            auditor_launch_runtime,
-                        );
-                        let validation = auditor_catalog.and_then(|catalog| {
+                        let validation = resolve_review_lens_launch_runtime(
+                            lens,
+                            default_auditor_launch_runtime,
+                            &active_budget_policy,
+                        )
+                        .and_then(|lens_launch_runtime| {
+                            let catalog = runtime_model_catalog_for_launch(
+                                runtime_model_catalog,
+                                options.runtime,
+                                lens_launch_runtime,
+                            )?;
                             validate_review_lens_runtime_selection(
                                 lens,
-                                auditor_launch_runtime,
+                                lens_launch_runtime,
                                 &catalog,
                             )
                         });
@@ -25153,5 +25220,150 @@ fn depth3_sibling_coordinators_assign_disjoint_isolated_worker_scratch_indices()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn resolve_review_lens_launch_runtime_honors_admitted_cross_runtime_backend_ids_and_fails_closed(
+) -> Result<()> {
+    let _policy = super::selection_bridge::tests::bind_fixture_routing_policy()?;
+    let priors = crate::selection::built_in_prior_dataset()?;
+    let codex_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
+        priors
+            .models
+            .iter()
+            .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+            .filter(|prior| {
+                crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+            })
+            .map(|prior| prior.model.clone()),
+    )?);
+    let mut plan: SupervisorPlan = serde_json::from_value(json!({
+        "task": "Cross-runtime review lens launch resolution test",
+        "assignments": [{
+            "id": "impl-1",
+            "role": "worker",
+            "phase": "execution",
+            "task": "Implement change",
+            "assigned_paths": ["src/lib.rs"],
+            "worker_assignments": []
+        }]
+    }))?;
+    let admission = super::selection_bridge::tests::test_admission();
+    let mut resolution = super::selection_bridge::tests::initialize_supervisor_selection(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &codex_catalog,
+        &admission,
+        &super::selection_bridge::AdvertisedCatalogSet::empty(),
+    )?;
+    let auditor_decision = resolution
+        .decisions
+        .iter_mut()
+        .find(|event| event.role == AgentRole::Auditor)
+        .context("assessed Auditor decision")?;
+    auditor_decision
+        .provenance
+        .normalized_input
+        .constraints
+        .allowed_runtimes = BTreeSet::from([
+        "codex".to_string(),
+        "claude-code".to_string(),
+        "cursor".to_string(),
+    ]);
+
+    let mut budget_policy = AssignmentBudgetPolicy::default();
+    budget_policy.initial_selector_decisions = resolution.decisions;
+
+    let make_lens = |id: &str, backend_id: &str| ReviewLensConfig {
+        id: id.to_string(),
+        backend: ReviewLensBackendConfig::Model {
+            backend_id: backend_id.to_string(),
+            model: "test-auditor".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("high".to_string()),
+        },
+        information_scope: ReviewInformationScope::DiffOnly,
+    };
+
+    // "automatic" and opaque provider labels stay on the primary Auditor runtime.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("auto", "automatic"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("custom-label", "provider-alpha"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+
+    // Admitted explicit runtime backend_ids resolve cleanly to their target runtime.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("claude-lens", "claude-code"),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::ClaudeCode
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens(
+                "cursor-lens",
+                crate::optimizer::ids::BackendId::CURSOR_AGENT
+            ),
+            SupervisorRuntime::Codex,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Cursor
+    );
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("codex-lens", crate::optimizer::ids::BackendId::CODEX_CLI),
+            SupervisorRuntime::ClaudeCode,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Codex
+    );
+
+    // Unadmitted runtimes and Fake downgrades fail closed.
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens(
+            "grok-lens",
+            crate::optimizer::ids::BackendId::GROK_BUILD_CLI
+        ),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens("fake-lens", crate::optimizer::ids::BackendId::FAKE_PROVIDER),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+    assert!(resolve_review_lens_launch_runtime(
+        &make_lens("deepseek-lens", "deepseek"),
+        SupervisorRuntime::Codex,
+        &budget_policy,
+    )
+    .is_err());
+
+    // Fake simulation runs stay Fake.
+    assert_eq!(
+        resolve_review_lens_launch_runtime(
+            &make_lens("fake-sim", "claude-code"),
+            SupervisorRuntime::Fake,
+            &budget_policy,
+        )?,
+        SupervisorRuntime::Fake
+    );
     Ok(())
 }

@@ -179,12 +179,6 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliLoginCommand: 'claude auth login',
     note: null,
   },
-  'gemini-cli': {
-    providerId: 'gemini-cli',
-    cliInstallCommand: 'npm install -g @google/gemini-cli',
-    cliLoginCommand: 'gemini',
-    note: 'Personal Google Account OAuth for Gemini CLI is deprecated; use Antigravity CLI (`agy`) for personal plans, or GEMINI_API_KEY / Google Cloud Enterprise with Gemini CLI.',
-  },
   'antigravity-cli': {
     providerId: 'antigravity-cli',
     cliInstallCommand:
@@ -243,11 +237,20 @@ export function macosGuestCliCommand(cliLoginCommand: string): string {
   return `limactl shell --workdir / mars-linux -- ${cliLoginCommand}`
 }
 
-export function missingAutoInstallable(
+export function missingHostPrerequisites(
   dependencies: readonly DependencyStatus[],
 ): DependencyStatus[] {
   return dependencies.filter(
-    (dependency) => !dependency.installed && dependency.canAutoInstall,
+    (dependency) =>
+      dependency.category === 'hostPrerequisite' && !dependency.installed,
+  )
+}
+
+export function missingAutoInstallable(
+  dependencies: readonly DependencyStatus[],
+): DependencyStatus[] {
+  return missingHostPrerequisites(dependencies).filter(
+    (dependency) => dependency.canAutoInstall,
   )
 }
 

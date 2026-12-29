@@ -842,6 +842,11 @@ describe('MultiAccountUsage', () => {
     )
 
     render(<MultiAccountUsage providerNames={{ 'codex-cli': 'Codex CLI' }} />)
+    // Manual reset form is collapsed by default; expand it via Adjust reset…
+    expect(screen.queryByRole('combobox', { name: 'Reset scope' })).toBeNull()
+    await user.click(
+      await screen.findByRole('button', { name: 'Adjust reset…' }),
+    )
     const scope = await screen.findByRole('combobox', { name: 'Reset scope' })
     expect(scope).toHaveValue('')
     await user.click(screen.getByRole('button', { name: '+1h' }))
@@ -887,6 +892,68 @@ describe('MultiAccountUsage', () => {
     await user.click(form.getByRole('button', { name: 'Clear' }))
     await waitFor(() => expect(screen.queryByText('Manual reset')).toBeNull())
     expect(tauri.clearResetOverride).toHaveBeenLastCalledWith('codex-cli', null)
+  })
+
+  it('offers the collapsed/expandable reset override identically for non-Codex providers', async () => {
+    const user = userEvent.setup()
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([
+      usage([row('c1', 1)], { providerId: 'claude-code' }),
+      usage([row('a1', 1)], { providerId: 'antigravity-cli' }),
+    ])
+    vi.mocked(tauri.setResetOverride).mockImplementation(async (input) => ({
+      ...manualReset(input.accountId ?? null, input.resetsAt),
+      providerId: input.providerId,
+      note: input.note ?? null,
+    }))
+
+    render(
+      <MultiAccountUsage
+        providerNames={{
+          'claude-code': 'Claude Code',
+          'antigravity-cli': 'Antigravity CLI',
+        }}
+      />,
+    )
+    const claudeRegion = await screen.findByRole('region', {
+      name: 'Claude Code',
+    })
+    const agyRegion = await screen.findByRole('region', {
+      name: 'Antigravity CLI',
+    })
+    expect(
+      within(claudeRegion).queryByRole('combobox', { name: 'Reset scope' }),
+    ).toBeNull()
+    expect(
+      within(agyRegion).queryByRole('combobox', { name: 'Reset scope' }),
+    ).toBeNull()
+
+    await user.click(
+      within(claudeRegion).getByRole('button', { name: 'Adjust reset…' }),
+    )
+    await user.click(within(claudeRegion).getByRole('button', { name: '+3h' }))
+    await user.click(
+      within(claudeRegion).getByRole('button', { name: 'Set reset' }),
+    )
+    expect(tauri.setResetOverride).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerId: 'claude-code',
+        accountId: null,
+      }),
+    )
+
+    await user.click(
+      within(agyRegion).getByRole('button', { name: 'Adjust reset…' }),
+    )
+    await user.click(within(agyRegion).getByRole('button', { name: '+1h' }))
+    await user.click(
+      within(agyRegion).getByRole('button', { name: 'Set reset' }),
+    )
+    expect(tauri.setResetOverride).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        providerId: 'antigravity-cli',
+        accountId: null,
+      }),
+    )
   })
 
   it('pins an account and returns to Auto in one click, then reloads usage', async () => {
@@ -973,7 +1040,7 @@ describe('MultiAccountUsage', () => {
     render(<MultiAccountUsage emptyMessage="No accounts" />)
     expect(
       await screen.findByText(
-        /unavailable until the account authority is ready/,
+        /unavailable until the local credential store is reachable/,
       ),
     ).toBeVisible()
     expect(screen.queryByRole('alert')).toBeNull()

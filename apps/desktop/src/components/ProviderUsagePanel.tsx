@@ -644,7 +644,9 @@ export default function ProviderUsagePanel({
 }) {
   const nowMs = useNow()
   useLiveUsage(usage, onRefresh)
+  const [resetOpen, setResetOpen] = useState(false)
   const headingId = `usage-heading-${usage.providerId}`
+  const resetFormId = `manual-reset-${usage.providerId}`
   const eligible = usage.accounts.filter((account) => {
     const badge = usageBadge(
       account,
@@ -690,12 +692,25 @@ export default function ProviderUsagePanel({
             )}
           </div>
         </div>
-        <SelectionPolicyControl
-          usage={usage}
-          providerName={providerName}
-          disabled={busy}
-          onChange={onPolicyChange}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <SelectionPolicyControl
+            usage={usage}
+            providerName={providerName}
+            disabled={busy}
+            onChange={onPolicyChange}
+          />
+          {onResetChange && (
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={resetOpen}
+              aria-controls={resetFormId}
+              onClick={() => setResetOpen((open) => !open)}
+            >
+              {resetOpen ? 'Hide reset' : 'Adjust reset…'}
+            </button>
+          )}
+        </div>
       </header>
       {active.length > 0 && (
         <ul
@@ -740,8 +755,9 @@ export default function ProviderUsagePanel({
           })}
         </ul>
       )}
-      {onResetChange && (
+      {onResetChange && resetOpen && (
         <ManualResetControl
+          id={resetFormId}
           usage={usage}
           busy={busy}
           active={active}
@@ -933,7 +949,8 @@ export function MultiAccountUsage({
       )}
       {authorityUnavailable && (
         <p className="text-sm text-ink-muted">
-          Account usage is unavailable until the account authority is ready.
+          Account usage is unavailable until the local credential store is
+          reachable.
         </p>
       )}
       {loading && (

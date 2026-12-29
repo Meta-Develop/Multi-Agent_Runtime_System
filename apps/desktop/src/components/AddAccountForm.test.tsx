@@ -88,7 +88,7 @@ describe('AddAccountForm multi-account providers', () => {
     expect(onAdd).toHaveBeenLastCalledWith('team', 'oauth')
   })
 
-  it('keeps the Gemini import wording on GEMINI_API_KEY', () => {
+  it('does not offer GEMINI_API_KEY import for retired Gemini CLI', () => {
     render(
       <AddAccountForm
         provider={provider({
@@ -100,7 +100,8 @@ describe('AddAccountForm multi-account providers', () => {
         onAdd={vi.fn()}
       />,
     )
-    expect(screen.getByText('GEMINI_API_KEY')).toBeVisible()
+    expect(screen.queryByText('GEMINI_API_KEY')).toBeNull()
+    expect(screen.queryByText(/Import API key/)).toBeNull()
   })
 
   it('does not offer an API key import for providers that cannot import one', () => {

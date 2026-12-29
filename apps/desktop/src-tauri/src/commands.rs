@@ -89,6 +89,7 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
     providers::registry()
         .iter()
         .map(|adapter| adapter.descriptor())
+        .filter(|descriptor| descriptor.id != "gemini-cli")
         .collect()
 }
 
@@ -1661,6 +1662,10 @@ pub fn invoke_handler<R: tauri::Runtime>(
         crate::scope_client::scope_open_source,
         crate::scope_client::scope_list_runs,
         crate::scope_client::scope_get_topology,
+        crate::scope_client::scope_discover_runs,
+        crate::scope_client::scope_list_projects,
+        crate::scope_client::scope_add_project,
+        crate::scope_client::scope_remove_project,
         crate::session_routes::session_routes,
         crate::session_prepared::session_setup,
         crate::session_prepared::session_wsl_readiness,
@@ -1878,6 +1883,18 @@ mod tests {
         let listing = listing_from_result("codex-cli", Ok(vec![sample_account("codex-cli")]));
         assert_eq!(listing.accounts.len(), 1);
         assert_eq!(listing.outcome, AccountListOutcome::Listed);
+    }
+
+    #[test]
+    fn list_providers_excludes_retired_gemini_cli() {
+        let providers = list_providers();
+        assert!(!providers.is_empty());
+        assert!(
+            providers
+                .iter()
+                .all(|descriptor| descriptor.id != "gemini-cli"),
+            "retired gemini-cli must be excluded from desktop provider list"
+        );
     }
 
     #[test]

@@ -62,8 +62,8 @@ pub fn effective_task_shape_ceiling(
         .find(|prior| prior.runtime == runtime && prior.model == model)
         .and_then(|prior| prior.task_shape_ceiling)
         .or_else(|| {
-            (runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
-                && model == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL)
+            (runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
+                && model == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL)
                 .then(TaskShapeCeiling::bounded_terminal)
         });
     Ok(match (declared, bundled) {

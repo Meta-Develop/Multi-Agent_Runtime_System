@@ -499,7 +499,7 @@ jobs:
             Open-NextPage 'Sessions' 'Accounts'
             # MARS's provider registry remains available without authority.
             $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
-            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
+            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI')) {
               $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
             }
             $link = Wait-UI 'Accounts' ([System.Windows.Automation.ControlType]::Hyperlink)

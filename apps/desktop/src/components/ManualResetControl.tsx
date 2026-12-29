@@ -13,11 +13,13 @@ function localDateTime(epochMs: number): string {
 }
 
 export default function ManualResetControl({
+  id: formId,
   usage,
   busy,
   active,
   onChange,
 }: {
+  id?: string
   usage: ProviderAccountUsage
   busy: boolean
   active: readonly ManualResetOverride[]
@@ -53,7 +55,11 @@ export default function ManualResetControl({
   }
 
   return (
-    <form onSubmit={save} className="mt-3 border-t border-border-subtle pt-3">
+    <form
+      id={formId}
+      onSubmit={save}
+      className="mt-3 border-t border-border-subtle pt-3"
+    >
       <fieldset disabled={busy} className="flex flex-wrap items-end gap-2">
         <legend className="mb-2 text-xs font-semibold">
           Schedule manual reset

@@ -131,7 +131,6 @@ export function vmExecutionRequirement(providerId: string): string {
     case BROKERED_PROVIDER:
       return 'VM execution is brokered from this host account; check VM readiness to verify the selected account, catalog and Lima route.'
     case 'codex-cli':
-    case 'gemini-cli':
     case 'grok-cli':
     case 'cursor':
       return 'VM execution not ready: a separately authenticated, CAM-managed guest account is required.'

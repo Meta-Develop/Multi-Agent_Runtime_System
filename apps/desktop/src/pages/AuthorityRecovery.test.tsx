@@ -34,6 +34,8 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
         return { ...current, checkGeneration: ++generation }
       case 'list_providers':
         return []
+      case 'list_dependencies':
+        return []
       case 'list_accounts':
         return []
       case 'list_quota':
@@ -65,21 +67,29 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
   }
 }
 
-describe('first-run account authority recovery', () => {
-  it.each(['setup-required', 'invalid-configuration', 'unavailable'] as const)(
-    'keeps normal navigation usable when authority is %s and retries in place',
-    async (state) => {
+describe('first-run local credential store recovery', () => {
+  it.each([
+    ['setup-required', 'Not set up'],
+    ['invalid-configuration', 'Needs repair'],
+    ['unavailable', 'Not reachable'],
+  ] as const)(
+    'keeps normal navigation usable when credential store is %s and hides notice once ready',
+    async (state, statusLabel) => {
       const user = userEvent.setup()
       const fixture = mount({
         state,
-        message: `Account authority ${state}: configure the genuine managed authority in Settings.`,
+        message: `Credential store ${state}: configure the genuine managed store.`,
       })
       expect(
         await screen.findByRole('heading', { name: 'Overview' }),
       ).toBeVisible()
       expect(
-        await screen.findByText(
-          /configure the genuine managed authority in Settings/,
+        await screen.findByRole('heading', { name: /Local credential store/ }),
+      ).toBeVisible()
+      expect(screen.getByText(statusLabel)).toBeVisible()
+      expect(
+        screen.getByText(
+          /MARS cannot reach the local credential store that holds your provider sign-ins/,
         ),
       ).toBeVisible()
       await user.click(screen.getByRole('link', { name: 'Providers' }))
@@ -91,24 +101,23 @@ describe('first-run account authority recovery', () => {
         await screen.findByRole('heading', { name: 'Settings' }),
       ).toBeVisible()
       expect(
-        await screen.findByText(
-          /configure the genuine managed authority in Settings/,
-        ),
+        await screen.findByRole('heading', { name: /Local credential store/ }),
       ).toBeVisible()
+      expect(screen.getByText(statusLabel)).toBeVisible()
       await user.click(screen.getByRole('link', { name: 'Overview' }))
-      await screen.findByText(
-        /configure the genuine managed authority in Settings/,
-      )
+      await screen.findByRole('heading', { name: /Local credential store/ })
       const before = vi
         .mocked(invoke)
         .mock.calls.filter(([command]) => command === 'list_accounts').length
       fixture.ready()
-      await user.click(
-        screen.getByRole('button', { name: 'Retry account authority' }),
+      await user.click(screen.getByRole('button', { name: 'Retry connection' }))
+      // Once healthy, the notice disappears completely on Dashboard.
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('heading', { name: /Local credential store/ }),
+        ).toBeNull(),
       )
-      expect(
-        await screen.findByText('Account authority is ready.'),
-      ).toBeVisible()
+      expect(screen.queryByText(/Account authority is ready/)).toBeNull()
       await waitFor(() =>
         expect(
           vi
@@ -116,13 +125,16 @@ describe('first-run account authority recovery', () => {
             .mock.calls.filter(([command]) => command === 'list_accounts'),
         ).toHaveLength(before + 1),
       )
+      // Settings shows only the quiet Local credential store row when healthy.
       await user.click(screen.getByRole('link', { name: 'Settings' }))
       expect(
         await screen.findByRole('heading', { name: 'Settings' }),
       ).toBeVisible()
+      expect(await screen.findByText(/Connected/)).toBeVisible()
       expect(
-        await screen.findByText('Account authority is ready.'),
+        screen.getByRole('button', { name: 'Check connection' }),
       ).toBeVisible()
+      expect(screen.queryByText(/Account authority is ready/)).toBeNull()
       await user.click(screen.getByRole('link', { name: 'Providers' }))
       expect(
         await screen.findByRole('heading', { name: 'Providers' }),
@@ -135,6 +147,7 @@ describe('first-run account authority recovery', () => {
               'account_authority_state',
               'list_accounts',
               'list_providers',
+              'list_dependencies',
               'list_quota',
               'list_account_usage',
               'cli_install_status',
@@ -145,15 +158,15 @@ describe('first-run account authority recovery', () => {
   )
 
   it.each([
-    ['setup-required', 'Setup required', '{Enter}'],
-    ['invalid-configuration', 'Invalid configuration', ' '],
-    ['unavailable', 'Unavailable', '{Enter}'],
-    ['ready', 'Ready', ' '],
+    ['setup-required', 'Not set up', '{Enter}'],
+    ['invalid-configuration', 'Needs repair', ' '],
+    ['unavailable', 'Not reachable', '{Enter}'],
+    ['ready', 'Connected', ' '],
   ] as const)(
     'reports the completed native generation and %s result after keyboard retry',
     async (state, label, key) => {
       const user = userEvent.setup()
-      const message = 'Configure the genuine managed authority, then retry.'
+      const message = 'Configure the local credential store, then retry.'
       let authorityCall = 0
       let complete!: (value: AccountAuthorityState) => void
       vi.mocked(invoke).mockImplementation((command) => {
@@ -176,29 +189,36 @@ describe('first-run account authority recovery', () => {
         return Promise.reject(new Error(`Unexpected command: ${command}`))
       })
       render(<Settings />)
-      await screen.findByText('Last completed check 41: Setup required.')
-      screen.getByRole('button', { name: 'Retry account authority' }).focus()
+      await screen.findByText('Last completed check 41: Not set up.')
+      screen.getByRole('button', { name: 'Retry connection' }).focus()
       await user.keyboard(key)
       expect(authorityCall).toBe(2)
       expect(
-        screen.getByRole('button', { name: 'Checking account authority…' }),
+        screen.getByRole('button', {
+          name: 'Checking local credential store…',
+        }),
       ).toBeDisabled()
-      expect(
-        screen.getByText('Last completed check 41: Setup required.'),
-      ).toBeVisible()
       expect(
         screen.queryByText(/Last completed check 57/),
       ).not.toBeInTheDocument()
       const retryMessage =
         state === 'ready' ? 'Account authority is ready.' : message
       complete({ state, message: retryMessage, checkGeneration: 57 })
-      expect(
-        await screen.findByText(`Last completed check 57: ${label}.`),
-      ).toBeVisible()
-      expect(screen.getByText(retryMessage)).toBeVisible()
-      expect(
-        screen.getByRole('button', { name: 'Retry account authority' }),
-      ).toBeEnabled()
+      if (state === 'ready') {
+        expect(
+          await screen.findByText('Connected · Last check #57'),
+        ).toBeVisible()
+        expect(
+          screen.getByRole('button', { name: 'Check connection' }),
+        ).toBeEnabled()
+      } else {
+        expect(
+          await screen.findByText(`Last completed check 57: ${label}.`),
+        ).toBeInTheDocument()
+        expect(
+          screen.getByRole('button', { name: 'Retry connection' }),
+        ).toBeEnabled()
+      }
       expect(
         vi
           .mocked(invoke)
@@ -211,7 +231,7 @@ describe('first-run account authority recovery', () => {
     const user = userEvent.setup()
     const result: AccountAuthorityState = {
       state: 'setup-required',
-      message: 'Configure the genuine managed authority, then retry.',
+      message: 'Configure the local credential store, then retry.',
       checkGeneration: 12,
     }
     let authorityCall = 0
@@ -230,23 +250,19 @@ describe('first-run account authority recovery', () => {
       return Promise.reject(new Error(`Unexpected command: ${command}`))
     })
     render(<Settings />)
-    await screen.findByText('Last completed check 12: Setup required.')
-    await user.click(
-      screen.getByRole('button', { name: 'Retry account authority' }),
-    )
+    await screen.findByText('Last completed check 12: Not set up.')
+    await user.click(screen.getByRole('button', { name: 'Retry connection' }))
     expect(
-      await screen.findByText(/Account authority state could not be checked/),
+      await screen.findByText(/Could not check the local credential store/),
     ).toBeVisible()
     expect(
-      screen.getByText('Last completed check 12: Setup required.'),
-    ).toBeVisible()
+      screen.getByText('Last completed check 12: Not set up.'),
+    ).toBeInTheDocument()
     expect(screen.queryByText(/private IPC details/)).not.toBeInTheDocument()
-    await user.click(
-      screen.getByRole('button', { name: 'Retry account authority' }),
-    )
+    await user.click(screen.getByRole('button', { name: 'Retry connection' }))
     expect(
-      await screen.findByText('Last completed check 13: Setup required.'),
-    ).toBeVisible()
+      await screen.findByText('Last completed check 13: Not set up.'),
+    ).toBeInTheDocument()
   })
 
   it('preserves a typed actionable IPC error and the original login retry key', async () => {

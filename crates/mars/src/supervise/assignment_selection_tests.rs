@@ -223,9 +223,9 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                     .iter()
                     .filter(|candidate| {
                         candidate.candidate.runtime
-                            == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                            == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
                             && candidate.candidate.model
-                                == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                                == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
                     })
                     .collect::<Vec<_>>();
                 assert!(!cheap.is_empty());
@@ -650,9 +650,9 @@ fn delegating_assignment_shapes_bind_nested_workers_on_initial_dispatch_and_degr
             .candidate_set
             .iter()
             .filter(|candidate| {
-                candidate.candidate.runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                candidate.candidate.runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
                     && candidate.candidate.model
-                        == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                        == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
             })
             .collect::<Vec<_>>();
         assert!(!cheap.is_empty());
@@ -1467,9 +1467,9 @@ fn parent_qualified_nested_worker_identities_isolate_colliding_worker_ids_across
             .candidate_set
             .iter()
             .any(|candidate| {
-                candidate.candidate.runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                candidate.candidate.runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
                     && candidate.candidate.model
-                        == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                        == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
                     && candidate.eligible
             }),
         "tight parent's shared-worker must keep cheap-lane eligibility"
@@ -1480,9 +1480,9 @@ fn parent_qualified_nested_worker_identities_isolate_colliding_worker_ids_across
             .candidate_set
             .iter()
             .filter(|candidate| {
-                candidate.candidate.runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                candidate.candidate.runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
                     && candidate.candidate.model
-                        == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                        == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
             })
             .all(|candidate| !candidate.eligible),
         "raised parent's shared-worker must forbid cheap-lane eligibility"

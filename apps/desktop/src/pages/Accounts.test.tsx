@@ -142,6 +142,7 @@ describe('Accounts page', () => {
             [
               'account_authority_state',
               'list_providers',
+              'list_dependencies',
               'list_accounts',
               'list_quota',
               'list_account_usage',
@@ -376,6 +377,7 @@ describe('Accounts page', () => {
       }),
     ).not.toBeInTheDocument()
 
+    await user.click(screen.getByRole('button', { name: 'Add account' }))
     await user.type(
       screen.getByRole('textbox', { name: 'Nickname' }),
       'personal',
@@ -464,8 +466,9 @@ describe('Accounts page', () => {
     })
     renderApp()
 
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
     await user.type(
-      await screen.findByRole('textbox', { name: 'Nickname' }),
+      screen.getByRole('textbox', { name: 'Nickname' }),
       'claude-code-on-disk',
     )
     await user.click(
@@ -805,7 +808,7 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    await screen.findByRole('textbox', { name: 'Nickname' })
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
     await user.type(
       screen.getByRole('textbox', { name: 'Nickname' }),
       'unfinished',
@@ -842,7 +845,7 @@ describe('Accounts page', () => {
 
     await user.click(screen.getByRole('link', { name: 'Accounts' }))
     expect(
-      await screen.findByRole('button', { name: 'Sign in to Codex CLI' }),
+      await screen.findByRole('button', { name: 'Add account' }),
     ).toBeDisabled()
     expect(
       screen.getByText(/Signing in to Codex CLI as unfinished/),
@@ -866,7 +869,8 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    const name = await screen.findByRole('textbox', { name: 'Nickname' })
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
+    const name = screen.getByRole('textbox', { name: 'Nickname' })
     const submit = screen.getByRole('button', {
       name: 'Sign in to Codex CLI',
     })
@@ -898,8 +902,8 @@ describe('Accounts page', () => {
     stubInvoke({
       providers: [
         provider({
-          id: 'gemini-cli',
-          displayName: 'Gemini CLI',
+          id: 'antigravity-cli',
+          displayName: 'Antigravity CLI',
           vendor: 'Google',
           capabilities: [
             'add-account',
@@ -910,31 +914,31 @@ describe('Accounts page', () => {
         }),
       ],
       listings: [
-        listing('gemini-cli', {
+        listing('antigravity-cli', {
           accounts: [
             account({
               id: 'selected',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Selected',
               authKind: 'api-key',
               isSelectedForLaunch: true,
             }),
             account({
               id: 'google-work',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Google work',
               authKind: 'oauth',
             }),
             account({
               id: 'active',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Active elsewhere',
               authKind: 'api-key',
               isActive: true,
             }),
             account({
               id: 'unfinished',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Unfinished',
               authKind: 'api-key',
               isSelectedForLaunch: true,
@@ -951,12 +955,6 @@ describe('Accounts page', () => {
     const activeRow = screen.getByRole('row', { name: /Active elsewhere/ })
     expect(within(oauthRow).getByText('oauth')).toBeInTheDocument()
     expect(
-      screen.queryByText(/does not support Google OAuth/i),
-    ).not.toBeInTheDocument()
-    expect(
-      screen.queryByText(/Google OAuth accounts are not supported/i),
-    ).not.toBeInTheDocument()
-    expect(
       screen.queryByText(/lists API-key accounts only/i),
     ).not.toBeInTheDocument()
     expect(
@@ -965,7 +963,7 @@ describe('Accounts page', () => {
     expect(within(selectedRow).queryByText(/^Active$/)).not.toBeInTheDocument()
     expect(
       screen.getByRole('button', {
-        name: 'Check selected account access for gemini-cli',
+        name: 'Check selected account access for antigravity-cli',
       }),
     ).toBeInTheDocument()
     expect(callsOf('observe_account')).toHaveLength(0)
@@ -999,13 +997,15 @@ describe('Accounts page', () => {
     const user = userEvent.setup()
     const activate = vi.fn(async () => undefined)
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
+      providers: [
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+      ],
       listings: [
-        listing('gemini-cli', {
+        listing('antigravity-cli', {
           accounts: [
             account({
               id: 'work',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Work',
               authKind: 'oauth',
             }),
@@ -1033,13 +1033,13 @@ describe('Accounts page', () => {
       }),
     )
 
-    expect(activate).toHaveBeenCalledWith('gemini-cli', 'work')
+    expect(activate).toHaveBeenCalledWith('antigravity-cli', 'work')
     expect(callsOf('activate_account').at(-1)?.[1]).toEqual({
-      providerId: 'gemini-cli',
+      providerId: 'antigravity-cli',
       accountId: 'work',
     })
     expect(
-      await screen.findByText(/Selected Work for Gemini CLI app launches/),
+      await screen.findByText(/Selected Work for Antigravity CLI app launches/),
     ).toBeInTheDocument()
   })
 
@@ -1093,18 +1093,20 @@ describe('Accounts page', () => {
   it('launches only the selected complete account with provider-id-only IPC', async () => {
     const user = userEvent.setup()
     const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
-      providerId: 'gemini-cli',
+      providerId: 'antigravity-cli',
       accountId: 'work',
       processId: 4242,
     }))
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
+      providers: [
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+      ],
       listings: [
-        listing('gemini-cli', {
+        listing('antigravity-cli', {
           accounts: [
             account({
               id: 'work',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Work',
               authKind: 'oauth',
               isSelectedForLaunch: true,
@@ -1118,17 +1120,19 @@ describe('Accounts page', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
 
-    expect(launch).toHaveBeenCalledWith('gemini-cli')
+    expect(launch).toHaveBeenCalledWith('antigravity-cli')
     expect(callsOf('launch_provider')).toHaveLength(1)
     expect(callsOf('launch_provider')[0]?.[1]).toEqual({
-      providerId: 'gemini-cli',
+      providerId: 'antigravity-cli',
     })
     expect(
       await screen.findByText(
-        /Launched an app-owned Gemini CLI child for work \(PID 4242\)/,
+        /Launched an app-owned Antigravity CLI child for work \(PID 4242\)/,
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText(/app-owned Gemini CLI child/i)).toHaveTextContent(
+    expect(
+      screen.getByText(/app-owned Antigravity CLI child/i),
+    ).toHaveTextContent(
       /External launches and already-running sessions are unchanged/i,
     )
   })
@@ -1229,42 +1233,71 @@ describe('Accounts page', () => {
     )
   })
 
-  it('offers Gemini Google sign-in and sends oauth without a password field', async () => {
+  it('opens the top Add account panel from the header or per-provider button and filters out retired Gemini CLI', async () => {
     const user = userEvent.setup()
-    const loginStart = vi.fn(async () => loginStatusFixture('waiting-for-user'))
+    const loginStart = vi.fn(async () =>
+      loginStatusFixture('waiting-for-user', {
+        binding: loginBinding({ providerId: 'antigravity-cli' }),
+      }),
+    )
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
-      listings: [listing('gemini-cli')],
+      providers: [
+        provider(),
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+        launchProviderDescriptor('gemini-cli', 'Gemini CLI'),
+      ],
+      listings: [
+        listing('codex-cli'),
+        listing('antigravity-cli'),
+        listing('gemini-cli'),
+      ],
       loginStart,
     })
     renderApp()
 
-    expect(
-      await screen.findByRole('heading', { name: 'Sign in to Gemini CLI' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/Nothing is configured for this provider/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.queryByText(/does not support Google OAuth/i),
-    ).not.toBeInTheDocument()
-    expect(
-      screen.getByText(/browser completes Google sign-in/i),
-    ).toHaveTextContent(/never takes a password/i)
-    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument()
-    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    // Retired Gemini CLI is never shown in the GUI.
+    await screen.findByRole('heading', { name: 'Codex CLI' })
+    expect(screen.queryByRole('heading', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByTestId('top-add-account-panel')).toBeNull()
+
+    // Per-provider + Add button opens the top Add account panel pre-selected to that provider.
     await user.click(
-      screen.getByRole('button', { name: 'Sign in to Gemini CLI' }),
+      screen.getByRole('button', { name: 'Add Antigravity CLI account' }),
+    )
+    const panel = screen.getByTestId('top-add-account-panel')
+    expect(
+      within(panel).getByRole('heading', {
+        name: 'Sign in to Antigravity CLI',
+      }),
+    ).toBeVisible()
+    expect(
+      within(panel).getByRole('combobox', { name: 'Provider for new account' }),
+    ).toHaveValue('antigravity-cli')
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument()
+
+    // The top panel sits above the provider sections in document order.
+    const codexSection = screen.getByRole('region', { name: 'Codex CLI' })
+    expect(
+      panel.compareDocumentPosition(codexSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    await user.type(
+      within(panel).getByRole('textbox', { name: 'Nickname' }),
+      'work',
+    )
+    await user.click(
+      within(panel).getByRole('button', { name: 'Sign in to Antigravity CLI' }),
     )
 
     expect(loginStart).toHaveBeenCalledWith(
-      'gemini-cli',
+      'antigravity-cli',
       'work',
       'oauth',
       expect.any(String),
     )
     expect(callsOf('login_start').at(-1)?.[1]).toEqual({
-      providerId: 'gemini-cli',
+      providerId: 'antigravity-cli',
       accountId: 'work',
       label: 'work',
       authKind: 'oauth',
@@ -1273,22 +1306,23 @@ describe('Accounts page', () => {
     expect(callsOf('add_account')).toHaveLength(0)
   })
 
-  it('imports a Gemini API key as a secondary path and sends no key through IPC', async () => {
+  it('imports a Mistral Vibe API key as a secondary path and sends no key through IPC', async () => {
     const user = userEvent.setup()
     const add = vi.fn(async () => undefined)
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
-      listings: [listing('gemini-cli')],
+      providers: [launchProviderDescriptor('vibe-cli', 'Mistral Vibe')],
+      listings: [listing('vibe-cli')],
       add,
     })
     renderApp()
 
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
     expect(
-      await screen.findByRole('heading', { name: 'Import API key' }),
+      screen.getByRole('heading', { name: 'Import API key' }),
     ).toBeInTheDocument()
     expect(
       screen.getByText(/Start or restart this application with/i),
-    ).toHaveTextContent(/GEMINI_API_KEY/)
+    ).toHaveTextContent(/MISTRAL_API_KEY/)
     expect(
       screen.getByText(/Start or restart this application with/i),
     ).toHaveTextContent(/different source key/)
@@ -1298,17 +1332,14 @@ describe('Accounts page', () => {
     expect(explanation).toHaveTextContent(
       /never typed into or returned to this webview/i,
     )
-    expect(explanation).not.toHaveTextContent(
-      /Google OAuth is not offered here/i,
-    )
     await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
     await user.click(
-      screen.getByRole('button', { name: 'Import API key for Gemini CLI' }),
+      screen.getByRole('button', { name: 'Import API key for Mistral Vibe' }),
     )
 
-    expect(add).toHaveBeenCalledWith('gemini-cli', 'work', 'api-key')
+    expect(add).toHaveBeenCalledWith('vibe-cli', 'work', 'api-key')
     expect(callsOf('add_account').at(-1)?.[1]).toEqual({
-      providerId: 'gemini-cli',
+      providerId: 'vibe-cli',
       accountId: 'work',
       authKind: 'api-key',
     })
@@ -1335,7 +1366,7 @@ describe('Accounts page', () => {
     renderApp()
 
     expect(
-      await screen.findByRole('button', { name: 'Sign in to Grok CLI' }),
+      await screen.findByRole('button', { name: 'Add Grok CLI account' }),
     ).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Forget Work' }))
     expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
@@ -1350,22 +1381,24 @@ describe('Accounts page', () => {
     expect(remove).toHaveBeenCalledWith('grok-cli', 'work')
   })
 
-  it('lists a live Gemini OAuth row as a read-only on-disk identity', async () => {
+  it('lists a live Antigravity OAuth row as a read-only on-disk identity', async () => {
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
+      providers: [
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+      ],
       listings: [
-        listing('gemini-cli', {
+        listing('antigravity-cli', {
           accounts: [
             account({
-              id: 'gemini-cli-on-disk',
-              providerId: 'gemini-cli',
-              label: 'On-disk Gemini OAuth',
+              id: 'antigravity-cli-on-disk',
+              providerId: 'antigravity-cli',
+              label: 'On-disk Antigravity OAuth',
               authKind: 'oauth',
               isStored: false,
             }),
             account({
               id: 'work',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Work',
               authKind: 'oauth',
               isStored: true,
@@ -1377,7 +1410,7 @@ describe('Accounts page', () => {
     renderApp()
 
     const liveRow = await screen.findByRole('row', {
-      name: /On-disk Gemini OAuth/,
+      name: /On-disk Antigravity OAuth/,
     })
     expect(within(liveRow).getByText('oauth')).toBeInTheDocument()
     expect(
@@ -1400,17 +1433,19 @@ describe('Accounts page', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('warns that forgetting Gemini OAuth metadata retains the isolated home', async () => {
+  it('warns that forgetting Antigravity OAuth metadata retains the isolated home', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
+      providers: [
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+      ],
       listings: [
-        listing('gemini-cli', {
+        listing('antigravity-cli', {
           accounts: [
             account({
               id: 'work',
-              providerId: 'gemini-cli',
+              providerId: 'antigravity-cli',
               label: 'Work',
               authKind: 'oauth',
             }),
@@ -1426,18 +1461,18 @@ describe('Accounts page', () => {
       /credential deliberately remain on disk/i,
     )
     expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out Gemini CLI or destroy its credential/i,
+      /does not sign out Antigravity CLI or destroy its credential/i,
     )
     await user.click(
       screen.getByRole('button', { name: 'Confirm forgetting Work' }),
     )
-    expect(remove).toHaveBeenCalledWith('gemini-cli', 'work')
+    expect(remove).toHaveBeenCalledWith('antigravity-cli', 'work')
   })
 
   describe.each([
     ['codex-cli', 'Codex CLI'],
     ['grok-cli', 'Grok CLI'],
-    ['gemini-cli', 'Gemini CLI'],
+    ['antigravity-cli', 'Antigravity CLI'],
   ])('%s OAuth login lifecycle', (providerId, displayName) => {
     function boundStatus(
       state: LoginStatus['state'],
@@ -1735,26 +1770,24 @@ describe('Accounts page', () => {
     })
   })
 
-  it('still imports Gemini API keys through add_account', async () => {
+  it('still imports Mistral Vibe API keys through add_account', async () => {
     const user = userEvent.setup()
     const add = vi.fn(async () => undefined)
     stubInvoke({
-      providers: [launchProviderDescriptor('gemini-cli', 'Gemini CLI')],
-      listings: [listing('gemini-cli')],
+      providers: [launchProviderDescriptor('vibe-cli', 'Mistral Vibe')],
+      listings: [listing('vibe-cli')],
       add,
     })
     renderApp()
 
-    await user.type(
-      await screen.findByRole('textbox', { name: 'Nickname' }),
-      'work',
-    )
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
     await user.click(
       screen.getByRole('button', {
-        name: 'Import API key for Gemini CLI',
+        name: 'Import API key for Mistral Vibe',
       }),
     )
-    expect(add).toHaveBeenCalledWith('gemini-cli', 'work', 'api-key')
+    expect(add).toHaveBeenCalledWith('vibe-cli', 'work', 'api-key')
     expect(callsOf('login_start')).toHaveLength(0)
   })
 
@@ -1797,13 +1830,15 @@ async function flushReactUpdates() {
 /** Mount Accounts with real timers so `findBy` can resolve listing load. */
 async function mountAccountsNicknameField() {
   renderApp()
+  const addButton = await screen.findByRole('button', { name: 'Add account' })
+  fireEvent.click(addButton)
   return screen.findByRole('textbox', { name: 'Nickname' })
 }
 
 /** Start OAuth after fake timers are active so poll `setTimeout`s are faked. */
 async function submitOAuthSignIn(
   nickname: HTMLElement,
-  displayName = 'Gemini CLI',
+  displayName = 'Antigravity CLI',
 ) {
   fireEvent.change(nickname, { target: { value: 'work' } })
   fireEvent.click(
@@ -1902,6 +1937,8 @@ function stubInvoke(options: {
         return []
       case 'list_providers':
         return providers
+      case 'list_dependencies':
+        return []
       case 'list_accounts':
         return typeof options.listings === 'function'
           ? options.listings()
@@ -2025,7 +2062,13 @@ function launchProviderDescriptor(
     id,
     displayName,
     vendor:
-      id === 'gemini-cli' ? 'Google' : id === 'grok-cli' ? 'xAI' : 'Unknown',
+      id === 'antigravity-cli'
+        ? 'Google'
+        : id === 'vibe-cli'
+          ? 'Mistral AI'
+          : id === 'grok-cli'
+            ? 'xAI'
+            : 'Unknown',
     capabilities: [
       'add-account',
       'switch-account',
@@ -2085,7 +2128,7 @@ function loginBinding(
   partial: Partial<LoginAccountBinding> = {},
 ): LoginAccountBinding {
   return {
-    providerId: 'gemini-cli',
+    providerId: 'antigravity-cli',
     accountId: 'work',
     accountIncarnation: 'incarnation-1',
     ...partial,

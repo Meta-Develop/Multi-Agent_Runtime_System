@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   ArrowRight,
-  CheckCircle2,
   CircleDashed,
   LayoutGrid,
   List,
@@ -12,15 +11,20 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react'
-import { useContext, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import { planLabelForAccount, snapshotMatchesAccount } from '@/lib/quotaExpiry'
 import { rememberedRun, runOutcome } from '@/lib/sessions'
 import { accountDisplayName } from '@/components/AccountActions'
+import {
+  CREDENTIAL_STORE_STATUS_LABEL,
+  CREDENTIAL_STORE_UNAVAILABLE_EXPLANATION,
+} from '@/components/AccountAuthorityNotice'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
+import RequiredEnvironmentBanner from '@/components/RequiredEnvironmentBanner'
 import {
   alertVariants,
   Badge,
@@ -37,12 +41,14 @@ import { cn } from '@/lib/utils'
 import {
   accountAuthorityState,
   listAccounts,
+  listDependencies,
   listProviders,
   listQuota,
   type AccountAuthorityError,
   type AccountAuthorityState,
 } from '@/lib/tauri'
 import type {
+  DependencyStatus,
   ProviderAccountList,
   ProviderAccountUsage,
   ProviderDescriptor,
@@ -66,6 +72,41 @@ export default function Dashboard() {
   const [authority, setAuthority] = useState<AccountAuthorityState | null>(null)
   const [authorityLoading, setAuthorityLoading] = useState(true)
   const [authorityFailed, setAuthorityFailed] = useState(false)
+  const [dependencies, setDependencies] = useState<DependencyStatus[] | null>(
+    null,
+  )
+  const mounted = useRef(true)
+  const dependencyCheck = useRef(0)
+
+  const refreshDependencies = useCallback(async () => {
+    let fetchDependencies: typeof listDependencies | undefined
+    try {
+      fetchDependencies = listDependencies
+    } catch {
+      fetchDependencies = undefined
+    }
+    if (typeof fetchDependencies !== 'function') {
+      setDependencies(null)
+      return
+    }
+    const generation = ++dependencyCheck.current
+    const result = await Promise.resolve()
+      .then(fetchDependencies)
+      .catch(() => null)
+    if (!mounted.current || generation !== dependencyCheck.current) return
+    setDependencies(
+      Array.isArray(result)
+        ? result.filter((dep) => dep.id !== 'gemini-cli')
+        : null,
+    )
+  }, [])
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -74,6 +115,7 @@ export default function Dashboard() {
     setQuotaError(null)
     setAuthorityLoading(true)
     setAuthorityFailed(false)
+    void refreshDependencies()
 
     Promise.resolve()
       .then(accountAuthorityState)
@@ -95,12 +137,20 @@ export default function Dashboard() {
 
       const failures: { source: string; cause: unknown }[] = []
       if (providerResult.status === 'fulfilled') {
-        setProviders(providerResult.value)
+        setProviders(
+          providerResult.value.filter(
+            (provider) => provider.id !== 'gemini-cli',
+          ),
+        )
       } else {
         failures.push({ source: 'providers', cause: providerResult.reason })
       }
       if (listingResult.status === 'fulfilled') {
-        setListings(listingResult.value)
+        setListings(
+          listingResult.value.filter(
+            (listing) => listing.providerId !== 'gemini-cli',
+          ),
+        )
       } else {
         failures.push({ source: 'accounts', cause: listingResult.reason })
       }
@@ -126,7 +176,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true
     }
-  }, [retryVersion])
+  }, [refreshDependencies, retryVersion])
 
   const rows = accountQuotaRows(providers, listings)
   const currentListings = summaryErrors.some(
@@ -176,23 +226,24 @@ export default function Dashboard() {
       )
     }) && !summaryErrors.some(({ source }) => source === 'accounts')
 
-  const authorityReady =
-    authority?.state === 'ready' &&
-    authorityIssues.length === 0 &&
-    !authorityFailed
+  const showCredentialStoreNotice =
+    authorityFailed ||
+    authorityIssues.length > 0 ||
+    (authority !== null && authority.state !== 'ready')
   const authorityTone: {
     Icon: LucideIcon
-    variant: 'default' | 'ok' | 'warn' | 'danger'
+    variant: 'default' | 'warn' | 'danger'
   } =
-    authorityLoading && authority === null
-      ? { Icon: Loader2, variant: 'default' }
-      : authorityReady
-        ? { Icon: CheckCircle2, variant: 'ok' }
-        : authorityFailed || authority?.state === 'unavailable'
-          ? { Icon: ShieldAlert, variant: 'danger' }
-          : authority?.state === 'setup-required'
-            ? { Icon: Wrench, variant: 'warn' }
-            : { Icon: AlertTriangle, variant: 'warn' }
+    authorityFailed || authority?.state === 'unavailable'
+      ? { Icon: ShieldAlert, variant: 'danger' }
+      : authority?.state === 'setup-required'
+        ? { Icon: Wrench, variant: 'warn' }
+        : { Icon: AlertTriangle, variant: 'warn' }
+  const authorityStatusLabel = authorityFailed
+    ? 'Not reachable'
+    : authority !== null && authority.state !== 'ready'
+      ? CREDENTIAL_STORE_STATUS_LABEL[authority.state]
+      : 'Not reachable'
 
   return (
     <>
@@ -224,98 +275,102 @@ export default function Dashboard() {
           </>
         }
       />
+      <RequiredEnvironmentBanner
+        dependencies={dependencies}
+        onRefresh={refreshDependencies}
+        showProvidersLink
+        className="mb-4"
+      />
       <WorkOverview />
-      <section
-        className={cn(
-          alertVariants({ variant: authorityTone.variant }),
-          'mb-4 p-3.5',
-        )}
-        aria-labelledby="account-authority-heading"
-      >
-        <authorityTone.Icon
-          aria-hidden="true"
+      {showCredentialStoreNotice && (
+        <section
           className={cn(
-            authorityLoading && authority === null && 'animate-spin',
+            alertVariants({ variant: authorityTone.variant }),
+            'mb-4 p-3.5',
           )}
-        />
-        <h2
-          id="account-authority-heading"
-          className="col-start-2 text-[13px] leading-5 font-semibold"
+          aria-labelledby="account-authority-heading"
         >
-          Account authority
-        </h2>
-        <div className="col-start-2 grid justify-items-start gap-1.5 text-[13px] leading-5">
-          <p role="status">
-            {authorityLoading
-              ? 'Checking account authority…'
-              : authorityFailed
-                ? 'Account authority state could not be checked. Open Settings and retry.'
-                : authorityIssues.length > 0 && authority?.state === 'ready'
-                  ? 'Account authority unavailable for some account operations.'
-                  : (authority?.message ?? 'Account authority unavailable.')}
-          </p>
-          {affectedProviders.length > 0 && (
-            <p className="text-ink-muted">
-              Affected providers ({affectedProviders.length}):{' '}
-              {affectedProviders
-                .map((id) => providerName(providers, id))
-                .join(', ')}
-              . Account and quota availability may be unverified.
+          <authorityTone.Icon aria-hidden="true" />
+          <h2
+            id="account-authority-heading"
+            className="col-start-2 flex flex-wrap items-center gap-2 text-[13px] leading-5 font-semibold"
+          >
+            <span>Local credential store</span>
+            <span className="chip chip-warn">{authorityStatusLabel}</span>
+          </h2>
+          <div className="col-start-2 grid justify-items-start gap-1.5 text-[13px] leading-5">
+            <p role="status">
+              {authorityLoading
+                ? 'Checking local credential store…'
+                : authorityFailed
+                  ? 'Could not check the local credential store. Open Settings and try again.'
+                  : CREDENTIAL_STORE_UNAVAILABLE_EXPLANATION}
             </p>
-          )}
-          {(authorityFailed ||
-            authority?.state !== 'ready' ||
-            authorityIssues.length > 0) && (
+            {affectedProviders.length > 0 && (
+              <p className="text-ink-muted">
+                Affected providers ({affectedProviders.length}):{' '}
+                {affectedProviders
+                  .map((id) => providerName(providers, id))
+                  .join(', ')}
+                . Account and quota availability may be unverified.
+              </p>
+            )}
             <p className="text-ink-muted">
               Open{' '}
               <Link
                 className="rounded-sm font-medium text-ink underline underline-offset-2"
                 to="/settings"
               >
-                Settings → Account authority
-              </Link>
-              . Ask the operator to configure or restore the genuine managed
-              authority, then retry.
+                Settings → Local credential store
+              </Link>{' '}
+              for details and recovery.
             </p>
-          )}
-          {(authority !== null || authorityIssues.length > 0) && (
-            <details className="text-xs text-ink-muted">
-              <summary className="cursor-pointer rounded-sm font-medium select-none hover:text-ink">
-                Account authority technical details
-              </summary>
-              {authority !== null && (
-                <p className="mt-2 tabular-nums">
-                  Last completed check {authority.checkGeneration}:{' '}
-                  {authority.state}.
-                </p>
+            {(authority !== null || authorityIssues.length > 0) && (
+              <details className="text-xs text-ink-muted">
+                <summary className="cursor-pointer rounded-sm font-medium select-none hover:text-ink">
+                  Technical details
+                </summary>
+                {authority !== null && (
+                  <div className="mt-2 space-y-1">
+                    {authority.message && <p>{authority.message}</p>}
+                    <p className="tabular-nums">
+                      Last completed check {authority.checkGeneration}:{' '}
+                      {authority.state}.
+                    </p>
+                  </div>
+                )}
+                <ul className="mt-2 space-y-2">
+                  {authorityIssues.map((issue) => (
+                    <li className="break-words" key={issue.key}>
+                      {issue.sources.join(', ')}
+                      {issue.providerIds.length > 0 &&
+                        ` — ${issue.providerIds.map((id) => providerName(providers, id)).join(', ')}`}
+                      : account-authority-unavailable
+                      {issue.state && ` (${issue.state})`}. {issue.message}
+                      {issue.path !== null && (
+                        <span className="fs-path"> {issue.path}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            <Button
+              size="sm"
+              className="mt-1.5"
+              disabled={busy}
+              onClick={() => setRetryVersion((value) => value + 1)}
+            >
+              {authorityLoading ? (
+                <Loader2 aria-hidden="true" className="animate-spin" />
+              ) : (
+                <RefreshCw aria-hidden="true" />
               )}
-              <ul className="mt-2 space-y-2">
-                {authorityIssues.map((issue) => (
-                  <li className="break-words" key={issue.key}>
-                    {issue.sources.join(', ')}
-                    {issue.providerIds.length > 0 &&
-                      ` — ${issue.providerIds.map((id) => providerName(providers, id)).join(', ')}`}
-                    : account-authority-unavailable
-                    {issue.state && ` (${issue.state})`}. {issue.message}
-                    {issue.path !== null && (
-                      <span className="fs-path"> {issue.path}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <Button
-            size="sm"
-            className="mt-1.5"
-            disabled={busy}
-            onClick={() => setRetryVersion((value) => value + 1)}
-          >
-            <RefreshCw aria-hidden="true" />
-            Retry account authority
-          </Button>
-        </div>
-      </section>
+              Retry connection
+            </Button>
+          </div>
+        </section>
+      )}
       {summaryLoading && (
         <p className="mb-4 text-[13px] text-ink-muted" role="status">
           Loading summary…

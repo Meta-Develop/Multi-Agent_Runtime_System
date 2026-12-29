@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  CheckCircle2,
   Loader2,
   RefreshCw,
   ShieldAlert,
@@ -12,23 +11,26 @@ import { alertVariants, Button } from '@/components/ui'
 import { accountAuthorityState, type AccountAuthorityState } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 
-const STATE_LABEL: Record<AccountAuthorityState['state'], string> = {
-  ready: 'Ready',
-  'setup-required': 'Setup required',
-  'invalid-configuration': 'Invalid configuration',
-  unavailable: 'Unavailable',
+export const CREDENTIAL_STORE_STATUS_LABEL: Record<
+  AccountAuthorityState['state'],
+  string
+> = {
+  ready: 'Connected',
+  'setup-required': 'Not set up',
+  'invalid-configuration': 'Needs repair',
+  unavailable: 'Not reachable',
 }
+
+export const CREDENTIAL_STORE_UNAVAILABLE_EXPLANATION =
+  'MARS cannot reach the local credential store that holds your provider sign-ins. Provider logins and quota checks are paused; Live Org, Sessions, and other pages still work.'
 
 function presentation(
   loading: boolean,
   failed: boolean,
   state: AccountAuthorityState | null,
-): { Icon: LucideIcon; variant: 'default' | 'ok' | 'warn' | 'danger' } {
-  if (loading && state === null) return { Icon: Loader2, variant: 'default' }
+): { Icon: LucideIcon; variant: 'default' | 'warn' | 'danger' } {
   if (failed) return { Icon: ShieldAlert, variant: 'danger' }
   switch (state?.state) {
-    case 'ready':
-      return { Icon: CheckCircle2, variant: 'ok' }
     case 'setup-required':
       return { Icon: Wrench, variant: 'warn' }
     case 'invalid-configuration':
@@ -36,107 +38,127 @@ function presentation(
     case 'unavailable':
       return { Icon: ShieldAlert, variant: 'danger' }
     default:
-      return { Icon: Loader2, variant: 'default' }
+      return { Icon: loading ? Loader2 : AlertTriangle, variant: 'default' }
   }
 }
 
 export default function AccountAuthorityNotice({
+  state: controlledState,
+  loading: controlledLoading,
+  failed: controlledFailed,
   onRetry,
 }: {
+  state?: AccountAuthorityState | null
+  loading?: boolean
+  failed?: boolean
   onRetry?: () => void
 }) {
-  const [state, setState] = useState<AccountAuthorityState | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [failed, setFailed] = useState(false)
+  const controlled = controlledState !== undefined
+  const [internalState, setInternalState] =
+    useState<AccountAuthorityState | null>(null)
+  const [internalLoading, setInternalLoading] = useState(!controlled)
+  const [internalFailed, setInternalFailed] = useState(false)
 
   useEffect(() => {
+    if (controlled) return
     let active = true
     accountAuthorityState()
       .then(
         (value) => {
-          if (active) setState(value)
+          if (active) setInternalState(value)
         },
         () => {
-          if (active) setFailed(true)
+          if (active) setInternalFailed(true)
         },
       )
       .finally(() => {
-        if (active) setLoading(false)
+        if (active) setInternalLoading(false)
       })
     return () => {
       active = false
     }
-  }, [])
+  }, [controlled])
+
+  const state = controlled ? controlledState : internalState
+  const loading = controlled ? (controlledLoading ?? false) : internalLoading
+  const failed = controlled ? (controlledFailed ?? false) : internalFailed
 
   async function retry() {
-    setLoading(true)
-    setFailed(false)
+    if (controlled) {
+      onRetry?.()
+      return
+    }
+    setInternalLoading(true)
+    setInternalFailed(false)
     try {
-      setState(await accountAuthorityState())
+      setInternalState(await accountAuthorityState())
     } catch {
-      setFailed(true)
+      setInternalFailed(true)
     } finally {
-      setLoading(false)
+      setInternalLoading(false)
       onRetry?.()
     }
   }
 
+  // Render nothing when healthy or before the first check completes cleanly.
+  if (!failed && (state === null || state.state === 'ready')) {
+    return null
+  }
+
   const { Icon, variant } = presentation(loading, failed, state)
+  const statusLabel = failed
+    ? 'Not reachable'
+    : state !== null
+      ? CREDENTIAL_STORE_STATUS_LABEL[state.state]
+      : 'Not reachable'
 
   return (
     <section
       className={cn(alertVariants({ variant }), 'mb-4 p-3.5')}
-      aria-labelledby="account-authority-heading"
+      aria-labelledby="local-credential-store-heading"
     >
       <Icon
         aria-hidden="true"
         className={cn(loading && state === null && 'animate-spin')}
       />
       <h2
-        id="account-authority-heading"
-        className="col-start-2 text-[13px] leading-5 font-semibold"
+        id="local-credential-store-heading"
+        className="col-start-2 flex flex-wrap items-center gap-2 text-[13px] leading-5 font-semibold"
       >
-        Account authority
+        <span>Local credential store</span>
+        <span className="chip chip-warn">{statusLabel}</span>
       </h2>
       <div className="col-start-2 grid justify-items-start gap-1.5 text-[13px] leading-5">
         <p role="status">
           {loading
-            ? 'Checking account authority…'
+            ? 'Checking local credential store…'
             : failed
-              ? 'Account authority state could not be checked. Configure the genuine managed authority, then retry.'
-              : state?.message}
+              ? 'Could not check the local credential store. Check your configuration and try again.'
+              : CREDENTIAL_STORE_UNAVAILABLE_EXPLANATION}
         </p>
-        {state && (
-          <p
-            className="text-xs text-ink-muted tabular-nums"
-            role="status"
-            aria-atomic="true"
-          >
-            {`Last completed check ${state.checkGeneration}: ${
-              STATE_LABEL[state.state]
-            }.`}
-          </p>
-        )}
-        {state?.state !== 'ready' && (
-          <p className="text-ink-muted">
-            Overview, Sessions, Settings and independent pages remain available.
-            Ask the operator to configure or restore the genuine authority
-            connection. Windows requires the installed private
-            authority-connection.json. Account operations remain unavailable
-            until it is reachable and validated.
-          </p>
-        )}
         {state && (
           <details className="group text-xs text-ink-muted">
             <summary className="cursor-pointer rounded-sm font-medium select-none hover:text-ink">
-              Account authority technical details
+              Technical details
             </summary>
-            <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono tabular-nums">
-              <dt>state</dt>
-              <dd>{state.state}</dd>
-              <dt>generation</dt>
-              <dd>{state.checkGeneration}</dd>
-            </dl>
+            <div className="mt-2 space-y-2">
+              {state.message && <p>{state.message}</p>}
+              <p className="tabular-nums">
+                {`Last completed check ${state.checkGeneration}: ${
+                  CREDENTIAL_STORE_STATUS_LABEL[state.state]
+                }.`}
+              </p>
+              <p>
+                Windows requires the installed private{' '}
+                <code className="font-mono">authority-connection.json</code>.
+              </p>
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono tabular-nums">
+                <dt>state</dt>
+                <dd>{state.state}</dd>
+                <dt>generation</dt>
+                <dd>{state.checkGeneration}</dd>
+              </dl>
+            </div>
           </details>
         )}
         <Button
@@ -151,7 +173,7 @@ export default function AccountAuthorityNotice({
           ) : (
             <RefreshCw aria-hidden="true" />
           )}
-          {loading ? 'Checking account authority…' : 'Retry account authority'}
+          {loading ? 'Checking local credential store…' : 'Retry connection'}
         </Button>
       </div>
     </section>
