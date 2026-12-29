@@ -163,6 +163,23 @@ pub(super) fn peer_advisory_instructions(
     )
 }
 
+/// Appends the dynamic scoped peer-advisory channel instructions followed by
+/// the static scoped peer-advisory loopback protocol appendix expected by
+/// `ExternalAgentCommand::verify_assignment_messaging_protocol_instructions`.
+pub(super) fn render_prompt_with_scoped_peer_advisory_instructions(
+    prompt: String,
+    logical_channel: &str,
+    limits: &crate::messaging::PeerAdvisoryLimits,
+) -> Result<String> {
+    let with_instructions = format!(
+        "{prompt}{}",
+        peer_advisory_instructions(logical_channel, limits)
+    );
+    crate::external_agent::render_prompt_with_scoped_peer_advisory_protocol_appendix(
+        with_instructions,
+    )
+}
+
 impl ExplorationRole {
     fn agent_role(self) -> AgentRole {
         match self {
@@ -1629,6 +1646,114 @@ mod tests {
 
         drop(server_a);
         drop(server_b);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_peer_advisory_prompt_examples_match_strict_operation_schema_and_omit_generic_ops(
+    ) -> Result<()> {
+        let limits = crate::messaging::PeerAdvisoryLimits::default();
+        let logical_channel = "peer-advisory/explore-0123456789abcdef";
+        let assembled = render_prompt_with_scoped_peer_advisory_instructions(
+            "Assigned researcher shard prompt.".to_string(),
+            logical_channel,
+            &limits,
+        )?;
+
+        assert!(assembled.contains(logical_channel));
+        for unsupported in [
+            "send_direct",
+            "create_channel",
+            "publish_channel",
+            "receive_next",
+            "receive_next_from_channel",
+        ] {
+            assert!(
+                !assembled.contains(unsupported),
+                "scoped peer-advisory prompt must not document unsupported operation `{unsupported}`"
+            );
+        }
+
+        let (_, examples_section) = assembled
+            .split_once("Exact request examples:\n")
+            .context("scoped peer-advisory prompt must include `Exact request examples:`")?;
+        let example_lines: Vec<&str> = examples_section
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{'))
+            .collect();
+        assert_eq!(
+            example_lines.len(),
+            3,
+            "expected one documented JSON request example per scoped operation, found: {example_lines:?}"
+        );
+
+        let mut saw_message = false;
+        let mut saw_read_messages = false;
+        let mut saw_acknowledge = false;
+        for line in example_lines {
+            let envelope: serde_json::Map<String, Value> = serde_json::from_str(line)
+                .with_context(|| format!("documented example is not a JSON object: {line}"))?;
+            assert_eq!(
+                envelope.len(),
+                2,
+                "wire envelope example must have exact fields `bearer` and `request`: {line}"
+            );
+            assert!(
+                envelope.get("bearer").and_then(Value::as_str).is_some(),
+                "wire envelope example must include string `bearer`: {line}"
+            );
+            let request_value = envelope
+                .get("request")
+                .context("wire envelope example must include `request`")?
+                .clone();
+            let parsed: super::messaging_bridge::ScopedPeerAdvisoryOperation =
+                serde_json::from_value(request_value).with_context(|| {
+                    format!(
+                        "documented example failed strict ScopedPeerAdvisoryOperation schema parsing: {line}"
+                    )
+                })?;
+            match parsed {
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::Message {
+                    channel,
+                    advisory,
+                } => {
+                    assert!(channel.is_none());
+                    advisory.validate(&limits).context(
+                        "documented `message` example must pass PeerAdvisoryPayload validation",
+                    )?;
+                    assert!(!advisory.paths.is_empty());
+                    assert!(!advisory.symbols.is_empty());
+                    assert!(!advisory.evidence_refs.is_empty());
+                    saw_message = true;
+                }
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::ReadMessages {
+                    channel,
+                    max_messages,
+                    max_bytes,
+                } => {
+                    assert!(channel.is_none());
+                    assert!(max_messages.is_some());
+                    assert!(max_bytes.is_some());
+                    saw_read_messages = true;
+                }
+                super::messaging_bridge::ScopedPeerAdvisoryOperation::Acknowledge {
+                    channel,
+                    message_id,
+                } => {
+                    assert!(channel.is_none());
+                    crate::messaging::MessageId::new(message_id)
+                        .context("documented `acknowledge` example message_id must be valid")?;
+                    saw_acknowledge = true;
+                }
+            }
+        }
+        assert!(saw_message, "missing documented `message` example");
+        assert!(
+            saw_read_messages,
+            "missing documented `read_messages` example"
+        );
+        assert!(saw_acknowledge, "missing documented `acknowledge` example");
         Ok(())
     }
 }

@@ -4055,35 +4055,23 @@ fn prepare_child_attempt_with_purpose<'a>(
     } else {
         attempt_prompt
     };
-    let attempt_prompt = if let Some((_, logical_channel, peer_limits)) =
-        super::sharded_exploration::scoped_peer_advisory_wave_for_assignment(run_dir, assignment)?
+    let scoped_peer_advisory = if !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial)
+        && continuation.is_none()
+        && launch_runtime_binds_assignment_messaging(launch_runtime)
     {
-        format!(
-            "{attempt_prompt}{}",
-            super::sharded_exploration::peer_advisory_instructions(&logical_channel, &peer_limits)
-        )
+        super::sharded_exploration::scoped_peer_advisory_wave_for_assignment(run_dir, assignment)?
     } else {
-        attempt_prompt
+        None
     };
-    // The messaging verifier requires this static appendix at the exact end of
-    // the manifested prompt, after source context and any retry instructions.
-    let attempt_prompt = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        if launch_runtime == SupervisorRuntime::Codex {
-            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
-                attempt_prompt,
-            )?
-        } else {
-            attempt_prompt
-        }
-    } else if continuation.is_some() {
-        attempt_prompt
-    } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
-        crate::external_agent::render_prompt_with_assignment_messaging_protocol_appendix(
-            attempt_prompt,
-        )?
-    } else {
-        attempt_prompt
-    };
+    let attempt_prompt = append_assignment_messaging_prompt_instructions(
+        attempt_prompt,
+        &purpose,
+        continuation.is_some(),
+        launch_runtime,
+        scoped_peer_advisory
+            .as_ref()
+            .map(|(_, logical_channel, peer_limits)| (logical_channel.as_str(), peer_limits)),
+    )?;
     measurements.record_final_launch_prompt_bytes(&attempt_prompt)?;
     let prompt_relative = dirs.relative(&attempt_artifacts.prompt_path)?;
     let measurements_relative = prompt_measurements_relative(&prompt_relative);
@@ -5234,6 +5222,42 @@ fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool
     )
 }
 
+fn append_assignment_messaging_prompt_instructions(
+    attempt_prompt: String,
+    purpose: &ChildAttemptPurpose<'_, '_>,
+    has_continuation: bool,
+    launch_runtime: SupervisorRuntime,
+    scoped_peer_advisory: Option<(&str, &crate::messaging::PeerAdvisoryLimits)>,
+) -> Result<String> {
+    // The messaging verifier requires this static appendix at the exact end of
+    // the manifested prompt, after source context and any retry instructions.
+    if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        if launch_runtime == SupervisorRuntime::Codex {
+            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
+                attempt_prompt,
+            )
+        } else {
+            Ok(attempt_prompt)
+        }
+    } else if has_continuation {
+        Ok(attempt_prompt)
+    } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
+        if let Some((logical_channel, peer_limits)) = scoped_peer_advisory {
+            super::sharded_exploration::render_prompt_with_scoped_peer_advisory_instructions(
+                attempt_prompt,
+                logical_channel,
+                peer_limits,
+            )
+        } else {
+            crate::external_agent::render_prompt_with_assignment_messaging_protocol_appendix(
+                attempt_prompt,
+            )
+        }
+    } else {
+        Ok(attempt_prompt)
+    }
+}
+
 fn pin_cam_authority_socket_for_nested_mars_launch(
     command: ExternalAgentCommand,
     launch_runtime: SupervisorRuntime,
@@ -5261,7 +5285,7 @@ fn bind_assignment_messaging_for_external_child_launch(
     let run_directory = with_supervisor_artifacts(context.artifacts, |writer, _| {
         Ok(writer.run_dir().to_path_buf())
     })?;
-    let server = if task_id == context.assignment.id {
+    let (server, scoped_peer_advisory) = if task_id == context.assignment.id {
         if let Some(scoped) =
             super::sharded_exploration::start_scoped_shard_peer_advisory_messaging(
                 &run_directory,
@@ -5269,22 +5293,34 @@ fn bind_assignment_messaging_for_external_child_launch(
                 context.assignment,
             )?
         {
-            scoped
+            (scoped, true)
         } else {
+            (
+                super::messaging_bridge::start_assignment_messaging(
+                    &run_directory,
+                    context.options.run_id.as_str(),
+                    task_id,
+                )?,
+                false,
+            )
+        }
+    } else {
+        (
             super::messaging_bridge::start_assignment_messaging(
                 &run_directory,
                 context.options.run_id.as_str(),
                 task_id,
-            )?
-        }
-    } else {
-        super::messaging_bridge::start_assignment_messaging(
-            &run_directory,
-            context.options.run_id.as_str(),
-            task_id,
-        )?
+            )?,
+            false,
+        )
     };
-    *command = command.clone().with_assignment_messaging(server.launch());
+    *command = if scoped_peer_advisory {
+        command
+            .clone()
+            .with_scoped_peer_advisory_messaging(server.launch())
+    } else {
+        command.clone().with_assignment_messaging(server.launch())
+    };
     command.verify_assignment_messaging_protocol_instructions()?;
     Ok(server)
 }
@@ -25403,5 +25439,79 @@ fn resolve_review_lens_launch_runtime_honors_admitted_cross_runtime_backend_ids_
         )?,
         SupervisorRuntime::Fake
     );
+    Ok(())
+}
+
+#[test]
+fn peer_advisory_prompt_appendix_matches_bound_runtime_and_gates_unbound_routes() -> Result<()> {
+    let limits = crate::messaging::PeerAdvisoryLimits::default();
+    let channel = "peer-advisory/explore-abcdef0123456789";
+    let base = "Base researcher shard prompt.".to_string();
+
+    // Bound messaging runtime with scoped peer advisory gets ONLY the scoped appendix.
+    let scoped = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::Ordinary,
+        false,
+        SupervisorRuntime::Codex,
+        Some((channel, &limits)),
+    )?;
+    assert!(scoped.contains("Opt-in scoped peer-advisory sharing is active on channel"));
+    assert!(scoped.contains("## Scoped peer-advisory messaging (loopback IPC)"));
+    assert!(!scoped.contains("## Assignment messaging (loopback IPC)"));
+    for unsupported in [
+        "send_direct",
+        "create_channel",
+        "publish_channel",
+        "receive_next",
+        "receive_next_from_channel",
+    ] {
+        assert!(!scoped.contains(unsupported), "unexpected {unsupported}");
+    }
+
+    // Bound messaging runtime without scoped peer advisory gets ONLY the generic appendix.
+    let generic = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::Ordinary,
+        false,
+        SupervisorRuntime::Codex,
+        None,
+    )?;
+    assert!(generic.contains("## Assignment messaging (loopback IPC)"));
+    assert!(!generic.contains("## Scoped peer-advisory messaging (loopback IPC)"));
+    assert!(!generic.contains("Opt-in scoped peer-advisory sharing is active"));
+
+    // Runtimes that receive no loopback binding (DeepSeek, Fake) and managed continuations
+    // receive neither peer-advisory instructions nor any loopback messaging appendix.
+    for (runtime, has_continuation) in [
+        (SupervisorRuntime::DeepSeek, false),
+        (SupervisorRuntime::Fake, false),
+        (SupervisorRuntime::Codex, true),
+    ] {
+        let rendered = append_assignment_messaging_prompt_instructions(
+            base.clone(),
+            &ChildAttemptPurpose::Ordinary,
+            has_continuation,
+            runtime,
+            Some((channel, &limits)),
+        )?;
+        assert_eq!(
+            rendered, base,
+            "runtime={runtime:?} continuation={has_continuation}"
+        );
+    }
+
+    // Managed initial parent routes never inject peer-advisory instructions.
+    let managed_codex = append_assignment_messaging_prompt_instructions(
+        base.clone(),
+        &ChildAttemptPurpose::ManagedParentInitial,
+        false,
+        SupervisorRuntime::Codex,
+        Some((channel, &limits)),
+    )?;
+    assert!(managed_codex.contains("## Managed worker requests (parent dynamic tool)"));
+    assert!(!managed_codex.contains("Opt-in scoped peer-advisory sharing is active"));
+    assert!(!managed_codex.contains("## Scoped peer-advisory messaging (loopback IPC)"));
+
     Ok(())
 }

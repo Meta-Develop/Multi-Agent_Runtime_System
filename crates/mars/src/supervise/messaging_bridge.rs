@@ -1432,7 +1432,7 @@ enum AssignmentMessagingOperation {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum ScopedPeerAdvisoryOperation {
+pub(super) enum ScopedPeerAdvisoryOperation {
     Message {
         #[serde(default)]
         channel: Option<String>,
