@@ -6,7 +6,7 @@ import {
   useState,
   type FormEvent,
 } from 'react'
-import { useInRouterContext, useLocation } from 'react-router-dom'
+import { Link, useInRouterContext, useLocation } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import {
@@ -18,6 +18,7 @@ import {
 } from '@/lib/vmCamReadiness'
 import SessionsActions from './SessionsActions'
 import SessionsEvidence from './SessionsEvidence'
+import { WorkbenchOrganization } from './LiveOrganization'
 import SessionsSetup from './SessionsSetup'
 import {
   taskTemplate,
@@ -102,6 +103,11 @@ function SessionsPage({
   const { setSession, setEvidence } = useContext(OverviewContext)
   const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
   const [route, setRoute] = useState('')
+  const inRouter = useInRouterContext()
+  const [topologyConnection, setTopologyConnection] = useState<{
+    route: string
+    binding: SessionBinding | null
+  }>()
   const [connected, setConnected] = useState(false)
   const [saved] = useState(() => {
     const restored = restore()
@@ -191,49 +197,65 @@ function SessionsPage({
     if (error) errorFocus.current?.focus()
   }, [error])
 
-  const accept = useCallback((response: SessionResponse, replace = false) => {
-    setConfirmCancel(null)
-    setPreferenceWarning(response.route_preference_saved === false)
-    setConnected(true)
-    setCapabilities(response.capabilities)
-    setRuns((old) => {
-      const incoming = response.runs
-        .map((next) => {
-          const prior = old.find((r) => r.run_id === next.run_id)
-          const pin = attemptPin.current
-          if (
-            (prior &&
-              (prior.attempt > next.attempt ||
-                (prior.attempt === next.attempt &&
-                  prior.native_run_id &&
-                  next.native_run_id &&
-                  prior.native_run_id !== next.native_run_id) ||
-                (prior.attempt === next.attempt &&
-                  (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
-            (pin?.run_id === next.run_id &&
-              pin.issue &&
-              !sameIssueSnapshot(pin.issue, next.issue)) ||
-            (pin?.run_id === next.run_id &&
-              (pin.attempt > next.attempt ||
-                (pin.attempt === next.attempt &&
-                  next.native_run_id &&
-                  pin.native_run_id !== next.native_run_id)))
-          )
-            return prior
-          return next
-        })
-        .filter((r): r is SessionRun => !!r)
-      return [
-        ...incoming,
-        ...old.filter(
-          (r) =>
-            !incoming.some((n) => n.run_id === r.run_id) &&
-            (!replace || r.run_id === selectedRef.current),
-        ),
-      ]
-    })
-    setObservedAt(new Date().toISOString())
-  }, [])
+  const accept = useCallback(
+    (response: SessionResponse, replace = false) => {
+      setConfirmCancel(null)
+      setPreferenceWarning(response.route_preference_saved === false)
+      setConnected(true)
+      setCapabilities(response.capabilities)
+      setTopologyConnection((previous) => {
+        if (!response.capabilities.topology) return undefined
+        const binding = validSessionBinding(response.binding)
+          ? response.binding
+          : null
+        if (
+          previous?.route === route &&
+          ((!previous.binding && !binding) ||
+            sameSessionBinding(previous.binding, binding))
+        )
+          return previous
+        return { route, binding }
+      })
+      setRuns((old) => {
+        const incoming = response.runs
+          .map((next) => {
+            const prior = old.find((r) => r.run_id === next.run_id)
+            const pin = attemptPin.current
+            if (
+              (prior &&
+                (prior.attempt > next.attempt ||
+                  (prior.attempt === next.attempt &&
+                    prior.native_run_id &&
+                    next.native_run_id &&
+                    prior.native_run_id !== next.native_run_id) ||
+                  (prior.attempt === next.attempt &&
+                    (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
+              (pin?.run_id === next.run_id &&
+                pin.issue &&
+                !sameIssueSnapshot(pin.issue, next.issue)) ||
+              (pin?.run_id === next.run_id &&
+                (pin.attempt > next.attempt ||
+                  (pin.attempt === next.attempt &&
+                    next.native_run_id &&
+                    pin.native_run_id !== next.native_run_id)))
+            )
+              return prior
+            return next
+          })
+          .filter((r): r is SessionRun => !!r)
+        return [
+          ...incoming,
+          ...old.filter(
+            (r) =>
+              !incoming.some((n) => n.run_id === r.run_id) &&
+              (!replace || r.run_id === selectedRef.current),
+          ),
+        ]
+      })
+      setObservedAt(new Date().toISOString())
+    },
+    [route],
+  )
 
   // Discovery only lists registered choices. Even a remembered WSL route must
   // be explicitly connected; mounting never executes in a distribution.
@@ -1444,6 +1466,40 @@ function SessionsPage({
                 </p>
               )}
               <SessionsEvidence run={chosen} />
+              {topologyConnection?.route === route ? (
+                <div className="mt-4">
+                  <WorkbenchOrganization
+                    run={chosen}
+                    route={route}
+                    binding={topologyConnection.binding}
+                    connected={connected}
+                  />
+                </div>
+              ) : (
+                <section className="mt-4 border-t border-border-subtle pt-4">
+                  <h2 className="font-semibold">Live Organization</h2>
+                  <p className="mt-1 text-sm text-ink-muted">
+                    This Workbench service does not advertise live topology.{' '}
+                    {inRouter ? (
+                      <Link
+                        className="text-accent underline"
+                        to="/organization"
+                      >
+                        Open the organization monitor
+                      </Link>
+                    ) : (
+                      <a
+                        className="text-accent underline"
+                        href="#/organization"
+                      >
+                        Open the organization monitor
+                      </a>
+                    )}{' '}
+                    to inspect a Local Repository, Lima Guest, or Scope HTTP
+                    source.
+                  </p>
+                </section>
+              )}
               {chosen.issue && (
                 <p className="mt-2 break-all text-sm">
                   Verified public GitHub snapshot:{' '}

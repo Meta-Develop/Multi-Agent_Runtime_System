@@ -17,6 +17,8 @@ use crate::orchestration_event::OrchestrationEvent;
 
 use super::normalize::{StreamBatch, StreamCursor, StreamFilter};
 
+use super::topology::{self, RunTopologySnapshot};
+
 const SCOPE_HTML: &str = include_str!("placeholder.html");
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,6 +70,8 @@ pub(crate) trait ScopeDataSource: Send + Sync {
         family: &str,
         run_id: &str,
     ) -> Result<Option<Vec<OrchestrationEvent>>>;
+
+    fn topology(&self, repo: &str, family: &str, run: &str) -> Result<Option<RunTopologySnapshot>>;
 
     fn stream_events(
         &self,
@@ -272,7 +276,53 @@ fn handle_connection(
             };
             write_event_stream(&mut stream, source, shutdown, config, stream_options)
         }
+        path if path.ends_with("/topology") => {
+            write_run_topology_response(&mut stream, source.as_ref(), path, config)
+        }
         path => write_run_events_response(&mut stream, source.as_ref(), path, config),
+    }
+}
+
+fn write_run_topology_response(
+    stream: &mut TcpStream,
+    source: &dyn ScopeDataSource,
+    path: &str,
+    config: ServerConfig,
+) -> io::Result<()> {
+    let Some((repo, family, run)) = parse_run_path(path, "topology") else {
+        return write_json_response(
+            stream,
+            "404 Not Found",
+            &json!({"error": "not found"}),
+            &[],
+            config.max_json_response_bytes,
+        );
+    };
+    if !topology::valid_id(&run) {
+        return write_json_response(
+            stream,
+            "400 Bad Request",
+            &json!({"error": "invalid Scope run id"}),
+            &[],
+            config.max_json_response_bytes,
+        );
+    }
+    match source.topology(&repo, &family, &run) {
+        Ok(Some(snapshot)) => write_json_response(
+            stream,
+            "200 OK",
+            &snapshot,
+            &[],
+            config.max_json_response_bytes,
+        ),
+        Ok(None) => write_json_response(
+            stream,
+            "404 Not Found",
+            &json!({"error": "run not found"}),
+            &[],
+            config.max_json_response_bytes,
+        ),
+        Err(_) => write_internal_error(stream),
     }
 }
 
@@ -321,12 +371,16 @@ fn write_run_events_response(
 }
 
 fn parse_run_events_path(path: &str) -> Option<(String, String, String)> {
+    parse_run_path(path, "events")
+}
+
+fn parse_run_path(path: &str, operation: &str) -> Option<(String, String, String)> {
     let parts = path.split('/').collect::<Vec<_>>();
     if parts.len() != 7
         || !parts[0].is_empty()
         || parts[1] != "api"
         || parts[2] != "runs"
-        || parts[6] != "events"
+        || parts[6] != operation
     {
         return None;
     }
@@ -380,6 +434,7 @@ fn parse_stream_options(request: &Request) -> std::result::Result<StreamOptions,
     let mut family = None;
     let mut run = None;
     let mut since = None;
+    let mut topology = false;
     let mut repo_seen = false;
     let mut family_seen = false;
     let mut run_seen = false;
@@ -394,6 +449,12 @@ fn parse_stream_options(request: &Request) -> std::result::Result<StreamOptions,
                 "repo" => set_stream_filter(&mut repo, &mut repo_seen, value, "repo")?,
                 "family" => set_stream_filter(&mut family, &mut family_seen, value, "family")?,
                 "run" => set_stream_filter(&mut run, &mut run_seen, value, "run")?,
+                "topology" => {
+                    if topology || value != "1" {
+                        return Err("expected a single 'topology=1' parameter".to_string());
+                    }
+                    topology = true;
+                }
                 "since" => {
                     if since.replace(value).is_some() {
                         return Err("duplicate stream query parameter 'since'".to_string());
@@ -417,7 +478,11 @@ fn parse_stream_options(request: &Request) -> std::result::Result<StreamOptions,
             Some(value) => StreamCursor::After(parse_event_id(value, "since")?),
         }
     };
+    if topology && (repo.is_none() || family.is_none() || run.is_none()) {
+        return Err("topology requires exact repo, family, and run filters".to_string());
+    }
     Ok(StreamOptions {
+        topology,
         filter: StreamFilter { repo, family, run },
         cursor,
     })
@@ -490,6 +555,7 @@ fn decode_query_component(encoded: &str) -> Option<String> {
 /// process; an ID beyond the current process range is clamped to the live edge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StreamOptions {
+    topology: bool,
     filter: StreamFilter,
     cursor: StreamCursor,
 }
@@ -516,7 +582,17 @@ fn write_event_stream(
 
     let mut cursor = options.cursor;
     let mut last_heartbeat = Instant::now();
+    let mut revision = None;
     while !shutdown.load(Ordering::Acquire) {
+        if options.topology {
+            write_topology_update(
+                stream,
+                source.as_ref(),
+                config,
+                &options.filter,
+                &mut revision,
+            )?;
+        }
         let mut more = false;
         match source.stream_events(&options.filter, cursor, config.max_stream_events_per_scan) {
             Ok(batch) => {
@@ -558,6 +634,34 @@ fn write_event_stream(
             last_heartbeat = Instant::now();
         }
         wait_for_stream_poll(&shutdown, config);
+    }
+    Ok(())
+}
+
+fn write_topology_update(
+    stream: &mut TcpStream,
+    source: &dyn ScopeDataSource,
+    config: ServerConfig,
+    filter: &StreamFilter,
+    revision: &mut Option<String>,
+) -> io::Result<()> {
+    let (Some(repo), Some(family), Some(run)) = (&filter.repo, &filter.family, &filter.run) else {
+        return Ok(());
+    };
+    match source.topology(repo, family, run) {
+        Ok(Some(snapshot)) if revision.as_ref() != Some(&snapshot.revision) => {
+            match serialize_json_bounded(&snapshot, config.max_sse_event_bytes) {
+                Ok(serialized) => {
+                    stream.write_all(b"event: topology\ndata: ")?;
+                    stream.write_all(&serialized)?;
+                    stream.write_all(b"\n\n")?;
+                }
+                Err(_) => stream.write_all(b": topology exceeds serialization limit\n\n")?,
+            }
+            *revision = Some(snapshot.revision);
+        }
+        Err(_) => stream.write_all(b": topology scan error\n\n")?,
+        _ => {}
     }
     Ok(())
 }
@@ -949,6 +1053,15 @@ mod tests {
             ))
         }
 
+        fn topology(
+            &self,
+            _repo: &str,
+            _family: &str,
+            _run: &str,
+        ) -> Result<Option<RunTopologySnapshot>> {
+            Ok(None)
+        }
+
         fn stream_events(
             &self,
             filter: &StreamFilter,
@@ -1235,6 +1348,25 @@ mod tests {
             "localhost:7878",
         ] {
             assert!(validate_loopback_bind(bind).is_err(), "accepted {bind}");
+        }
+    }
+
+    #[test]
+    fn topology_routes_reject_invalid_or_missing_ids() {
+        let source = Arc::new(TestDataSource::new(json!({"projects": []}), Vec::new()));
+        let server = TestServer::start(source, test_config());
+        for run in ["%2e%2e", "run%2Fpart", "run%20", "%20run"] {
+            let path = format!("/api/runs/repo/o2/{run}/topology");
+            let response = http_get_with_host(server.address, &path, Some("localhost"));
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        for path in [
+            "/api/runs/repo%00/o2/run/topology",
+            "/api/runs/repo/unknown/run/topology",
+            "/api/runs/repo/o2/missing/topology",
+        ] {
+            let response = http_get_with_host(server.address, path, Some("localhost"));
+            assert!(response.starts_with("HTTP/1.1 404"), "{response}");
         }
     }
 

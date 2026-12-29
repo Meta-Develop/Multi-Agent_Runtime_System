@@ -116,6 +116,10 @@ pub enum SessionRequest {
     Status {
         run_id: String,
     },
+    Topology {
+        run_id: String,
+        attempt: u64,
+    },
     Cancel {
         run_id: String,
     },
@@ -221,6 +225,10 @@ impl SessionRequest {
                     }
             }
             Self::Questions { run_id: id } => run_id(id),
+            Self::Topology {
+                run_id: id,
+                attempt,
+            } => run_id(id) && *attempt >= 1,
             Self::Preview {
                 run_id: id,
                 assignment_id,
@@ -368,6 +376,8 @@ pub struct Capabilities {
     pub answer: bool,
     pub preview: bool,
     pub apply: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<String>,
 }
 #[derive(Deserialize)]
 struct WireCapabilities {
@@ -377,6 +387,7 @@ struct WireCapabilities {
     answer_verification: Option<String>,
     preview: Option<String>,
     apply: Option<String>,
+    topology: Option<String>,
     cancel: Option<String>,
     correction: Option<String>,
     retry: Option<String>,
@@ -393,6 +404,7 @@ impl WireCapabilities {
             answer: self.answer.as_deref() == Some("confirmed_scoped_planning_new_attempt_normal_native_admission") && self.answer_verification.as_deref() == Some("native_typed_existing_file_contracts_required"),
             preview: self.preview.as_deref() == Some("native_candidate_diff_historical_facts_and_pending_validation"),
             apply: self.apply.as_deref() == Some("exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only"),
+            topology: self.topology.filter(|value| value == "run_topology_v1_redacted"),
             cancel: self.cancel.as_deref() == Some("stop_only_this_run_unit_and_its_cgroup"),
             correction: self.correction.as_deref() == Some("native_steer_grok_acp_exact_live_worker_evidence_required"),
             retry: self.retry.as_deref()
@@ -403,6 +415,15 @@ impl WireCapabilities {
         }
     }
 }
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologyResult {
+    pub run_id: String,
+    pub native_run_id: String,
+    pub attempt: u64,
+    pub topology: serde_json::Value,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WireResult {
@@ -412,6 +433,7 @@ enum WireResult {
     Questions(PlanningQuestions),
     Preview(Box<CandidatePreview>),
     Action(Box<ActionOutcome>),
+    Topology(TopologyResult),
     List {
         runs: Vec<SessionRun>,
         next_after: Option<String>,
@@ -441,6 +463,8 @@ pub struct SessionResponse {
     pub questions: Option<PlanningQuestions>,
     pub preview: Option<CandidatePreview>,
     pub action: Option<ActionOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyResult>,
     pub next_after: Option<String>,
     pub route_preference_saved: bool,
     pub binding: Option<crate::session_routes::SessionBinding>,
@@ -450,6 +474,14 @@ pub struct SessionResponse {
 fn bad_response() -> SessionError {
     failure("invalid_response", "The workbench returned an invalid response. Dispatch may be unconfirmed; reconnect using the same request.", true)
 }
+
+pub(crate) fn valid_topology_collections(snapshot: &serde_json::Value) -> bool {
+    snapshot["nodes"].is_array()
+        && snapshot["waves"].is_array()
+        && snapshot["reviews"].is_array()
+        && snapshot["coverage"].is_object()
+}
+
 fn decode(
     bytes: &[u8],
     exit: Option<i32>,
@@ -487,6 +519,9 @@ fn decode(
             "repository_mismatch" => "The issue does not match the operator's configured repository.",
             "idempotency_conflict" => "This request ID is already bound to different input. Preserve the original request and investigate.",
             "unknown_run" => "This run is not owned by the configured service state domain.",
+            "unsupported_topology" => "The installed MARS executable does not support Scope topology.",
+            "stale_attempt" => "The selected run attempt changed. Refresh the run list and select the current attempt.",
+            "invalid_topology" | "topology_unavailable" => "The service could not read a valid redacted topology for this run.",
             "command_timeout" | "submission_timeout" => "The remote command timed out. Reconnect using the same request ID; do not submit a replacement.",
             "retry_unavailable" => "Safe finalization is unavailable. The service requires a terminal run and an authenticated resumable checkpoint. Never resume an unverifiable checkpoint.",
             "stale_question" | "already_answered" => "The planning question changed or was already answered. Refresh questions and confirm the current scope.",
@@ -526,6 +561,10 @@ fn decode(
             | "repository_mismatch"
             | "idempotency_conflict"
             | "unknown_run"
+            | "unsupported_topology"
+            | "stale_attempt"
+            | "invalid_topology"
+            | "topology_unavailable"
             | "command_timeout"
             | "submission_timeout"
             | "operator_required"
@@ -566,7 +605,8 @@ fn decode(
         return Err(SessionError {
             code: code.clone(),
             message: message.into(),
-            ambiguous: !code.starts_with("ci_")
+            ambiguous: !matches!(request, SessionRequest::Topology { .. })
+                && !code.starts_with("ci_")
                 && !matches!(
                     code.as_str(),
                     "prepared_route_unavailable"
@@ -624,8 +664,33 @@ fn decode(
     let mut questions = None;
     let mut preview = None;
     let mut action = None;
+    let mut topology = None;
     let mut next_after = None;
     let runs = match (request, wire.result) {
+        (
+            SessionRequest::Topology {
+                run_id: id,
+                attempt,
+            },
+            Some(WireResult::Topology(value)),
+        ) if &value.run_id == id
+            && &value.attempt == attempt
+            && run_id(&value.native_run_id)
+            && value.topology["schema_version"].as_u64() == Some(1)
+            && value.topology["projection"].as_str() == Some("workbench")
+            && value.topology["key"]["family"].as_str() == Some("o2")
+            && value.topology["key"]["run"].as_str() == Some(value.native_run_id.as_str()) =>
+        {
+            if !valid_topology_collections(&value.topology) {
+                return Err(failure(
+                    "invalid_response",
+                    "The Workbench topology requires nodes, waves and reviews arrays and a coverage object.",
+                    false,
+                ));
+            }
+            topology = Some(value);
+            vec![]
+        }
         (SessionRequest::InboxScan { project_path }, Some(WireResult::Inbox(value)))
             if &value.project_path == project_path && value.valid() =>
         {
@@ -775,9 +840,10 @@ fn decode(
         questions,
         preview,
         action,
+        topology,
         capabilities: wire.capabilities.project(),
         next_after,
-        route_preference_saved: true,
+        route_preference_saved: !matches!(request, SessionRequest::Topology { .. }),
         binding: None,
         service_id: wire.service_id,
     })
@@ -892,10 +958,12 @@ pub(crate) fn exchange(
             None => drop(relay),
         }
     }
-    state.vm_relays.release_terminal(&response.runs);
-    response.route_preference_saved = route
-        .as_ref()
-        .is_some_and(|resolved| state.remember(resolved).is_ok());
+    if !matches!(request, SessionRequest::Topology { .. }) {
+        state.vm_relays.release_terminal(&response.runs);
+        response.route_preference_saved = route
+            .as_ref()
+            .is_some_and(|resolved| state.remember(resolved).is_ok());
+    }
     Ok(response)
 }
 
@@ -2220,5 +2288,183 @@ mod inbox_revision_tests {
             assert_eq!(failure.code, code);
             assert!(!failure.message.contains("PRIVATE"));
         }
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const RUN: &str = "wb-0123456789abcdef0123456789abcdef";
+    const NATIVE: &str = "wb-fedcba9876543210fedcba9876543210";
+
+    fn topology_wire() -> Value {
+        json!({
+            "version": 1,
+            "ok": true,
+            "capabilities": {"topology": "run_topology_v1_redacted"},
+            "result": {
+                "run_id": RUN, "native_run_id": NATIVE, "attempt": 2,
+                "topology": {
+                    "schema_version": 1, "projection": "workbench",
+                    "key": {"repo": "test", "family": "o2", "run": NATIVE},
+                    "nodes": [], "waves": [], "reviews": [], "coverage": {}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn topology_request_validates_and_round_trips() {
+        let input = json!({"command": "topology", "run_id": RUN, "attempt": 2});
+        let request: SessionRequest = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.encode().unwrap()).unwrap(),
+            json!({"version": 1, "command": "topology", "run_id": RUN, "attempt": 2})
+        );
+        for bad in [
+            json!({"command": "topology", "run_id": RUN, "attempt": -1}),
+            json!({"command": "topology", "run_id": RUN, "attempt": true}),
+            json!({"command": "topology", "run_id": RUN, "attempt": "2"}),
+            json!({"command": "topology", "run_id": RUN}),
+            json!({"command": "topology", "run_id": RUN, "attempt": 2, "expected_service_id": "renderer-controlled"}),
+        ] {
+            assert!(serde_json::from_value::<SessionRequest>(bad).is_err());
+        }
+        for (id, attempt) in [(RUN, 0), ("/wrong/run", 2)] {
+            let request = SessionRequest::Topology {
+                run_id: id.into(),
+                attempt,
+            };
+            assert_eq!(request.encode().unwrap_err().code, "invalid_request");
+        }
+    }
+
+    #[test]
+    fn topology_result_and_capability_bind_the_exact_run_and_attempt() {
+        let mut wire = topology_wire();
+        let request = SessionRequest::Topology {
+            run_id: RUN.into(),
+            attempt: 2,
+        };
+        let decode_wire =
+            |wire: &Value| decode(&serde_json::to_vec(wire).unwrap(), Some(0), &request);
+        let response = decode_wire(&wire).unwrap();
+        assert!(response.runs.is_empty());
+        assert!(!response.route_preference_saved);
+        let serialized = serde_json::to_value(response).unwrap();
+        assert_eq!(serialized["topology"], wire["result"]);
+        assert_eq!(
+            serialized["capabilities"]["topology"],
+            "run_topology_v1_redacted"
+        );
+        wire["capabilities"]["topology"] = json!("unknown_protocol");
+        assert!(decode_wire(&wire).unwrap().capabilities.topology.is_none());
+        for (key, value) in [
+            ("run_id", json!(NATIVE)),
+            ("attempt", json!(1)),
+            ("native_run_id", json!(RUN)),
+        ] {
+            let mut wrong = topology_wire();
+            wrong["result"][key] = value;
+            assert_eq!(decode_wire(&wrong).unwrap_err().code, "invalid_response");
+        }
+        wire["result"]["topology"]["projection"] = json!("local");
+        assert_eq!(decode_wire(&wire).unwrap_err().code, "invalid_response");
+    }
+
+    #[test]
+    fn topology_result_rejects_missing_or_mistyped_collections() {
+        let request = SessionRequest::Topology {
+            run_id: RUN.into(),
+            attempt: 2,
+        };
+        for (field, wrong_type) in [
+            ("nodes", json!({})),
+            ("waves", json!({})),
+            ("reviews", json!({})),
+            ("coverage", json!([])),
+        ] {
+            let check = |wire: &Value| {
+                let error =
+                    decode(&serde_json::to_vec(wire).unwrap(), Some(0), &request).unwrap_err();
+                assert_eq!(error.code, "invalid_response", "{field}");
+                assert!(!error.ambiguous, "{field}");
+            };
+            let mut wire = topology_wire();
+            wire["result"]["topology"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            check(&wire);
+            wire["result"]["topology"][field] = wrong_type;
+            check(&wire);
+        }
+    }
+
+    #[test]
+    fn topology_refusals_preserve_typed_codes() {
+        let request = SessionRequest::Topology {
+            run_id: RUN.into(),
+            attempt: 2,
+        };
+        for code in ["unsupported_topology", "stale_attempt", "service_mismatch"] {
+            let reply = json!({"version": 1, "ok": false, "capabilities": {},
+                "error": {"code": code, "message": "SECRET"}});
+            let err = decode(&serde_json::to_vec(&reply).unwrap(), Some(1), &request).unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(!err.ambiguous);
+            assert!(!err.message.contains("SECRET"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn topology_exchange_sends_bound_service_id_without_remembering_route() {
+        use crate::session_routes::{Execution, Identity, SessionBinding, SessionState};
+        use std::os::unix::fs::PermissionsExt;
+        let _capture = subprocess_fixture::lock_capture();
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("ssh-fixture");
+        let service_id = format!("s-{}", "2".repeat(64));
+        let mut wire = topology_wire();
+        wire["service_id"] = json!(service_id);
+        let request = SessionRequest::Topology {
+            run_id: RUN.into(),
+            attempt: 2,
+        };
+        let mut expected: Value = serde_json::from_slice(&request.encode().unwrap()).unwrap();
+        expected["expected_service_id"] = json!(service_id);
+        // The encoded object uses deterministic key order after the route inserts the service ID.
+        std::fs::write(
+            &executable,
+            format!(
+            "#!/bin/sh\nrequest=$(/bin/cat)\n[ \"$request\" = '{}' ] || exit 9\nprintf '%s' '{}'\n",
+            expected, wire
+        ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = SessionState::for_test(vec![Execution {
+            identity: Identity::Ssh,
+            executable,
+        }]);
+        let discovery = state.discover().unwrap();
+        let route = Some(discovery.routes[0].route.clone());
+        assert_eq!(
+            exchange(request.clone(), route.clone(), None, &state)
+                .unwrap_err()
+                .code,
+            "unbound_request"
+        );
+        let binding = SessionBinding {
+            route: Identity::Ssh,
+            service_id,
+        };
+        let response = exchange(request, route, Some(binding.clone()), &state).unwrap();
+        assert_eq!(response.binding, Some(binding));
+        assert!(!response.route_preference_saved);
+        assert!(state.discover().unwrap().selected.is_none());
     }
 }

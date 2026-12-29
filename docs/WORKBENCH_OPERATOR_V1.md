@@ -357,3 +357,29 @@ observation. It remains ignored unless explicitly selected with `--ignored` and
 does not run a model or a real project. A successful fixture alone still does not
 qualify scheduler admission, native authenticated receipt retention or independent
 model review.
+
+## Read-only run topology
+
+`capabilities.topology: "run_topology_v1_redacted"` advertises the
+Workbench v1 topology request.
+
+```json
+{"version":1,"command":"topology","run_id":"wb-0123456789abcdef0123456789abcdef","attempt":1}
+```
+
+Desktop includes `expected_service_id` from its verified binding. The
+successful `result` contains `run_id`, `native_run_id`, `attempt`, and
+`topology`, a version 1 Scope snapshot with projection `workbench`. It
+includes hierarchy, waves, reviews, coverage, runtime and model selection
+metadata, repo-relative assigned paths, and available usage counters.
+Task and review prose, raw errors, and logs are withheld. The service
+accepts only the closed Workbench projection, with up to 64 rows each
+for nodes, waves, and reviews and a 1 MiB total response limit.
+
+The service checks the owned attempt under shared locks before and after
+running Scope, with the locks released while MARS is running. A mismatched
+attempt returns `stale_attempt`, and an older MARS binary without the
+Scope topology subcommand returns `unsupported_topology`. Topology polling
+leaves the registry, attempt state, and status correction generation
+unchanged. The request, result, and advertised capability are defined in
+[the v1 component schema](workbench-operator-v1.schema.json).

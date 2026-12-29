@@ -5786,11 +5786,28 @@ struct ScopeCommand {
 impl ScopeCommand {
     fn run(self) -> Result<()> {
         match self.command {
-            ScopeSubcommand::Serve(args) => scope::serve(ScopeServeOptions {
+            ScopeSubcommand::Serve {
+                args,
+                include_task_previews,
+            } => scope::serve(ScopeServeOptions {
                 repositories: args.repositories,
                 workspace: args.workspace,
                 bind: args.bind,
+                include_task_previews,
             }),
+            ScopeSubcommand::Runs { repo, json } => Self::print_report(&scope::runs(&repo)?, json),
+            ScopeSubcommand::Topology {
+                repo,
+                family,
+                run,
+                projection,
+                max_nodes,
+                json,
+            } => {
+                let snapshot =
+                    scope::run_topology(&repo, family.as_deref(), &run, projection, max_nodes)?;
+                Self::print_report(&snapshot, json)
+            }
             ScopeSubcommand::Event(args) => {
                 let payload = parse_external_event_payload(&args.payload)?;
                 let event = append_external_orchestration_event(
@@ -5806,12 +5823,49 @@ impl ScopeCommand {
             }
         }
     }
+
+    fn print_report(report: &(impl Serialize + std::fmt::Debug), json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(report)?);
+            Ok(())
+        } else {
+            print_query_report(report, false)
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
 enum ScopeSubcommand {
     /// Serve the localhost-only Scope observability backend.
-    Serve(ScopeServeArgs),
+    Serve {
+        #[command(flatten)]
+        args: ScopeServeArgs,
+        /// Include bounded task previews in topology responses on this server.
+        #[arg(long)]
+        include_task_previews: bool,
+    },
+    /// List observed runs in a repository.
+    Runs {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Project a run's current organization and evidence.
+    Topology {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        run: String,
+        #[arg(long, value_enum, default_value = "local")]
+        projection: scope::Projection,
+        #[arg(long)]
+        max_nodes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Append one disclosure-safe event for an external root or directly spawned child.
     Event(EmitScopeEventArgs),
 }

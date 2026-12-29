@@ -32,6 +32,7 @@ MAX_STATE = 16 * MAX_BYTES
 MAX_ATTEMPT = 256 * 1024  # bounded native evidence IDs/rows plus attempt metadata
 MAX_HEAD = 1024
 MAX_LIST = 100
+MAX_TOPOLOGY_ROWS = 64
 LOCK_TIMEOUT = 5
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
@@ -51,6 +52,7 @@ CAPABILITIES = {
     "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
     "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
     "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+    "topology": "run_topology_v1_redacted",
     "publication": False,
 }
 
@@ -266,9 +268,9 @@ def repository_facts(path, github_repo, gitdir):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, create=True):
         self.path = path
-        self.fd = directory(path, private=True, create=True, trusted=True)
+        self.fd = directory(path, private=True, create=create, trusted=True)
 
     def close(self):
         os.close(self.fd)
@@ -283,8 +285,9 @@ class Store:
         return fd
 
     @contextlib.contextmanager
-    def lock(self, name="lock", shared=False):
-        fd = self.open(name, os.O_RDWR | os.O_CREAT)
+    def lock(self, name="lock", shared=False, create=True):
+        flags = os.O_RDONLY if shared and not create else os.O_RDWR
+        fd = self.open(name, flags | (os.O_CREAT if create else 0))
         try:
             deadline = time.monotonic() + LOCK_TIMEOUT
             while True:
@@ -358,6 +361,144 @@ def validate_scope(value):
 def fields(request, allowed):
     require(not set(request) - set(allowed) - {"version", "command"}, "invalid_request",
             "Unknown request fields are refused.")
+
+
+TOPOLOGY_STATUSES = frozenset((
+    "unknown", "planned", "admitted", "running", "retrying", "parked", "awaiting_human",
+    "succeeded", "failed", "rejected", "cancelled", "stale"))
+TOPOLOGY_ROLES = frozenset(("root", "o2", "o1", "worker", "researcher", "auditor", "gate", "unknown"))
+TOPOLOGY_SOURCES = frozenset((
+    "orchestration_journal", "supervisor_plan", "plan_revisions", "selection_decisions",
+    "preclaim_decisions", "budget_dispatches", "invocation_telemetry", "reports",
+    "heartbeat", "pause_state", "agent_registry"))
+TOPOLOGY_ERRORS = frozenset((
+    "failed", "rejected", "cancelled", "stale", "unknown", "timeout", "blocked",
+    "launch_failed", "execution_failed", "validation_failed", "report_invalid",
+    "provider_error", "runtime_error", "preclaim_denied", "budget_exhausted",
+    "preclaim_parked", "preclaim_rejected", "selection_refused", "invocation_failed"))
+TOPOLOGY_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})\Z")
+TOPOLOGY_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+-]{1,256}\Z")
+
+
+def validate_topology(snapshot, native_id):
+    """Validate the closed Workbench projection before forwarding native JSON."""
+    def check(condition):
+        require(condition, "invalid_topology", "Native topology violates the Workbench projection.")
+
+    def shape(value, keys):
+        check(isinstance(value, dict) and value.keys() == set(keys.split()))
+
+    def enum(value, choices):
+        check(isinstance(value, str) and value in choices)
+
+    def uint(value):
+        check(type(value) is int and 0 <= value < 2**64)
+
+    def identifier(value):
+        check(isinstance(value, str) and value not in (".", "..") and TOPOLOGY_IDENTIFIER.fullmatch(value))
+
+    def selection_label(value):
+        check(isinstance(value, str) and 0 < len(value) <= 128 and ".." not in value)
+        for part in value.split("/"):
+            identifier(part)
+
+    def timestamp(value):
+        check(isinstance(value, str) and TOPOLOGY_TIMESTAMP.fullmatch(value))
+
+    def optional(value, validate):
+        if value is not None:
+            validate(value)
+
+    def review_outcome(value):
+        enum(value, ("approve", "request_changes", "reject", "inconclusive", "blocked"))
+
+    def rows(value, limit=MAX_TOPOLOGY_ROWS):
+        check(isinstance(value, list) and len(value) <= limit)
+        return value
+
+    def relative_path(value):
+        check(isinstance(value, str) and 0 < len(value.encode()) <= 4096
+              and all(part not in ("", ".", "..") for part in value.split("/"))
+              and all(char.isprintable() and char not in "\\:" for char in value))
+
+    shape(snapshot, "schema_version projection key revision observed_at lifecycle "
+          "observed_coordination_depth root_task_summary nodes waves reviews coverage")
+    check(type(snapshot["schema_version"]) is int and snapshot["schema_version"] == 1
+          and snapshot["projection"] == "workbench" and snapshot["root_task_summary"] is None)
+    key = snapshot["key"]
+    shape(key, "repo family run")
+    identifier(key["repo"])
+    check(key["family"] == "o2" and key["run"] == native_id)
+    check(isinstance(snapshot["revision"], str) and re.fullmatch(r"[0-9a-fA-F]{1,128}", snapshot["revision"]))
+    timestamp(snapshot["observed_at"])
+    enum(snapshot["lifecycle"], TOPOLOGY_STATUSES)
+    uint(snapshot["observed_coordination_depth"])
+    for node in rows(snapshot["nodes"]):
+        shape(node, "id assignment_id parent_id role depth wave attempt status task_summary assigned_paths "
+              "selection started_at finished_at last_seen_at elapsed_ms pid_alive usage review_verdict "
+              "preclaim_disposition error_summary orphan")
+        identifier(node["id"])
+        for name in ("assignment_id", "parent_id"):
+            optional(node[name], identifier)
+        enum(node["role"], TOPOLOGY_ROLES)
+        for name in ("depth", "wave", "attempt"):
+            uint(node[name])
+        optional(node["elapsed_ms"], uint)
+        enum(node["status"], TOPOLOGY_STATUSES)
+        check(node["task_summary"] is None or node["task_summary"] == node["role"])
+        if node["assigned_paths"] is not None:
+            for path in rows(node["assigned_paths"], 128):
+                relative_path(path)
+        selection = node["selection"]
+        shape(selection, "runtime model reasoning_effort service_tier account_id provenance")
+        for name in ("runtime", "model", "reasoning_effort", "service_tier", "account_id"):
+            optional(selection[name], selection_label)
+        provenance = selection["provenance"]
+        shape(provenance, "runtime model reasoning_effort service_tier")
+        for value in provenance.values():
+            enum(value, ("configured", "selected", "launch_requested", "observed", "unknown"))
+        for name in ("started_at", "finished_at", "last_seen_at"):
+            optional(node[name], timestamp)
+        check(node["pid_alive"] is None or type(node["pid_alive"]) is bool)
+        usage = node["usage"]
+        shape(usage, "input_tokens output_tokens cached_input_tokens charged_tokens cost_usd completeness")
+        for name in ("input_tokens", "output_tokens", "cached_input_tokens", "charged_tokens"):
+            optional(usage[name], uint)
+        cost = usage["cost_usd"]
+        check(cost is None or type(cost) in (int, float) and 0 <= cost < float("inf"))
+        enum(usage["completeness"], ("unknown", "partial", "complete"))
+        optional(node["review_verdict"], review_outcome)
+        optional(node["preclaim_disposition"], lambda value: enum(
+            value, ("claim", "park", "reject", "parked", "rejected")))
+        optional(node["error_summary"], lambda value: enum(value, TOPOLOGY_ERRORS))
+        check(type(node["orphan"]) is bool)
+    for wave in rows(snapshot["waves"]):
+        shape(wave, "revision status node_ids trigger_proposal_ids dependency_edges rationale_summary")
+        uint(wave["revision"])
+        enum(wave["status"], ("provisional", "admitted", "finalized"))
+        for name in ("node_ids", "trigger_proposal_ids"):
+            for value in rows(wave[name], 128):
+                identifier(value)
+        for edge in rows(wave["dependency_edges"], 256):
+            shape(edge, "from to")
+            identifier(edge["from"])
+            identifier(edge["to"])
+        check(wave["rationale_summary"] is None)
+    for review in rows(snapshot["reviews"]):
+        shape(review, "reviewer_node_id subject_node_id execution_status outcome evidence")
+        identifier(review["reviewer_node_id"])
+        identifier(review["subject_node_id"])
+        enum(review["execution_status"], TOPOLOGY_STATUSES)
+        optional(review["outcome"], review_outcome)
+        enum(review["evidence"], ("observed", "authenticated"))
+    coverage = snapshot["coverage"]
+    shape(coverage, "truncated omitted_nodes omitted_waves omitted_reviews unavailable_sources")
+    check(type(coverage["truncated"]) is bool)
+    for name in ("omitted_nodes", "omitted_waves", "omitted_reviews"):
+        uint(coverage[name])
+    for source in rows(coverage["unavailable_sources"], len(TOPOLOGY_SOURCES)):
+        enum(source, TOPOLOGY_SOURCES)
 
 
 LIMA_CAM_RUN_KEYS = frozenset({"catalog", "relay_port", "relay_token", "relay_deadline_unix_millis"})
@@ -2103,7 +2244,7 @@ class Service:
     action_decode = staticmethod(decode)
     action_directory = staticmethod(directory)
 
-    def __init__(self, args):
+    def __init__(self, args, read_only=False):
         require(sys.platform == "linux" and os.getuid() == os.geteuid() and os.getuid() != 0,
                 "operator_required", "Use an authenticated non-root Linux operator session.")
         validate_scope(args.github_repo)
@@ -2159,7 +2300,7 @@ class Service:
                     "invalid_config", "Validation policy requires version 1 and 1 to 8 known commands.")
             self.validation_commands = policy["commands"]
             self.binding["validation_policy"] = pin
-        self.store = Store(args.state_dir)
+        self.store = Store(args.state_dir, create=not read_only)
         self.run_id = None
         self.revision = None
         self.request_updates = {}
@@ -2177,10 +2318,13 @@ class Service:
             if identity is None:
                 identity = {"version": VERSION, "nonce": uuid.uuid4().hex}
                 self.store.write("service-identity.json", identity, 1024)
-            require(isinstance(identity, dict) and identity.get("version") == VERSION
-                    and isinstance(identity.get("nonce"), str)
-                    and re.fullmatch(r"[0-9a-f]{32}", identity["nonce"]),
-                    "unsafe_state", "Invalid service identity.")
+        return self.service_identity_digest(identity)
+
+    def service_identity_digest(self, identity):
+        require(isinstance(identity, dict) and identity.get("version") == VERSION
+                and isinstance(identity.get("nonce"), str)
+                and re.fullmatch(r"[0-9a-f]{32}", identity["nonce"]),
+                "unsafe_state", "Invalid service identity.")
         state = os.fstat(self.store.fd)
         repo = directory(self.args.repo)
         try:
@@ -2366,27 +2510,76 @@ class Service:
         return {"runs": page, "freshness": "saved_snapshot",
                 "next_after": page[-1]["run_id"] if len(page) < len(ids) else None}
 
+    def topology_attempt(self, run_id, attempt):
+        with self.store.lock(shared=True, create=False):
+            baseline = self.read_registry()["runs"].get(run_id)
+        require(baseline is not None, "unknown_run", "Run is not owned by this service state domain.")
+        with self.store.lock(run_id + ".lock", shared=True, create=False):
+            run, _ = self.read_run(baseline)
+            require(self.attempt_number(run) == attempt, "stale_attempt", "The owned run attempt changed.")
+            return self.native_run_id(run)
+
+    def topology(self, request):
+        fields(request, {"run_id", "attempt"})
+        run_id, attempt = request.get("run_id"), request.get("attempt")
+        require(isinstance(run_id, str) and RUN_ID.fullmatch(run_id), "invalid_run_id", "Invalid run ID.")
+        require(type(attempt) is int and attempt >= 1, "invalid_request", "Attempt must be a positive integer.")
+        native_id = self.topology_attempt(run_id, attempt)
+        try:
+            # An older binary can interpret an unknown subcommand as a goal.
+            for prefix, subcommand in (([], "scope"), (["scope"], "topology")):
+                code, raw = self.action_invoke([self.args.mars, *prefix, "--help"], timeout=2)
+                require(code == 0 and subcommand in advertised_commands(raw), "unsupported_topology",
+                        "Installed MARS does not advertise Scope topology.")
+            code, raw = self.action_invoke([
+                self.args.mars, "scope", "topology", "--repo", self.args.repo,
+                "--family", "o2", f"--run={native_id}", "--projection", "workbench",
+                "--max-nodes", str(MAX_TOPOLOGY_ROWS), "--json",
+            ], timeout=8)
+            require(code == 0, "topology_unavailable", "Native topology could not be read.")
+            try:
+                snapshot = decode(raw)
+                validate_topology(snapshot, native_id)
+            except (ValueError, RecursionError, Refusal):
+                raise Refusal("invalid_topology", "Native topology violates the Workbench projection.") from None
+            result = {"run_id": run_id, "native_run_id": native_id, "attempt": attempt, "topology": snapshot}
+            envelope = {"version": VERSION, "ok": True, "result": result, "capabilities": CAPABILITIES,
+                        "service_id": self.service_id}
+            require(len(canonical(envelope).encode()) + 1 <= MAX_BYTES, "output_limit",
+                    "Topology response exceeds the protocol byte limit.")
+            return result
+        finally:
+            require(self.topology_attempt(run_id, attempt) == native_id, "stale_attempt",
+                    "The owned native run attempt changed.")
+
     def dispatch(self, request):
         require(isinstance(request, dict) and type(request.get("version")) is int
                 and request["version"] == VERSION, "invalid_request", "Expected a version 1 JSON object.")
         # Compare before any mutation, admission, idempotency lookup, or host
         # command. Old clients may omit this; desktop mutations always include it.
-        self.service_id = self.service_identity()
         request = dict(request)
         expected = request.pop("expected_service_id", None)
+        command = request.get("command")
+        if command == "topology":
+            identity = self.store.read("service-identity.json", 1024)
+            require(identity is not None, "unknown_run", "This service has no established run state.")
+            self.service_id = self.service_identity_digest(identity)
+        else:
+            self.service_id = self.service_identity()
         require(expected is None or isinstance(expected, str)
                 and re.fullmatch(r"s-[0-9a-f]{64}", expected)
                 and expected == self.service_id,
                 "service_mismatch", "This request belongs to another verified service domain.")
-        command = request.get("command")
         require(isinstance(command, str) and command in (
             "start", "list", "status", "cancel", "correction", "answer", "questions",
-            "preview", "apply", "retry", "review", "inbox_scan", "inbox_revision"),
+            "preview", "apply", "retry", "review", "inbox_scan", "inbox_revision", "topology"),
                 "invalid_command", "Unknown command.")
         if command == "list":
             return self.listing(request)
         # Live identity probes precede locks; list never invokes a subprocess.
         self.binding["repository"] = repository(self.args.repo, self.args.github_repo)
+        if command == "topology":
+            return self.topology(request)
         if command in ("inbox_scan", "inbox_revision"):
             fields(request, {"project_path"} if command == "inbox_scan" else
                    {"project_path", "observation_id", "request_id"})
@@ -3014,7 +3207,7 @@ def main(argv=None, stdin=None, stdout=None):
         raw = (stdin or sys.stdin).read(MAX_BYTES + 1)
         require(len(raw.encode()) <= MAX_BYTES, "request_limit", "Request exceeds 1 MiB.")
         request = decode(raw)
-        service = Service(args)
+        service = Service(args, read_only=isinstance(request, dict) and request.get("command") == "topology")
         result = service.dispatch(request)
         response = {"version": VERSION, "ok": True, "result": result, "capabilities": CAPABILITIES}
         response["service_id"] = service.service_id

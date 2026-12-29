@@ -86,6 +86,7 @@ it('boots the real hash-router entry point and keeps Sessions and existing route
     expect(screen.getByRole('main')).toHaveFocus()
     expect(window.location.hash).toBe('#/sessions')
     for (const [label, path, heading] of [
+      ['Live Org', 'organization', 'Organization monitor'],
       ['Accounts', 'accounts', 'Accounts'],
       ['Providers', 'providers', 'Providers'],
       ['Relay', 'relay', 'Relay'],
