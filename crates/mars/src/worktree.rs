@@ -259,6 +259,11 @@ impl JournalSpec for ManagedSnapshotSpec {
     const MAX_INSTANCE_ID_BYTES: usize = 128;
 }
 
+/// Rollover interval for the authenticated managed-worktree snapshot journal.
+/// Keeping the active journal tail short bounds replay latency while holding
+/// `managed_worktrees.lock` under 16/32-way concurrent lifecycle traffic.
+const MANAGED_SNAPSHOT_ROLLOVER_INTERVAL: u64 = 32;
+
 impl SnapshotSpec for ManagedSnapshotSpec {
     const SNAPSHOT_FORMAT_VERSION: u32 = 1;
     const LOCATOR_DOMAIN: AuthenticationDomain =

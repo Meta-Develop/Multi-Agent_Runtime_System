@@ -973,7 +973,7 @@ impl ManagedWorktreeRegistryStore {
                 retired_leases,
             };
             self.verify_lock(lock)?;
-            if revision % 4_096 == 0 {
+            if revision % MANAGED_SNAPSHOT_ROLLOVER_INTERVAL == 0 {
                 let authenticator = repository_authenticator_key_only(&self.repo_path)?;
                 store = store.rollover(authenticator, revision, value)?;
             } else {
@@ -1270,7 +1270,7 @@ impl ManagedWorktreeRegistryStore {
         value.snapshot_revision = revision;
         value.retired_leases = queue;
         self.verify_lock(lock)?;
-        if revision % 4_096 == 0 {
+        if revision % MANAGED_SNAPSHOT_ROLLOVER_INTERVAL == 0 {
             let authenticator = repository_authenticator_key_only(&self.repo_path)?;
             store = store.rollover(authenticator, revision, value)?;
         } else {

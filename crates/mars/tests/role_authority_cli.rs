@@ -3,7 +3,9 @@ use git2::{IndexAddOption, Repository, Signature};
 use multi_agent_runtime_system::agent_lifecycle::{
     AgentLaunchMetadata, AgentListFilter, AgentRegistry,
 };
-use multi_agent_runtime_system::supervise::{admit_role_category, RoleCategory};
+use multi_agent_runtime_system::supervise::{
+    admit_role_category, bind_operator_prior_data, RoleCategory,
+};
 use serde_json::Value;
 use std::{
     fs,
@@ -55,10 +57,68 @@ fn codex_argv(model: &str) -> Vec<String> {
     ]
 }
 
+const TEST_PRIOR_DATA_RELATIVE_PATH: &str = "operator-priors-fixture.json";
+
+fn write_test_operator_prior_fixture(repo: &Path) -> Result<&'static str> {
+    let priors: Value =
+        serde_json::from_str(include_str!("fixtures/model-data/priors-fixture.json"))
+            .context("parse test priors fixture")?;
+    let capabilities: Value = serde_json::from_str(include_str!(
+        "fixtures/model-data/model-capabilities-fixture.json"
+    ))
+    .context("parse test capability fixture")?;
+    let selected_models = ["gpt-5.6-sol", "gpt-5.6-luna"];
+    let models: Vec<Value> = priors["models"]
+        .as_array()
+        .context("priors fixture models array")?
+        .iter()
+        .filter(|row| {
+            row.get("runtime").and_then(Value::as_str) == Some("codex")
+                && row
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|slug| selected_models.contains(&slug))
+        })
+        .cloned()
+        .collect();
+    let capability_models: Vec<Value> = capabilities["models"]
+        .as_array()
+        .context("capability fixture models array")?
+        .iter()
+        .filter(|row| {
+            row.get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|slug| selected_models.contains(&slug))
+        })
+        .cloned()
+        .collect();
+    let snapshot = serde_json::json!({
+        "schema_version": 1,
+        "dataset_id": priors["dataset_id"],
+        "revision": priors["revision"],
+        "published_on": priors["published_on"],
+        "models": models,
+        "capability_policy": {
+            "id": capabilities["id"],
+            "version": capabilities["version"],
+            "source": capabilities["source"],
+            "models": capability_models,
+        }
+    });
+    fs::write(
+        repo.join(TEST_PRIOR_DATA_RELATIVE_PATH),
+        serde_json::to_vec_pretty(&snapshot)?,
+    )
+    .context("write test operator prior snapshot")?;
+    Ok(TEST_PRIOR_DATA_RELATIVE_PATH)
+}
+
 #[test]
 fn agents_list_exposes_launch_time_authority_binding() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     Repository::init(temp.path()).context("init repository")?;
+    let prior_data = write_test_operator_prior_fixture(temp.path())?;
+    let _priors = bind_operator_prior_data(temp.path(), prior_data)?;
     let registry = AgentRegistry::open(temp.path())?;
     let child = SleepChild::spawn()?;
     registry.register(
@@ -76,6 +136,8 @@ fn agents_list_exposes_launch_time_authority_binding() -> Result<()> {
             temp.path().to_str().context("repo path utf8")?,
             "--run-id",
             "authority-run",
+            "--prior-data",
+            prior_data,
             "--json",
         ])
         .output()
@@ -103,6 +165,26 @@ fn lifecycle_refuses_luna_for_coordinator_and_auditor_authority() -> Result<()> 
     let temp = TempDir::new().context("tempdir")?;
     Repository::init(temp.path()).context("init repository")?;
     let registry = AgentRegistry::open(temp.path())?;
+
+    // Without an operator capability policy, unknown models fail closed.
+    {
+        let child = SleepChild::spawn()?;
+        let unconfigured_error = registry
+            .register(
+                &AgentLaunchMetadata::new(temp.path(), "auditor", "weak-run", "auditor")?,
+                child.0.id(),
+                codex_argv("gpt-5.6-luna"),
+            )
+            .expect_err("model without trusted capability policy must fail closed");
+        let unconfigured_message = format!("{unconfigured_error:#}");
+        assert!(
+            unconfigured_message.contains("has no trusted capability policy"),
+            "{unconfigured_message}"
+        );
+    }
+
+    let prior_data = write_test_operator_prior_fixture(temp.path())?;
+    let _priors = bind_operator_prior_data(temp.path(), prior_data)?;
 
     for role in ["child_orchestrator", "auditor"] {
         let child = SleepChild::spawn()?;
@@ -235,7 +317,21 @@ fn fake_goal_launch_returns_automatic_authority_and_derived_shape() -> Result<()
 }
 
 #[test]
-fn fake_autopilot_refuses_luna_delegation_before_supervisor_dispatch() {
+fn fake_autopilot_refuses_luna_delegation_before_supervisor_dispatch() -> Result<()> {
+    // Shipped empty baseline fails closed without operator capability evidence.
+    let unconfigured =
+        admit_role_category(RoleCategory::DelegatingCoordinator, Some("gpt-5.6-luna"))
+            .expect_err("unclassified model must fail closed for delegating coordinator");
+    assert!(
+        format!("{unconfigured:#}").contains("has no trusted capability policy"),
+        "{unconfigured:#}"
+    );
+
+    let temp = TempDir::new().context("tempdir")?;
+    Repository::init(temp.path()).context("init repository")?;
+    let prior_data = write_test_operator_prior_fixture(temp.path())?;
+    let _priors = bind_operator_prior_data(temp.path(), prior_data)?;
+
     let error = admit_role_category(RoleCategory::DelegatingCoordinator, Some("gpt-5.6-luna"))
         .expect_err("luna must not receive delegating coordinator authority");
     let message = format!("{error:#}");
@@ -245,10 +341,25 @@ fn fake_autopilot_refuses_luna_delegation_before_supervisor_dispatch() {
                 || message.contains("cannot hold")),
         "{message}"
     );
+    Ok(())
 }
 
 #[test]
-fn fake_autopilot_refuses_luna_auditor_before_supervisor_dispatch() {
+fn fake_autopilot_refuses_luna_auditor_before_supervisor_dispatch() -> Result<()> {
+    // Shipped empty baseline fails closed without operator capability evidence.
+    let unconfigured =
+        admit_role_category(RoleCategory::ReadOnlyReviewAuditor, Some("gpt-5.6-luna"))
+            .expect_err("unclassified model must fail closed for review auditor");
+    assert!(
+        format!("{unconfigured:#}").contains("has no trusted capability policy"),
+        "{unconfigured:#}"
+    );
+
+    let temp = TempDir::new().context("tempdir")?;
+    Repository::init(temp.path()).context("init repository")?;
+    let prior_data = write_test_operator_prior_fixture(temp.path())?;
+    let _priors = bind_operator_prior_data(temp.path(), prior_data)?;
+
     let error = admit_role_category(RoleCategory::ReadOnlyReviewAuditor, Some("gpt-5.6-luna"))
         .expect_err("luna must not receive review auditor authority");
     let message = format!("{error:#}");
@@ -259,6 +370,7 @@ fn fake_autopilot_refuses_luna_auditor_before_supervisor_dispatch() {
                 || message.contains("below floor")),
         "{message}"
     );
+    Ok(())
 }
 
 #[test]

@@ -1036,8 +1036,16 @@
             let branch = checked_out_lane.branch.clone();
             move || {
                 let r = crate::git_repository::open(&repo_path).expect("reopen repo");
-                r.set_head(&format!("refs/heads/{branch}"))
-                    .expect("point primary HEAD at retiring branch");
+                // Use symbolic HEAD update (like `git checkout --ignore-other-worktrees`)
+                // because libgit2's `set_head` refuses to target a branch already
+                // checked out in a linked worktree.
+                r.reference_symbolic(
+                    "HEAD",
+                    &format!("refs/heads/{branch}"),
+                    true,
+                    "simulate primary HEAD pointing at retiring branch",
+                )
+                .expect("point primary HEAD at retiring branch");
             }
         });
         let outcome = manager
@@ -1046,7 +1054,7 @@
                 integration_ref: None,
             })
             .expect("retire_run_lane must preserve when branch checked out elsewhere");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD to main");
         assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
         assert_eq!(
@@ -1225,12 +1233,20 @@
             .expect("create explicit-branch-guard");
 
         // Part A: Checked out in primary before `remove(..., true, true)` starts -> rejected before quarantine.
-        repo.set_head(&format!("refs/heads/{}", lane.branch))
-            .expect("point primary HEAD at lane branch");
+        // Use symbolic HEAD update (like `git checkout --ignore-other-worktrees`)
+        // because libgit2's `set_head` refuses to target a branch already
+        // checked out in a linked worktree.
+        repo.reference_symbolic(
+            "HEAD",
+            &format!("refs/heads/{}", lane.branch),
+            true,
+            "simulate primary HEAD pointing at lane branch",
+        )
+        .expect("point primary HEAD at lane branch");
         let pre_err = manager
             .remove(&lane.name, true, true)
             .expect_err("explicit remove must refuse deleting branch checked out in primary");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD");
         assert!(
             pre_err.to_string().contains("primary worktree"),
@@ -1246,14 +1262,19 @@
             let branch = lane.branch.clone();
             move || {
                 let r = crate::git_repository::open(&repo_path).expect("reopen repo");
-                r.set_head(&format!("refs/heads/{branch}"))
-                    .expect("point primary HEAD at lane branch during off-lock gap");
+                r.reference_symbolic(
+                    "HEAD",
+                    &format!("refs/heads/{branch}"),
+                    true,
+                    "simulate primary HEAD pointing at lane branch during off-lock gap",
+                )
+                .expect("point primary HEAD at lane branch during off-lock gap");
             }
         });
         let phase2_err = manager
             .remove(&lane.name, true, true)
             .expect_err("explicit remove Phase 2 must refuse deleting branch checked out in primary");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD");
         assert!(
             phase2_err.to_string().contains("primary worktree"),
