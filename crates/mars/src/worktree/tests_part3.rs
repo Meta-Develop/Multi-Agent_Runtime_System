@@ -1036,8 +1036,16 @@
             let branch = checked_out_lane.branch.clone();
             move || {
                 let r = crate::git_repository::open(&repo_path).expect("reopen repo");
-                r.set_head(&format!("refs/heads/{branch}"))
-                    .expect("point primary HEAD at retiring branch");
+                // Use symbolic HEAD update (like `git checkout --ignore-other-worktrees`)
+                // because libgit2's `set_head` refuses to target a branch already
+                // checked out in a linked worktree.
+                r.reference_symbolic(
+                    "HEAD",
+                    &format!("refs/heads/{branch}"),
+                    true,
+                    "simulate primary HEAD pointing at retiring branch",
+                )
+                .expect("point primary HEAD at retiring branch");
             }
         });
         let outcome = manager
@@ -1046,7 +1054,7 @@
                 integration_ref: None,
             })
             .expect("retire_run_lane must preserve when branch checked out elsewhere");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD to main");
         assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
         assert_eq!(
@@ -1225,12 +1233,20 @@
             .expect("create explicit-branch-guard");
 
         // Part A: Checked out in primary before `remove(..., true, true)` starts -> rejected before quarantine.
-        repo.set_head(&format!("refs/heads/{}", lane.branch))
-            .expect("point primary HEAD at lane branch");
+        // Use symbolic HEAD update (like `git checkout --ignore-other-worktrees`)
+        // because libgit2's `set_head` refuses to target a branch already
+        // checked out in a linked worktree.
+        repo.reference_symbolic(
+            "HEAD",
+            &format!("refs/heads/{}", lane.branch),
+            true,
+            "simulate primary HEAD pointing at lane branch",
+        )
+        .expect("point primary HEAD at lane branch");
         let pre_err = manager
             .remove(&lane.name, true, true)
             .expect_err("explicit remove must refuse deleting branch checked out in primary");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD");
         assert!(
             pre_err.to_string().contains("primary worktree"),
@@ -1246,14 +1262,19 @@
             let branch = lane.branch.clone();
             move || {
                 let r = crate::git_repository::open(&repo_path).expect("reopen repo");
-                r.set_head(&format!("refs/heads/{branch}"))
-                    .expect("point primary HEAD at lane branch during off-lock gap");
+                r.reference_symbolic(
+                    "HEAD",
+                    &format!("refs/heads/{branch}"),
+                    true,
+                    "simulate primary HEAD pointing at lane branch during off-lock gap",
+                )
+                .expect("point primary HEAD at lane branch during off-lock gap");
             }
         });
         let phase2_err = manager
             .remove(&lane.name, true, true)
             .expect_err("explicit remove Phase 2 must refuse deleting branch checked out in primary");
-        repo.set_head("refs/heads/main")
+        repo.reference_symbolic("HEAD", "refs/heads/main", true, "restore primary HEAD")
             .expect("restore primary HEAD");
         assert!(
             phase2_err.to_string().contains("primary worktree"),
@@ -1263,4 +1284,78 @@
             repo.find_branch(&lane.branch, BranchType::Local).is_ok(),
             "branch checked out in primary must be preserved"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_snapshot_rollover_interval_and_registry_lock_cache_preserve_invariants() {
+        assert_eq!(MANAGED_SNAPSHOT_MAX_RECORDS, 4_096);
+        assert_eq!(
+            MANAGED_SNAPSHOT_MAX_RECORDS,
+            ManagedSnapshotSpec::MAX_RECORDS as u64
+        );
+        assert_eq!(
+            (ManagedSnapshotSpec::MAX_PHYSICAL_INSTANCES as u64) * MANAGED_SNAPSHOT_MAX_RECORDS,
+            528_384
+        );
+
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let store = ManagedWorktreeRegistryStore::open(&repo).expect("open store");
+        let lock = store.lock().expect("acquire managed_worktrees.lock");
+
+        assert!(lock.cached_active_incarnation("lane-a").is_none());
+        let empty = store.empty_registry();
+        assert!(lock.cached_registry_matches(&empty).is_none());
+
+        let mut incarnations = BTreeMap::new();
+        incarnations.insert(
+            "lane-a".to_string(),
+            ManagedIncarnation {
+                generation: 3,
+                nonce: "a".repeat(64),
+                active: true,
+            },
+        );
+        incarnations.insert(
+            "lane-inactive".to_string(),
+            ManagedIncarnation {
+                generation: 1,
+                nonce: "b".repeat(64),
+                active: false,
+            },
+        );
+        lock.set_verified_cache(&empty, &incarnations);
+        assert_eq!(lock.cached_registry_matches(&empty), Some(true));
+        let mut mutated = empty.clone();
+        mutated.checksum = "tampered".to_string();
+        assert_eq!(lock.cached_registry_matches(&mutated), Some(false));
+        assert_eq!(
+            lock.cached_active_incarnation("lane-a")
+                .expect("cache populated")
+                .expect("lane-a active")
+                .generation,
+            3
+        );
+        assert_eq!(
+            lock.cached_active_incarnation("lane-inactive"),
+            Some(None),
+            "inactive incarnation must not be returned as active"
+        );
+        assert_eq!(lock.cached_active_incarnation("lane-missing"), Some(None));
+
+        // verify_authenticated_registry still verifies the live lock and rejects stale in-memory registries.
+        store
+            .verify_authenticated_registry(&lock, &empty)
+            .expect("matching cached registry passes");
+        let err = store
+            .verify_authenticated_registry(&lock, &mutated)
+            .expect_err("mutated registry must fail closed");
+        assert!(err.to_string().contains("changed since"));
+
+        lock.clear_verified_cache();
+        assert!(lock.cached_registry_matches(&empty).is_none());
+        assert!(lock.cached_active_incarnation("lane-a").is_none());
     }

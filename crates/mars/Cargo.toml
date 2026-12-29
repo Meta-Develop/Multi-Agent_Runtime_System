@@ -34,6 +34,7 @@ harness = false
 
 [dependencies]
 anyhow = "1.0.103"
+base64 = "0.22"
 boon = { version = "=0.6.1", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
@@ -60,10 +61,6 @@ coding_agent_manager_lib = { path = "../account-manager", package = "coding-agen
 [target.'cfg(target_os = "linux")'.dependencies]
 # Already used by git2; expose its fixed-buffer decoder for untrusted binary patches.
 libz-sys = { version = "1.1.33", default-features = false }
-
-[target.'cfg(unix)'.dependencies]
-base64 = "0.22"
-libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -3105,6 +3105,49 @@
               "blocking": {
                 "type": "boolean"
               },
+              "breaking_change": {
+                "additionalProperties": false,
+                "description": "Structured core_breaking_change specification (allowed only when kind is core_breaking_change).",
+                "properties": {
+                  "interface_symbols": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "max_dependents": {
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "migration_rationale": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "target_files": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "targeted_patch": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "migration_rationale",
+                  "target_files",
+                  "interface_symbols"
+                ],
+                "type": "object"
+              },
               "evidence": {
                 "items": {
                   "type": "string"
@@ -3116,6 +3159,7 @@
                   "new_domain_needed",
                   "scope_expansion",
                   "architecture_conflict",
+                  "core_breaking_change",
                   "human_decision_required"
                 ],
                 "type": "string"
@@ -8596,6 +8640,49 @@
                       "blocking": {
                         "type": "boolean"
                       },
+                      "breaking_change": {
+                        "additionalProperties": false,
+                        "description": "Structured core_breaking_change specification (allowed only when kind is core_breaking_change).",
+                        "properties": {
+                          "interface_symbols": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "maxItems": 16,
+                            "minItems": 1,
+                            "type": "array"
+                          },
+                          "max_dependents": {
+                            "maximum": 16,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "migration_rationale": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "target_files": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "maxItems": 16,
+                            "minItems": 1,
+                            "type": "array"
+                          },
+                          "targeted_patch": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "migration_rationale",
+                          "target_files",
+                          "interface_symbols"
+                        ],
+                        "type": "object"
+                      },
                       "evidence": {
                         "items": {
                           "type": "string"
@@ -8607,6 +8694,7 @@
                           "new_domain_needed",
                           "scope_expansion",
                           "architecture_conflict",
+                          "core_breaking_change",
                           "human_decision_required"
                         ],
                         "type": "string"
@@ -10687,6 +10775,49 @@
                 "blocking": {
                   "type": "boolean"
                 },
+                "breaking_change": {
+                  "additionalProperties": false,
+                  "description": "Structured core_breaking_change specification (allowed only when kind is core_breaking_change).",
+                  "properties": {
+                    "interface_symbols": {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 16,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "max_dependents": {
+                      "maximum": 16,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "migration_rationale": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "target_files": {
+                      "items": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 16,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "targeted_patch": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "migration_rationale",
+                    "target_files",
+                    "interface_symbols"
+                  ],
+                  "type": "object"
+                },
                 "evidence": {
                   "items": {
                     "type": "string"
@@ -10698,6 +10829,7 @@
                     "new_domain_needed",
                     "scope_expansion",
                     "architecture_conflict",
+                    "core_breaking_change",
                     "human_decision_required"
                   ],
                   "type": "string"
@@ -16399,6 +16531,49 @@
                       "blocking": {
                         "type": "boolean"
                       },
+                      "breaking_change": {
+                        "additionalProperties": false,
+                        "description": "Structured core_breaking_change specification (allowed only when kind is core_breaking_change).",
+                        "properties": {
+                          "interface_symbols": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "maxItems": 16,
+                            "minItems": 1,
+                            "type": "array"
+                          },
+                          "max_dependents": {
+                            "maximum": 16,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "migration_rationale": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "target_files": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "maxItems": 16,
+                            "minItems": 1,
+                            "type": "array"
+                          },
+                          "targeted_patch": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "migration_rationale",
+                          "target_files",
+                          "interface_symbols"
+                        ],
+                        "type": "object"
+                      },
                       "evidence": {
                         "items": {
                           "type": "string"
@@ -16410,6 +16585,7 @@
                           "new_domain_needed",
                           "scope_expansion",
                           "architecture_conflict",
+                          "core_breaking_change",
                           "human_decision_required"
                         ],
                         "type": "string"
@@ -19433,7 +19609,27 @@
                                   "minimum": 0,
                                   "type": "integer"
                                 },
+                                "amplification_samples": {
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
                                 "blocked": {
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "downstream_churn_count": {
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "downstream_conflict_count": {
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "downstream_retry_count": {
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "downstream_worker_cost_microunits": {
                                   "minimum": 0,
                                   "type": "integer"
                                 },
@@ -19452,6 +19648,17 @@
                                 "matching_attempts": {
                                   "minimum": 0,
                                   "type": "integer"
+                                },
+                                "mean_amplification_ratio_bp": {
+                                  "oneOf": [
+                                    {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 },
                                 "quality_attempts": {
                                   "minimum": 0,
@@ -19820,6 +20027,10 @@
                                       "type": "integer"
                                     },
                                     "degrade_cost_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "downstream_amplification_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
@@ -21569,6 +21780,71 @@
                             "items": {
                               "additionalProperties": false,
                               "properties": {
+                                "amplification": {
+                                  "oneOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "amplification_ratio_bp": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "churn_count": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "conflict_count": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "downstream_worker_cost_microunits": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "downstream_worker_tokens": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "parent_review_outcome": {
+                                          "oneOf": [
+                                            {
+                                              "enum": [
+                                                "accepted",
+                                                "rejected",
+                                                "blocked"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        },
+                                        "planner_tokens": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        },
+                                        "retry_count": {
+                                          "minimum": 0,
+                                          "type": "integer"
+                                        }
+                                      },
+                                      "required": [
+                                        "planner_tokens",
+                                        "downstream_worker_tokens",
+                                        "downstream_worker_cost_microunits",
+                                        "retry_count",
+                                        "churn_count",
+                                        "conflict_count",
+                                        "amplification_ratio_bp"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "assignment_shape_identity": {
                                   "additionalProperties": false,
                                   "properties": {
