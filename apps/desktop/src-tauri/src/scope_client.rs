@@ -1161,6 +1161,11 @@ fn list_running_lima_instances(limactl: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
+    instances.sort_by_key(|name| match name.as_str() {
+        "mars-runtime" => 0u8,
+        "mars-linux" => 1u8,
+        _ => 2u8,
+    });
     Ok(instances)
 }
 

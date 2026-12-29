@@ -20,8 +20,8 @@ fn healthy_macos() -> MacOsObservations {
     MacOsObservations {
         git: Ok("/usr/bin/git".into()),
         limactl: Presence::Present("/opt/homebrew/bin/limactl".into()),
-        vm_name: "mars-linux".into(),
-        vm_record: Presence::Present("/Users/example/.lima/mars-linux/lima.yaml".into()),
+        vm_name: "mars-runtime".into(),
+        vm_record: Presence::Present("/Users/example/.lima/mars-runtime/lima.yaml".into()),
         vm_running_hint: Presence::Absent,
         providers: vec![
             ("codex", Presence::Absent),
@@ -312,11 +312,49 @@ fn observations_are_bounded_and_control_free() {
 
 #[test]
 fn lima_vm_names_follow_the_bridge_rules() {
-    assert_eq!(lima_vm_name(None), "mars-linux");
+    assert_eq!(lima_vm_name(None), "mars-runtime");
+    assert_eq!(lima_vm_name(Some("mars-linux")), "mars-linux");
     assert_eq!(lima_vm_name(Some("custom-vm.1")), "custom-vm.1");
     for invalid in ["", "-vm", "../vm", "vm name", &"v".repeat(129)] {
-        assert_eq!(lima_vm_name(Some(invalid)), "mars-linux", "{invalid}");
+        assert_eq!(lima_vm_name(Some(invalid)), "mars-runtime", "{invalid}");
     }
+}
+
+#[test]
+fn resolve_macos_lima_instance_prefers_mars_runtime_and_detects_legacy_mars_linux() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lima_home = dir.path();
+
+    // Neither exists -> mars-runtime Absent.
+    let (name, record, _) = resolve_macos_lima_instance(None, Some(lima_home));
+    assert_eq!(name, "mars-runtime");
+    assert_eq!(record, Presence::Absent);
+
+    // Only legacy mars-linux exists -> auto-detects mars-linux.
+    let legacy_dir = lima_home.join("mars-linux");
+    std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+    std::fs::write(legacy_dir.join("lima.yaml"), "mounts: []\n").expect("write legacy yaml");
+    let (name, record, _) = resolve_macos_lima_instance(None, Some(lima_home));
+    assert_eq!(name, "mars-linux");
+    assert!(matches!(record, Presence::Present(_)));
+
+    // Explicit MARS_LIMA_VM=mars-runtime does NOT fall back to mars-linux.
+    let (name, record, _) = resolve_macos_lima_instance(Some("mars-runtime"), Some(lima_home));
+    assert_eq!(name, "mars-runtime");
+    assert_eq!(record, Presence::Absent);
+
+    // When both mars-runtime and mars-linux exist, mars-runtime wins when unset.
+    let rt_dir = lima_home.join("mars-runtime");
+    std::fs::create_dir_all(&rt_dir).expect("create runtime dir");
+    std::fs::write(rt_dir.join("lima.yaml"), "mounts: []\n").expect("write runtime yaml");
+    let (name, record, _) = resolve_macos_lima_instance(None, Some(lima_home));
+    assert_eq!(name, "mars-runtime");
+    assert!(matches!(record, Presence::Present(_)));
+
+    // Explicit MARS_LIMA_VM=mars-linux still selects mars-linux when both exist.
+    let (name, record, _) = resolve_macos_lima_instance(Some("mars-linux"), Some(lima_home));
+    assert_eq!(name, "mars-linux");
+    assert!(matches!(record, Presence::Present(_)));
 }
 
 fn unmet_linux() -> DetectionReport {

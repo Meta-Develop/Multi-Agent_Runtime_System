@@ -32,6 +32,8 @@ EXPLICIT_COMMANDS = FLAT_COMMANDS | frozenset((
 ))
 
 GUEST_LOCAL_PERSISTENT_FSTYPES = frozenset(('ext4', 'xfs', 'btrfs'))
+DEFAULT_VM_NAME = 'mars-runtime'
+LEGACY_VM_NAME = 'mars-linux'
 FORBIDDEN_MACOS_SHARE_PREFIXES = ('/Users', '/mnt/mac', '/Volumes')
 FORBIDDEN_SHARE_FSTYPES = frozenset(('virtiofs', '9p', 'fuse.sshfs', 'vboxsf', 'cifs', 'nfs', 'nfs4'))
 TRANSIENT_ROOT_SEGMENTS = frozenset(('run', 'tmp', 'dev', 'proc', 'sys'))
@@ -64,6 +66,36 @@ def validate_vm_name(value):
     require(clean_text(value) and bool(VM_NAME_RE.fullmatch(value)),
             'An explicit, simple Lima VM name is required')
     return value
+
+
+def resolve_vm_name(explicit_vm, env=None, lock_dir=None):
+    """Resolve the target Lima VM name with backwards-compatible mars-linux fallback.
+
+    Precedence:
+    1. Explicit --vm flag (never falls back).
+    2. Explicit non-empty MARS_LIMA_VM environment variable (never falls back).
+    3. Default 'mars-runtime', falling back to an existing 'mars-linux' VM when
+       'mars-runtime' has no ownership record/markers in lock_dir and
+       'mars-linux.vm-record' is present.
+    """
+    if explicit_vm is not None:
+        return validate_vm_name(explicit_vm)
+    source = os.environ if env is None else env
+    env_vm = source.get('MARS_LIMA_VM')
+    if env_vm is not None and env_vm.strip():
+        return validate_vm_name(env_vm)
+    if lock_dir is not None:
+        default_present = any(
+            os.path.lexists(path) for path in (
+                vm_record_path(lock_dir, DEFAULT_VM_NAME),
+                vm_creating_path(lock_dir, DEFAULT_VM_NAME),
+                vm_active_path(lock_dir, DEFAULT_VM_NAME),
+            )
+        )
+        legacy_present = os.path.lexists(vm_record_path(lock_dir, LEGACY_VM_NAME))
+        if not default_present and legacy_present:
+            return LEGACY_VM_NAME
+    return DEFAULT_VM_NAME
 
 
 def is_macos_share_path(path):
@@ -975,8 +1007,9 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
     arguments = argv[separator + 1:]
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--vm', default='mars-linux',
-                        help='Explicit Lima VM name (default: mars-linux)')
+    parser.add_argument('--vm', default=None,
+                        help=f'Explicit Lima VM name (default: {DEFAULT_VM_NAME}, or existing '
+                             f'{LEGACY_VM_NAME} if present; also honors MARS_LIMA_VM)')
     parser.add_argument('--repo', required=True,
                         help='Guest-private absolute Linux repository path')
     parser.add_argument('--macos-mars',
@@ -997,7 +1030,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
     args = parser.parse_args(argv[:separator])
 
     try:
-        vm = validate_vm_name(args.vm)
+        vm = resolve_vm_name(args.vm, env)
         repo = linux_private_path(args.repo, '--repo', persistent=True)
         macos_mars = executable(args.macos_mars) if args.macos_mars else None
         guest_mars = executable(args.guest_mars) if args.guest_mars else None
@@ -1049,6 +1082,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
         lock_dir = args.lock_dir or env.get('HOME') or os.path.expanduser('~')
         require(clean_text(lock_dir) and os.path.isdir(lock_dir),
                 'Host lock directory must exist')
+        vm = resolve_vm_name(args.vm, env, lock_dir=lock_dir)
 
         with lock_manager(lock_dir, vm, exclusive=not read_only_low_load):
             creating_marker = vm_creating_path(lock_dir, vm)

@@ -30,6 +30,8 @@ except ImportError:  # pragma: no cover - non-POSIX hosts running offline tests
 
 
 CREATED_BY = 'mars-macos-setup'
+DEFAULT_VM_NAME = 'mars-runtime'
+LEGACY_VM_NAME = 'mars-linux'
 BUNDLE_TRANSFER_TIMEOUT_SECONDS = 300
 GUEST_LOCAL_PERSISTENT_FSTYPES = frozenset(('ext4', 'xfs', 'btrfs'))
 FORBIDDEN_MACOS_SHARE_PREFIXES = ('/Users', '/mnt/mac', '/Volumes')
@@ -76,6 +78,41 @@ def validate_vm_name(value):
     require(clean_text(value) and bool(VM_NAME_RE.fullmatch(value)),
             'An explicit, simple Lima VM name is required')
     return value
+
+
+def resolve_vm_name(explicit_vm, env=None, home_dir=None, existing_vms=None):
+    """Resolve the target Lima VM name with backwards-compatible mars-linux fallback.
+
+    Precedence:
+    1. Explicit --vm flag (never falls back).
+    2. Explicit non-empty MARS_LIMA_VM environment variable (never falls back).
+    3. Default 'mars-runtime', falling back to an existing 'mars-linux' VM when
+       'mars-runtime' is absent and 'mars-linux' is present in existing_vms or
+       via its host ownership record.
+    """
+    if explicit_vm is not None:
+        return validate_vm_name(explicit_vm)
+    source = os.environ if env is None else env
+    env_vm = source.get('MARS_LIMA_VM')
+    if env_vm is not None and env_vm.strip():
+        return validate_vm_name(env_vm)
+    if existing_vms is not None or home_dir is not None:
+        vms = set(existing_vms or ())
+        default_present = DEFAULT_VM_NAME in vms or (
+            home_dir is not None and any(
+                os.path.lexists(path) for path in (
+                    vm_record_path(home_dir, DEFAULT_VM_NAME),
+                    vm_creating_path(home_dir, DEFAULT_VM_NAME),
+                    vm_active_path(home_dir, DEFAULT_VM_NAME),
+                )
+            )
+        )
+        legacy_present = LEGACY_VM_NAME in vms or (
+            home_dir is not None and os.path.lexists(vm_record_path(home_dir, LEGACY_VM_NAME))
+        )
+        if not default_present and legacy_present:
+            return LEGACY_VM_NAME
+    return DEFAULT_VM_NAME
 
 
 def is_macos_share_path(path):
@@ -1805,8 +1842,9 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
     env = os.environ if env is None else env
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--vm', default='mars-linux',
-                        help='Lima VM name (default: mars-linux)')
+    parser.add_argument('--vm', default=None,
+                        help=f'Lima VM name (default: {DEFAULT_VM_NAME}, or existing '
+                             f'{LEGACY_VM_NAME} if present; also honors MARS_LIMA_VM)')
     parser.add_argument('--cpus', type=int, default=4)
     parser.add_argument('--memory', default=None,
                         help='VM memory ceiling for new VMs (default: 25%% of host RAM clamped to 8..16GiB)')
@@ -1828,7 +1866,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
     args = parser.parse_args(argv)
 
     try:
-        vm = validate_vm_name(args.vm)
+        vm = resolve_vm_name(args.vm, env)
         memory = args.memory if args.memory is not None else default_vm_memory_gib()
         yaml_text = generate_lima_yaml(args.cpus, memory, args.disk, args.image)
         home_dir = args.home_dir or env.get('HOME') or os.path.expanduser('~')
@@ -1865,6 +1903,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             limactl_path = which('limactl')
             brew_path = which('brew')
             vms = list_lima_vms(run) if limactl_path else []
+            vm = resolve_vm_name(args.vm, env, home_dir=home_dir, existing_vms=vms)
             vm_exists = vm in vms
             record_path = vm_record_path(home_dir, vm)
             report = {
@@ -1893,6 +1932,10 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
         require(os.path.isdir(home_dir), 'Host home directory must exist')
         require(which('limactl') is not None,
                 'limactl is required on PATH; install Lima (e.g. `brew install lima`) first')
+
+        if args.vm is None and not (env.get('MARS_LIMA_VM') or '').strip():
+            vm = resolve_vm_name(
+                None, env, home_dir=home_dir, existing_vms=list_lima_vms(run))
 
         expected_revision, toolchain_channel = resolve_source_revision_and_toolchain(
             args.mars_source, run)

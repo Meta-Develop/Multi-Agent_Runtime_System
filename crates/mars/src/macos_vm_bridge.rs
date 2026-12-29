@@ -3,7 +3,8 @@
 //! macOS has no reviewed native writable containment profile. When a user or
 //! agent invokes Linux-bound MARS commands (`doctor`, `run`, `plan`, `consult`,
 //! `review`, `status`, `collect`, `resume`, `re-audit`, `agents`, etc.) on
-//! macOS and a configured Lima Linux VM (`MARS_LIMA_VM`, default `mars-linux`)
+//! macOS and a configured Lima Linux VM (`MARS_LIMA_VM`, default `mars-runtime`,
+//! with backwards-compatible fallback to existing `mars-linux` when unset)
 //! exists, this bridge:
 //! 1. Normalizes CLI arguments through `route_literal_instruction_args` first,
 //!    then parses flags with a single value-aware scanner that treats literal
@@ -32,6 +33,14 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(any(target_os = "macos", test))]
 mod candidate;
+
+/// Default MARS-managed Lima Linux VM name (unified with Windows WSL2 `mars-runtime`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const DEFAULT_LIMA_VM_NAME: &str = "mars-runtime";
+
+/// Legacy macOS Lima VM name retained for backwards-compatible auto-detection.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const LEGACY_LIMA_VM_NAME: &str = "mars-linux";
 
 /// Subcommands that require the Linux systemd/cgroup containment backend.
 const BRIDGED_SUBCOMMANDS: &[&str] = &[
@@ -617,8 +626,9 @@ pub fn maybe_bridge_to_lima(_normalized_args: &[OsString]) -> anyhow::Result<Opt
 }
 
 /// On macOS, transparently bridge Linux-bound MARS commands into the configured
-/// Lima Linux VM (`MARS_LIMA_VM`, default `mars-linux`) with kernel-enforced
-/// refcounted start/stop leases and serialized private guest-native candidates.
+/// Lima Linux VM (`MARS_LIMA_VM`, default `mars-runtime`, falling back to an
+/// existing `mars-linux` VM when unset) with kernel-enforced refcounted
+/// start/stop leases and serialized private guest-native candidates.
 #[cfg(target_os = "macos")]
 pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Option<i32>> {
     if matches!(
@@ -633,22 +643,16 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
     let Some(limactl) = find_limactl() else {
         return Ok(None);
     };
-    let vm_name = std::env::var("MARS_LIMA_VM")
+    let explicit_vm = std::env::var("MARS_LIMA_VM")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "mars-linux".to_string());
-    anyhow::ensure!(
-        vm_name.len() <= 128
-            && vm_name
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && vm_name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
-        "MARS_LIMA_VM must name a Lima instance"
-    );
-    let Some(mut vm_info) = inspect_lima_vm(&limactl, &vm_name)? else {
+        .filter(|v| !v.trim().is_empty());
+    if let Some(name) = explicit_vm.as_deref() {
+        anyhow::ensure!(
+            is_valid_lima_vm_name(name),
+            "MARS_LIMA_VM must name a Lima instance"
+        );
+    }
+    let Some((vm_name, mut vm_info)) = inspect_lima_vm(&limactl, explicit_vm.as_deref())? else {
         return Ok(None);
     };
 
@@ -1009,9 +1013,97 @@ fn run_child_preserving_drop(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LimaVmInfo {
     guest_home: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_lima_vm_name(vm_name: &str) -> bool {
+    (1..=128).contains(&vm_name.len())
+        && vm_name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && vm_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lima_vm_entry(value: &serde_json::Value) -> anyhow::Result<LimaVmInfo> {
+    let config = value
+        .get("config")
+        .ok_or_else(|| anyhow::anyhow!("Lima did not report the VM configuration"))?;
+    let mounts_empty = match config.get("mounts") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(mounts)) => mounts.is_empty(),
+        _ => false,
+    };
+    anyhow::ensure!(
+        mounts_empty
+            && config
+                .pointer("/ssh/forwardAgent")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
+        "Lima bridge requires a VM with no host mounts and SSH agent forwarding disabled"
+    );
+    let guest_home = value
+        .pointer("/config/user/home")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_string);
+    Ok(LimaVmInfo { guest_home })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_lima_vm_from_list_json(
+    stdout: &str,
+    explicit_vm: Option<&str>,
+) -> anyhow::Result<Option<(String, LimaVmInfo)>> {
+    let explicit = explicit_vm.filter(|v| !v.trim().is_empty());
+    if let Some(target) = explicit {
+        anyhow::ensure!(
+            is_valid_lima_vm_name(target),
+            "MARS_LIMA_VM must name a Lima instance"
+        );
+        for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value.get("name").and_then(|v| v.as_str()) == Some(target) {
+                return Ok(Some((target.to_string(), parse_lima_vm_entry(&value)?)));
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut default_entry: Option<serde_json::Value> = None;
+    let mut legacy_entry: Option<serde_json::Value> = None;
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("name").and_then(|v| v.as_str()) {
+            Some(DEFAULT_LIMA_VM_NAME) if default_entry.is_none() => default_entry = Some(value),
+            Some(LEGACY_LIMA_VM_NAME) if legacy_entry.is_none() => legacy_entry = Some(value),
+            _ => {}
+        }
+    }
+    if let Some(entry) = default_entry {
+        return Ok(Some((
+            DEFAULT_LIMA_VM_NAME.to_string(),
+            parse_lima_vm_entry(&entry)?,
+        )));
+    }
+    if let Some(entry) = legacy_entry {
+        return Ok(Some((
+            LEGACY_LIMA_VM_NAME.to_string(),
+            parse_lima_vm_entry(&entry)?,
+        )));
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -1032,7 +1124,10 @@ fn find_limactl() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_lima_vm(limactl: &Path, vm_name: &str) -> anyhow::Result<Option<LimaVmInfo>> {
+fn inspect_lima_vm(
+    limactl: &Path,
+    explicit_vm: Option<&str>,
+) -> anyhow::Result<Option<(String, LimaVmInfo)>> {
     let output = std::process::Command::new(limactl)
         .args(["list", "--json"])
         .output()?;
@@ -1040,37 +1135,7 @@ fn inspect_lima_vm(limactl: &Path, vm_name: &str) -> anyhow::Result<Option<LimaV
         return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("name").and_then(|v| v.as_str()) != Some(vm_name) {
-            continue;
-        }
-        let config = value
-            .get("config")
-            .ok_or_else(|| anyhow::anyhow!("Lima did not report the VM configuration"))?;
-        let mounts_empty = match config.get("mounts") {
-            None | Some(serde_json::Value::Null) => true,
-            Some(serde_json::Value::Array(mounts)) => mounts.is_empty(),
-            _ => false,
-        };
-        anyhow::ensure!(
-            mounts_empty
-                && config
-                    .pointer("/ssh/forwardAgent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false),
-            "Lima bridge requires a VM with no host mounts and SSH agent forwarding disabled"
-        );
-        let guest_home = value
-            .pointer("/config/user/home")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_string);
-        return Ok(Some(LimaVmInfo { guest_home }));
-    }
-    Ok(None)
+    select_lima_vm_from_list_json(&stdout, explicit_vm)
 }
 
 #[cfg(target_os = "macos")]
@@ -3423,5 +3488,51 @@ mod tests {
         );
         guard.finish_with_exit_code(0);
         assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn select_lima_vm_prefers_mars_runtime_and_falls_back_to_mars_linux() {
+        let mars_runtime = r#"{"name":"mars-runtime","config":{"mounts":[],"ssh":{"forwardAgent":false},"user":{"home":"/home/rt"}}}"#;
+        let mars_linux = r#"{"name":"mars-linux","config":{"mounts":[],"ssh":{"forwardAgent":false},"user":{"home":"/home/legacy"}}}"#;
+        let both = format!("{mars_linux}\n{mars_runtime}\n");
+
+        // Unset MARS_LIMA_VM prefers mars-runtime when both exist.
+        let (name, info) = select_lima_vm_from_list_json(&both, None)
+            .unwrap()
+            .expect("should select mars-runtime");
+        assert_eq!(name, "mars-runtime");
+        assert_eq!(info.guest_home.as_deref(), Some("/home/rt"));
+
+        // Unset MARS_LIMA_VM falls back to existing mars-linux when mars-runtime is absent.
+        let (name, info) = select_lima_vm_from_list_json(mars_linux, None)
+            .unwrap()
+            .expect("should fall back to mars-linux");
+        assert_eq!(name, "mars-linux");
+        assert_eq!(info.guest_home.as_deref(), Some("/home/legacy"));
+
+        // Unset MARS_LIMA_VM returns None when neither exists.
+        assert!(select_lima_vm_from_list_json("", None).unwrap().is_none());
+
+        // Explicit MARS_LIMA_VM=mars-linux selects mars-linux even when both exist.
+        let (name, info) = select_lima_vm_from_list_json(&both, Some("mars-linux"))
+            .unwrap()
+            .expect("should honor explicit mars-linux");
+        assert_eq!(name, "mars-linux");
+        assert_eq!(info.guest_home.as_deref(), Some("/home/legacy"));
+
+        // Explicit MARS_LIMA_VM=mars-runtime does NOT fall back to mars-linux.
+        assert!(
+            select_lima_vm_from_list_json(mars_linux, Some("mars-runtime"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Invalid explicit MARS_LIMA_VM fails closed.
+        assert!(select_lima_vm_from_list_json(&both, Some("../bad")).is_err());
+
+        // Unsafe mars-runtime fails closed rather than silently falling back to mars-linux.
+        let unsafe_rt = r#"{"name":"mars-runtime","config":{"mounts":[{"location":"~"}],"ssh":{"forwardAgent":false}}}"#;
+        let unsafe_both = format!("{unsafe_rt}\n{mars_linux}\n");
+        assert!(select_lima_vm_from_list_json(&unsafe_both, None).is_err());
     }
 }

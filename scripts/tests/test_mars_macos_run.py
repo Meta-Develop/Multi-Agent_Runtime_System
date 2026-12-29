@@ -918,5 +918,51 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(res.stdout, 'hello-mars')
 
 
+    def test_default_vm_name_and_legacy_mars_linux_fallback(self):
+        # Plan stays offline and defaults to mars-runtime.
+        rc, out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--plan', '--', 'doctor', '--repo', '.', '--json',
+        ], env={})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'mars-runtime')
+
+        # Plan honors MARS_LIMA_VM and lets --vm override it.
+        rc, out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--plan', '--', 'doctor', '--repo', '.', '--json',
+        ], env={'MARS_LIMA_VM': 'mars-linux'})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'mars-linux')
+
+        rc, out, err = self._run_cli([
+            '--vm', 'custom-vm',
+            '--repo', '/home/user/repo',
+            '--plan', '--', 'doctor', '--repo', '.', '--json',
+        ], env={'MARS_LIMA_VM': 'mars-linux'})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)['vm'], 'custom-vm')
+
+        # resolve_vm_name falls back to mars-linux when only mars-linux.vm-record exists.
+        self._write_record(vm='mars-linux', name='mars-linux')
+        self.assertEqual(MOD.resolve_vm_name(None, {}, lock_dir=self.lock_dir), 'mars-linux')
+        # Explicit --vm or MARS_LIMA_VM never falls back.
+        self.assertEqual(
+            MOD.resolve_vm_name('mars-runtime', {}, lock_dir=self.lock_dir),
+            'mars-runtime',
+        )
+        self.assertEqual(
+            MOD.resolve_vm_name(None, {'MARS_LIMA_VM': 'mars-runtime'}, lock_dir=self.lock_dir),
+            'mars-runtime',
+        )
+        # When mars-runtime record also exists, mars-runtime wins over mars-linux.
+        self._write_record(vm='mars-runtime', name='mars-runtime')
+        self.assertEqual(MOD.resolve_vm_name(None, {}, lock_dir=self.lock_dir), 'mars-runtime')
+        self.assertEqual(
+            MOD.resolve_vm_name(None, {'MARS_LIMA_VM': 'mars-linux'}, lock_dir=self.lock_dir),
+            'mars-linux',
+        )
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -817,49 +817,97 @@ fn probe_any(candidates: &[std::path::PathBuf]) -> Presence {
     Presence::Absent
 }
 
+/// Default MARS-managed Lima instance name (unified with Windows WSL2 `mars-runtime`).
+#[cfg(any(target_os = "macos", test))]
+const DEFAULT_LIMA_VM_NAME: &str = "mars-runtime";
+
+/// Legacy macOS Lima instance name detected automatically when `mars-runtime` is absent.
+#[cfg(any(target_os = "macos", test))]
+const LEGACY_LIMA_VM_NAME: &str = "mars-linux";
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_lima_vm_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
 /// The Lima instance named like the macOS bridge's `MARS_LIMA_VM`.
 #[cfg(any(target_os = "macos", test))]
 fn lima_vm_name(configured: Option<&str>) -> String {
     configured
-        .filter(|name| {
-            (1..=128).contains(&name.len())
-                && name.as_bytes()[0].is_ascii_alphanumeric()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-        })
-        .unwrap_or("mars-linux")
+        .filter(|name| is_valid_lima_vm_name(name))
+        .unwrap_or(DEFAULT_LIMA_VM_NAME)
         .to_string()
+}
+
+/// Resolve the macOS Lima instance and stat its record without executing `limactl`.
+///
+/// Honors a valid explicit `MARS_LIMA_VM` without fallback. When unset, checks
+/// `mars-runtime` first and falls back to an existing `mars-linux` record when
+/// `mars-runtime` is absent.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_lima_instance(
+    configured: Option<&str>,
+    lima_home: Option<&std::path::Path>,
+) -> (String, Presence, Presence) {
+    let explicit = configured.filter(|name| is_valid_lima_vm_name(name));
+    let Some(lima) = lima_home else {
+        return (
+            lima_vm_name(configured),
+            Presence::Unknown("no absolute HOME or LIMA_HOME".into()),
+            Presence::Unknown("no absolute HOME or LIMA_HOME".into()),
+        );
+    };
+    let stat = |path: std::path::PathBuf| match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Presence::Present(path.display().to_string()),
+        Ok(_) => Presence::Unknown(format!("{}: not a regular file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Presence::Absent,
+        Err(error) => Presence::Unknown(format!("{}: {error}", path.display())),
+    };
+    if let Some(name) = explicit {
+        let instance = lima.join(name);
+        return (
+            name.to_string(),
+            stat(instance.join("lima.yaml")),
+            stat(instance.join("ha.pid")),
+        );
+    }
+    let default_instance = lima.join(DEFAULT_LIMA_VM_NAME);
+    let default_record = stat(default_instance.join("lima.yaml"));
+    let default_running = stat(default_instance.join("ha.pid"));
+    if matches!(default_record, Presence::Absent) {
+        let legacy_instance = lima.join(LEGACY_LIMA_VM_NAME);
+        let legacy_record = stat(legacy_instance.join("lima.yaml"));
+        if matches!(legacy_record, Presence::Present(_)) {
+            return (
+                LEGACY_LIMA_VM_NAME.to_string(),
+                legacy_record,
+                stat(legacy_instance.join("ha.pid")),
+            );
+        }
+    }
+    (
+        DEFAULT_LIMA_VM_NAME.to_string(),
+        default_record,
+        default_running,
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn collect_macos() -> MacOsObservations {
     use std::path::PathBuf;
 
-    let vm_name = lima_vm_name(std::env::var("MARS_LIMA_VM").ok().as_deref());
     let home = env_directory("HOME");
     let lima_home =
         env_directory("LIMA_HOME").or_else(|| home.as_ref().map(|home| home.join(".lima")));
     // Only stat the instance record; limactl and the VM bridge never run.
-    let (vm_record, vm_running_hint) = match &lima_home {
-        Some(lima) => {
-            let instance = lima.join(&vm_name);
-            let stat = |path: PathBuf| match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => Presence::Present(path.display().to_string()),
-                Ok(_) => Presence::Unknown(format!("{}: not a regular file", path.display())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Presence::Absent,
-                Err(error) => Presence::Unknown(format!("{}: {error}", path.display())),
-            };
-            (
-                stat(instance.join("lima.yaml")),
-                stat(instance.join("ha.pid")),
-            )
-        }
-        None => (
-            Presence::Unknown("no absolute HOME or LIMA_HOME".into()),
-            Presence::Unknown("no absolute HOME or LIMA_HOME".into()),
-        ),
-    };
+    let (vm_name, vm_record, vm_running_hint) = resolve_macos_lima_instance(
+        std::env::var("MARS_LIMA_VM").ok().as_deref(),
+        lima_home.as_deref(),
+    );
     let mut directories = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
