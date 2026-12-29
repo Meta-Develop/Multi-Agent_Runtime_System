@@ -1059,21 +1059,60 @@ mod tests {
             &scope(&["api"], &[], &[])
         );
 
-        // Read-only invalidations recomputation matches reconciled propagation without mutating state.
+        // Read-only invalidations recomputation inspects the current persisted
+        // snapshot without mutating state (so `previous_resolution` is `None`,
+        // while stale target paths, sites, and downstream IDs match).
         let recomputed = store
             .recompute_invalidation_for_question("api.transport", AgentRole::ChildOrchestrator)
             .expect("recompute invalidations");
+        assert_eq!(recomputed.invalidation.previous_resolution, None);
+        assert_eq!(
+            recomputed.invalidation.new_resolution.as_deref(),
+            Some("http_v2")
+        );
         assert_eq!(
             recomputed.invalidation.target_paths,
             reconciled.propagation.invalidation.target_paths
         );
         assert_eq!(
-            recomputed.follow_up_candidates,
-            reconciled.propagation.follow_up_candidates
+            recomputed.invalidation.stale_sites,
+            reconciled.propagation.invalidation.stale_sites
+        );
+        let expected_recomputed = store
+            .propagate_invalidation_for_decision(
+                "api.transport",
+                None,
+                Some("http_v2"),
+                "planner-reconcile",
+                AgentRole::ChildOrchestrator,
+            )
+            .expect("propagate current persisted decision state");
+        assert_eq!(recomputed, expected_recomputed);
+        assert_eq!(
+            recomputed
+                .follow_up_candidates
+                .iter()
+                .map(|c| (&c.candidate_id, &c.assigned_paths, &c.stale_sites))
+                .collect::<Vec<_>>(),
+            reconciled
+                .propagation
+                .follow_up_candidates
+                .iter()
+                .map(|c| (&c.candidate_id, &c.assigned_paths, &c.stale_sites))
+                .collect::<Vec<_>>()
         );
         assert_eq!(
-            recomputed.escalation_proposals,
-            reconciled.propagation.escalation_proposals
+            recomputed
+                .escalation_proposals
+                .iter()
+                .map(|p| (&p.proposal_id, &p.suggested_paths, p.blocking))
+                .collect::<Vec<_>>(),
+            reconciled
+                .propagation
+                .escalation_proposals
+                .iter()
+                .map(|p| (&p.proposal_id, &p.suggested_paths, p.blocking))
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             reconciled.outcome.previous_resolution.as_deref(),

@@ -6646,11 +6646,43 @@ mod tests {
                 output_usd_per_million_tokens: 8.0,
             },
         )]);
-        let recorded = record_codex_attempt(
-            external_run,
-            "parent-codex-unpriced-record",
+        let mut initial = codex_worker_selection_event();
+        for prior in &mut initial.provenance.normalized_input.priors.models {
+            if prior.runtime == "codex" && prior.model == "gpt-5.6-sol" {
+                prior.api_pricing = None;
+            }
+        }
+        let (_record_temp, record_repo) = super::super::tests::injected_repository();
+        let run_id = RunId::new("parent-codex-unpriced-record")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &record_repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "mars-supervise",
+        )?;
+        let mut journal = None;
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+        let recorded = record_child_attempt_outcome(
+            &artifacts,
+            &run_id,
+            "assignment-1",
             1,
-            "gpt-5.6-sol",
+            AgentRole::Worker,
+            &[],
+            std::slice::from_ref(&initial),
+            "codex",
+            Some("gpt-5.6-sol"),
+            Some("high"),
+            true,
+            false,
+            SupervisorExecutionRuntime::Verified,
+            Some(&external_run),
             &luna_only,
             None,
         )?;

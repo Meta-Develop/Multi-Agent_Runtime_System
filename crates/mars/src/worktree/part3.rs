@@ -543,6 +543,82 @@ impl std::fmt::Debug for ManagedRegistryAdmissionPermit {
     }
 }
 
+impl ManagedWorktreeRegistryLock {
+    fn new(
+        lock: BoundStateLock,
+        root_identity: FileIdentity,
+        admission: ManagedRegistryAdmissionPermit,
+    ) -> Self {
+        Self {
+            lock,
+            root_identity,
+            _admission: admission,
+            verified_cache: Mutex::new(None),
+        }
+    }
+
+    fn set_verified_cache(
+        &self,
+        registry: &ManagedWorktreeRegistry,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+    ) {
+        let mut guard = match self.verified_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_cache.clear_poison();
+                guard
+            }
+        };
+        *guard = Some(VerifiedManagedSnapshotCache {
+            registry: registry.clone(),
+            incarnations: incarnations.clone(),
+        });
+    }
+
+    fn clear_verified_cache(&self) {
+        let mut guard = match self.verified_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_cache.clear_poison();
+                guard
+            }
+        };
+        *guard = None;
+    }
+
+    fn cached_active_incarnation(&self, name: &str) -> Option<Option<ManagedIncarnation>> {
+        let guard = match self.verified_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_cache.clear_poison();
+                guard
+            }
+        };
+        guard.as_ref().map(|cache| {
+            cache
+                .incarnations
+                .get(name)
+                .filter(|incarnation| incarnation.active)
+                .cloned()
+        })
+    }
+
+    fn cached_registry_matches(&self, registry: &ManagedWorktreeRegistry) -> Option<bool> {
+        let guard = match self.verified_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_cache.clear_poison();
+                guard
+            }
+        };
+        guard.as_ref().map(|cache| &cache.registry == registry)
+    }
+}
+
 impl ManagedWorktreeRegistryStore {
     fn open(repo: &Repository) -> Result<Self> {
         let repository = managed_repository_binding(repo)?;
@@ -613,11 +689,11 @@ impl ManagedWorktreeRegistryStore {
             );
         }
         let root_identity = self.state_root.identity().clone();
-        let bound = ManagedWorktreeRegistryLock {
-            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
+        let bound = ManagedWorktreeRegistryLock::new(
+            BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            _admission: permit,
-        };
+            permit,
+        );
         self.verify_lock(&bound)?;
         Ok(bound)
     }
@@ -642,11 +718,11 @@ impl ManagedWorktreeRegistryStore {
             }
         };
         let root_identity = self.state_root.identity().clone();
-        let bound = ManagedWorktreeRegistryLock {
-            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
+        let bound = ManagedWorktreeRegistryLock::new(
+            BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            _admission: permit,
-        };
+            permit,
+        );
         self.verify_lock(&bound)?;
         Ok(bound)
     }
@@ -931,7 +1007,12 @@ impl ManagedWorktreeRegistryStore {
             let value = &store.current().value;
             (value.registry.clone(), value.incarnations.clone())
         });
-        finish_with_registry_lock_verification(result, self.verify_lock(lock))
+        let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
+        match &result {
+            Ok((registry, incarnations)) => lock.set_verified_cache(registry, incarnations),
+            Err(_) => lock.clear_verified_cache(),
+        }
+        result
     }
 
     fn save(
@@ -948,15 +1029,19 @@ impl ManagedWorktreeRegistryStore {
         lock: &ManagedWorktreeRegistryLock,
         registry: &mut ManagedWorktreeRegistry,
     ) -> Result<BTreeMap<String, ManagedIncarnation>> {
+        lock.clear_verified_cache();
         self.verify_lock(lock)?;
         run_managed_registry_after_precheck_hook();
-        let result = (|| -> Result<BTreeMap<String, ManagedIncarnation>> {
+        let result = (|| -> Result<(ManagedWorktreeRegistry, BTreeMap<String, ManagedIncarnation>)> {
             self.verify_lock(lock)?;
             normalize_managed_registry(registry, &self.repository)?;
-            let mut store = self.ensure_authenticated_state(lock)?;
+            let mut store = self.ensure_authenticated_state_inner(lock, false)?;
             let mut incarnations = store.current().value.incarnations.clone();
-            let retired_incarnations = reconcile_managed_incarnations(&mut incarnations, registry)?;
             let mut retired_leases = store.current().value.retired_leases.clone();
+            // Scavenge any already-released retired leases in the same commit
+            // instead of issuing a second standalone commit+fsync cycle.
+            let _ = self.scavenge_retired_leases_in_place(&incarnations, &mut retired_leases)?;
+            let retired_incarnations = reconcile_managed_incarnations(&mut incarnations, registry)?;
             self.queue_retired_leases(&retired_incarnations, &incarnations, &mut retired_leases)?;
             let revision = store
                 .current()
@@ -973,7 +1058,7 @@ impl ManagedWorktreeRegistryStore {
                 retired_leases,
             };
             self.verify_lock(lock)?;
-            if revision % 4_096 == 0 {
+            if revision % MANAGED_SNAPSHOT_MAX_RECORDS == 0 {
                 let authenticator = repository_authenticator_key_only(&self.repo_path)?;
                 store = store.rollover(authenticator, revision, value)?;
             } else {
@@ -983,9 +1068,20 @@ impl ManagedWorktreeRegistryStore {
             self.validate_authenticated_state(&store)?;
             self.finalize_legacy_retirement(&store, lock)?;
             self.verify_lock(lock)?;
-            Ok(store.current().value.incarnations.clone())
+            let current = &store.current().value;
+            Ok((current.registry.clone(), current.incarnations.clone()))
         })();
-        finish_with_registry_lock_verification(result, self.verify_lock(lock))
+        let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
+        match result {
+            Ok((saved_registry, incarnations)) => {
+                lock.set_verified_cache(&saved_registry, &incarnations);
+                Ok(incarnations)
+            }
+            Err(error) => {
+                lock.clear_verified_cache();
+                Err(error)
+            }
+        }
     }
 
     fn verify_lock(&self, lock: &ManagedWorktreeRegistryLock) -> Result<()> {
@@ -1013,6 +1109,14 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
+        self.ensure_authenticated_state_inner(lock, true)
+    }
+
+    fn ensure_authenticated_state_inner(
+        &self,
+        lock: &ManagedWorktreeRegistryLock,
+        scavenge_and_finalize: bool,
+    ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
         self.verify_lock(lock)?;
         if self
             .state_root
@@ -1025,9 +1129,15 @@ impl ManagedWorktreeRegistryStore {
             >::try_open_initialized(
                 authenticator, MANAGED_LOGICAL_ID
             )? {
-                let store = self.scavenge_retired_leases(store, lock)?;
+                let store = if scavenge_and_finalize {
+                    self.scavenge_retired_leases(store, lock)?
+                } else {
+                    store
+                };
                 self.validate_authenticated_state(&store)?;
-                self.finalize_legacy_retirement(&store, lock)?;
+                if scavenge_and_finalize {
+                    self.finalize_legacy_retirement(&store, lock)?;
+                }
                 self.verify_lock(lock)?;
                 return Ok(store);
             }
@@ -1094,6 +1204,8 @@ impl ManagedWorktreeRegistryStore {
         self.validate_authenticated_state(&store)?;
         self.finalize_legacy_retirement(&store, lock)?;
         self.verify_lock(lock)?;
+        let current = &store.current().value;
+        lock.set_verified_cache(&current.registry, &current.incarnations);
         Ok(store)
     }
 
@@ -1153,6 +1265,12 @@ impl ManagedWorktreeRegistryStore {
         lock: &ManagedWorktreeRegistryLock,
         name: &str,
     ) -> Result<ManagedIncarnation> {
+        self.verify_lock(lock)?;
+        if let Some(found) = lock.cached_active_incarnation(name) {
+            return found.with_context(|| {
+                format!("managed worktree '{name}' has no active signed incarnation")
+            });
+        }
         let store = self.open_authenticated_state(lock)?;
         let incarnation = store
             .current()
@@ -1173,6 +1291,12 @@ impl ManagedWorktreeRegistryStore {
         registry: &ManagedWorktreeRegistry,
     ) -> Result<()> {
         self.verify_lock(lock)?;
+        if let Some(matches) = lock.cached_registry_matches(registry) {
+            if !matches {
+                bail!("managed worktree registry changed since its authenticated destructive precheck");
+            }
+            return self.verify_lock(lock);
+        }
         let store = self.open_authenticated_state(lock)?;
         if &store.current().value.registry != registry {
             bail!("managed worktree registry changed since its authenticated destructive precheck");
@@ -1227,17 +1351,14 @@ impl ManagedWorktreeRegistryStore {
         validate_retired_managed_leases(queue, active)
     }
 
-    fn scavenge_retired_leases(
+    fn scavenge_retired_leases_in_place(
         &self,
-        mut store: AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>,
-        lock: &ManagedWorktreeRegistryLock,
-    ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
-        self.verify_lock(lock)?;
-        let active = store.current().value.incarnations.clone();
-        let mut queue = store.current().value.retired_leases.clone();
-        validate_retired_managed_leases(&queue, &active)?;
+        active: &BTreeMap<String, ManagedIncarnation>,
+        queue: &mut BTreeMap<String, FileIdentity>,
+    ) -> Result<bool> {
+        validate_retired_managed_leases(queue, active)?;
         let mut cleaned = false;
-        for (name, expected_identity) in store.current().value.retired_leases.clone() {
+        for (name, expected_identity) in queue.clone() {
             let acquired =
                 KernelStateLock::try_acquire_existing_exclusive_direct(&self.state_root, &name)
                     .context("failed to inspect retired managed lease")?;
@@ -1257,6 +1378,18 @@ impl ManagedWorktreeRegistryStore {
                 }
             }
         }
+        Ok(cleaned)
+    }
+
+    fn scavenge_retired_leases(
+        &self,
+        mut store: AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>,
+        lock: &ManagedWorktreeRegistryLock,
+    ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
+        self.verify_lock(lock)?;
+        let active = store.current().value.incarnations.clone();
+        let mut queue = store.current().value.retired_leases.clone();
+        let cleaned = self.scavenge_retired_leases_in_place(&active, &mut queue)?;
         if !cleaned {
             return Ok(store);
         }
@@ -1270,7 +1403,7 @@ impl ManagedWorktreeRegistryStore {
         value.snapshot_revision = revision;
         value.retired_leases = queue;
         self.verify_lock(lock)?;
-        if revision % 4_096 == 0 {
+        if revision % MANAGED_SNAPSHOT_MAX_RECORDS == 0 {
             let authenticator = repository_authenticator_key_only(&self.repo_path)?;
             store = store.rollover(authenticator, revision, value)?;
         } else {

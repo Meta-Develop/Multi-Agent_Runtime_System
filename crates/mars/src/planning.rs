@@ -11277,17 +11277,17 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         git2::Repository::init(repo).expect("init repo");
         write_file(repo, "src/alpha.rs", "pub fn alpha_entry() {}\n");
         write_file(repo, "src/beta.rs", "pub fn beta_entry() {}\n");
-        write_file(repo, "web/app.ts", "export const value = 1;\n");
-        write_file(repo, "web/view.tsx", "export const value = 1;\n");
-        write_file(repo, "tools/build.mjs", "export const value = 1;\n");
+        write_file(repo, "web/app.rb", "VALUE = 1\n");
+        write_file(repo, "web/view.erb", "<%= VALUE %>\n");
+        write_file(repo, "tools/build.lua", "local value = 1\n");
         let files = vec![
             PathBuf::from("src/alpha.rs"),
             PathBuf::from("src/beta.rs"),
-            PathBuf::from("web/app.ts"),
-            PathBuf::from("web/view.tsx"),
-            PathBuf::from("tools/build.mjs"),
+            PathBuf::from("web/app.rb"),
+            PathBuf::from("web/view.erb"),
+            PathBuf::from("tools/build.lua"),
         ];
-        let body = "- Update `web/app.ts` so that it exports a second constant.\n- Update `src/alpha.rs` so that alpha_entry returns unit.";
+        let body = "- Update `web/app.rb` so that it defines a second constant.\n- Update `src/alpha.rs` so that alpha_entry returns unit.";
         let proposal =
             decompose_with_test_inventory(repo, "", body, files).expect("plan decomposition");
         assert!(proposal.diagnostics.degraded);
@@ -11308,7 +11308,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             .all(|note| !note.contains("semantic scan reported")));
         assert!(proposal.assignments.iter().any(|assignment| assignment
             .assigned_paths
-            .contains(&PathBuf::from("web/app.ts"))));
+            .contains(&PathBuf::from("web/app.rb"))));
     }
 
     #[test]

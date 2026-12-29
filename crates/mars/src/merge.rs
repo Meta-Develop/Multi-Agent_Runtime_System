@@ -1304,13 +1304,6 @@ pub struct MergeArbitrationOptions {
     pub source_run_id: Option<RunId>,
 }
 
-/// Computes the primary repository's tamper-evident state digest from any path
-/// inside the repository without mutating repository state.
-pub(crate) fn primary_state_sha256_for_repo(repo: &Path) -> Result<String> {
-    let repo_root = discover_primary_repo_root(repo)?;
-    primary_state_sha256(&repo_root)
-}
-
 /// Fail-closed DecisionRef check used by merge arbitration.
 ///
 /// Empty `references` does not open or create a DecisionStore.

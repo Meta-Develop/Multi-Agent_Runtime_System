@@ -246,6 +246,16 @@ fn materialize_portable_git_worktree(
     branch_name: &str,
     staging_path: &Path,
 ) -> Result<()> {
+    // Pre-create `.git/worktrees` idempotently before invoking libgit2 so
+    // concurrent worktree materializations cannot race on libgit2's internal
+    // non-idempotent `mkdir(".git/worktrees")` (`code=Exists`).
+    let worktrees_dir = repo.commondir().join("worktrees");
+    fs::create_dir_all(&worktrees_dir).with_context(|| {
+        format!(
+            "failed to prepare Git worktrees metadata root {}",
+            worktrees_dir.display()
+        )
+    })?;
     let branch = repo
         .find_branch(branch_name, BranchType::Local)
         .with_context(|| {
