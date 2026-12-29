@@ -476,12 +476,17 @@ pub struct PreferenceCandidate {
     pub uncertainty_bp: u16,
 }
 
-pub const DEFAULT_TERMINAL_RUNTIME: &str = "grok";
-pub const DEFAULT_TERMINAL_MODEL: &str = "grok-4.6";
-pub const DEFAULT_TERMINAL_EFFORT: &str = "xhigh";
-pub const DEFAULT_TERMINAL_PROVIDER: &str = "xai";
-pub const DEFAULT_TERMINAL_EVIDENCE_OBSERVED_ON: &str = "2026-08-22";
-pub const DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID: &str =
+// Dated seed-evidence prior for the Grok terminal worker. This is evidence
+// that is injected into the selector's prior dataset and competes on the
+// adaptive objective like any other candidate; it is NOT a default model and
+// confers no tie-break preference or fallback. Live catalog membership remains
+// a separate hard gate.
+pub const SEED_PRIOR_TERMINAL_RUNTIME: &str = "grok";
+pub const SEED_PRIOR_TERMINAL_MODEL: &str = "grok-4.6";
+pub const SEED_PRIOR_TERMINAL_EFFORT: &str = "xhigh";
+pub const SEED_PRIOR_TERMINAL_PROVIDER: &str = "xai";
+pub const SEED_PRIOR_TERMINAL_EVIDENCE_OBSERVED_ON: &str = "2026-08-22";
+pub const SEED_PRIOR_TERMINAL_EVIDENCE_SOURCE_ID: &str =
     "optimizer-seed-grok-4-6-cost-quality-2026-08";
 
 // Selector class-fit costs use the same 100,000-microunit-per-USD scale as
@@ -516,10 +521,11 @@ pub fn terminal_worker_routing_economics() -> Result<TerminalWorkerRoutingEconom
     let document = super::seed_evidence::load_shipped_seed_evidence()?;
     let measured_cost = exact_seed_observation(
         &document,
-        DEFAULT_TERMINAL_MODEL,
+        SEED_PRIOR_TERMINAL_MODEL,
         "measured_cost_per_task_usd",
     )?;
-    let software_quality = exact_seed_observation(&document, DEFAULT_TERMINAL_MODEL, "swe_bench")?;
+    let software_quality =
+        exact_seed_observation(&document, SEED_PRIOR_TERMINAL_MODEL, "swe_bench")?;
     let execution_cost_microunits = scaled_observation_value(
         measured_cost,
         SELECTOR_COST_MICROUNITS_PER_USD,
@@ -539,11 +545,11 @@ pub fn terminal_worker_routing_economics() -> Result<TerminalWorkerRoutingEconom
         ));
     }
     Ok(TerminalWorkerRoutingEconomics {
-        runtime: DEFAULT_TERMINAL_RUNTIME.to_string(),
-        model: DEFAULT_TERMINAL_MODEL.to_string(),
-        effort: DEFAULT_TERMINAL_EFFORT.to_string(),
-        observed_on: DEFAULT_TERMINAL_EVIDENCE_OBSERVED_ON.to_string(),
-        source_id: DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID.to_string(),
+        runtime: SEED_PRIOR_TERMINAL_RUNTIME.to_string(),
+        model: SEED_PRIOR_TERMINAL_MODEL.to_string(),
+        effort: SEED_PRIOR_TERMINAL_EFFORT.to_string(),
+        observed_on: SEED_PRIOR_TERMINAL_EVIDENCE_OBSERVED_ON.to_string(),
+        source_id: SEED_PRIOR_TERMINAL_EVIDENCE_SOURCE_ID.to_string(),
         prior_scope: "tracked cost and software-engineering quality observations evaluated for bounded terminal implementation work"
             .to_string(),
         limitations: vec![
@@ -676,15 +682,6 @@ impl PreferenceCandidate {
         Ok(())
     }
 
-    fn is_default_terminal_preference(&self) -> bool {
-        self.effective_admission()
-            && self.authority_refusals.is_empty()
-            && self.provider.as_str() == DEFAULT_TERMINAL_PROVIDER
-            && self.runtime.as_deref() == Some(DEFAULT_TERMINAL_RUNTIME)
-            && self.model.as_deref() == Some(DEFAULT_TERMINAL_MODEL)
-            && self.effort.as_deref() == Some(DEFAULT_TERMINAL_EFFORT)
-    }
-
     fn effective_admission(&self) -> bool {
         match self.admitted {
             Some(admitted) => admitted,
@@ -703,7 +700,6 @@ pub struct PreferenceCandidateScore {
     pub admitted: Option<bool>,
     pub effective_admission: bool,
     pub eligible: bool,
-    pub default_terminal_preference: bool,
     pub rejection_reasons: Vec<String>,
 }
 
@@ -887,7 +883,6 @@ pub fn decide_with_profile(
             admitted: candidate.admitted,
             effective_admission,
             eligible: rejection_reasons.is_empty(),
-            default_terminal_preference: candidate.is_default_terminal_preference(),
             rejection_reasons,
         });
     }
@@ -901,13 +896,7 @@ pub fn decide_with_profile(
     ranked.sort_by(|left, right| {
         left.score_micros
             .cmp(&right.score_micros)
-            // The explicit terminal default is only a tie-break after the
-            // resolved profile score and only exists for an admitted candidate.
-            .then_with(|| {
-                right
-                    .default_terminal_preference
-                    .cmp(&left.default_terminal_preference)
-            })
+            // Ties break on the stable identity only: no model is pinned as a default.
             .then_with(|| left.identity.cmp(&right.identity))
     });
     let selected = ranked.first().map(|candidate| candidate.identity.clone());
@@ -1378,9 +1367,9 @@ mod tests {
     #[test]
     fn terminal_worker_economics_are_derived_from_exact_shipped_observations() {
         let evidence = terminal_worker_routing_economics().expect("terminal worker economics");
-        assert_eq!(evidence.runtime, DEFAULT_TERMINAL_RUNTIME);
-        assert_eq!(evidence.model, DEFAULT_TERMINAL_MODEL);
-        assert_eq!(evidence.effort, DEFAULT_TERMINAL_EFFORT);
+        assert_eq!(evidence.runtime, SEED_PRIOR_TERMINAL_RUNTIME);
+        assert_eq!(evidence.model, SEED_PRIOR_TERMINAL_MODEL);
+        assert_eq!(evidence.effort, SEED_PRIOR_TERMINAL_EFFORT);
         assert_eq!(evidence.quality_basis_points, 9_560);
         assert_eq!(evidence.execution_cost_microunits, 83_700);
         assert_eq!(evidence.sample_size, 1);

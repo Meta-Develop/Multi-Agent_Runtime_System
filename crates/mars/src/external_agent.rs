@@ -11915,17 +11915,21 @@ fn run_external_agent_runtime_inner(
                 return report;
             }
         };
-        let binding = if let Some(model) = target_spec.model.as_deref() {
-            match binding.with_requested_model(model) {
-                Ok(bound) => bound,
-                Err(error) => {
-                    report.duration_ms = duration_millis(started.elapsed());
-                    record_external_error(&mut report, error);
-                    return report;
-                }
+        let binding = match target_spec
+            .model
+            .as_deref()
+            .ok_or_else(|| {
+                "managed Claude requires an explicit selected model; no default model is pinned"
+                    .to_string()
+            })
+            .and_then(|model| binding.with_requested_model(model))
+        {
+            Ok(bound) => bound,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(&mut report, error);
+                return report;
             }
-        } else {
-            binding
         };
         let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
             binding.with_read_only_tools()
