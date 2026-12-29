@@ -12,9 +12,10 @@ pub use crate::supervise_budget::{
 };
 use crate::{
     artifacts::{
-        repository_authenticator_key_only, state_auth::random_identifier, ArtifactFileDisposition,
-        ArtifactRecoveryFile, ArtifactRunReader, ArtifactRunWriter, ArtifactScratchDirectory,
-        RunArtifactFamily,
+        repository_authenticator_key_only,
+        state_auth::{random_identifier, sha256_hex},
+        ArtifactFileDisposition, ArtifactRecoveryFile, ArtifactRunReader, ArtifactRunWriter,
+        ArtifactScratchDirectory, RunArtifactFamily,
     },
     decision_ref::DecisionRef,
     external_agent::{
@@ -4552,11 +4553,43 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
     Ok(())
 }
 
+const FIELD_GUIDE_PROMPT_DIGEST_DOMAIN: &[u8] = b"MARS\0field-guide-prompt-content\0sha256\0v1\0";
+
+fn append_canonical_digest_len(canonical: &mut Vec<u8>, len: usize) -> Result<()> {
+    let len = u64::try_from(len).context("field-guide prompt digest length overflowed u64")?;
+    canonical.extend_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
+/// Computes a deterministic, nonce-free SHA-256 digest over the exact selected
+/// field-guide entries in prompt display order (`finding`, `context`, `date`,
+/// `source_run`).
+fn canonical_field_guide_prompt_sha256(
+    selected_newest_first: &[DecodedFieldGuidePromptEntry],
+) -> Result<String> {
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(FIELD_GUIDE_PROMPT_DIGEST_DOMAIN);
+    append_canonical_digest_len(&mut canonical, selected_newest_first.len())?;
+    for entry in selected_newest_first.iter().rev() {
+        for field in [
+            entry.finding().as_bytes(),
+            entry.context().as_bytes(),
+            entry.date().as_bytes(),
+            entry.source_run().as_bytes(),
+        ] {
+            append_canonical_digest_len(&mut canonical, field.len())?;
+            canonical.extend_from_slice(field);
+        }
+    }
+    Ok(sha256_hex(&canonical))
+}
+
 /// Immutable, independently bounded guide payload shared by every prompt in
 /// one supervise run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SupervisorFieldGuidePrompt {
     section: String,
+    prompt_sha256: String,
     entry_count: usize,
     line_count: usize,
     rendered_bytes: usize,
@@ -4629,6 +4662,7 @@ impl SupervisorFieldGuidePrompt {
             }
         }
         let section = field_guide_prompt_section(&selected_newest_first, &nonce)?;
+        let prompt_sha256 = canonical_field_guide_prompt_sha256(&selected_newest_first)?;
         let entry_count = selected_newest_first.len();
         let line_count = section.lines().count();
         let rendered_bytes = section.len();
@@ -4640,12 +4674,17 @@ impl SupervisorFieldGuidePrompt {
         let omitted_entry_count = total_entry_count.saturating_sub(entry_count);
         Ok(Self {
             section,
+            prompt_sha256,
             entry_count,
             line_count,
             rendered_bytes,
             omitted_entry_count,
             cap_applied: omitted_entry_count > 0,
         })
+    }
+
+    fn prompt_sha256(&self) -> &str {
+        &self.prompt_sha256
     }
 }
 

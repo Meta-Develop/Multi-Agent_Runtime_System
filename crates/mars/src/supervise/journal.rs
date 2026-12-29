@@ -584,6 +584,7 @@ pub(super) fn field_guide_injection_payload(
         "field_guide_event_kind": FieldGuideEventKind::PromptInjectionEvidence,
         "prompt_role": prompt_role.canonical_role(),
         "attempt": attempt,
+        "prompt_sha256": prompt.prompt_sha256(),
         "entry_count": prompt.entry_count,
         "line_count": prompt.line_count,
         "rendered_bytes": prompt.rendered_bytes,

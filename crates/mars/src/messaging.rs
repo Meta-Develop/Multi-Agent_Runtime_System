@@ -15,9 +15,10 @@ pub mod turn;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::Path,
+    path::{Component, Path},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -47,6 +48,344 @@ const BROKER_ID_PREFIX: &str = "messaging-v1";
 const BROKER_BINDING_DOMAIN: &[u8] = b"MACO\0messaging-broker-store-binding\0sha256\0v1\0";
 const STORE_KEY_CREDENTIAL_DOMAIN: &[u8] = b"MACO\0messaging-store-integrity-key\0credential\0v1\0";
 const STORE_KEY_AGGREGATE_DOMAIN: &[u8] = b"MACO\0messaging-store-integrity-key\0aggregate\0v1\0";
+
+/// Human-facing logical prefix for supervisor-provisioned peer-advisory channels.
+pub const PEER_ADVISORY_CHANNEL_LOGICAL_PREFIX: &str = "peer-advisory/";
+/// Canonical broker `GovernedChannel` prefix for peer-advisory channels.
+pub const PEER_ADVISORY_CHANNEL_PREFIX: &str = "peer-advisory:";
+/// Schema version for typed [`PeerAdvisoryPayload`] records.
+pub const PEER_ADVISORY_PAYLOAD_VERSION: u32 = 1;
+
+const fn default_peer_advisory_version() -> u32 {
+    PEER_ADVISORY_PAYLOAD_VERSION
+}
+
+/// Advisory kind for Phase 1 bounded async peer coordination.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerAdvisoryKind {
+    Finding,
+    DeadEnd,
+    CoverageUpdate,
+    Question,
+}
+
+/// Typed, bounded peer-advisory payload carried inside a governed channel envelope.
+///
+/// Peer advisories are strictly advisory observations or questions; they carry
+/// no delegation, claim, budget, or merge authority.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAdvisoryPayload {
+    #[serde(default = "default_peer_advisory_version")]
+    pub version: u32,
+    pub kind: PeerAdvisoryKind,
+    pub body: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+}
+
+impl PeerAdvisoryPayload {
+    pub fn new(kind: PeerAdvisoryKind, body: impl Into<String>) -> Self {
+        Self {
+            version: PEER_ADVISORY_PAYLOAD_VERSION,
+            kind,
+            body: body.into(),
+            paths: Vec::new(),
+            symbols: Vec::new(),
+            evidence_refs: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self, limits: &PeerAdvisoryLimits) -> Result<usize, MessagingError> {
+        self.validate_with_forbidden_host_prefixes(limits, &[])
+    }
+
+    pub fn validate_with_forbidden_host_prefixes(
+        &self,
+        limits: &PeerAdvisoryLimits,
+        forbidden_host_prefixes: &[&str],
+    ) -> Result<usize, MessagingError> {
+        limits.validate()?;
+        if self.version != PEER_ADVISORY_PAYLOAD_VERSION {
+            return Err(MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "unsupported peer advisory payload version",
+            });
+        }
+        validate_peer_advisory_text(
+            "body",
+            &self.body,
+            limits.max_body_bytes,
+            true,
+            forbidden_host_prefixes,
+        )?;
+        if self.paths.len() > limits.max_paths {
+            return Err(MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "peer advisory path count exceeds configured limit",
+            });
+        }
+        for path in &self.paths {
+            validate_repo_relative_path(path, limits.max_path_bytes)?;
+            if contains_host_path(path, forbidden_host_prefixes) {
+                return Err(MessagingError::PeerAdvisoryHostPathRejected { field: "paths" });
+            }
+        }
+        if self.symbols.len() > limits.max_symbols {
+            return Err(MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "peer advisory symbol count exceeds configured limit",
+            });
+        }
+        for symbol in &self.symbols {
+            validate_peer_advisory_text(
+                "symbols",
+                symbol,
+                limits.max_symbol_bytes,
+                false,
+                forbidden_host_prefixes,
+            )?;
+        }
+        if self.evidence_refs.len() > limits.max_evidence_refs {
+            return Err(MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "peer advisory evidence_refs count exceeds configured limit",
+            });
+        }
+        for reference in &self.evidence_refs {
+            validate_peer_advisory_text(
+                "evidence_refs",
+                reference,
+                limits.max_evidence_ref_bytes,
+                false,
+                forbidden_host_prefixes,
+            )?;
+        }
+        let encoded =
+            serde_json::to_vec(self).map_err(|_| MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "failed to encode peer advisory payload",
+            })?;
+        if encoded.len() > limits.max_payload_bytes {
+            return Err(MessagingError::PeerAdvisoryPayloadTooLarge {
+                actual: encoded.len(),
+                max: limits.max_payload_bytes,
+            });
+        }
+        Ok(encoded.len())
+    }
+}
+
+/// Per-lane and per-run chatter and unread-batch bounds for peer-advisory channels.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAdvisoryLimits {
+    pub max_messages_per_lane: usize,
+    pub max_messages_per_run: usize,
+    pub max_payload_bytes: usize,
+    pub max_body_bytes: usize,
+    pub max_paths: usize,
+    pub max_symbols: usize,
+    pub max_evidence_refs: usize,
+    pub max_path_bytes: usize,
+    pub max_symbol_bytes: usize,
+    pub max_evidence_ref_bytes: usize,
+    pub max_unread_batch_messages: usize,
+    pub max_unread_batch_bytes: usize,
+}
+
+impl Default for PeerAdvisoryLimits {
+    fn default() -> Self {
+        Self {
+            max_messages_per_lane: 32,
+            max_messages_per_run: 256,
+            max_payload_bytes: 8 * 1024,
+            max_body_bytes: 4 * 1024,
+            max_paths: 32,
+            max_symbols: 32,
+            max_evidence_refs: 16,
+            max_path_bytes: 256,
+            max_symbol_bytes: 128,
+            max_evidence_ref_bytes: 256,
+            max_unread_batch_messages: 16,
+            max_unread_batch_bytes: 32 * 1024,
+        }
+    }
+}
+
+impl PeerAdvisoryLimits {
+    pub fn validate(&self) -> Result<(), MessagingError> {
+        for (value, reason) in [
+            (
+                self.max_messages_per_lane,
+                "max_messages_per_lane must be greater than zero",
+            ),
+            (
+                self.max_messages_per_run,
+                "max_messages_per_run must be greater than zero",
+            ),
+            (
+                self.max_payload_bytes,
+                "max_payload_bytes must be greater than zero",
+            ),
+            (
+                self.max_body_bytes,
+                "max_body_bytes must be greater than zero",
+            ),
+            (self.max_paths, "max_paths must be greater than zero"),
+            (self.max_symbols, "max_symbols must be greater than zero"),
+            (
+                self.max_evidence_refs,
+                "max_evidence_refs must be greater than zero",
+            ),
+            (
+                self.max_path_bytes,
+                "max_path_bytes must be greater than zero",
+            ),
+            (
+                self.max_symbol_bytes,
+                "max_symbol_bytes must be greater than zero",
+            ),
+            (
+                self.max_evidence_ref_bytes,
+                "max_evidence_ref_bytes must be greater than zero",
+            ),
+            (
+                self.max_unread_batch_messages,
+                "max_unread_batch_messages must be greater than zero",
+            ),
+            (
+                self.max_unread_batch_bytes,
+                "max_unread_batch_bytes must be greater than zero",
+            ),
+        ] {
+            if value == 0 {
+                return Err(MessagingError::InvalidPeerAdvisoryLimits { reason });
+            }
+        }
+        if self.max_messages_per_lane > self.max_messages_per_run {
+            return Err(MessagingError::InvalidPeerAdvisoryLimits {
+                reason: "max_messages_per_lane exceeds max_messages_per_run",
+            });
+        }
+        if self.max_body_bytes > self.max_payload_bytes {
+            return Err(MessagingError::InvalidPeerAdvisoryLimits {
+                reason: "max_body_bytes exceeds max_payload_bytes",
+            });
+        }
+        if self.max_payload_bytes > self.max_unread_batch_bytes {
+            return Err(MessagingError::InvalidPeerAdvisoryLimits {
+                reason: "max_payload_bytes exceeds max_unread_batch_bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One delivered unacknowledged peer advisory record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAdvisoryRecord {
+    pub message_id: MessageId,
+    pub channel: String,
+    pub channel_id: String,
+    pub sender_id: String,
+    pub sender_role: RoleCategory,
+    pub sequence: u64,
+    pub delivery_attempt: u32,
+    pub advisory: PeerAdvisoryPayload,
+}
+
+/// Bounded unread batch returned by `read_peer_advisories` (`read_messages`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAdvisoryReadBatch {
+    pub channel: String,
+    pub channel_id: String,
+    pub messages: Vec<PeerAdvisoryRecord>,
+    pub returned_bytes: usize,
+    pub truncated_by_message_cap: bool,
+    pub truncated_by_byte_cap: bool,
+}
+
+/// Deduplicates repeated at-least-once deliveries by `message_id` while
+/// preserving ascending broker sequence order.
+pub fn deduplicate_peer_advisories(
+    records: impl IntoIterator<Item = PeerAdvisoryRecord>,
+) -> Vec<PeerAdvisoryRecord> {
+    let mut by_id: BTreeMap<MessageId, PeerAdvisoryRecord> = BTreeMap::new();
+    for record in records {
+        by_id
+            .entry(record.message_id.clone())
+            .and_modify(|existing| {
+                if record.delivery_attempt > existing.delivery_attempt {
+                    *existing = record.clone();
+                }
+            })
+            .or_insert(record);
+    }
+    let mut deduped: Vec<PeerAdvisoryRecord> = by_id.into_values().collect();
+    deduped.sort_by(|left, right| {
+        left.sequence
+            .cmp(&right.sequence)
+            .then_with(|| left.message_id.cmp(&right.message_id))
+    });
+    deduped
+}
+
+/// Returns the canonical broker channel id (`peer-advisory:<wave-id>`) for a validated wave id.
+pub fn peer_advisory_channel_id(wave_id: &str) -> Result<String, MessagingError> {
+    validate_peer_advisory_wave_id(wave_id)?;
+    Ok(format!("{PEER_ADVISORY_CHANNEL_PREFIX}{wave_id}"))
+}
+
+/// Returns the logical channel name (`peer-advisory/<wave-id>`) for a validated wave id.
+pub fn peer_advisory_logical_channel(wave_id: &str) -> Result<String, MessagingError> {
+    validate_peer_advisory_wave_id(wave_id)?;
+    Ok(format!("{PEER_ADVISORY_CHANNEL_LOGICAL_PREFIX}{wave_id}"))
+}
+
+/// Resolves either `peer-advisory/<wave-id>` or `peer-advisory:<wave-id>` into
+/// `(logical_channel, canonical_channel_id)` after strict wave-id validation.
+pub fn resolve_peer_advisory_channel_id(
+    channel_ref: &str,
+) -> Result<(String, String), MessagingError> {
+    let wave_id = channel_ref
+        .strip_prefix(PEER_ADVISORY_CHANNEL_LOGICAL_PREFIX)
+        .or_else(|| channel_ref.strip_prefix(PEER_ADVISORY_CHANNEL_PREFIX))
+        .ok_or_else(|| MessagingError::InvalidPeerAdvisoryChannel {
+            channel: channel_ref.to_string(),
+        })?;
+    validate_peer_advisory_wave_id(wave_id)?;
+    Ok((
+        format!("{PEER_ADVISORY_CHANNEL_LOGICAL_PREFIX}{wave_id}"),
+        format!("{PEER_ADVISORY_CHANNEL_PREFIX}{wave_id}"),
+    ))
+}
+
+/// Redacts recognized host-path tokens and explicit host prefixes in text.
+pub fn redact_host_paths_in_text(text: &str, extra_prefixes: &[&str]) -> String {
+    let mut redacted = text.to_string();
+    for prefix in extra_prefixes {
+        if !prefix.is_empty() {
+            redacted = redacted.replace(prefix, "[REDACTED_HOST_PATH]");
+        }
+    }
+    let mut output = String::with_capacity(redacted.len());
+    let mut cursor = 0_usize;
+    while cursor < redacted.len() {
+        if let Some(span_end) = host_path_span_at(&redacted, cursor) {
+            output.push_str("[REDACTED_HOST_PATH]");
+            cursor = span_end;
+        } else if let Some(character) = redacted[cursor..].chars().next() {
+            output.push(character);
+            cursor = cursor.saturating_add(character.len_utf8());
+        } else {
+            break;
+        }
+    }
+    output
+}
 
 /// A caller-presented identity and secret.
 ///
@@ -352,6 +691,37 @@ pub enum MessagingError {
     PayloadContainsCredentialSecret,
     #[error("message payload credential inspection exceeds the {max_work}-work-unit safety limit")]
     PayloadCredentialInspectionLimitExceeded { max_work: usize },
+    #[error(
+        "channel {channel_id:?} uses the reserved peer-advisory prefix and requires peer-advisory operations"
+    )]
+    ReservedPeerAdvisoryChannel { channel_id: String },
+    #[error("peer advisory limits are invalid: {reason}")]
+    InvalidPeerAdvisoryLimits { reason: &'static str },
+    #[error("peer advisory channel {channel:?} is malformed or not a peer-advisory wave channel")]
+    InvalidPeerAdvisoryChannel { channel: String },
+    #[error("peer advisory payload is invalid: {reason}")]
+    InvalidPeerAdvisoryPayload { reason: &'static str },
+    #[error("peer advisory path {path:?} must be a normalized repository-relative path")]
+    InvalidPeerAdvisoryPath { path: String },
+    #[error("peer advisory field {field} contains a disallowed host path")]
+    PeerAdvisoryHostPathRejected { field: &'static str },
+    #[error("peer advisory payload is {actual} bytes and exceeds its {max}-byte limit")]
+    PeerAdvisoryPayloadTooLarge { actual: usize, max: usize },
+    #[error("peer advisory lane {sender_id:?} reached its {limit}-message chatter cap")]
+    PeerAdvisoryLaneMessageLimitExceeded { sender_id: String, limit: usize },
+    #[error("peer advisory run channel chatter reached its {limit}-message cap")]
+    PeerAdvisoryRunMessageLimitExceeded { limit: usize },
+    #[error("peer advisory unread batch {field} request ({requested}) is outside 1..={max}")]
+    PeerAdvisoryBatchLimitExceeded {
+        field: &'static str,
+        requested: usize,
+        max: usize,
+    },
+    #[error("message {message_id} does not belong to peer advisory channel {channel_id:?}")]
+    PeerAdvisoryChannelMismatch {
+        channel_id: String,
+        message_id: MessageId,
+    },
     #[error("durable messaging state is inconsistent: {kind}")]
     InconsistentState { kind: &'static str },
     #[error("messaging envelope is invalid: {0}")]
@@ -569,11 +939,31 @@ impl MessagingBroker {
         let (creator_id, creator_role) = self.authenticate(credential)?;
         if creator_role != RoleCategory::DelegatingCoordinator {
             return Err(MessagingError::UnauthorizedChannelCreator {
-                agent_id: creator_id.to_string(),
+                agent_id: creator_id,
             });
         }
 
         let channel_id = channel_id.into();
+        validate_identifier("channel id", &channel_id, self.limits.max_identifier_bytes)?;
+        if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX) {
+            return Err(MessagingError::ReservedPeerAdvisoryChannel { channel_id });
+        }
+        self.create_channel_internal(&creator_id, channel_id, members, publishers)
+    }
+
+    fn create_channel_internal<I, M, P, Q>(
+        &mut self,
+        creator_id: &str,
+        channel_id: String,
+        members: I,
+        publishers: P,
+    ) -> Result<GovernedChannel, MessagingError>
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<String>,
+        P: IntoIterator<Item = Q>,
+        Q: Into<String>,
+    {
         validate_identifier("channel id", &channel_id, self.limits.max_identifier_bytes)?;
         if self.channels.contains_key(&channel_id) {
             return Err(MessagingError::DuplicateChannel { channel_id });
@@ -606,8 +996,8 @@ impl MessagingBroker {
             |channel_id, limit| MessagingError::TooManyChannelPublishers { channel_id, limit },
         )?;
 
-        if !members.contains(&creator_id)
-            || !publishers.contains(&creator_id)
+        if !members.contains(creator_id)
+            || !publishers.contains(creator_id)
             || publishers.is_empty()
             || members.is_empty()
             || !publishers.is_subset(&members)
@@ -676,19 +1066,32 @@ impl MessagingBroker {
         let (sender_id, sender_role) = self.authenticate(credential)?;
         let channel_id = channel_id.into();
         validate_identifier("channel id", &channel_id, self.limits.max_identifier_bytes)?;
+        if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX) {
+            return Err(MessagingError::ReservedPeerAdvisoryChannel { channel_id });
+        }
+        self.publish_channel_internal(&sender_id, sender_role, channel_id, payload.into())
+    }
+
+    fn publish_channel_internal(
+        &mut self,
+        sender_id: &str,
+        sender_role: RoleCategory,
+        channel_id: String,
+        payload: Value,
+    ) -> Result<MessageEnvelope, MessagingError> {
         let Some(channel) = self.channels.get(&channel_id) else {
             return Err(MessagingError::UnknownChannel { channel_id });
         };
-        if !channel.members.contains(&sender_id) {
+        if !channel.members.contains(sender_id) {
             return Err(MessagingError::NonMemberChannelOperation {
                 channel_id,
-                agent_id: sender_id,
+                agent_id: sender_id.to_string(),
             });
         }
-        if !channel.publishers.contains(&sender_id) {
+        if !channel.publishers.contains(sender_id) {
             return Err(MessagingError::UnauthorizedBroadcastPublication {
                 channel_id,
-                agent_id: sender_id,
+                agent_id: sender_id.to_string(),
             });
         }
         let recipients = channel.members.clone();
@@ -696,14 +1099,17 @@ impl MessagingBroker {
             MessageAddress::Channel {
                 channel_id: channel_id.clone(),
             },
-            &sender_id,
+            sender_id,
             sender_role,
             recipients,
-            payload.into(),
+            payload,
         )
     }
 
     /// Returns the oldest unacknowledged message addressed to the caller.
+    ///
+    /// Peer-advisory channel messages are intentionally excluded here so they
+    /// remain isolated to bounded [`Self::read_peer_advisories`] batches.
     ///
     /// A delivery attempt is durably appended before the envelope is returned.
     pub fn receive_next(
@@ -713,6 +1119,13 @@ impl MessagingBroker {
         let (recipient_id, _) = self.authenticate(credential)?;
         let selected = self.message_order.iter().find_map(|message_id| {
             self.messages.get(message_id).and_then(|message| {
+                if matches!(
+                    &message.address,
+                    MessageAddress::Channel { channel_id }
+                        if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX)
+                ) {
+                    return None;
+                }
                 message
                     .recipients
                     .get(&recipient_id)
@@ -753,6 +1166,13 @@ impl MessagingBroker {
                 }),
             };
         };
+        if let MessageAddress::Channel { channel_id } = &message.address {
+            if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX) {
+                return Err(MessagingError::ReservedPeerAdvisoryChannel {
+                    channel_id: channel_id.clone(),
+                });
+            }
+        }
         if delivery.acknowledged {
             return Ok(None);
         }
@@ -763,7 +1183,8 @@ impl MessagingBroker {
     /// Returns the oldest unacknowledged channel message for a member.
     ///
     /// Calling this method as a non-member is an explicit typed refusal rather
-    /// than an empty receive result.
+    /// than an empty receive result. Reserved `peer-advisory:*` channels are
+    /// rejected so callers must use bounded [`Self::read_peer_advisories`].
     pub fn receive_next_from_channel(
         &mut self,
         credential: &PresentedCredential,
@@ -772,6 +1193,9 @@ impl MessagingBroker {
         let (recipient_id, _) = self.authenticate(credential)?;
         let channel_id = channel_id.into();
         validate_identifier("channel id", &channel_id, self.limits.max_identifier_bytes)?;
+        if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX) {
+            return Err(MessagingError::ReservedPeerAdvisoryChannel { channel_id });
+        }
         let Some(channel) = self.channels.get(&channel_id) else {
             return Err(MessagingError::UnknownChannel { channel_id });
         };
@@ -867,6 +1291,298 @@ impl MessagingBroker {
 
     pub fn channel(&self, channel_id: &str) -> Option<&GovernedChannel> {
         self.channels.get(channel_id)
+    }
+
+    /// Returns canonical IDs for all provisioned/recovered `peer-advisory:*` channels.
+    pub fn peer_advisory_channel_ids(&self) -> Vec<String> {
+        self.channels
+            .keys()
+            .filter(|channel_id| channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX))
+            .cloned()
+            .collect()
+    }
+
+    /// Provisions a supervisor-governed `peer-advisory/<wave-id>` channel
+    /// (persisted under canonical broker id `peer-advisory:<wave-id>`).
+    ///
+    /// Only an authenticated `DelegatingCoordinator` may provision the channel.
+    pub fn provision_peer_advisory_channel<I, M, P, Q>(
+        &mut self,
+        coordinator_credential: &PresentedCredential,
+        wave_id: &str,
+        members: I,
+        publishers: P,
+    ) -> Result<GovernedChannel, MessagingError>
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<String>,
+        P: IntoIterator<Item = Q>,
+        Q: Into<String>,
+    {
+        let (creator_id, creator_role) = self.authenticate(coordinator_credential)?;
+        if creator_role != RoleCategory::DelegatingCoordinator {
+            return Err(MessagingError::UnauthorizedChannelCreator {
+                agent_id: creator_id,
+            });
+        }
+        let canonical_channel_id = peer_advisory_channel_id(wave_id)?;
+        self.create_channel_internal(&creator_id, canonical_channel_id, members, publishers)
+    }
+
+    /// Publishes a typed, bounded peer advisory (`message` primitive) to a
+    /// supervisor-provisioned `peer-advisory/<wave-id>` channel.
+    pub fn publish_peer_advisory(
+        &mut self,
+        credential: &PresentedCredential,
+        channel_ref: &str,
+        advisory: &PeerAdvisoryPayload,
+        limits: &PeerAdvisoryLimits,
+    ) -> Result<MessageEnvelope, MessagingError> {
+        self.publish_peer_advisory_with_host_prefixes(
+            credential,
+            channel_ref,
+            advisory,
+            limits,
+            &[],
+        )
+    }
+
+    /// Publishes a typed, bounded peer advisory while also rejecting any
+    /// caller-supplied host path prefixes (such as run or worktree roots).
+    pub fn publish_peer_advisory_with_host_prefixes(
+        &mut self,
+        credential: &PresentedCredential,
+        channel_ref: &str,
+        advisory: &PeerAdvisoryPayload,
+        limits: &PeerAdvisoryLimits,
+        forbidden_host_prefixes: &[&str],
+    ) -> Result<MessageEnvelope, MessagingError> {
+        let (sender_id, sender_role) = self.authenticate(credential)?;
+        let (_logical_channel, canonical_channel_id) =
+            resolve_peer_advisory_channel_id(channel_ref)?;
+        let Some(channel) = self.channels.get(&canonical_channel_id) else {
+            return Err(MessagingError::UnknownChannel {
+                channel_id: canonical_channel_id,
+            });
+        };
+        if !channel.members.contains(&sender_id) {
+            return Err(MessagingError::NonMemberChannelOperation {
+                channel_id: canonical_channel_id,
+                agent_id: sender_id,
+            });
+        }
+        if !channel.publishers.contains(&sender_id) {
+            return Err(MessagingError::UnauthorizedBroadcastPublication {
+                channel_id: canonical_channel_id,
+                agent_id: sender_id,
+            });
+        }
+
+        advisory.validate_with_forbidden_host_prefixes(limits, forbidden_host_prefixes)?;
+
+        let mut run_advisory_count = 0_usize;
+        let mut lane_advisory_count = 0_usize;
+        for envelope in self.messages.values() {
+            let is_peer_advisory = matches!(
+                &envelope.address,
+                MessageAddress::Channel { channel_id }
+                    if channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX)
+            );
+            if !is_peer_advisory {
+                continue;
+            }
+            run_advisory_count = run_advisory_count.saturating_add(1);
+            if envelope.sender_id == sender_id {
+                lane_advisory_count = lane_advisory_count.saturating_add(1);
+            }
+        }
+        if run_advisory_count >= limits.max_messages_per_run {
+            return Err(MessagingError::PeerAdvisoryRunMessageLimitExceeded {
+                limit: limits.max_messages_per_run,
+            });
+        }
+        if lane_advisory_count >= limits.max_messages_per_lane {
+            return Err(MessagingError::PeerAdvisoryLaneMessageLimitExceeded {
+                sender_id,
+                limit: limits.max_messages_per_lane,
+            });
+        }
+
+        let payload = serde_json::to_value(advisory).map_err(|_| {
+            MessagingError::InvalidPeerAdvisoryPayload {
+                reason: "failed to encode peer advisory JSON value",
+            }
+        })?;
+        self.publish_channel_internal(&sender_id, sender_role, canonical_channel_id, payload)
+    }
+
+    /// Reads a bounded batch of unacknowledged peer advisories (`read_messages`
+    /// primitive) from a supervisor-provisioned `peer-advisory/<wave-id>` channel.
+    ///
+    /// Delivery attempts are durably recorded before returning envelopes; messages
+    /// remain eligible for retry until explicitly acknowledged.
+    pub fn read_peer_advisories(
+        &mut self,
+        credential: &PresentedCredential,
+        channel_ref: &str,
+        max_messages: Option<usize>,
+        max_bytes: Option<usize>,
+        limits: &PeerAdvisoryLimits,
+    ) -> Result<PeerAdvisoryReadBatch, MessagingError> {
+        let (recipient_id, _) = self.authenticate(credential)?;
+        limits.validate()?;
+        let (logical_channel, canonical_channel_id) =
+            resolve_peer_advisory_channel_id(channel_ref)?;
+        let message_cap = match max_messages {
+            Some(requested) if requested == 0 || requested > limits.max_unread_batch_messages => {
+                return Err(MessagingError::PeerAdvisoryBatchLimitExceeded {
+                    field: "max_messages",
+                    requested,
+                    max: limits.max_unread_batch_messages,
+                });
+            }
+            Some(requested) => requested,
+            None => limits.max_unread_batch_messages,
+        };
+        let byte_cap = match max_bytes {
+            Some(requested) if requested == 0 || requested > limits.max_unread_batch_bytes => {
+                return Err(MessagingError::PeerAdvisoryBatchLimitExceeded {
+                    field: "max_bytes",
+                    requested,
+                    max: limits.max_unread_batch_bytes,
+                });
+            }
+            Some(requested) => requested,
+            None => limits.max_unread_batch_bytes,
+        };
+        let Some(channel) = self.channels.get(&canonical_channel_id) else {
+            return Err(MessagingError::UnknownChannel {
+                channel_id: canonical_channel_id,
+            });
+        };
+        if !channel.members.contains(&recipient_id) {
+            return Err(MessagingError::NonMemberDelivery {
+                channel_id: canonical_channel_id,
+                agent_id: recipient_id,
+            });
+        }
+
+        let mut selected: Vec<(MessageId, PeerAdvisoryPayload, usize)> = Vec::new();
+        let mut seen_ids: BTreeSet<MessageId> = BTreeSet::new();
+        let mut returned_bytes = 0_usize;
+        let mut truncated_by_message_cap = false;
+        let mut truncated_by_byte_cap = false;
+
+        for message_id in &self.message_order {
+            let Some(message) = self.messages.get(message_id) else {
+                continue;
+            };
+            let belongs_to_channel = matches!(
+                &message.address,
+                MessageAddress::Channel { channel_id } if channel_id == &canonical_channel_id
+            );
+            if !belongs_to_channel {
+                continue;
+            }
+            let Some(delivery) = message.recipients.get(&recipient_id) else {
+                continue;
+            };
+            if delivery.acknowledged || !seen_ids.insert(message_id.clone()) {
+                continue;
+            }
+            let advisory: PeerAdvisoryPayload = serde_json::from_value(message.payload.clone())
+                .map_err(|_| MessagingError::InconsistentState {
+                    kind: "peer advisory channel contains a non-advisory payload",
+                })?;
+            let encoded_bytes = serde_json::to_vec(&advisory)
+                .map_err(|_| MessagingError::InconsistentState {
+                    kind: "failed to size peer advisory payload",
+                })?
+                .len();
+            if selected.len() >= message_cap {
+                truncated_by_message_cap = true;
+                break;
+            }
+            if returned_bytes.saturating_add(encoded_bytes) > byte_cap {
+                truncated_by_byte_cap = true;
+                break;
+            }
+            returned_bytes = returned_bytes.saturating_add(encoded_bytes);
+            selected.push((message_id.clone(), advisory, encoded_bytes));
+        }
+
+        let mut records = Vec::with_capacity(selected.len());
+        for (message_id, advisory, _encoded_bytes) in selected {
+            let delivered = self.record_delivery_attempt(&message_id, &recipient_id)?;
+            let delivery_attempt = delivered
+                .recipients
+                .get(&recipient_id)
+                .map(|state| state.delivery_attempts)
+                .ok_or(MessagingError::InconsistentState {
+                    kind: "delivered peer advisory lost recipient state",
+                })?;
+            records.push(PeerAdvisoryRecord {
+                message_id: delivered.id,
+                channel: logical_channel.clone(),
+                channel_id: canonical_channel_id.clone(),
+                sender_id: delivered.sender_id,
+                sender_role: delivered.sender_role,
+                sequence: delivered.sequence,
+                delivery_attempt,
+                advisory,
+            });
+        }
+
+        Ok(PeerAdvisoryReadBatch {
+            channel: logical_channel,
+            channel_id: canonical_channel_id,
+            messages: records,
+            returned_bytes,
+            truncated_by_message_cap,
+            truncated_by_byte_cap,
+        })
+    }
+
+    /// Durably acknowledges one peer-advisory message after verifying channel
+    /// membership and exact channel binding.
+    pub fn acknowledge_peer_advisory(
+        &mut self,
+        credential: &PresentedCredential,
+        channel_ref: &str,
+        message_id: &MessageId,
+    ) -> Result<AcknowledgementOutcome, MessagingError> {
+        let (recipient_id, _) = self.authenticate(credential)?;
+        let (_logical_channel, canonical_channel_id) =
+            resolve_peer_advisory_channel_id(channel_ref)?;
+        message_id.validate(&self.limits)?;
+        let Some(channel) = self.channels.get(&canonical_channel_id) else {
+            return Err(MessagingError::UnknownChannel {
+                channel_id: canonical_channel_id,
+            });
+        };
+        if !channel.members.contains(&recipient_id) {
+            return Err(MessagingError::NonMemberAcknowledgement {
+                channel_id: canonical_channel_id,
+                message_id: message_id.clone(),
+                agent_id: recipient_id,
+            });
+        }
+        let Some(message) = self.messages.get(message_id) else {
+            return Err(MessagingError::UnknownMessage {
+                message_id: message_id.clone(),
+            });
+        };
+        let matches_channel = matches!(
+            &message.address,
+            MessageAddress::Channel { channel_id } if channel_id == &canonical_channel_id
+        );
+        if !matches_channel {
+            return Err(MessagingError::PeerAdvisoryChannelMismatch {
+                channel_id: canonical_channel_id,
+                message_id: message_id.clone(),
+            });
+        }
+        self.acknowledge(credential, message_id)
     }
 
     #[cfg(test)]
@@ -1170,6 +1886,13 @@ impl MessagingBroker {
             .map_err(|_| MessagingError::InconsistentState {
                 kind: "persisted channel policy violates messaging bounds",
             })?;
+        if channel.channel_id.starts_with(PEER_ADVISORY_CHANNEL_PREFIX)
+            && resolve_peer_advisory_channel_id(&channel.channel_id).is_err()
+        {
+            return Err(MessagingError::InconsistentState {
+                kind: "persisted peer-advisory channel id is malformed",
+            });
+        }
         if channel.members.is_empty()
             || channel.publishers.is_empty()
             || !channel.publishers.is_subset(&channel.members)
@@ -1341,6 +2064,213 @@ fn validate_identifier(
         return Err(MessagingError::InvalidIdentifier { field });
     }
     Ok(())
+}
+
+fn validate_peer_advisory_wave_id(wave_id: &str) -> Result<(), MessagingError> {
+    let max_wave_len = MAX_IDENTIFIER_BYTES.saturating_sub(PEER_ADVISORY_CHANNEL_PREFIX.len());
+    if wave_id.is_empty()
+        || wave_id != wave_id.trim()
+        || wave_id.len() > max_wave_len
+        || wave_id == "."
+        || wave_id == ".."
+        || !wave_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return Err(MessagingError::InvalidPeerAdvisoryChannel {
+            channel: format!("{PEER_ADVISORY_CHANNEL_LOGICAL_PREFIX}{wave_id}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_repo_relative_path(path: &str, max_bytes: usize) -> Result<(), MessagingError> {
+    if path.is_empty()
+        || path != path.trim()
+        || path.len() > max_bytes
+        || path.contains('\\')
+        || path.starts_with('/')
+        || path.starts_with('~')
+        || path.contains("//")
+        || path.chars().any(char::is_control)
+        || has_windows_drive_prefix(path)
+    {
+        return Err(MessagingError::InvalidPeerAdvisoryPath {
+            path: path.to_string(),
+        });
+    }
+    let mut normal_segments = 0_usize;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(segment) if !segment.is_empty() => {
+                normal_segments = normal_segments.saturating_add(1);
+            }
+            _ => {
+                return Err(MessagingError::InvalidPeerAdvisoryPath {
+                    path: path.to_string(),
+                });
+            }
+        }
+    }
+    if normal_segments == 0 {
+        return Err(MessagingError::InvalidPeerAdvisoryPath {
+            path: path.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_peer_advisory_text(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+    allow_multiline: bool,
+    forbidden_host_prefixes: &[&str],
+) -> Result<(), MessagingError> {
+    if value.trim().is_empty() {
+        return Err(MessagingError::InvalidPeerAdvisoryPayload {
+            reason: "peer advisory text field must not be empty",
+        });
+    }
+    if value.len() > max_bytes {
+        return Err(MessagingError::PeerAdvisoryPayloadTooLarge {
+            actual: value.len(),
+            max: max_bytes,
+        });
+    }
+    let has_disallowed_control = value.chars().any(|character| {
+        if allow_multiline {
+            character.is_control() && !matches!(character, '\n' | '\t')
+        } else {
+            character.is_control()
+        }
+    });
+    if has_disallowed_control {
+        return Err(MessagingError::InvalidPeerAdvisoryPayload {
+            reason: "peer advisory text field contains disallowed control characters",
+        });
+    }
+    if contains_host_path(value, forbidden_host_prefixes) {
+        return Err(MessagingError::PeerAdvisoryHostPathRejected { field });
+    }
+    Ok(())
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn contains_host_path(text: &str, extra_prefixes: &[&str]) -> bool {
+    for prefix in extra_prefixes {
+        if !prefix.is_empty() && text.contains(prefix) {
+            return true;
+        }
+    }
+    let mut cursor = 0_usize;
+    while cursor < text.len() {
+        if host_path_span_at(text, cursor).is_some() {
+            return true;
+        }
+        if let Some(character) = text[cursor..].chars().next() {
+            cursor = cursor.saturating_add(character.len_utf8());
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_general_host_path_boundary_char(previous: char) -> bool {
+    !(previous.is_ascii_alphanumeric() || matches!(previous, '_' | '-' | '.' | '/'))
+}
+
+fn is_host_path_boundary(text: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let Some(previous) = text[..start].chars().next_back() else {
+        return true;
+    };
+    is_general_host_path_boundary_char(previous)
+}
+
+fn is_attached_flag_host_path_boundary(text: &str, start: usize) -> bool {
+    let prefix = &text[..start];
+    let trimmed = prefix.trim_end_matches(|character: char| character.is_ascii_alphanumeric());
+    if trimmed.len() == prefix.len() || !trimmed.ends_with('-') {
+        return false;
+    }
+    let flag_start = trimmed.trim_end_matches('-').len();
+    let dash_count = trimmed.len().saturating_sub(flag_start);
+    if !(1..=2).contains(&dash_count) {
+        return false;
+    }
+    flag_start == 0
+        || text[..flag_start]
+            .chars()
+            .next_back()
+            .is_none_or(is_general_host_path_boundary_char)
+}
+
+fn host_path_span_at(text: &str, start: usize) -> Option<usize> {
+    let at_general_boundary = is_host_path_boundary(text, start);
+    let at_flag_boundary = !at_general_boundary && is_attached_flag_host_path_boundary(text, start);
+    if !at_general_boundary && !at_flag_boundary {
+        return None;
+    }
+    let rest = &text[start..];
+    let lower_prefix_matches = rest
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+    let unix_host_roots = [
+        "/Users/",
+        "/home/",
+        "/root/",
+        "/tmp/",
+        "/var/",
+        "/run/",
+        "/private/",
+        "/etc/",
+        "/opt/",
+        "/Volumes/",
+        "/mnt/",
+        "/srv/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/Library/",
+        "/Applications/",
+    ];
+    let leading_slashes = rest.bytes().take_while(|&byte| byte == b'/').count();
+    let normalized_unix_rest = if leading_slashes > 1 {
+        &rest[leading_slashes - 1..]
+    } else {
+        rest
+    };
+    let matched = lower_prefix_matches
+        || unix_host_roots
+            .iter()
+            .any(|root| normalized_unix_rest.starts_with(root))
+        || rest.starts_with("~/")
+        || has_windows_drive_prefix(rest)
+        || (rest.starts_with("\\\\") && rest.len() > 2 && rest[2..].contains('\\'));
+    if !matched {
+        return None;
+    }
+    let span_len = rest
+        .find(|character: char| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '>' | '|'
+                )
+        })
+        .unwrap_or(rest.len());
+    Some(start.saturating_add(span_len))
 }
 
 fn validate_secret(secret: &str) -> Result<(), MessagingError> {
@@ -2661,5 +3591,613 @@ mod tests {
         )
         .expect("restored journal inspects cleanly");
         assert_eq!(recovered, vec![(1, added)]);
+    }
+
+    #[test]
+    fn peer_advisory_provisioning_and_bounded_publish_read_dedup_ack_work_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer-advisory.jsonl");
+        let mut snapshot = hierarchy();
+        snapshot
+            .effective_categories
+            .insert("researcher-a".to_string(), RoleCategory::ReadOnlyResearcher);
+        snapshot
+            .effective_categories
+            .insert("researcher-b".to_string(), RoleCategory::ReadOnlyResearcher);
+        let mut registry = CredentialRegistry::new(8).expect("registry");
+        let coordinator = registry
+            .register("coordinator", "coordinator-secret")
+            .expect("coordinator");
+        let researcher_a = registry
+            .register("researcher-a", "researcher-a-secret")
+            .expect("researcher-a");
+        let researcher_b = registry
+            .register("researcher-b", "researcher-b-secret")
+            .expect("researcher-b");
+        let outsider = registry
+            .register("outsider", "outsider-secret")
+            .expect("outsider");
+        let limits = MessagingLimits::default();
+        let peer_limits = PeerAdvisoryLimits::default();
+
+        let mut broker =
+            MessagingBroker::create(&path, registry.clone(), &snapshot, limits.clone())
+                .expect("create broker");
+
+        // Non-coordinator cannot provision peer-advisory channel.
+        assert!(matches!(
+            broker.provision_peer_advisory_channel(
+                &researcher_a,
+                "wave-1",
+                ["coordinator", "researcher-a", "researcher-b"],
+                ["coordinator", "researcher-a", "researcher-b"],
+            ),
+            Err(MessagingError::UnauthorizedChannelCreator { .. })
+        ));
+
+        // Supervisor/coordinator provisions peer-advisory/wave-1 with explicit wave members/publishers.
+        let channel = broker
+            .provision_peer_advisory_channel(
+                &coordinator,
+                "wave-1",
+                ["coordinator", "researcher-a", "researcher-b"],
+                ["coordinator", "researcher-a", "researcher-b"],
+            )
+            .expect("provision peer-advisory channel");
+        assert_eq!(channel.channel_id, "peer-advisory:wave-1");
+
+        // Non-member outsider is refused fail-closed on publish, read, and ack.
+        let sample = PeerAdvisoryPayload {
+            version: PEER_ADVISORY_PAYLOAD_VERSION,
+            kind: PeerAdvisoryKind::Finding,
+            body: "Located token parser in crates/mars/src/messaging.rs".to_string(),
+            paths: vec!["crates/mars/src/messaging.rs".to_string()],
+            symbols: vec!["MessagingBroker::publish_peer_advisory".to_string()],
+            evidence_refs: vec!["rg:validate_identifier".to_string()],
+        };
+        assert!(matches!(
+            broker.publish_peer_advisory(&outsider, "peer-advisory/wave-1", &sample, &peer_limits),
+            Err(MessagingError::NonMemberChannelOperation { .. })
+        ));
+        assert!(matches!(
+            broker.read_peer_advisories(
+                &outsider,
+                "peer-advisory/wave-1",
+                Some(4),
+                None,
+                &peer_limits
+            ),
+            Err(MessagingError::NonMemberDelivery { .. })
+        ));
+
+        let sent_1 = broker
+            .publish_peer_advisory(&researcher_a, "peer-advisory/wave-1", &sample, &peer_limits)
+            .expect("publish finding");
+        let dead_end = PeerAdvisoryPayload {
+            version: PEER_ADVISORY_PAYLOAD_VERSION,
+            kind: PeerAdvisoryKind::DeadEnd,
+            body: "No dynamic allocation path in envelope parser".to_string(),
+            paths: vec!["crates/mars/src/messaging/envelope.rs".to_string()],
+            symbols: Vec::new(),
+            evidence_refs: Vec::new(),
+        };
+        let sent_2 = broker
+            .publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-1",
+                &dead_end,
+                &peer_limits,
+            )
+            .expect("publish dead end");
+        let coverage = PeerAdvisoryPayload::new(
+            PeerAdvisoryKind::CoverageUpdate,
+            "Completed read-only inspection of crates/mars/src/messaging.rs",
+        );
+        let _sent_3 = broker
+            .publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-1",
+                &coverage,
+                &peer_limits,
+            )
+            .expect("publish coverage update");
+
+        // Non-member cannot acknowledge even with a real message id.
+        assert!(matches!(
+            broker.acknowledge_peer_advisory(&outsider, "peer-advisory/wave-1", &sent_1.id),
+            Err(MessagingError::NonMemberAcknowledgement { .. })
+        ));
+
+        // Bounded unread batch read returns at most max_messages=2 and signals truncation.
+        let batch_1 = broker
+            .read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-1",
+                Some(2),
+                None,
+                &peer_limits,
+            )
+            .expect("read batch 1");
+        assert_eq!(batch_1.channel, "peer-advisory/wave-1");
+        assert_eq!(batch_1.channel_id, "peer-advisory:wave-1");
+        assert_eq!(batch_1.messages.len(), 2);
+        assert!(batch_1.truncated_by_message_cap);
+        assert!(!batch_1.truncated_by_byte_cap);
+        assert_eq!(batch_1.messages[0].message_id, sent_1.id);
+        assert_eq!(batch_1.messages[0].delivery_attempt, 1);
+        assert_eq!(batch_1.messages[1].message_id, sent_2.id);
+
+        // Retrying before ack redelivers unacknowledged messages; receiver deduplicates by message_id.
+        let retry_batch = broker
+            .read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-1",
+                Some(2),
+                None,
+                &peer_limits,
+            )
+            .expect("retry unacked batch");
+        assert_eq!(retry_batch.messages[0].message_id, sent_1.id);
+        assert_eq!(retry_batch.messages[0].delivery_attempt, 2);
+        let deduped =
+            deduplicate_peer_advisories(batch_1.messages.into_iter().chain(retry_batch.messages));
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].message_id, sent_1.id);
+        assert_eq!(deduped[0].delivery_attempt, 2);
+        assert_eq!(deduped[1].message_id, sent_2.id);
+
+        // Explicit ack removes acknowledged messages from future unread batches across broker reopen.
+        assert_eq!(
+            broker
+                .acknowledge_peer_advisory(&researcher_b, "peer-advisory/wave-1", &sent_1.id)
+                .expect("ack 1"),
+            AcknowledgementOutcome::Acknowledged
+        );
+        assert_eq!(
+            broker
+                .acknowledge_peer_advisory(&researcher_b, "peer-advisory/wave-1", &sent_2.id)
+                .expect("ack 2"),
+            AcknowledgementOutcome::Acknowledged
+        );
+        drop(broker);
+
+        let mut reopened =
+            MessagingBroker::open(&path, registry, &snapshot, limits).expect("reopen broker");
+        let remaining = reopened
+            .read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-1",
+                Some(8),
+                None,
+                &peer_limits,
+            )
+            .expect("read remaining after reopen");
+        assert_eq!(remaining.messages.len(), 1);
+        assert_eq!(
+            remaining.messages[0].advisory.kind,
+            PeerAdvisoryKind::CoverageUpdate
+        );
+    }
+
+    #[test]
+    fn peer_advisory_enforces_chatter_size_batch_path_host_path_and_secret_limits_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer-limits.jsonl");
+        let mut snapshot = hierarchy();
+        snapshot
+            .effective_categories
+            .insert("researcher-a".to_string(), RoleCategory::ReadOnlyResearcher);
+        snapshot
+            .effective_categories
+            .insert("researcher-b".to_string(), RoleCategory::ReadOnlyResearcher);
+        let mut registry = CredentialRegistry::new(8).expect("registry");
+        let coordinator = registry
+            .register("coordinator", "coordinator-secret-token-12345")
+            .expect("coordinator");
+        let researcher_a = registry
+            .register("researcher-a", "researcher-a-secret-token-67890")
+            .expect("researcher-a");
+        let researcher_b = registry
+            .register("researcher-b", "researcher-b-secret-token-abcde")
+            .expect("researcher-b");
+        let limits = MessagingLimits::default();
+        let tight_limits = PeerAdvisoryLimits {
+            max_messages_per_lane: 2,
+            max_messages_per_run: 3,
+            max_payload_bytes: 256,
+            max_body_bytes: 200,
+            max_unread_batch_messages: 2,
+            max_unread_batch_bytes: 512,
+            ..PeerAdvisoryLimits::default()
+        };
+
+        let mut broker =
+            MessagingBroker::create(&path, registry, &snapshot, limits).expect("create broker");
+        broker
+            .provision_peer_advisory_channel(
+                &coordinator,
+                "wave-tight",
+                ["coordinator", "researcher-a", "researcher-b"],
+                ["coordinator", "researcher-a", "researcher-b"],
+            )
+            .expect("provision wave-tight");
+
+        // 1. Non-repo-relative paths (traversal, absolute, home, Windows drive, dot segments) fail closed.
+        for bad_path in [
+            "../outside.rs",
+            "crates/../../outside.rs",
+            "/etc/passwd",
+            "~/secrets.txt",
+            "C:\\Users\\alice\\repo\\lib.rs",
+            "./src/lib.rs",
+            "src//lib.rs",
+            "src\\lib.rs",
+        ] {
+            let mut payload = PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "path check");
+            payload.paths.push(bad_path.to_string());
+            assert!(
+                matches!(
+                    broker.publish_peer_advisory(
+                        &researcher_a,
+                        "peer-advisory/wave-tight",
+                        &payload,
+                        &tight_limits
+                    ),
+                    Err(MessagingError::InvalidPeerAdvisoryPath { .. })
+                ),
+                "bad path should fail closed: {bad_path:?}"
+            );
+        }
+
+        // 2. Host paths in body / evidence_refs fail closed, while redact_host_paths_in_text sanitizes.
+        for leaky in [
+            "Observed artifact at /Users/alice/work/file.rs",
+            "See /home/operator/repo/src/lib.rs for details",
+            "Temp output in /tmp/mars-worktree/out.log",
+            "Check ~/private/config.toml",
+            "Windows path C:\\Users\\alice\\repo\\main.rs",
+            "URI file:///Users/alice/secret.txt",
+        ] {
+            let payload = PeerAdvisoryPayload::new(PeerAdvisoryKind::Question, leaky);
+            assert!(
+                matches!(
+                    broker.publish_peer_advisory(
+                        &researcher_a,
+                        "peer-advisory/wave-tight",
+                        &payload,
+                        &tight_limits
+                    ),
+                    Err(MessagingError::PeerAdvisoryHostPathRejected { field: "body" })
+                ),
+                "host path should fail closed: {leaky:?}"
+            );
+            let sanitized = redact_host_paths_in_text(leaky, &[]);
+            assert!(sanitized.contains("[REDACTED_HOST_PATH]"));
+            assert!(!contains_host_path(&sanitized, &[]));
+        }
+
+        // 3. Registered credential substrings fail closed.
+        let secret_leak = PeerAdvisoryPayload::new(
+            PeerAdvisoryKind::Finding,
+            "Saw token researcher-b-secret-token-abcde in log",
+        );
+        assert!(matches!(
+            broker.publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-tight",
+                &secret_leak,
+                &tight_limits
+            ),
+            Err(MessagingError::PayloadContainsCredentialSecret)
+        ));
+
+        // 4. Oversized payload bytes fail closed.
+        let oversized = PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "a".repeat(201));
+        assert!(matches!(
+            broker.publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-tight",
+                &oversized,
+                &tight_limits
+            ),
+            Err(MessagingError::PeerAdvisoryPayloadTooLarge { .. })
+        ));
+
+        // 5. Over-limit unread batch size requests fail closed.
+        assert!(matches!(
+            broker.read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-tight",
+                Some(3),
+                None,
+                &tight_limits
+            ),
+            Err(MessagingError::PeerAdvisoryBatchLimitExceeded {
+                field: "max_messages",
+                ..
+            })
+        ));
+        assert!(matches!(
+            broker.read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-tight",
+                None,
+                Some(513),
+                &tight_limits
+            ),
+            Err(MessagingError::PeerAdvisoryBatchLimitExceeded {
+                field: "max_bytes",
+                ..
+            })
+        ));
+
+        // 6. Per-lane and per-run chatter caps fail closed.
+        for index in 1..=2 {
+            broker
+                .publish_peer_advisory(
+                    &researcher_a,
+                    "peer-advisory/wave-tight",
+                    &PeerAdvisoryPayload::new(
+                        PeerAdvisoryKind::Finding,
+                        format!("lane a note {index}"),
+                    ),
+                    &tight_limits,
+                )
+                .expect("within lane cap");
+        }
+        assert!(matches!(
+            broker.publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-tight",
+                &PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "lane a overflow"),
+                &tight_limits
+            ),
+            Err(MessagingError::PeerAdvisoryLaneMessageLimitExceeded { limit: 2, .. })
+        ));
+
+        broker
+            .publish_peer_advisory(
+                &researcher_b,
+                "peer-advisory/wave-tight",
+                &PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "lane b note 1"),
+                &tight_limits,
+            )
+            .expect("3rd run message allowed");
+        assert!(matches!(
+            broker.publish_peer_advisory(
+                &researcher_b,
+                "peer-advisory/wave-tight",
+                &PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "run overflow"),
+                &tight_limits
+            ),
+            Err(MessagingError::PeerAdvisoryRunMessageLimitExceeded { limit: 3 })
+        ));
+    }
+
+    #[test]
+    fn generic_channel_operations_reject_reserved_peer_advisory_prefix_and_isolate_receive_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer-reserved-prefix.jsonl");
+        let mut snapshot = hierarchy();
+        snapshot
+            .effective_categories
+            .insert("researcher-a".to_string(), RoleCategory::ReadOnlyResearcher);
+        snapshot
+            .effective_categories
+            .insert("researcher-b".to_string(), RoleCategory::ReadOnlyResearcher);
+        let mut registry = CredentialRegistry::new(8).expect("registry");
+        let coordinator = registry
+            .register("coordinator", "coordinator-secret-reserved")
+            .expect("coordinator");
+        let researcher_a = registry
+            .register("researcher-a", "researcher-a-secret-reserved")
+            .expect("researcher-a");
+        let researcher_b = registry
+            .register("researcher-b", "researcher-b-secret-reserved")
+            .expect("researcher-b");
+        let limits = MessagingLimits::default();
+        let peer_limits = PeerAdvisoryLimits::default();
+
+        let mut broker =
+            MessagingBroker::create(&path, registry, &snapshot, limits).expect("create broker");
+
+        // Generic create_channel refuses peer-advisory:* even for a coordinator.
+        assert!(matches!(
+            broker.create_channel(
+                &coordinator,
+                "peer-advisory:self-created",
+                ["coordinator", "researcher-a"],
+                ["coordinator", "researcher-a"],
+            ),
+            Err(MessagingError::ReservedPeerAdvisoryChannel { ref channel_id })
+                if channel_id == "peer-advisory:self-created"
+        ));
+        assert!(broker.channel("peer-advisory:self-created").is_none());
+
+        // Provision legitimately via supervisor helper.
+        let channel = broker
+            .provision_peer_advisory_channel(
+                &coordinator,
+                "wave-isolated",
+                ["coordinator", "researcher-a", "researcher-b"],
+                ["coordinator", "researcher-a", "researcher-b"],
+            )
+            .expect("provision peer advisory channel");
+        assert_eq!(channel.channel_id, "peer-advisory:wave-isolated");
+        assert_eq!(
+            broker.peer_advisory_channel_ids(),
+            vec!["peer-advisory:wave-isolated".to_string()]
+        );
+
+        // Generic publish_channel cannot bypass typed peer-advisory validation/caps.
+        assert!(matches!(
+            broker.publish_channel(
+                &researcher_a,
+                "peer-advisory:wave-isolated",
+                serde_json::json!({"arbitrary": "/Users/alice/secret"}),
+            ),
+            Err(MessagingError::ReservedPeerAdvisoryChannel { ref channel_id })
+                if channel_id == "peer-advisory:wave-isolated"
+        ));
+
+        // Publish a valid peer advisory, then prove generic receive_next_from_channel,
+        // receive_message, and receive_next do not bypass bounded read_peer_advisories.
+        let sent_advisory = broker
+            .publish_peer_advisory(
+                &researcher_a,
+                "peer-advisory/wave-isolated",
+                &PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "isolated advisory note"),
+                &peer_limits,
+            )
+            .expect("publish typed peer advisory");
+
+        assert!(matches!(
+            broker.receive_next_from_channel(&researcher_b, "peer-advisory:wave-isolated"),
+            Err(MessagingError::ReservedPeerAdvisoryChannel { ref channel_id })
+                if channel_id == "peer-advisory:wave-isolated"
+        ));
+        assert!(matches!(
+            broker.receive_message(&researcher_b, &sent_advisory.id),
+            Err(MessagingError::ReservedPeerAdvisoryChannel { ref channel_id })
+                if channel_id == "peer-advisory:wave-isolated"
+        ));
+        assert!(
+            broker
+                .receive_next(&researcher_b)
+                .expect("generic receive_next succeeds")
+                .is_none(),
+            "generic receive_next must skip peer-advisory:* channel messages"
+        );
+
+        // Non-peer-advisory direct messages still deliver via generic receive_next.
+        let direct = broker
+            .send_direct(
+                &coordinator,
+                "researcher-b",
+                serde_json::json!({"note": "normal direct"}),
+            )
+            .expect("send direct message");
+        let received = broker
+            .receive_next(&researcher_b)
+            .expect("receive direct message")
+            .expect("direct message must be returned");
+        assert_eq!(received.id, direct.id);
+
+        // Bounded read_peer_advisories still delivers the peer advisory with attempt 1.
+        let batch = broker
+            .read_peer_advisories(
+                &researcher_b,
+                "peer-advisory/wave-isolated",
+                Some(4),
+                None,
+                &peer_limits,
+            )
+            .expect("read peer advisories");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].message_id, sent_advisory.id);
+        assert_eq!(batch.messages[0].delivery_attempt, 1);
+    }
+
+    #[test]
+    fn host_path_detection_rejects_punctuation_and_flag_prefixed_paths_without_false_positives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer-host-boundaries.jsonl");
+        let mut snapshot = hierarchy();
+        snapshot
+            .effective_categories
+            .insert("researcher-a".to_string(), RoleCategory::ReadOnlyResearcher);
+        let mut registry = CredentialRegistry::new(8).expect("registry");
+        let coordinator = registry
+            .register("coordinator", "coordinator-secret-host-paths")
+            .expect("coordinator");
+        let researcher_a = registry
+            .register("researcher-a", "researcher-a-secret-host-paths")
+            .expect("researcher-a");
+        let limits = MessagingLimits::default();
+        let peer_limits = PeerAdvisoryLimits::default();
+
+        let mut broker =
+            MessagingBroker::create(&path, registry, &snapshot, limits).expect("create broker");
+        broker
+            .provision_peer_advisory_channel(
+                &coordinator,
+                "wave-boundaries",
+                ["coordinator", "researcher-a"],
+                ["coordinator", "researcher-a"],
+            )
+            .expect("provision channel");
+
+        for leaky in [
+            "error at:/Users/alice/x",
+            "rg:/home/op/repo/lib.rs",
+            "</home/op/file",
+            "|/Users/bob/secret",
+            "-I/home/op/include",
+            "cc -L/Users/alice/lib -o/tmp/build.o",
+            "path=/Users/alice/work",
+            "socket:/run/user/1000/bus",
+            "-IC:\\Users\\alice\\include",
+            "output>/private/tmp/leak.log",
+            "//home/op/file",
+        ] {
+            let payload = PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, leaky);
+            assert!(
+                matches!(
+                    broker.publish_peer_advisory(
+                        &researcher_a,
+                        "peer-advisory/wave-boundaries",
+                        &payload,
+                        &peer_limits,
+                    ),
+                    Err(MessagingError::PeerAdvisoryHostPathRejected { field: "body" })
+                ),
+                "host path variant must fail closed: {leaky:?}"
+            );
+            let sanitized = redact_host_paths_in_text(leaky, &[]);
+            assert!(
+                sanitized.contains("[REDACTED_HOST_PATH]"),
+                "redaction missed host path: {leaky:?} -> {sanitized:?}"
+            );
+            assert!(
+                !contains_host_path(&sanitized, &[]),
+                "redacted string still matched host path: {sanitized:?}"
+            );
+        }
+
+        for leaky_path in [
+            "-I/home/op/include",
+            "at:/Users/alice/secret",
+            "ref:/custom-repo-root/src/lib.rs",
+        ] {
+            let mut payload = PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, "clean summary");
+            payload.paths = vec![leaky_path.to_string()];
+            assert!(matches!(
+                broker.publish_peer_advisory_with_host_prefixes(
+                    &researcher_a,
+                    "peer-advisory/wave-boundaries",
+                    &payload,
+                    &peer_limits,
+                    &["/custom-repo-root"],
+                ),
+                Err(MessagingError::PeerAdvisoryHostPathRejected { field: "paths" })
+            ));
+        }
+
+        // Repo-relative paths and URLs must not trigger false positives.
+        for clean in [
+            "Checked crates/mars/src/home/mod.rs and docs/tmp/notes.md",
+            "Reference https://example.com/home/page and rg:validate_identifier",
+            "Compare foo-bar/var/baz against crates/mars/src/run/mod.rs",
+        ] {
+            let payload = PeerAdvisoryPayload::new(PeerAdvisoryKind::Finding, clean);
+            broker
+                .publish_peer_advisory(
+                    &researcher_a,
+                    "peer-advisory/wave-boundaries",
+                    &payload,
+                    &peer_limits,
+                )
+                .unwrap_or_else(|err| panic!("clean text should be accepted ({clean:?}): {err}"));
+        }
     }
 }

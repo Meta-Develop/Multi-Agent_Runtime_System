@@ -2018,13 +2018,48 @@ pub(super) fn accepted_decomposition_candidates(
         .collect()
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct RunFieldGuidePropagationState {
+    appended_assignment_ids: BTreeSet<String>,
+    appended_entry_count: usize,
+    appended_bytes: usize,
+}
+
+impl RunFieldGuidePropagationState {
+    pub(super) fn mark_already_appended(&mut self, assignment_id: impl Into<String>) {
+        self.appended_assignment_ids.insert(assignment_id.into());
+    }
+
+    pub(super) fn contains_assignment(&self, assignment_id: &str) -> bool {
+        self.appended_assignment_ids.contains(assignment_id)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn accepted_field_guide_drafts(
     plan: &SupervisorPlan,
     reports: &[OrchestratorReviewReport],
 ) -> Result<Vec<AcceptedFieldGuideDraft>> {
+    let (drafts, _, _) = accepted_field_guide_drafts_for_state(
+        plan,
+        reports,
+        &RunFieldGuidePropagationState::default(),
+    )?;
+    Ok(drafts)
+}
+
+pub(super) fn accepted_field_guide_drafts_for_state(
+    plan: &SupervisorPlan,
+    reports: &[OrchestratorReviewReport],
+    propagation: &RunFieldGuidePropagationState,
+) -> Result<(Vec<AcceptedFieldGuideDraft>, BTreeSet<String>, usize)> {
     let mut drafts = Vec::new();
-    let mut aggregate_bytes = 0_usize;
+    let mut covered_assignment_ids = BTreeSet::new();
+    let mut aggregate_bytes = propagation.appended_bytes;
     for assignment in &plan.assignments {
+        if propagation.contains_assignment(&assignment.id) {
+            continue;
+        }
         let Some(report) = reports.iter().find(|report| report.id == assignment.id) else {
             continue;
         };
@@ -2051,9 +2086,11 @@ pub(super) fn accepted_field_guide_drafts(
                 report.id
             );
         }
+        let before_assignment = drafts.len();
         for suggestion in &report.field_guide_entries {
             push_accepted_field_guide_draft(
                 &mut drafts,
+                propagation.appended_entry_count,
                 &mut aggregate_bytes,
                 &report.id,
                 "child_orchestrator",
@@ -2074,6 +2111,7 @@ pub(super) fn accepted_field_guide_drafts(
             for suggestion in &worker_report.field_guide_entries {
                 push_accepted_field_guide_draft(
                     &mut drafts,
+                    propagation.appended_entry_count,
                     &mut aggregate_bytes,
                     &worker_report.id,
                     "worker",
@@ -2081,18 +2119,25 @@ pub(super) fn accepted_field_guide_drafts(
                 )?;
             }
         }
+        if drafts.len() > before_assignment {
+            covered_assignment_ids.insert(assignment.id.clone());
+        }
     }
-    Ok(drafts)
+    Ok((drafts, covered_assignment_ids, aggregate_bytes))
 }
 
 fn push_accepted_field_guide_draft(
     drafts: &mut Vec<AcceptedFieldGuideDraft>,
+    prior_appended_count: usize,
     aggregate_bytes: &mut usize,
     source_node: &str,
     source_role: &'static str,
     suggestion: &FieldGuideEntrySuggestion,
 ) -> Result<()> {
-    if drafts.len() >= MAX_FIELD_GUIDE_ENTRIES_PER_RUN {
+    let total_entries = prior_appended_count
+        .checked_add(drafts.len())
+        .context("accepted field-guide suggestion count overflowed")?;
+    if total_entries >= MAX_FIELD_GUIDE_ENTRIES_PER_RUN {
         bail!(
             "accepted field-guide suggestions exceed the {} item run bound",
             MAX_FIELD_GUIDE_ENTRIES_PER_RUN
@@ -2125,6 +2170,7 @@ fn push_accepted_field_guide_draft(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn append_accepted_field_guide_drafts(
     plan: &SupervisorPlan,
     reports: &[OrchestratorReviewReport],
@@ -2133,7 +2179,29 @@ pub(super) fn append_accepted_field_guide_drafts(
     journal: &mut Option<OrchestrationEventJournal>,
     writer: &mut ArtifactRunWriter,
 ) -> Result<usize> {
-    let drafts = accepted_field_guide_drafts(plan, reports)?;
+    let mut propagation = RunFieldGuidePropagationState::default();
+    append_accepted_field_guide_drafts_incremental(
+        plan,
+        reports,
+        &mut propagation,
+        run_id,
+        store,
+        journal,
+        writer,
+    )
+}
+
+pub(super) fn append_accepted_field_guide_drafts_incremental(
+    plan: &SupervisorPlan,
+    reports: &[OrchestratorReviewReport],
+    propagation: &mut RunFieldGuidePropagationState,
+    run_id: &RunId,
+    store: Option<&FieldGuideStore>,
+    journal: &mut Option<OrchestrationEventJournal>,
+    writer: &mut ArtifactRunWriter,
+) -> Result<usize> {
+    let (drafts, covered_assignment_ids, next_aggregate_bytes) =
+        accepted_field_guide_drafts_for_state(plan, reports, propagation)?;
     if drafts.is_empty() {
         return Ok(0);
     }
@@ -2199,6 +2267,11 @@ pub(super) fn append_accepted_field_guide_drafts(
         )?;
         appended = appended.saturating_add(1);
     }
+    propagation
+        .appended_assignment_ids
+        .extend(covered_assignment_ids);
+    propagation.appended_entry_count = propagation.appended_entry_count.saturating_add(appended);
+    propagation.appended_bytes = next_aggregate_bytes;
     Ok(appended)
 }
 
