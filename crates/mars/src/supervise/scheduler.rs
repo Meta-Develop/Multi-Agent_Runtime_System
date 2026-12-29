@@ -704,6 +704,7 @@ fn protect_concurrent_coordinator_dispatches_with_revisions(
         width,
         plan_revisions,
         &[],
+        false,
     )
 }
 
@@ -718,12 +719,13 @@ fn protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
     width: usize,
     plan_revisions: &[super::dynamic_replan::PlanRevision],
     extra_dependency_edges: &[(String, String)],
+    ignore_plan_contract_dependencies: bool,
 ) -> Result<()> {
     // Follow the actual admission order, explicit depends_on edges, revision
     // dependency edges, and path-conflict check. Only owners that can fill the
     // current slots should hold headroom against live grants.
     while selected.len() < width {
-        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
             &pending,
             schedule,
             outcomes,
@@ -731,6 +733,7 @@ fn protect_concurrent_coordinator_dispatches_with_revisions_and_edges(
             selected.iter().copied(),
             plan_revisions,
             extra_dependency_edges,
+            ignore_plan_contract_dependencies,
         )?
         else {
             break;
@@ -775,6 +778,7 @@ fn refresh_coordinator_dispatch_budget(
         progress.budget_degradation.effective_fan_out,
         &progress.plan_revisions,
         &progress.plan_dependency_edges,
+        context.evidence_only_reaudit.is_some(),
     )
 }
 
@@ -847,8 +851,13 @@ impl SchedulerProgress<'_> {
         &mut self,
         plan: &SupervisorPlan,
         assignment_metadata: &AssignmentMetadata,
+        plan_metadata: Option<&SupervisorPlanMetadata>,
         archived_plan: Option<&Value>,
     ) -> Result<()> {
+        if plan_metadata.is_some_and(|meta| meta.evidence_only_reaudit.is_some()) {
+            self.plan_dependency_edges.clear();
+            return Ok(());
+        }
         self.plan_dependency_edges = plan_validation::merged_plan_dependency_edges(
             &plan.assignments,
             assignment_metadata,
@@ -3274,6 +3283,7 @@ where
     )
 }
 
+#[cfg(test)]
 pub(super) fn select_ready_nonoverlapping_assignment_with_revisions_and_edges<I>(
     pending: &BTreeSet<usize>,
     assignment_schedule: &[AssignmentScheduleEntry],
@@ -3286,10 +3296,37 @@ pub(super) fn select_ready_nonoverlapping_assignment_with_revisions_and_edges<I>
 where
     I: Iterator<Item = usize> + Clone,
 {
+    select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        plan_revisions,
+        extra_dependency_edges,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+    extra_dependency_edges: &[(String, String)],
+    ignore_plan_contract_dependencies: bool,
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
+    let admission_plan = (!ignore_plan_contract_dependencies).then_some(plan);
     for candidate in pending.iter().copied() {
         if assignment_admission_state_with_plan(
             candidate,
-            Some(plan),
+            admission_plan,
             assignment_schedule,
             indexed_outcomes,
             plan_revisions,
@@ -3406,6 +3443,9 @@ fn suppress_failed_schedule_descendants(
     progress: &mut SchedulerProgress,
     pending: &mut BTreeSet<usize>,
 ) -> Result<()> {
+    if context.evidence_only_reaudit.is_some() {
+        return Ok(());
+    }
     suppress_failed_descendants_and_retire_dispatch_owners_with_edges(
         pending,
         &mut progress.indexed_outcomes,
@@ -3568,7 +3608,7 @@ fn run_serial_assignment_schedule_with_gate(
             }
             break;
         }
-        let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
+        let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
             &pending,
             context.assignment_schedule,
             &progress.indexed_outcomes,
@@ -3576,6 +3616,7 @@ fn run_serial_assignment_schedule_with_gate(
             std::iter::empty(),
             &progress.plan_revisions,
             &progress.plan_dependency_edges,
+            context.evidence_only_reaudit.is_some(),
         )?;
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
@@ -4183,15 +4224,17 @@ fn run_concurrent_assignment_schedule_for_pending(
                         stop_scheduling = true;
                         break;
                     }
-                    let next = select_ready_nonoverlapping_assignment_with_revisions_and_edges(
-                        &pending,
-                        context.assignment_schedule,
-                        &progress.indexed_outcomes,
-                        context.plan,
-                        active.keys().copied(),
-                        &progress.plan_revisions,
-                        &progress.plan_dependency_edges,
-                    )?;
+                    let next =
+                        select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                            &pending,
+                            context.assignment_schedule,
+                            &progress.indexed_outcomes,
+                            context.plan,
+                            active.keys().copied(),
+                            &progress.plan_revisions,
+                            &progress.plan_dependency_edges,
+                            context.evidence_only_reaudit.is_some(),
+                        )?;
                     let Some(index) = next else {
                         break;
                     };
@@ -12497,12 +12540,13 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
-    let release_per_assignment = release_assignment_resources_after_completion_with_metadata(
-        &plan,
-        &assignment_schedule,
-        &assignment_metadata,
-        max_concurrent_children,
-    ) || dynamic_expansion_eligible;
+    let release_per_assignment = evidence_only_reaudit.is_none()
+        && (release_assignment_resources_after_completion_with_metadata(
+            &plan,
+            &assignment_schedule,
+            &assignment_metadata,
+            max_concurrent_children,
+        ) || dynamic_expansion_eligible);
     let run_result = (|| -> Result<()> {
         let mut evidence_initialization = SchedulerEvidenceInitialization {
             plan: &requested_plan,
@@ -12588,7 +12632,12 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
             progress.contract_first = plan_metadata.contract_first.as_deref();
-            progress.install_plan_dependency_edges(&plan, &assignment_metadata, None)?;
+            progress.install_plan_dependency_edges(
+                &plan,
+                &assignment_metadata,
+                Some(&plan_metadata),
+                None,
+            )?;
             progress.install_field_guide(field_guide_store_slot.clone(), field_guide.clone());
             let contract_index = plan_metadata
                 .contract_first
@@ -14260,7 +14309,12 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             .with_assignment_metadata(&assignment_metadata),
     );
     progress.contract_first = contract.as_deref();
-    progress.install_plan_dependency_edges(&plan, &assignment_metadata, Some(&archived_plan))?;
+    progress.install_plan_dependency_edges(
+        &plan,
+        &assignment_metadata,
+        None,
+        Some(&archived_plan),
+    )?;
     progress.install_field_guide(Some(field_guide_store.clone()), field_guide.clone());
     // Mark prior completed Wave 0 assignments as already completed so dependency
     // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
@@ -24168,6 +24222,7 @@ mod run_scoped_replan_scheduler_tests {
         fresh_progress.install_plan_dependency_edges(
             &loaded.plan,
             &loaded.assignment_metadata,
+            Some(&loaded.plan_metadata),
             None,
         )?;
         let schedule = &loaded.plan_metadata.assignment_schedule;
@@ -24221,6 +24276,7 @@ mod run_scoped_replan_scheduler_tests {
         failed_progress.install_plan_dependency_edges(
             &loaded.plan,
             &loaded.assignment_metadata,
+            Some(&loaded.plan_metadata),
             None,
         )?;
         let mut failed_a = succeeded_outcome("a");
@@ -24253,6 +24309,7 @@ mod run_scoped_replan_scheduler_tests {
         resumed_progress.install_plan_dependency_edges(
             &loaded.plan,
             &AssignmentMetadata::new(),
+            Some(&loaded.plan_metadata),
             Some(&archived_plan),
         )?;
         let only_b: BTreeSet<usize> = [1].into_iter().collect();
@@ -24283,6 +24340,391 @@ mod run_scoped_replan_scheduler_tests {
             Some(1),
             "`b` must become ready on resume once `a` succeeded"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_only_re_audit_projection_clears_depends_on_and_ignores_planner_edges() -> Result<()>
+    {
+        let make_operation = |source_run_id: &str| -> Result<EvidenceOnlyReauditPlan> {
+            Ok(EvidenceOnlyReauditPlan {
+                source_run_id: RunId::new(source_run_id)?,
+                assignment_id: "b".to_string(),
+                attempt: 1,
+                preserved_candidate_binding: CandidateValidationBinding {
+                    version: 1,
+                    agent_id: "b".to_string(),
+                    primary_head: Some("1".repeat(40)),
+                    agent_head: Some("2".repeat(40)),
+                    merge_base: Some("1".repeat(40)),
+                    diff_oid: "3".repeat(40),
+                },
+            })
+        };
+
+        // Case 1: Hand-written plan with `b` depending on `a`.
+        let hand_written_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Hand-written depends_on re-audit source",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+        let hw_loaded = plan_api::parse_supervisor_plan_with_consultant(&hand_written_plan)?;
+        assert_eq!(
+            hw_loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        let hw_source_b = hw_loaded.plan.assignments[1].clone();
+        let hw_reaudit = plan_api::project_evidence_only_reaudit_plan(
+            hw_loaded,
+            hw_source_b,
+            None,
+            make_operation("reaudit-handwritten-depends-on")?,
+            None,
+        )?;
+        assert_eq!(hw_reaudit.plan.assignments.len(), 1);
+        assert_eq!(hw_reaudit.plan.assignments[0].id, "b");
+        assert!(
+            hw_reaudit.assignment_metadata.depends_on.is_empty(),
+            "retain_assignment must clear cross-assignment depends_on in single-assignment projection"
+        );
+        let hw_report_value = plan_api::supervisor_plan_report_value(
+            &hw_reaudit.plan,
+            &hw_reaudit.consultant,
+            &hw_reaudit.assignment_metadata,
+            &hw_reaudit.plan_metadata,
+        )?;
+        let hw_assignments = hw_report_value
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("hand-written re-audit plan report missing assignments")?;
+        assert_eq!(hw_assignments.len(), 1);
+        assert_eq!(hw_assignments[0].get("depends_on"), None);
+        assert_eq!(hw_report_value.get("dependency_waves"), None);
+        let mut hw_progress = SchedulerProgress::new(hw_reaudit.plan.assignments.len(), 1);
+        hw_progress.install_plan_dependency_edges(
+            &hw_reaudit.plan,
+            &hw_reaudit.assignment_metadata,
+            Some(&hw_reaudit.plan_metadata),
+            Some(&hw_report_value),
+        )?;
+        assert!(hw_progress.plan_dependency_edges.is_empty());
+        let only_zero: BTreeSet<usize> = [0].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                &only_zero,
+                &hw_reaudit.plan_metadata.assignment_schedule,
+                &hw_progress.indexed_outcomes,
+                &hw_reaudit.plan,
+                std::iter::empty(),
+                &hw_progress.plan_revisions,
+                &hw_progress.plan_dependency_edges,
+                true,
+            )?,
+            Some(0),
+            "hand-written re-audit assignment must be immediately ready"
+        );
+        let hw_reparsed =
+            plan_api::parse_supervisor_plan_with_consultant(&hw_report_value.to_string())?;
+        assert!(hw_reparsed.assignment_metadata.depends_on.is_empty());
+
+        // Case 2: Planner-bound source notes carrying both `depends_on` and `plan_depends_on`.
+        let planner_note = |id: &str, path: &str, depends_on: &[&str]| -> String {
+            let contract = serde_json::json!({
+                "verification_contract": {
+                    "kind": "post_work_verification",
+                    "contract": {
+                        "paths": [path],
+                        "execution_assignment": {
+                            "id": id,
+                            "phase": "execution",
+                            "role": "worker",
+                            "role_category": "non_delegating_terminal_worker",
+                            "task_sha256": "c".repeat(64)
+                        },
+                        "planner": {
+                            "run_id": "planner-source-run",
+                            "new_files": [],
+                            "depends_on": depends_on,
+                            "plan_depends_on": {
+                                "b": ["a"]
+                            },
+                            "assignment_set_sha256": "a".repeat(64),
+                            "tag": "b".repeat(64)
+                        }
+                    }
+                }
+            });
+            format!("{}{}", post_work_verification::PREFIX, contract)
+        };
+        let planner_note_a = planner_note("a", "src/a.py", &[]);
+        let planner_note_b = planner_note("b", "src/b.py", &["a"]);
+        let planner_bound_plan = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Planner-bound depends_on re-audit source",
+            "review_lenses": [{
+                "id": "diff-review",
+                "backend": {
+                    "kind": "model",
+                    "backend_id": "auditor-alpha",
+                    "model": "model-alpha"
+                },
+                "information_scope": "output_report_only"
+            }],
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "task": "Implement a",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "notes": planner_note_a
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "task": "Implement b",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"],
+                    "notes": planner_note_b
+                }
+            ]
+        })
+        .to_string();
+        let pb_loaded = plan_api::parse_supervisor_plan_with_consultant(&planner_bound_plan)?;
+        assert_eq!(
+            pb_loaded.assignment_metadata.depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        let pb_source_b = pb_loaded.plan.assignments[1].clone();
+        let pb_reaudit = plan_api::project_evidence_only_reaudit_plan(
+            pb_loaded,
+            pb_source_b,
+            None,
+            make_operation("reaudit-planner-depends-on")?,
+            None,
+        )?;
+        assert_eq!(pb_reaudit.plan.assignments.len(), 1);
+        assert_eq!(pb_reaudit.plan.assignments[0].id, "b");
+        assert_eq!(
+            pb_reaudit.plan.assignments[0].notes.as_deref(),
+            Some(planner_note_b.as_str()),
+            "re-audit projection must preserve verbatim authenticated planner contract notes"
+        );
+        let preserved_contract =
+            post_work_verification::declaration(&pb_reaudit.plan.assignments[0])?
+                .context("preserved planner contract must remain parseable")?;
+        let preserved_planner = preserved_contract
+            .planner()
+            .context("preserved contract must retain planner binding")?;
+        assert_eq!(preserved_planner.depends_on, vec!["a".to_string()]);
+        assert_eq!(
+            preserved_planner.plan_depends_on.get("b"),
+            Some(&vec!["a".to_string()])
+        );
+        assert!(
+            pb_reaudit.assignment_metadata.depends_on.is_empty(),
+            "re-audit metadata must not retain cross-assignment depends_on"
+        );
+        let pb_report_value = plan_api::supervisor_plan_report_value(
+            &pb_reaudit.plan,
+            &pb_reaudit.consultant,
+            &pb_reaudit.assignment_metadata,
+            &pb_reaudit.plan_metadata,
+        )?;
+        let pb_assignments = pb_report_value
+            .get("assignments")
+            .and_then(Value::as_array)
+            .context("planner-bound re-audit plan report missing assignments")?;
+        assert_eq!(pb_assignments.len(), 1);
+        assert_eq!(pb_assignments[0].get("depends_on"), None);
+        assert_eq!(pb_report_value.get("dependency_waves"), None);
+        let mut pb_progress = SchedulerProgress::new(pb_reaudit.plan.assignments.len(), 1);
+        pb_progress.install_plan_dependency_edges(
+            &pb_reaudit.plan,
+            &pb_reaudit.assignment_metadata,
+            Some(&pb_reaudit.plan_metadata),
+            Some(&pb_report_value),
+        )?;
+        assert!(
+            pb_progress.plan_dependency_edges.is_empty(),
+            "planner-bound re-audit must install zero dangling dependency edges"
+        );
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions_and_edges_filtered(
+                &only_zero,
+                &pb_reaudit.plan_metadata.assignment_schedule,
+                &pb_progress.indexed_outcomes,
+                &pb_reaudit.plan,
+                std::iter::empty(),
+                &pb_progress.plan_revisions,
+                &pb_progress.plan_dependency_edges,
+                true,
+            )?,
+            Some(0),
+            "planner-bound re-audit assignment must be immediately ready without choking on source plan_depends_on"
+        );
+        let pb_reparsed =
+            plan_api::parse_supervisor_plan_with_consultant(&pb_report_value.to_string())?;
+        assert!(pb_reparsed.assignment_metadata.depends_on.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evidence_only_re_audit_from_authenticated_source_run_ignores_depends_on() -> Result<()> {
+        use crate::artifacts::{ArtifactFileDisposition, ArtifactRunWriter, RunArtifactFamily};
+
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let repo = temp.path();
+
+        let run_id = RunId::new("reaudit-authenticated-depends-on")?;
+        let binding = CandidateValidationBinding {
+            version: 1,
+            agent_id: "b".to_string(),
+            primary_head: Some("1".repeat(40)),
+            agent_head: Some("2".repeat(40)),
+            merge_base: Some("1".repeat(40)),
+            diff_oid: "3".repeat(40),
+        };
+        let denial = GateDenial::new(
+            run_id.as_str(),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            VerifiedGateContext::new("b", GateCheckSource::Auditor, std::iter::empty::<&Path>())?,
+        )?;
+        let report: SupervisorFinalReport = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "run_id": run_id,
+            "role": "supervisor",
+            "repo": ".",
+            "plan_file": "plan.json",
+            "run_dir": ".",
+            "publishable": false,
+            "success": false,
+            "accepted": false,
+            "rejected": true,
+            "status": "rejected",
+            "run_lifecycle": "finalized",
+            "remaining_risk": "evidence gap on dependent assignment b",
+            "next_safe_action": "re-audit",
+            "orchestrator_reports": [{
+                "id": "b",
+                "role": "worker",
+                "accepted": false,
+                "rejected": true,
+                "status": "rejected",
+                "gate_denials": [denial]
+            }],
+            "assignment_traceability": [{
+                "assignment_id": "b",
+                "depth": 1,
+                "flattened_index": 1,
+                "produced_diff_binding": binding
+            }]
+        }))?;
+        let plan_json = serde_json::json!({
+            "version": SUPERVISOR_SCHEMA_VERSION,
+            "task": "Authenticated source run with depends_on",
+            "assignments": [
+                {
+                    "id": "a",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/a.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "b",
+                    "phase": "execution",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "assigned_paths": ["src/b.py"],
+                    "semantic_symbols": [],
+                    "semantic_modules": [],
+                    "depends_on": ["a"]
+                }
+            ]
+        })
+        .to_string();
+        let mut writer = ArtifactRunWriter::reserve(
+            repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "reaudit-depends-on-fixture",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+
+        let reaudit = plan_api::evidence_only_reaudit_plan_from_source(repo, &run_id, "b")?;
+        let operation = reaudit
+            .plan_metadata
+            .evidence_only_reaudit
+            .as_ref()
+            .context("expected evidence_only_reaudit metadata")?;
+        plan_api::verify_evidence_only_reaudit_source(
+            repo,
+            operation,
+            &reaudit.plan.assignments[0],
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )?;
+        let report_value = plan_api::supervisor_plan_report_value(
+            &reaudit.plan,
+            &reaudit.consultant,
+            &reaudit.assignment_metadata,
+            &reaudit.plan_metadata,
+        )?;
+        let mut progress = SchedulerProgress::new(reaudit.plan.assignments.len(), 1);
+        progress.install_plan_dependency_edges(
+            &reaudit.plan,
+            &reaudit.assignment_metadata,
+            Some(&reaudit.plan_metadata),
+            Some(&report_value),
+        )?;
+        assert!(progress.plan_dependency_edges.is_empty());
         Ok(())
     }
 

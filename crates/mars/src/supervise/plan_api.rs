@@ -5851,7 +5851,8 @@ fn parse_supervisor_plan_with_effective_transform(
     }
     bind_assignment_role_categories(&mut plan);
     validate_task_routing_assessment_binding(&plan, &plan_metadata)?;
-    let mut assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
+    let mut assignment_metadata =
+        assignment_metadata_from_plan_value(&value, &plan, &plan_metadata)?;
     if let Some(contract) = &plan_metadata.contract_first {
         ensure!(
             plan.assignments.iter().all(|assignment| {
@@ -6686,6 +6687,7 @@ fn consultant_from_plan_value(value: &Value) -> Result<SupervisorConsultantPlan>
 fn assignment_metadata_from_plan_value(
     value: &Value,
     plan: &SupervisorPlan,
+    plan_metadata: &SupervisorPlanMetadata,
 ) -> Result<AssignmentMetadata> {
     let raw_assignments = match value.get("assignments") {
         Some(assignments) => assignments
@@ -6703,9 +6705,11 @@ fn assignment_metadata_from_plan_value(
     for raw_assignment in raw_assignments {
         collect_assignment_metadata(raw_assignment, &assignments_by_id, &mut metadata_by_worker)?;
     }
-    for (id, deps) in plan_validation::plan_dependency_map(&plan.assignments)? {
-        if !deps.is_empty() {
-            metadata_by_worker.insert_depends_on(id, deps);
+    if plan_metadata.evidence_only_reaudit.is_none() {
+        for (id, deps) in plan_validation::plan_dependency_map(&plan.assignments)? {
+            if !deps.is_empty() {
+                metadata_by_worker.insert_depends_on(id, deps);
+            }
         }
     }
     Ok(metadata_by_worker)
@@ -6936,21 +6940,32 @@ fn supervisor_plan_value_with_depth_evidence(
         .get_mut("assignments")
         .and_then(Value::as_array_mut)
         .context("normalized supervisor plan assignments did not serialize to an array")?;
-    let mut resolved_dependencies = plan_validation::plan_dependency_map(&plan.assignments)?;
-    for (id, deps) in &assignment_metadata.depends_on {
-        if deps.is_empty() {
-            continue;
-        }
-        if let Some(existing) = resolved_dependencies.get(id) {
-            ensure!(
-                existing == deps,
-                "assignment '{}' metadata depends_on {:?} differs from planner contract {:?}",
-                id,
-                deps,
-                existing
-            );
-        } else {
-            resolved_dependencies.insert(id.clone(), deps.clone());
+    // Isolated evidence-only re-audit projections retain the source assignment's
+    // verbatim notes (which may carry multi-assignment planner `depends_on` /
+    // `plan_depends_on`), so skip dependency edge resolution and DAG validation
+    // on the single-assignment projection while keeping the source plan as the
+    // authenticated record.
+    let mut resolved_dependencies = if plan_metadata.evidence_only_reaudit.is_some() {
+        BTreeMap::new()
+    } else {
+        plan_validation::plan_dependency_map(&plan.assignments)?
+    };
+    if plan_metadata.evidence_only_reaudit.is_none() {
+        for (id, deps) in &assignment_metadata.depends_on {
+            if deps.is_empty() {
+                continue;
+            }
+            if let Some(existing) = resolved_dependencies.get(id) {
+                ensure!(
+                    existing == deps,
+                    "assignment '{}' metadata depends_on {:?} differs from planner contract {:?}",
+                    id,
+                    deps,
+                    existing
+                );
+            } else {
+                resolved_dependencies.insert(id.clone(), deps.clone());
+            }
         }
     }
     for (assignment_value, assignment) in assignments.iter_mut().zip(&plan.assignments) {
@@ -8759,11 +8774,32 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         source_loaded.plan_metadata.task_routing_assessment.as_ref(),
     )?;
 
+    let resolved_objective_profile = source_report
+        .role_economics_profile
+        .as_ref()
+        .and_then(|profile| profile.resolved_objective_profile.clone());
+    project_evidence_only_reaudit_plan(
+        source_loaded,
+        source_assignment,
+        resolved_objective_profile,
+        operation,
+        Some(repo),
+    )
+}
+
+pub(super) fn project_evidence_only_reaudit_plan(
+    source_loaded: LoadedSupervisorPlan,
+    source_assignment: OrchestratorAssignment,
+    resolved_objective_profile: Option<ResolvedObjectiveProfile>,
+    operation: EvidenceOnlyReauditPlan,
+    repo: Option<&Path>,
+) -> Result<LoadedSupervisorPlan> {
+    let assignment_id = operation.assignment_id.clone();
     let mut plan = source_loaded.plan;
     plan.task = format!(
         "Evidence-only re-audit of assignment '{}' from authenticated run '{}'",
         assignment_id,
-        source_run_id.as_str()
+        operation.source_run_id.as_str()
     );
     plan.task_file = None;
     plan.max_child_assignments = 1;
@@ -8792,10 +8828,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         bounded_code_change: source_loaded.plan_metadata.bounded_code_change.clone(),
         operator_pricing: source_loaded.plan_metadata.operator_pricing.clone(),
         objective_profile: source_loaded.plan_metadata.objective_profile,
-        resolved_objective_profile: source_report
-            .role_economics_profile
-            .as_ref()
-            .and_then(|profile| profile.resolved_objective_profile.clone()),
+        resolved_objective_profile,
         spec_fragment_ids: fragments,
         spec_fragment_ids_by_assignment: fragments_by_assignment,
         assignment_schedule: vec![AssignmentScheduleEntry {
@@ -8823,7 +8856,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         normal_intake_selection: source_loaded.plan_metadata.normal_intake_selection.clone(),
         normal_intake_decision: source_loaded.plan_metadata.normal_intake_decision.clone(),
     };
-    let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, Some(repo))?;
+    let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
     Ok(LoadedSupervisorPlan {
         plan,
         consultant: SupervisorConsultantPlan::default(),

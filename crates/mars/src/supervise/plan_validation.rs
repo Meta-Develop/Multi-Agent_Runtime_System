@@ -611,23 +611,16 @@ pub(super) fn validate_supervisor_plan_in_repo(
         .collect();
 
     validate_assignment_decision_refs_for_repo(&plan.assignments, repo)?;
-    validate_plan_dependency_dag(&plan.assignments, &metadata.assignment_schedule, None)?;
+    // Isolated evidence-only re-audit projections retain only the single
+    // target assignment while preserving its verbatim authenticated source
+    // notes; planner `depends_on` / `plan_depends_on` in those notes reference
+    // sibling assignments from the source plan, not this 1-assignment run.
+    if metadata.evidence_only_reaudit.is_none() {
+        validate_plan_dependency_dag(&plan.assignments, &metadata.assignment_schedule, None)?;
+    }
     assignment_shape::validate_assignment_shapes(&plan, &metadata)?;
     super::sharded_exploration::validate_plan(&plan, &metadata, repo)?;
     Ok((plan, metadata))
-}
-
-/// Extract declared `depends_on` prerequisite IDs carried by an assignment's
-/// authenticated `post_work_verification` planner binding.
-#[allow(dead_code)]
-pub(super) fn assignment_depends_on(assignment: &OrchestratorAssignment) -> Result<Vec<String>> {
-    let Some(contract) = post_work_verification::declaration(assignment)? else {
-        return Ok(Vec::new());
-    };
-    Ok(contract
-        .planner()
-        .map(|planner| planner.depends_on.clone())
-        .unwrap_or_default())
 }
 
 /// Extract the full validated `depends_on` map carried by authenticated
@@ -769,44 +762,7 @@ pub(super) fn validate_plan_dependency_dag(
     schedule: &[AssignmentScheduleEntry],
     explicit_dependencies: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<Vec<Vec<String>>> {
-    let mut combined: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for assignment in assignments {
-        if let Ok(Some(contract)) = post_work_verification::declaration(assignment) {
-            if let Some(planner) = contract.planner() {
-                for (dep_id, prereqs) in &planner.plan_depends_on {
-                    if prereqs.is_empty() {
-                        continue;
-                    }
-                    if let Some(existing) = combined.get(dep_id) {
-                        if existing != prereqs {
-                            bail!(
-                                "assignment '{}' has conflicting planner plan_depends_on {:?} vs {:?}",
-                                dep_id,
-                                existing,
-                                prereqs
-                            );
-                        }
-                    } else {
-                        combined.insert(dep_id.clone(), prereqs.clone());
-                    }
-                }
-                if !planner.depends_on.is_empty() {
-                    if let Some(existing) = combined.get(&assignment.id) {
-                        if existing != &planner.depends_on {
-                            bail!(
-                                "assignment '{}' planner depends_on {:?} differs from plan_depends_on {:?}",
-                                assignment.id,
-                                planner.depends_on,
-                                existing
-                            );
-                        }
-                    } else {
-                        combined.insert(assignment.id.clone(), planner.depends_on.clone());
-                    }
-                }
-            }
-        }
-    }
+    let mut combined = plan_dependency_map(assignments)?;
     if let Some(explicit) = explicit_dependencies {
         for (id, deps) in explicit {
             if let Some(existing) = combined.get(id) {

@@ -2547,7 +2547,9 @@ impl AssignmentMetadata {
             .retain(|owner, _| owner == assignment_id);
         self.direct_mechanical_duties
             .retain(|owner, _| owner == assignment_id);
-        self.depends_on.retain(|owner, _| owner == assignment_id);
+        // Retaining a single assignment drops every other assignment in the plan,
+        // so no cross-assignment prerequisite can remain valid in the projection.
+        self.depends_on.clear();
     }
 }
 
