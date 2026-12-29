@@ -10313,6 +10313,72 @@ mod cli_integration_tests {
     }
 
     #[test]
+    fn evaluation_rescore_accepts_generated_fixture_manifest_with_benchmark_budget() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+        let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(temp.path(), &spec)?;
+        let manifest_path = temp.path().join("manifest.json");
+        let manifest_bytes = std::fs::read(&manifest_path)?;
+        let manifest_text = std::str::from_utf8(&manifest_bytes)?;
+        assert!(
+            manifest_text.contains("\"benchmark_budget\""),
+            "generated fixture manifest.json must persist benchmark_budget"
+        );
+
+        let (parsed_manifest, parsed_budget) =
+            crate::evaluation::parse_experiment_manifest_with_budget(&manifest_bytes, false)?;
+        assert_eq!(parsed_manifest, fixture.manifest);
+        assert_eq!(parsed_budget, Some(fixture.budget));
+
+        // Verify `run_evaluation_rescore_command` accepts the generated manifest.json containing
+        // `benchmark_budget` and proceeds past manifest parsing into stored-results parsing.
+        let results_path = temp.path().join("results.json");
+        std::fs::write(&results_path, b"{}")?;
+        let err = run_evaluation_rescore_command(
+            manifest_path,
+            results_path,
+            StoredEvaluationResultsFamily::Experiment,
+            crate::objective_profile::DEFAULT_OBJECTIVE_PROFILE_ID.to_string(),
+            fixture.repo_dir,
+            true,
+        )
+        .expect_err(
+            "empty results.json should fail results parsing after manifest parsing succeeds",
+        );
+        assert!(
+            err.to_string()
+                .contains("failed to parse stored evaluation results"),
+            "expected manifest parsing to succeed and fail only on empty results.json, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evaluation_rescore_end_to_end_succeeds_for_generated_fixture_manifest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = crate::evaluation::default_multi_workstream_benchmark_spec();
+        let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(temp.path(), &spec)?;
+        let manifest_path = temp.path().join("manifest.json");
+        let stored = crate::evaluation::run_fake_supervise_experiment(
+            &fixture.manifest,
+            crate::evaluation::ExperimentRunRequest::default(),
+        )?;
+        let results_path = temp.path().join("results.json");
+        std::fs::write(&results_path, serde_json::to_vec_pretty(&stored)?)?;
+
+        run_evaluation_rescore_command(
+            manifest_path,
+            results_path,
+            StoredEvaluationResultsFamily::Experiment,
+            crate::objective_profile::DEFAULT_OBJECTIVE_PROFILE_ID.to_string(),
+            fixture.repo_dir,
+            true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn supervisor_plan_error_envelope_keeps_error_chain() {
         let error = anyhow::anyhow!("bounded-status rejects Git object alternates")
             .context("repository inventory failed");

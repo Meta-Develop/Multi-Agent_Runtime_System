@@ -360,7 +360,7 @@ pub fn default_multi_workstream_benchmark_spec() -> MultiWorkstreamBenchmarkSpec
             },
             BenchmarkWaveSpec {
                 wave_id: "wave-2-router-and-coordinator".to_string(),
-                description: "Extend Rust routing selector and Go coordinator worker pool telemetry".to_string(),
+                description: "Extend Rust routing selector with `pub fn fitted_transition_cost(samples: &[u64], fallback: u64) -> Option<u64>` in crates/router/src/switch_cost.rs and Go coordinator worker pool with `func (p *WorkerPool) RecordAmplificationMetrics(tasks int) int` in services/coordinator/worker_pool.go".to_string(),
                 target_paths: vec![
                     PathBuf::from("crates/router/src/selector.rs"),
                     PathBuf::from("crates/router/src/switch_cost.rs"),
@@ -372,7 +372,7 @@ pub fn default_multi_workstream_benchmark_spec() -> MultiWorkstreamBenchmarkSpec
             },
             BenchmarkWaveSpec {
                 wave_id: "wave-3-cross-module-integration".to_string(),
-                description: "Wire TypeScript telemetry view and Go metrics exporter against shared contracts".to_string(),
+                description: "Wire Rust ledger helper `pub fn planner_amplification_ratio(entry: &LedgerEntry) -> Option<f64>` in crates/core/src/ledger.rs, TypeScript method `computeAmplificationReport(): number` on TelemetryAggregator in web/src/telemetry.ts, and Go metrics exporter against shared contracts".to_string(),
                 target_paths: vec![
                     PathBuf::from("web/src/telemetry.ts"),
                     PathBuf::from("web/src/conflict_view.ts"),
@@ -553,7 +553,14 @@ pub fn build_phase_b_experiment_manifest(
             "Execute multi-workstream benchmark suite '{}': {}",
             spec.suite_id, spec.description
         ),
-        spec: format!("Multi-wave benchmark workstreams:\n{wave_summary}\n"),
+        spec: format!(
+            "Multi-wave benchmark workstreams:\n{wave_summary}\n\n\
+             Required public API contracts:\n\
+             - crates/core/src/ledger.rs: `pub fn planner_amplification_ratio(entry: &LedgerEntry) -> Option<f64>`\n\
+             - crates/router/src/switch_cost.rs: `pub fn fitted_transition_cost(samples: &[u64], fallback: u64) -> Option<u64>`\n\
+             - web/src/telemetry.ts: `computeAmplificationReport(): number` method on `TelemetryAggregator`\n\
+             - services/coordinator/worker_pool.go: `func (p *WorkerPool) RecordAmplificationMetrics(tasks int) int`\n"
+        ),
         limits: spec.limits,
         held_out_validation: vec![
             HeldOutValidation {
@@ -981,6 +988,7 @@ pub fn compute_empirical_economics_kpis_with_effective_budget(
     let mut budget_violations = Vec::new();
     let budget_compliant = match budget.filter(|b| b.has_any_limit()) {
         Some(budget) if !runs.is_empty() => {
+            let mut any_unevaluated_ceiling = false;
             if let Some(max_cost) = budget.max_total_cost_usd {
                 if overall_cost_complete {
                     if overall_cost_usd > max_cost {
@@ -993,6 +1001,8 @@ pub fn compute_empirical_economics_kpis_with_effective_budget(
                         "real-provider run lacks complete observed cost to verify spend against budget"
                             .to_string(),
                     );
+                } else {
+                    any_unevaluated_ceiling = true;
                 }
             }
             if let Some(max_dispatches) = budget.max_total_dispatches {
@@ -1010,17 +1020,27 @@ pub fn compute_empirical_economics_kpis_with_effective_budget(
                     ));
                 }
             }
-            if let (Some(limit), Some(observed)) = (
-                budget.max_amplification_ratio,
-                overall_planner_to_worker_amplification_ratio,
-            ) {
-                if observed > limit {
-                    budget_violations.push(format!(
-                        "observed planner-to-worker amplification ({observed:.2}x) exceeded budget ({limit:.2}x)"
-                    ));
+            if let Some(limit) = budget.max_amplification_ratio {
+                match overall_planner_to_worker_amplification_ratio {
+                    Some(observed) => {
+                        if observed > limit {
+                            budget_violations.push(format!(
+                                "observed planner-to-worker amplification ({observed:.2}x) exceeded budget ({limit:.2}x)"
+                            ));
+                        }
+                    }
+                    None => {
+                        any_unevaluated_ceiling = true;
+                    }
                 }
             }
-            Some(budget_violations.is_empty())
+            if !budget_violations.is_empty() {
+                Some(false)
+            } else if any_unevaluated_ceiling {
+                None
+            } else {
+                Some(true)
+            }
         }
         _ => None,
     };
@@ -1100,7 +1120,7 @@ fn fixture_source_files() -> Vec<(PathBuf, &'static str)> {
         ),
         (
             PathBuf::from("crates/core/src/ledger.rs"),
-            "use crate::pricing::TokenRate;\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct LedgerEntry {\n    pub attempt_id: String,\n    pub planner_tokens: u64,\n    pub worker_tokens: u64,\n    pub cost_microunits: u64,\n}\n\n// TODO(wave-3): implement planner-to-worker ratio helper\n\npub fn default_rate() -> TokenRate {\n    TokenRate { input_microusd_per_mtok: 1_500_000, output_microusd_per_mtok: 6_000_000 }\n}\n",
+            "use crate::pricing::TokenRate;\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct LedgerEntry {\n    pub attempt_id: String,\n    pub planner_tokens: u64,\n    pub worker_tokens: u64,\n    pub cost_microunits: u64,\n}\n\n// TODO(wave-3): implement pub fn planner_amplification_ratio(entry: &LedgerEntry) -> Option<f64>\n\npub fn default_rate() -> TokenRate {\n    TokenRate { input_microusd_per_mtok: 1_500_000, output_microusd_per_mtok: 6_000_000 }\n}\n",
         ),
         (
             PathBuf::from("crates/router/Cargo.toml"),
@@ -1112,7 +1132,7 @@ fn fixture_source_files() -> Vec<(PathBuf, &'static str)> {
         ),
         (
             PathBuf::from("crates/router/src/switch_cost.rs"),
-            "pub const DEFAULT_MODEL_SWITCH_MICROUNITS: u64 = 10_000;\npub const DEFAULT_RUNTIME_SWITCH_MICROUNITS: u64 = 25_000;\n\npub fn calibrated_cost(samples: &[u64], fallback: u64) -> u64 {\n    if samples.len() < 3 {\n        return fallback;\n    }\n    let sum: u64 = samples.iter().copied().sum();\n    sum / (samples.len() as u64)\n}\n\n// TODO(wave-2): implement measured transition-cost helper\n",
+            "pub const DEFAULT_MODEL_SWITCH_MICROUNITS: u64 = 10_000;\npub const DEFAULT_RUNTIME_SWITCH_MICROUNITS: u64 = 25_000;\n\npub fn calibrated_cost(samples: &[u64], fallback: u64) -> u64 {\n    if samples.len() < 3 {\n        return fallback;\n    }\n    let sum: u64 = samples.iter().copied().sum();\n    sum / (samples.len() as u64)\n}\n\n// TODO(wave-2): implement pub fn fitted_transition_cost(samples: &[u64], fallback: u64) -> Option<u64>\n",
         ),
         (
             PathBuf::from("crates/router/src/selector.rs"),
@@ -1128,7 +1148,7 @@ fn fixture_source_files() -> Vec<(PathBuf, &'static str)> {
         ),
         (
             PathBuf::from("web/src/telemetry.ts"),
-            "import { WaveTelemetry } from \"./types\";\nimport { summarizeWaves } from \"./api\";\n\nexport class TelemetryAggregator {\n  private readonly waves: WaveTelemetry[];\n\n  constructor(waves: WaveTelemetry[]) {\n    this.waves = waves;\n  }\n\n  summarize(): number {\n    return summarizeWaves(this.waves);\n  }\n\n  // TODO(wave-3): add amplification report method\n}\n",
+            "import { WaveTelemetry } from \"./types\";\nimport { summarizeWaves } from \"./api\";\n\nexport class TelemetryAggregator {\n  private readonly waves: WaveTelemetry[];\n\n  constructor(waves: WaveTelemetry[]) {\n    this.waves = waves;\n  }\n\n  summarize(): number {\n    return summarizeWaves(this.waves);\n  }\n\n  // TODO(wave-3): implement computeAmplificationReport(): number\n}\n",
         ),
         (
             PathBuf::from("web/src/conflict_view.ts"),
@@ -1148,7 +1168,7 @@ fn fixture_source_files() -> Vec<(PathBuf, &'static str)> {
         ),
         (
             PathBuf::from("services/coordinator/worker_pool.go"),
-            "package coordinator\n\nconst DefaultMaxConcurrency = 4\n\ntype WorkerPool struct {\n\tLimit   int\n\tRetries int\n}\n\nfunc (p *WorkerPool) DispatchCount(tasks int) int {\n\tif tasks <= 0 {\n\t\treturn 0\n\t}\n\treturn tasks + p.Retries\n}\n\n// TODO(wave-2): add amplification metrics recorder method\n",
+            "package coordinator\n\nconst DefaultMaxConcurrency = 4\n\ntype WorkerPool struct {\n\tLimit   int\n\tRetries int\n}\n\nfunc (p *WorkerPool) DispatchCount(tasks int) int {\n\tif tasks <= 0 {\n\t\treturn 0\n\t}\n\treturn tasks + p.Retries\n}\n\n// TODO(wave-2): implement func (p *WorkerPool) RecordAmplificationMetrics(tasks int) int\n",
         ),
         (
             PathBuf::from("services/coordinator/metrics.go"),
@@ -1435,7 +1455,7 @@ mod tests {
 
         let telemetry_path = fixture.repo_dir.join("web/src/telemetry.ts");
         let telemetry_src = fs::read_to_string(&telemetry_path)?.replace(
-            "// TODO(wave-3): add amplification report method",
+            "// TODO(wave-3): implement computeAmplificationReport(): number",
             "computeAmplificationReport(): number { return this.summarize(); }",
         );
         fs::write(&telemetry_path, telemetry_src)?;
@@ -1679,9 +1699,190 @@ mod tests {
         assert_eq!(kpis.profiles.len(), 2);
         // Untouched base fixture checks fail until real target edits are implemented.
         assert_eq!(kpis.overall_held_out_pass_rate, Some(0.0));
-        // Deterministic fake runs have no real provider spend -> cost_per_accepted_task_usd stays None.
+        // Deterministic fake runs have no real provider spend -> cost ceiling cannot be evaluated,
+        // so both cost_per_accepted_task_usd and budget_compliant stay None (fail-closed).
         assert!(kpis.overall_cost_per_accepted_task_usd.is_none());
-        assert_eq!(kpis.budget_compliant, Some(true));
+        assert!(kpis.budget_violations.is_empty());
+        assert!(kpis.budget_compliant.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn budget_compliant_returns_none_when_any_configured_ceiling_cannot_be_evaluated() -> Result<()>
+    {
+        let spec = default_multi_workstream_benchmark_spec();
+        let manifest = build_phase_b_experiment_manifest(&spec)?;
+
+        // Case 1: max_amplification_ratio configured, but observed amplification is None
+        // (planner_tokens == 0 so ratio is undefined), while cost/dispatches/wall-time satisfy limits.
+        let runs_missing_amp = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(0.40),
+                planner_tokens: 0,
+                worker_tokens: 4_000,
+                dispatches: 2,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(0.80),
+                planner_tokens: 0,
+                worker_tokens: 4_000,
+                dispatches: 1,
+            }),
+        ];
+        let kpis_missing_amp = compute_empirical_economics_kpis(
+            &manifest,
+            &runs_missing_amp,
+            &[],
+            Some(&spec.budget),
+        )?;
+        assert!(kpis_missing_amp
+            .overall_planner_to_worker_amplification_ratio
+            .is_none());
+        assert!(kpis_missing_amp.budget_violations.is_empty());
+        assert_eq!(
+            kpis_missing_amp.budget_compliant, None,
+            "configured max_amplification_ratio with None amplification must yield budget_compliant=None"
+        );
+
+        // Violation on another ceiling still takes precedence over an unevaluated ceiling.
+        let mut tight_dispatches_budget = spec.budget.clone();
+        tight_dispatches_budget.max_total_dispatches = 1;
+        let kpis_violated_despite_missing_amp = compute_empirical_economics_kpis(
+            &manifest,
+            &runs_missing_amp,
+            &[],
+            Some(&tight_dispatches_budget),
+        )?;
+        assert_eq!(
+            kpis_violated_despite_missing_amp.budget_compliant,
+            Some(false)
+        );
+
+        // Case 2: max_total_cost_usd configured, but cost is incomplete on a non-real run
+        // (RealProviderExecutionObservation::NotRequested), while amplification/dispatches/wall-time pass.
+        let runs_missing_cost = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(0.40),
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 2,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: None,
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+        ];
+        let kpis_missing_cost = compute_empirical_economics_kpis(
+            &manifest,
+            &runs_missing_cost,
+            &[],
+            Some(&spec.budget),
+        )?;
+        assert!(kpis_missing_cost
+            .overall_planner_to_worker_amplification_ratio
+            .is_some());
+        assert!(kpis_missing_cost.budget_violations.is_empty());
+        assert_eq!(
+            kpis_missing_cost.budget_compliant, None,
+            "configured max_total_cost_usd with incomplete cost on a non-real run must yield budget_compliant=None"
+        );
+
+        // When only evaluable ceilings (dispatches + wall time + amplification) are configured
+        // and satisfied, budget_compliant is Some(true) even if cost is absent.
+        let non_cost_budget = EffectiveBenchmarkBudget {
+            max_total_cost_usd: None,
+            max_wall_time_seconds: Some(600),
+            max_total_dispatches: Some(10),
+            max_amplification_ratio: Some(8.0),
+            require_explicit_real_provider_opt_in: true,
+        };
+        let kpis_all_evaluated = compute_empirical_economics_kpis_with_effective_budget(
+            &manifest,
+            &runs_missing_cost,
+            &[],
+            Some(&non_cost_budget),
+        )?;
+        assert_eq!(kpis_all_evaluated.budget_compliant, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn held_out_checked_symbols_are_named_in_spec_and_waves_while_base_repo_still_fails(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = default_multi_workstream_benchmark_spec();
+        let fixture = generate_multi_workstream_fixture_repo(&temp.path().join("repo"), &spec)?;
+
+        let expected_symbols = [
+            ("planner_amplification_ratio", "crates/core/src/ledger.rs"),
+            ("fitted_transition_cost", "crates/router/src/switch_cost.rs"),
+            ("computeAmplificationReport", "web/src/telemetry.ts"),
+            (
+                "RecordAmplificationMetrics",
+                "services/coordinator/worker_pool.go",
+            ),
+        ];
+        let combined_commands = fixture
+            .manifest
+            .held_out_validation
+            .iter()
+            .flat_map(|check| check.command.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for (symbol, target_file) in expected_symbols {
+            assert!(
+                combined_commands.contains(symbol),
+                "expected held-out validation commands to check symbol '{symbol}'"
+            );
+            assert!(
+                fixture.manifest.spec.contains(symbol),
+                "generated manifest spec must explicitly name held-out symbol '{symbol}'"
+            );
+            assert!(
+                spec.waves
+                    .iter()
+                    .any(|wave| wave.description.contains(symbol)),
+                "at least one benchmark wave description must explicitly name held-out symbol '{symbol}'"
+            );
+            let stub_contents = fs::read_to_string(fixture.repo_dir.join(target_file))?;
+            assert!(
+                stub_contents.contains(symbol),
+                "target stub file '{target_file}' TODO comment must name held-out symbol '{symbol}'"
+            );
+        }
+
+        // Untouched base repo MUST still fail every held-out check.
+        for check in &fixture.manifest.held_out_validation {
+            let status = std::process::Command::new(&check.command[0])
+                .args(&check.command[1..])
+                .current_dir(&fixture.repo_dir)
+                .status()?;
+            assert!(
+                !status.success(),
+                "held-out check '{}' unexpectedly passed on untouched base fixture",
+                check.id
+            );
+        }
         Ok(())
     }
 }

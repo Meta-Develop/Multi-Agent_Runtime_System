@@ -185,7 +185,7 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
                     continue;
                 }
                 if let Some((tag_name, after_name, is_fragment)) =
-                    try_start_jsx_opening_tag(source, index)
+                    try_start_jsx_opening_tag(source, index, false)
                 {
                     if mode_stack.len() >= MAX_TS_NESTING_DEPTH {
                         return Err((index, "JSX element nesting depth exceeded".to_string()));
@@ -331,7 +331,7 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
             )
         {
             if let Some((tag_name, after_name, is_fragment)) =
-                try_start_jsx_opening_tag(source, index)
+                try_start_jsx_opening_tag(source, index, true)
             {
                 if mode_stack.len() >= MAX_TS_NESTING_DEPTH {
                     return Err((index, "JSX element nesting depth exceeded".to_string()));
@@ -608,8 +608,13 @@ fn scan_regex_literal(source: &str, start: usize) -> Option<usize> {
 
 /// Check whether `<` at `start` begins a JSX opening tag (`<Tag ...>`) or
 /// fragment (`<>`), rejecting TypeScript generic parameter lists such as
-/// `<T,>(x: T) => ...` or `<T extends Foo>(x: T) => ...`.
-fn try_start_jsx_opening_tag(source: &str, start: usize) -> Option<(String, usize, bool)> {
+/// `<T>(value: T) => void`, `<T>(x: T): T;`, `<T,>(x: T) => ...`, or
+/// `<T extends Foo>(x: T) => ...`.
+fn try_start_jsx_opening_tag(
+    source: &str,
+    start: usize,
+    allow_ts_generics: bool,
+) -> Option<(String, usize, bool)> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     if start >= len || bytes[start] != b'<' {
@@ -642,6 +647,9 @@ fn try_start_jsx_opening_tag(source: &str, start: usize) -> Option<(String, usiz
     if idx >= len {
         return None;
     }
+    if allow_ts_generics && is_ts_generic_parameter_list(source, &tag_name, idx) {
+        return None;
+    }
     let next = bytes[idx];
     // Immediate close `<p>` or `<br/>`
     if next == b'>' || (next == b'/' && idx + 1 < len && bytes[idx + 1] == b'>') {
@@ -651,15 +659,251 @@ fn try_start_jsx_opening_tag(source: &str, start: usize) -> Option<(String, usiz
     if !next.is_ascii_whitespace() {
         return None;
     }
-    // Reject `<T extends ...>` generic arrow syntax
-    let rest = source[idx..].trim_start();
-    if rest
-        .strip_prefix("extends")
-        .is_some_and(|after| after.starts_with(char::is_whitespace))
-    {
+    Some((tag_name, idx, false))
+}
+
+fn skip_ts_ws_and_comments(source: &str, mut index: usize) -> usize {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    while index < len {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'/' && index + 1 < len && bytes[index + 1] == b'/' {
+            index += 2;
+            while index < len && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && index + 1 < len && bytes[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < len {
+                if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+fn scan_ts_balanced_parens(source: &str, open_paren: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if bytes.get(open_paren) != Some(&b'(') {
         return None;
     }
-    Some((tag_name, idx, false))
+    let mut idx = open_paren;
+    let mut paren_depth = 0usize;
+    while idx < len {
+        let byte = bytes[idx];
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < len {
+                if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                    idx += 2;
+                    break;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            let quote = byte;
+            idx += 1;
+            while idx < len {
+                if bytes[idx] == b'\\' {
+                    idx += 1;
+                    if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                        idx += ch.len_utf8();
+                        continue;
+                    }
+                    return None;
+                }
+                if bytes[idx] == quote {
+                    idx += 1;
+                    break;
+                }
+                if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                    idx += ch.len_utf8();
+                } else {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if byte == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+            if paren_depth > MAX_TS_NESTING_DEPTH {
+                return None;
+            }
+            idx += 1;
+            continue;
+        }
+        if byte == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if paren_depth == 0 {
+                return Some(idx);
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn has_matching_jsx_closing_tag_in_statement(source: &str, start: usize, tag_name: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut idx = start;
+    let mut brace_depth = 0usize;
+    while idx < len {
+        let byte = bytes[idx];
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < len {
+                if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                    idx += 2;
+                    break;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if byte == b'{' {
+            brace_depth = brace_depth.saturating_add(1);
+            idx += 1;
+            continue;
+        }
+        if byte == b'}' {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
+            idx += 1;
+            continue;
+        }
+        if byte == b';' && brace_depth == 0 {
+            return false;
+        }
+        if byte == b'<' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            let close_name_start = skip_ts_ws_and_comments(source, idx + 2);
+            if let Some(after_tag) = source
+                .get(close_name_start..)
+                .and_then(|rest| rest.strip_prefix(tag_name))
+            {
+                let trimmed = after_tag.trim_start();
+                if trimmed.starts_with('>') {
+                    return true;
+                }
+            }
+        }
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_ts_generic_parameter_list(source: &str, tag_name: &str, after_name: usize) -> bool {
+    let rest_idx = skip_ts_ws_and_comments(source, after_name);
+    let rest = source.get(rest_idx..).unwrap_or("");
+    if rest.starts_with(',') || rest.starts_with('=') {
+        return true;
+    }
+    if let Some(after_extends) = rest.strip_prefix("extends") {
+        let starts_ident = after_extends
+            .chars()
+            .next()
+            .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric());
+        if !starts_ident {
+            let after_kw = skip_ts_ws_and_comments(source, rest_idx + "extends".len());
+            if let Some(next_byte) = source.as_bytes().get(after_kw) {
+                if *next_byte != b'>' && *next_byte != b'/' {
+                    return true;
+                }
+            }
+        }
+    }
+    // Type parameter variance/const modifiers: `<const T>`, `<in T>`, `<out T>`, `<in out T>`
+    if matches!(tag_name, "const" | "in" | "out") && is_ts_ident_start(source, rest_idx) {
+        let mut probe = rest_idx;
+        while probe < source.len() && is_ts_ident_continue(source, probe) {
+            if let Some(ch) = source.get(probe..).and_then(|s| s.chars().next()) {
+                probe += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if tag_name == "in" && source.get(rest_idx..probe) == Some("out") {
+            let next_ident = skip_ts_ws_and_comments(source, probe);
+            if is_ts_ident_start(source, next_ident) {
+                probe = next_ident;
+                while probe < source.len() && is_ts_ident_continue(source, probe) {
+                    if let Some(ch) = source.get(probe..).and_then(|s| s.chars().next()) {
+                        probe += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let after_param = skip_ts_ws_and_comments(source, probe);
+        let tail = source.get(after_param..).unwrap_or("");
+        if tail.starts_with('>')
+            || tail.starts_with(',')
+            || tail.starts_with('=')
+            || tail.starts_with("extends")
+        {
+            return true;
+        }
+    }
+    // Single generic parameter `<T>` followed by `(...) => ...` or `(...): ...`
+    // (generic function types, generic interface/type call signatures, generic arrows).
+    if rest.starts_with('>') {
+        let after_gt = skip_ts_ws_and_comments(source, rest_idx + 1);
+        if source.as_bytes().get(after_gt) == Some(&b'(') {
+            if let Some(close_paren) = scan_ts_balanced_parens(source, after_gt) {
+                let after_paren = skip_ts_ws_and_comments(source, close_paren + 1);
+                let tail = source.get(after_paren..).unwrap_or("");
+                if tail.starts_with("=>") || tail.starts_with(':') {
+                    return !has_matching_jsx_closing_tag_in_statement(
+                        source,
+                        after_paren,
+                        tag_name,
+                    );
+                }
+            }
+        }
+    }
+    false
 }
 
 fn scan_template_segment(
@@ -1706,5 +1950,56 @@ mod tests {
         );
         assert!(tsx_map.symbols.iter().any(|s| s.name == "View"));
         assert!(tsx_map.symbols.iter().any(|s| s.name == "Helper"));
+    }
+
+    #[test]
+    fn tsx_lexer_parses_generic_function_types_call_signatures_and_jsx_elements_together() {
+        let tsx_src = concat!(
+            "export type Select = <T>(value: T) => void;\n",
+            "export type Pair = <T, U>(first: T, second: U) => [T, U];\n",
+            "export type Constrained = <T extends { id: string }>(item: T) => T;\n",
+            "export interface Fn {\n",
+            "  <T>(x: T): T;\n",
+            "}\n",
+            "const id = <T,>(x: T) => x;\n",
+            "export function View() {\n",
+            "  return <Button onClick={() => id(1)}><p>Don't fail</p></Button>;\n",
+            "}\n",
+            "export function ParenthesizedText() {\n",
+            "  return <p>(optional)</p>;\n",
+            "}\n",
+            "export function ColonText() {\n",
+            "  return <p>(note): Don't fail</p>;\n",
+            "}\n",
+        );
+        let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/GenericView.tsx"),
+            tsx_src.to_string(),
+        )]));
+        assert!(
+            tsx_map.errors.is_empty(),
+            "TSX generic function types and interface call signatures must not misparse as unclosed JSX: {:?}",
+            tsx_map.errors
+        );
+        for expected in [
+            "Select",
+            "Pair",
+            "Constrained",
+            "Fn",
+            "id",
+            "View",
+            "ParenthesizedText",
+            "ColonText",
+        ] {
+            assert!(
+                tsx_map.symbols.iter().any(|s| s.name == expected),
+                "expected symbol '{expected}' to be extracted from TSX file; got {:?}",
+                tsx_map
+                    .symbols
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

@@ -1681,6 +1681,11 @@ fn is_descendant_of(
     false
 }
 
+struct LinkedPlannerAmplification {
+    telemetry: BTreeMap<AttemptAmplificationKey, PlannerAmplificationTelemetry>,
+    linked_parents: BTreeSet<AttemptAmplificationKey>,
+}
+
 /// Compute real planner-to-worker amplification telemetry by linking each
 /// planner/coordinator attempt to its descendant child worker attempts via
 /// observed `parent_assignment_id` / schedule lineage across all runtimes.
@@ -1694,6 +1699,21 @@ pub(super) fn compute_linked_planner_amplification_from_attempts(
     schedule_parents: &BTreeMap<String, String>,
     conflict_counts_by_assignment: &BTreeMap<String, u32>,
 ) -> BTreeMap<(String, String, usize), PlannerAmplificationTelemetry> {
+    compute_linked_planner_amplification_with_parents(
+        attempts,
+        lineage_by_attempt,
+        schedule_parents,
+        conflict_counts_by_assignment,
+    )
+    .telemetry
+}
+
+fn compute_linked_planner_amplification_with_parents(
+    attempts: &[AttemptOutcomeEvidence],
+    lineage_by_attempt: &BTreeMap<AttemptAmplificationKey, AttemptLineageEvidence>,
+    schedule_parents: &BTreeMap<String, String>,
+    conflict_counts_by_assignment: &BTreeMap<String, u32>,
+) -> LinkedPlannerAmplification {
     let mut parent_by_run_assignment: BTreeMap<(String, String), String> = BTreeMap::new();
     for row in attempts {
         if let Some(parent) = schedule_parents.get(&row.assignment_id) {
@@ -1734,15 +1754,9 @@ pub(super) fn compute_linked_planner_amplification_from_attempts(
     }
 
     let mut result = BTreeMap::new();
+    let mut linked_parents = BTreeSet::new();
     for parent in attempts {
         if !parent.verified_execution || parent.attempt == 0 {
-            continue;
-        }
-        if latest_verified_attempt
-            .get(&(parent.run_id.clone(), parent.assignment_id.clone()))
-            .copied()
-            != Some(parent.attempt)
-        {
             continue;
         }
         let parent_key = (
@@ -1750,14 +1764,6 @@ pub(super) fn compute_linked_planner_amplification_from_attempts(
             parent.assignment_id.clone(),
             parent.attempt,
         );
-        let Some(planner_tokens) = lineage_by_attempt
-            .get(&parent_key)
-            .and_then(|lineage| lineage.observed_tokens)
-            .filter(|tokens| *tokens > 0)
-        else {
-            continue;
-        };
-
         let linked_children: Vec<&AttemptOutcomeEvidence> = attempts
             .iter()
             .filter(|candidate| {
@@ -1780,6 +1786,22 @@ pub(super) fn compute_linked_planner_amplification_from_attempts(
         if linked_children.is_empty() {
             continue;
         }
+        linked_parents.insert(parent_key.clone());
+
+        if latest_verified_attempt
+            .get(&(parent.run_id.clone(), parent.assignment_id.clone()))
+            .copied()
+            != Some(parent.attempt)
+        {
+            continue;
+        }
+        let Some(planner_tokens) = lineage_by_attempt
+            .get(&parent_key)
+            .and_then(|lineage| lineage.observed_tokens)
+            .filter(|tokens| *tokens > 0)
+        else {
+            continue;
+        };
 
         let mut downstream_worker_tokens = 0u64;
         let mut downstream_worker_cost_microunits = 0u64;
@@ -1874,7 +1896,10 @@ pub(super) fn compute_linked_planner_amplification_from_attempts(
         }
     }
 
-    result
+    LinkedPlannerAmplification {
+        telemetry: result,
+        linked_parents,
+    }
 }
 
 /// Bind authenticated downstream planner-to-worker amplification telemetry onto
@@ -2620,7 +2645,7 @@ pub(super) fn load_frozen_outcome_history(
             .iter()
             .map(|(_, row)| row.clone())
             .collect();
-        let linked_amplification = compute_linked_planner_amplification_from_attempts(
+        let linked = compute_linked_planner_amplification_with_parents(
             &run_attempts_slice,
             &lineage_by_attempt,
             &schedule_parents,
@@ -2629,10 +2654,13 @@ pub(super) fn load_frozen_outcome_history(
 
         for (source, row) in run_validated_rows {
             let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
-            let amplification = amplification_by_attempt
-                .get(&key)
-                .and_then(|value| value.clone())
-                .or_else(|| linked_amplification.get(&key).cloned());
+            let amplification = if linked.linked_parents.contains(&key) {
+                linked.telemetry.get(&key).cloned()
+            } else {
+                amplification_by_attempt
+                    .get(&key)
+                    .and_then(|value| value.clone())
+            };
             let projected = project_numeric_row_with_amplification(&row, amplification);
             if projected.is_none() {
                 exclusions.push(format!("{}:unknown_or_ineligible_numeric_evidence", source));
@@ -2857,7 +2885,7 @@ pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOut
     let load = load_this_run_attempt_evidence(run_dir)?;
     let (amplification, amp_exclusions) = load_this_run_amplification_evidence(run_dir)?;
     let (lineage, lineage_exclusions) = load_this_run_lineage_evidence(run_dir)?;
-    let linked_amplification = compute_linked_planner_amplification_from_attempts(
+    let linked = compute_linked_planner_amplification_with_parents(
         &load.evidence,
         &lineage,
         &BTreeMap::new(),
@@ -2869,10 +2897,11 @@ pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOut
         .filter_map(|row| match row.parent_result {
             Some(OutcomeResult::Accepted | OutcomeResult::Rejected) => {
                 let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
-                let resolved_amp = amplification
-                    .get(&key)
-                    .cloned()
-                    .or_else(|| linked_amplification.get(&key).cloned());
+                let resolved_amp = if linked.linked_parents.contains(&key) {
+                    linked.telemetry.get(&key).cloned()
+                } else {
+                    amplification.get(&key).cloned()
+                };
                 project_numeric_row_with_amplification(row, resolved_amp)
             }
             Some(OutcomeResult::Blocked) | None => None,
@@ -7382,6 +7411,616 @@ mod tests {
             "planner-empty".to_string(),
             1
         )));
+    }
+
+    #[test]
+    fn linked_planner_amplification_recomputes_report_conflicts_and_drops_stale_partial_totals(
+    ) -> Result<()> {
+        let run_id = RunId::new("amp-loader-regression")?;
+        let make_attempt = |assignment_id: &str, role: AgentRole, exec_cost: u64| {
+            let mut row = fixture();
+            row.run_id = run_id.as_str().to_string();
+            row.assignment_id = assignment_id.to_string();
+            row.attempt = 1;
+            row.verified_execution = true;
+            row.parent_result = Some(OutcomeResult::Accepted);
+            row.parent_cause = Some(FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
+            if let Some(binding) = row.selection.as_mut() {
+                binding.role = role;
+            }
+            row.costs = AttemptAttributableCosts {
+                execution_cost_microunits: Some(exec_cost),
+                review_cost_microunits: Some(0),
+                rework_cost_microunits: Some(0),
+                rereview_cost_microunits: Some(0),
+                environment_cost_microunits: Some(0),
+            };
+            row
+        };
+        let make_lineage = |assignment_id: &str,
+                            parent_assignment_id: Option<&str>,
+                            observed_tokens: Option<u64>| {
+            AttemptLineageEvidence {
+                version: ATTEMPT_LINEAGE_VERSION,
+                run_id: run_id.as_str().to_string(),
+                assignment_id: assignment_id.to_string(),
+                attempt: 1,
+                parent_assignment_id: parent_assignment_id.map(str::to_string),
+                observed_tokens,
+                observed_conflicts: None,
+            }
+        };
+
+        let root_row = make_attempt("root-1", AgentRole::Supervisor, 10_000);
+        let coord_row = make_attempt("coord-1", AgentRole::ChildOrchestrator, 20_000);
+        let worker1_row = make_attempt("worker-1", AgentRole::Worker, 40_000);
+        let worker2_row = make_attempt("worker-2", AgentRole::Worker, 15_000);
+
+        let root_lineage = make_lineage("root-1", None, Some(1_000));
+        let coord_lineage = make_lineage("coord-1", Some("root-1"), Some(2_000));
+        let worker1_lineage = make_lineage("worker-1", Some("coord-1"), Some(4_000));
+        let worker2_missing_tokens_lineage = make_lineage("worker-2", Some("coord-1"), None);
+
+        // Build final report carrying a ClaimConflict denial on worker-1.
+        let mut worker1_report: OrchestratorReviewReport =
+            serde_json::from_str(&super::super::tests::sample_child_report_json("worker-1"))?;
+        worker1_report.role = AgentRole::Worker;
+        worker1_report.accepted = true;
+        worker1_report.rejected = false;
+        worker1_report.status = ReviewStatus::Succeeded;
+        worker1_report
+            .gate_denials
+            .push(crate::gate_denial::GateDenial::from_claim_conflict(
+                "corr-claim-1",
+                "worker-1",
+                ["src/lib.rs"],
+            )?);
+        let mut report = super::super::tests::artifact_test_final_report(&run_id);
+        report.orchestrator_reports = vec![worker1_report];
+        let conflict_counts = observed_conflict_counts_from_final_report(&report);
+        assert_eq!(conflict_counts.get("worker-1").copied(), Some(1));
+
+        // Case 1: complete linked hierarchy (root-1 -> coord-1 -> worker-1) with report-derived
+        // ClaimConflict must recompute conflict_count=1 for BOTH root-1 and coord-1 even if stale
+        // interim amplification records with conflict_count=0 are present.
+        let mut lineage_complete = BTreeMap::new();
+        for item in [&root_lineage, &coord_lineage, &worker1_lineage] {
+            lineage_complete.insert(
+                (
+                    item.run_id.clone(),
+                    item.assignment_id.clone(),
+                    item.attempt,
+                ),
+                item.clone(),
+            );
+        }
+        let linked = compute_linked_planner_amplification_with_parents(
+            &[root_row.clone(), coord_row.clone(), worker1_row.clone()],
+            &lineage_complete,
+            &BTreeMap::new(),
+            &conflict_counts,
+        );
+        for (parent_id, expected_planner_tokens, expected_ratio_bp) in [
+            ("root-1", 1_000u64, 40_000u32),
+            ("coord-1", 2_000u64, 20_000u32),
+        ] {
+            let key = (run_id.as_str().to_string(), parent_id.to_string(), 1usize);
+            assert!(linked.linked_parents.contains(&key));
+            let telemetry = linked
+                .telemetry
+                .get(&key)
+                .expect("fresh recomputed amplification telemetry");
+            assert_eq!(telemetry.planner_tokens, expected_planner_tokens);
+            assert_eq!(telemetry.downstream_worker_tokens, 4_000);
+            assert_eq!(telemetry.downstream_worker_cost_microunits, 40_000);
+            assert_eq!(telemetry.amplification_ratio_bp, expected_ratio_bp);
+            assert_eq!(
+                telemetry.conflict_count, 1,
+                "{parent_id} must preserve report-derived ClaimConflict count"
+            );
+        }
+
+        // Case 2: on-disk this-run loader with stale partial interim amplification files written
+        // when only worker-1 had completed, followed by worker-2 lacking observed tokens, MUST
+        // drop the stale partial totals and emit None for BOTH root-1 and coord-1.
+        let temp = tempfile::tempdir()?;
+        let attempts_dir = temp.path().join(ATTEMPT_EVIDENCE_DIR);
+        std::fs::create_dir_all(&attempts_dir)?;
+        for row in [&root_row, &coord_row, &worker1_row, &worker2_row] {
+            std::fs::write(
+                attempts_dir.join(format!("{}.attempt-1.json", row.assignment_id)),
+                serde_json::to_vec_pretty(row)?,
+            )?;
+        }
+        for lineage in [
+            &root_lineage,
+            &coord_lineage,
+            &worker1_lineage,
+            &worker2_missing_tokens_lineage,
+        ] {
+            std::fs::write(
+                attempts_dir.join(format!(
+                    "{}{ATTEMPT_LINEAGE_INFIX}1.json",
+                    lineage.assignment_id
+                )),
+                serde_json::to_vec_pretty(lineage)?,
+            )?;
+        }
+        // Write stale interim amplification records (from worker-1 alone, with conflict_count=0).
+        for (parent_id, planner_tokens) in [("root-1", 1_000u64), ("coord-1", 2_000u64)] {
+            let stale_amp = AttemptAmplificationEvidence {
+                version: ATTEMPT_AMPLIFICATION_VERSION,
+                run_id: run_id.as_str().to_string(),
+                assignment_id: parent_id.to_string(),
+                attempt: 1,
+                telemetry: PlannerAmplificationTelemetry::from_observed(
+                    planner_tokens,
+                    4_000,
+                    40_000,
+                    0,
+                    0,
+                    0,
+                    Some(OutcomeResult::Accepted),
+                )
+                .expect("valid stale interim telemetry"),
+            };
+            std::fs::write(
+                attempts_dir.join(format!("{parent_id}{ATTEMPT_AMPLIFICATION_INFIX}1.json")),
+                serde_json::to_vec_pretty(&stale_amp)?,
+            )?;
+        }
+
+        let loaded = load_this_run_outcome_records(temp.path())?;
+        for parent_id in [
+            format!("{}:root-1:1", run_id.as_str()),
+            format!("{}:coord-1:1", run_id.as_str()),
+        ] {
+            let record = loaded
+                .records
+                .iter()
+                .find(|row| row.attempt_id == parent_id)
+                .expect("parent outcome record loaded");
+            assert!(
+                record.amplification.is_none(),
+                "this-run loader must emit None for {parent_id} instead of falling back to stale partial interim record"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_planner_amplification_prefers_recomputed_conflicts_and_drops_stale_partial_totals(
+    ) -> Result<()> {
+        let pricing = dated_codex_plan_pricing();
+        let make_event = |assignment_id: &str, parent_id: Option<&str>, role: AgentRole| {
+            let mut event = codex_worker_selection_event();
+            event.assignment_id = Some(assignment_id.to_string());
+            event.parent_assignment_id = parent_id.map(str::to_string);
+            event.attempt = 1;
+            event.role = role;
+            event
+        };
+        let make_run = |temp: &tempfile::TempDir, repo: &Path, usage: CodexParentTurnUsage| {
+            let resolution_status = match &usage {
+                CodexParentTurnUsage::Known { .. } => "complete",
+                CodexParentTurnUsage::Unknown { .. } => "partial",
+            };
+            parent_run_with_codex_evidence(
+                temp,
+                repo,
+                trusted_codex_parent_evidence(TrustedCodexParentEvidenceInput {
+                    requested_model: Some("gpt-5.6-sol"),
+                    requested_effort: Some("high"),
+                    rollout_model: "gpt-5.6-sol",
+                    rollout_effort: "high",
+                    observed_model: "gpt-5.6-sol",
+                    observed_effort: "high",
+                    server_rerouted: None,
+                    usage,
+                    resolution_status,
+                }),
+            )
+        };
+        let complete_and_accept = |artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+                                   mut row: AttemptOutcomeEvidence|
+         -> Result<AttemptOutcomeEvidence> {
+            row.costs.review_cost_microunits = Some(0);
+            row.costs.rework_cost_microunits = Some(0);
+            row.costs.rereview_cost_microunits = Some(0);
+            row.costs.environment_cost_microunits = Some(0);
+            record_parent_terminal_assignment_result(
+                artifacts,
+                &row,
+                OutcomeResult::Accepted,
+                None,
+                None,
+            )
+        };
+
+        // Case 1: real record + finalize + load_frozen_outcome_history with a ClaimConflict
+        // denial on worker-1 must preserve conflict_count=1 rather than the stale interim 0.
+        {
+            let (temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("amp-conflict-run")?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            let run_dir = writer.run_dir().to_path_buf();
+            let events = vec![
+                make_event("root-1", None, AgentRole::Supervisor),
+                make_event("coord-1", Some("root-1"), AgentRole::ChildOrchestrator),
+                make_event("worker-1", Some("coord-1"), AgentRole::Worker),
+            ];
+            let root_run = make_run(&temp, &repo, known_codex_usage(1_000_000, 0));
+            let coord_run = make_run(&temp, &repo, known_codex_usage(2_000_000, 0));
+            let worker1_run = make_run(&temp, &repo, known_codex_usage(4_000_000, 0));
+            {
+                let mut journal = None;
+                let mut autonomy_kpis = AutonomyKpiCollector::default();
+                let artifacts = Mutex::new(SharedSupervisorArtifacts {
+                    writer: &mut writer,
+                    journal: &mut journal,
+                    autonomy_kpis: &mut autonomy_kpis,
+                    checkpoint: None,
+                });
+                let root_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "root-1",
+                    1,
+                    AgentRole::Supervisor,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&root_run),
+                    &pricing,
+                    None,
+                )?;
+                let coord_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "coord-1",
+                    1,
+                    AgentRole::ChildOrchestrator,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&coord_run),
+                    &pricing,
+                    None,
+                )?;
+                let worker1_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "worker-1",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&worker1_run),
+                    &pricing,
+                    None,
+                )?;
+
+                // Confirm interim amplification records were actually written with conflict_count=0.
+                for parent_id in ["root-1", "coord-1"] {
+                    let interim: AttemptAmplificationEvidence =
+                        serde_json::from_slice(&std::fs::read(
+                            run_dir
+                                .join("selection-attempts")
+                                .join(format!("{parent_id}.amplification-1.json")),
+                        )?)?;
+                    assert_eq!(interim.telemetry.conflict_count, 0);
+                }
+
+                complete_and_accept(&artifacts, root_row)?;
+                complete_and_accept(&artifacts, coord_row)?;
+                complete_and_accept(&artifacts, worker1_row)?;
+            }
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let mut root_report: OrchestratorReviewReport =
+                serde_json::from_str(&super::super::tests::sample_child_report_json("root-1"))?;
+            root_report.role = AgentRole::Supervisor;
+            root_report.accepted = true;
+            root_report.rejected = false;
+            root_report.status = ReviewStatus::Succeeded;
+            let mut coord_report: OrchestratorReviewReport =
+                serde_json::from_str(&super::super::tests::sample_child_report_json("coord-1"))?;
+            coord_report.role = AgentRole::ChildOrchestrator;
+            coord_report.accepted = true;
+            coord_report.rejected = false;
+            coord_report.status = ReviewStatus::Succeeded;
+            let mut worker1_report: OrchestratorReviewReport =
+                serde_json::from_str(&super::super::tests::sample_child_report_json("worker-1"))?;
+            worker1_report.role = AgentRole::Worker;
+            worker1_report.accepted = true;
+            worker1_report.rejected = false;
+            worker1_report.status = ReviewStatus::Succeeded;
+            worker1_report
+                .gate_denials
+                .push(crate::gate_denial::GateDenial::from_claim_conflict(
+                    "corr-claim-1",
+                    "worker-1",
+                    ["src/lib.rs"],
+                )?);
+
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![root_report, coord_report, worker1_report];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            let root_amp = frozen
+                .rows
+                .iter()
+                .find(|row| row.attempt_id == "amp-conflict-run:root-1:1")
+                .and_then(|row| row.amplification.as_ref())
+                .expect("root-1 amplification telemetry");
+            assert_eq!(root_amp.planner_tokens, 1_000_000);
+            assert_eq!(root_amp.downstream_worker_tokens, 4_000_000);
+            assert_eq!(root_amp.amplification_ratio_bp, 40_000);
+            assert_eq!(
+                root_amp.conflict_count, 1,
+                "root-1 must preserve final-report ClaimConflict count instead of stale interim 0"
+            );
+            assert_eq!(
+                root_amp.parent_review_outcome,
+                Some(OutcomeResult::Accepted)
+            );
+
+            let coord_amp = frozen
+                .rows
+                .iter()
+                .find(|row| row.attempt_id == "amp-conflict-run:coord-1:1")
+                .and_then(|row| row.amplification.as_ref())
+                .expect("coord-1 amplification telemetry");
+            assert_eq!(coord_amp.planner_tokens, 2_000_000);
+            assert_eq!(coord_amp.downstream_worker_tokens, 4_000_000);
+            assert_eq!(coord_amp.amplification_ratio_bp, 20_000);
+            assert_eq!(
+                coord_amp.conflict_count, 1,
+                "coord-1 must preserve final-report ClaimConflict count instead of stale interim 0"
+            );
+            assert_eq!(
+                coord_amp.parent_review_outcome,
+                Some(OutcomeResult::Accepted)
+            );
+        }
+
+        // Case 2: a later child with missing tokens must cause BOTH this-run and frozen loaders
+        // to emit None rather than falling back to the stale partial interim record from worker-1.
+        {
+            let (temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new("amp-partial-run")?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            let run_dir = writer.run_dir().to_path_buf();
+            let events = vec![
+                make_event("root-1", None, AgentRole::Supervisor),
+                make_event("coord-1", Some("root-1"), AgentRole::ChildOrchestrator),
+                make_event("worker-1", Some("coord-1"), AgentRole::Worker),
+                make_event("worker-2", Some("coord-1"), AgentRole::Worker),
+            ];
+            let root_run = make_run(&temp, &repo, known_codex_usage(1_000_000, 0));
+            let coord_run = make_run(&temp, &repo, known_codex_usage(2_000_000, 0));
+            let worker1_run = make_run(&temp, &repo, known_codex_usage(4_000_000, 0));
+            let worker2_missing_tokens_run = make_run(
+                &temp,
+                &repo,
+                CodexParentTurnUsage::Unknown {
+                    reason: "provider omitted token counts".to_string(),
+                },
+            );
+            {
+                let mut journal = None;
+                let mut autonomy_kpis = AutonomyKpiCollector::default();
+                let artifacts = Mutex::new(SharedSupervisorArtifacts {
+                    writer: &mut writer,
+                    journal: &mut journal,
+                    autonomy_kpis: &mut autonomy_kpis,
+                    checkpoint: None,
+                });
+                let root_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "root-1",
+                    1,
+                    AgentRole::Supervisor,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&root_run),
+                    &pricing,
+                    None,
+                )?;
+                let coord_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "coord-1",
+                    1,
+                    AgentRole::ChildOrchestrator,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&coord_run),
+                    &pricing,
+                    None,
+                )?;
+                let worker1_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "worker-1",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&worker1_run),
+                    &pricing,
+                    None,
+                )?;
+
+                // Partial interim files now exist for root-1 and coord-1 from worker-1 alone.
+                assert!(run_dir
+                    .join("selection-attempts/root-1.amplification-1.json")
+                    .exists());
+                assert!(run_dir
+                    .join("selection-attempts/coord-1.amplification-1.json")
+                    .exists());
+
+                // Later child worker-2 completes without observed tokens.
+                let _worker2_row = record_child_attempt_outcome(
+                    &artifacts,
+                    &run_id,
+                    "worker-2",
+                    1,
+                    AgentRole::Worker,
+                    &events,
+                    &[],
+                    "codex",
+                    Some("gpt-5.6-sol"),
+                    Some("high"),
+                    true,
+                    false,
+                    SupervisorExecutionRuntime::Verified,
+                    Some(&worker2_missing_tokens_run),
+                    &pricing,
+                    None,
+                )?;
+
+                complete_and_accept(&artifacts, root_row)?;
+                complete_and_accept(&artifacts, coord_row)?;
+                complete_and_accept(&artifacts, worker1_row)?;
+            }
+
+            // This-run loader must drop stale partial totals and emit None for both parents.
+            let this_run = load_this_run_outcome_records(&run_dir)?;
+            for parent_id in ["amp-partial-run:root-1:1", "amp-partial-run:coord-1:1"] {
+                let row = this_run
+                    .records
+                    .iter()
+                    .find(|record| record.attempt_id == parent_id)
+                    .expect("parent outcome record in this-run loader");
+                assert!(
+                    row.amplification.is_none(),
+                    "this-run loader must emit None for {parent_id} when a linked child lacks tokens"
+                );
+            }
+
+            let mut profile: RoleEconomicsProfile = serde_json::from_str(include_str!(
+                "../../tests/fixtures/supervise/supervisor-final-economics-v4.json"
+            ))?;
+            profile
+                .execution
+                .as_mut()
+                .context("fixture execution")?
+                .selection_decisions = events;
+            let make_child_report =
+                |id: &str, role: AgentRole| -> Result<OrchestratorReviewReport> {
+                    let mut item: OrchestratorReviewReport =
+                        serde_json::from_str(&super::super::tests::sample_child_report_json(id))?;
+                    item.role = role;
+                    item.accepted = true;
+                    item.rejected = false;
+                    item.status = ReviewStatus::Succeeded;
+                    Ok(item)
+                };
+            let mut report = super::super::tests::artifact_test_final_report(&run_id);
+            report.runtime = SupervisorRuntime::Codex;
+            report.publishable = true;
+            report.success = true;
+            report.accepted = true;
+            report.rejected = false;
+            report.status = ReviewStatus::Succeeded;
+            report.role_economics_profile = Some(profile);
+            report.orchestrator_reports = vec![
+                make_child_report("root-1", AgentRole::Supervisor)?,
+                make_child_report("coord-1", AgentRole::ChildOrchestrator)?,
+                make_child_report("worker-1", AgentRole::Worker)?,
+                make_child_report("worker-2", AgentRole::Worker)?,
+            ];
+            let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
+            writer.write_json(
+                &final_relative,
+                &report,
+                ArtifactFileDisposition::Publishable,
+            )?;
+            writer.finalize(&final_relative, false)?;
+
+            // Frozen loader must also drop stale partial totals and emit None for both parents.
+            let frozen = load_frozen_outcome_history(&repo, &RunId::new("next-run")?)?;
+            for parent_id in ["amp-partial-run:root-1:1", "amp-partial-run:coord-1:1"] {
+                let row = frozen
+                    .rows
+                    .iter()
+                    .find(|record| record.attempt_id == parent_id)
+                    .expect("parent outcome record in frozen loader");
+                assert!(
+                    row.amplification.is_none(),
+                    "frozen loader must emit None for {parent_id} when a linked child lacks tokens"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

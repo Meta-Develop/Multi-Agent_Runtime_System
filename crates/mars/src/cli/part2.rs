@@ -421,13 +421,14 @@ fn run_evaluation_rescore_command(
             print_query_report(&rescored, json)
         }
         StoredEvaluationResultsFamily::Experiment => {
-            let manifest = crate::evaluation::parse_experiment_manifest(&manifest_bytes)
-                .with_context(|| {
-                    format!(
-                        "failed to parse evaluation manifest {} as experiment",
-                        manifest_path.display()
-                    )
-                })?;
+            let (manifest, _budget) =
+                crate::evaluation::parse_experiment_manifest_with_budget(&manifest_bytes, false)
+                    .with_context(|| {
+                        format!(
+                            "failed to parse evaluation manifest {} as experiment",
+                            manifest_path.display()
+                        )
+                    })?;
             let stored_results =
                 serde_json::from_slice::<crate::evaluation::ExperimentResults>(&results_bytes)
                     .with_context(|| {
