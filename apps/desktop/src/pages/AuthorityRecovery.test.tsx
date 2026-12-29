@@ -34,6 +34,8 @@ function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
         return { ...current, checkGeneration: ++generation }
       case 'list_providers':
         return []
+      case 'list_dependencies':
+        return []
       case 'list_accounts':
         return []
       case 'list_quota':
@@ -145,6 +147,7 @@ describe('first-run local credential store recovery', () => {
               'account_authority_state',
               'list_accounts',
               'list_providers',
+              'list_dependencies',
               'list_quota',
               'list_account_usage',
               'cli_install_status',

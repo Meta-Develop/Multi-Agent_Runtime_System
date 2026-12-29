@@ -7,6 +7,7 @@ import {
   findDependency,
   macosGuestCliCommand,
   missingAutoInstallable,
+  missingHostPrerequisites,
   providerOnboardingGuide,
   supportsGuiOAuth,
 } from '@/lib/onboarding'
@@ -151,7 +152,7 @@ describe('onboarding helpers', () => {
     )
   })
 
-  it('finds dependencies by exact catalog ID, preserves install order, and excludes optional integrations from bulk install', () => {
+  it('finds dependencies by exact catalog ID, preserves install order, and scopes bulk setup to required host prerequisites only', () => {
     const git: DependencyStatus = {
       id: 'git',
       displayName: 'Git',
@@ -171,6 +172,14 @@ describe('onboarding helpers', () => {
       installCommandDisplay: 'brew install node',
       manualNote: null,
       resolvedPath: null,
+    }
+    const marsManual: DependencyStatus = {
+      ...node,
+      id: 'mars',
+      displayName: 'MARS CLI',
+      canAutoInstall: false,
+      installCommandDisplay: null,
+      manualNote: 'Install MARS CLI manually.',
     }
     const vibe: DependencyStatus = {
       ...node,
@@ -202,12 +211,7 @@ describe('onboarding helpers', () => {
     const dependencies = [
       git,
       node,
-      {
-        ...node,
-        id: 'mars',
-        canAutoInstall: false,
-        installCommandDisplay: null,
-      },
+      marsManual,
       { ...node, id: 'lima', installed: true, resolvedPath: '/bin/limactl' },
       vibe,
       gh,
@@ -217,8 +221,15 @@ describe('onboarding helpers', () => {
     expect(findDependency(dependencies, 'vibe-cli')).toBe(vibe)
     expect(findDependency(dependencies, 'vibe')).toBeUndefined()
     expect(findDependency(dependencies, 'gemini-cli')).toBeUndefined()
-    expect(missingAutoInstallable(dependencies)).toEqual([git, node, vibe])
-    expect(missingAutoInstallable([gh, glab])).toEqual([])
+    expect(missingHostPrerequisites(dependencies)).toEqual([
+      git,
+      node,
+      marsManual,
+    ])
+    expect(missingHostPrerequisites([vibe, gh, glab])).toEqual([])
+    expect(missingHostPrerequisites([])).toEqual([])
+    expect(missingAutoInstallable(dependencies)).toEqual([git, node])
+    expect(missingAutoInstallable([vibe, gh, glab])).toEqual([])
     expect(missingAutoInstallable([])).toEqual([])
   })
 

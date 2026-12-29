@@ -142,6 +142,7 @@ describe('Accounts page', () => {
             [
               'account_authority_state',
               'list_providers',
+              'list_dependencies',
               'list_accounts',
               'list_quota',
               'list_account_usage',
@@ -1936,6 +1937,8 @@ function stubInvoke(options: {
         return []
       case 'list_providers':
         return providers
+      case 'list_dependencies':
+        return []
       case 'list_accounts':
         return typeof options.listings === 'function'
           ? options.listings()

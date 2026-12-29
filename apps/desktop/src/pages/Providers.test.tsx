@@ -208,7 +208,7 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     ).toBeNull()
   })
 
-  it('switches OS setup tabs and surfaces exact verified prerequisite commands and disclosures', async () => {
+  it('keeps OS setup guide collapsed by default and switches OS setup tabs when expanded', async () => {
     const user = userEvent.setup()
     render(
       <MemoryRouter>
@@ -216,11 +216,15 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(() => {
-      expect(
-        screen.getByRole('tab', { name: 'macOS (Lima)' }),
-      ).toBeInTheDocument()
-    })
+    const summary = await screen.findByText(
+      'Environment details & OS setup guide',
+    )
+    const disclosure = summary.closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(disclosure).not.toHaveAttribute('open')
+
+    await user.click(summary)
+    expect(disclosure).toHaveAttribute('open')
 
     await user.click(screen.getByRole('tab', { name: 'macOS (Lima)' }))
     expect(
@@ -274,6 +278,10 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       <MemoryRouter>
         <Providers />
       </MemoryRouter>,
+    )
+
+    await user.click(
+      await screen.findByText('Environment details & OS setup guide'),
     )
 
     await waitFor(() => {
@@ -356,6 +364,12 @@ function installResult(
   }
 }
 
+const MISSING_GIT = dependency({
+  id: 'git',
+  displayName: 'Git',
+  category: 'hostPrerequisite',
+  installCommandDisplay: 'brew install git',
+})
 const MISSING_NODE = dependency({
   id: 'node',
   displayName: 'Node.js & npm',
@@ -390,7 +404,7 @@ describe('Providers one-button dependency installer', () => {
     vi.mocked(tauri.listProviders).mockResolvedValue(SAMPLE_PROVIDERS)
   })
 
-  it('installs a single missing provider CLI from its row and refreshes status', async () => {
+  it('installs a single missing provider CLI from its row and counts only required prerequisites in the header badge', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listDependencies)
       .mockResolvedValueOnce([MISSING_NODE, MISSING_CODEX, MISSING_MARS])
@@ -414,7 +428,8 @@ describe('Providers one-button dependency installer', () => {
     expect(
       screen.queryByRole('button', { name: 'Install Claude Code' }),
     ).not.toBeInTheDocument()
-    expect(screen.getByText('3 missing')).toBeInTheDocument()
+    // Header badge counts only missing required host prerequisites (node + mars = 2), not Codex CLI.
+    expect(screen.getAllByText('2 required missing')).toHaveLength(2)
     await user.click(install)
 
     expect(tauri.installDependency).toHaveBeenCalledWith('codex-cli')
@@ -449,9 +464,10 @@ describe('Providers one-button dependency installer', () => {
     expect(screen.queryByRole('button', { name: 'Installing…' })).toBeNull()
   })
 
-  it('installs the exact previewed dependencies and surfaces failures with retry', async () => {
+  it('sets up missing required host prerequisites via one bulk button without individual buttons or provider CLIs, and retries failed items', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listDependencies).mockResolvedValue([
+      MISSING_GIT,
       MISSING_NODE,
       MISSING_CODEX,
       MISSING_MARS,
@@ -464,23 +480,36 @@ describe('Providers one-button dependency installer', () => {
     )
     renderProviders()
 
-    const all = await screen.findByRole('button', {
-      name: 'Install missing (2)',
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
     })
-    const preview = screen.getByRole('region', {
-      name: 'Dependency install preview',
+    const setupButton = within(banner).getByRole('button', {
+      name: 'Set up environment (2)',
     })
-    const previewItems = within(preview).getAllByRole('listitem')
-    expect(previewItems).toHaveLength(2)
-    expect(previewItems[0]).toHaveTextContent('brew install node')
-    expect(previewItems[1]).toHaveTextContent('npm install -g @openai/codex')
-    await user.click(all)
+    // Lists all 3 missing required host prerequisites (git, node, mars), never provider CLIs.
+    const bannerItems = within(banner).getAllByRole('listitem')
+    expect(bannerItems).toHaveLength(3)
+    expect(bannerItems[0]).toHaveTextContent('brew install git')
+    expect(bannerItems[1]).toHaveTextContent('brew install node')
+    expect(bannerItems[2]).toHaveTextContent(
+      'Install with cargo install --locked --path . --bin mars.',
+    )
+    expect(within(banner).queryByText('Codex CLI')).toBeNull()
+    // No individual Install buttons on required host prerequisites.
+    expect(
+      within(banner).queryByRole('button', { name: 'Install Git' }),
+    ).toBeNull()
+    expect(
+      within(banner).queryByRole('button', { name: 'Install Node.js & npm' }),
+    ).toBeNull()
+
+    await user.click(setupButton)
 
     expect(tauri.installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
+      'git',
       'node',
-      'codex-cli',
     ])
-    expect(all).toBeDisabled()
+    expect(setupButton).toBeDisabled()
     expect(
       screen.getByRole('status', { name: 'Installation progress' }),
     ).toHaveTextContent('Installing…')
@@ -491,18 +520,18 @@ describe('Providers one-button dependency installer', () => {
 
     finish([
       installResult({
+        id: 'git',
+        displayName: 'Git',
+        commandDisplay: 'brew install git',
+      }),
+      installResult({
         id: 'node',
         displayName: 'Node.js & npm',
         commandDisplay: 'brew install node',
-      }),
-      installResult({
-        id: 'codex-cli',
-        displayName: 'Codex CLI',
-        commandDisplay: 'npm install -g @openai/codex',
         succeeded: false,
         installedAfter: false,
         exitCode: 243,
-        outputSummary: 'npm error code EACCES',
+        outputSummary: 'brew error permission denied',
         error: 'Installer exited with code 243',
       }),
     ])
@@ -511,25 +540,27 @@ describe('Providers one-button dependency installer', () => {
     expect(alert).toHaveTextContent('Installed 1 of 2')
     expect(alert).toHaveTextContent('Installer exited with code 243')
     expect(
-      within(alert).getByLabelText('Codex CLI installer output'),
-    ).toHaveTextContent('npm error code EACCES')
+      within(alert).getByLabelText('Node.js & npm installer output'),
+    ).toHaveTextContent('brew error permission denied')
     expect(tauri.listProviders).toHaveBeenCalledTimes(2)
     expect(tauri.listDependencies).toHaveBeenCalledTimes(2)
 
-    // Retry re-runs only the failed item through the allowlisted single install.
-    vi.mocked(tauri.installDependency).mockResolvedValue(
-      installResult({ id: 'codex-cli', displayName: 'Codex CLI' }),
-    )
+    // Retry re-runs only the failed required prerequisite.
+    vi.mocked(tauri.installMissingDependencies).mockResolvedValue([
+      installResult({ id: 'node', displayName: 'Node.js & npm' }),
+    ])
     await user.click(
       within(alert).getByRole('button', { name: 'Retry failed' }),
     )
-    expect(tauri.installDependency).toHaveBeenCalledWith('codex-cli')
+    expect(tauri.installMissingDependencies).toHaveBeenNthCalledWith(2, [
+      'node',
+    ])
     expect(
       await screen.findByRole('status', { name: 'Install result' }),
     ).toHaveTextContent('Installed 1 of 1')
   })
 
-  it('reports an install call failure and lists host prerequisites with manual notes', async () => {
+  it('reports an install call failure and retries installation from the banner', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listDependencies).mockResolvedValue([
       MISSING_NODE,
@@ -544,27 +575,21 @@ describe('Providers one-button dependency installer', () => {
       ])
     renderProviders()
 
-    const panel = await screen.findByRole('region', {
-      name: 'Host Prerequisites',
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
     })
-    expect(within(panel).getByText('brew install node')).toBeInTheDocument()
+    expect(within(banner).getByText('brew install node')).toBeInTheDocument()
     expect(
-      within(panel).getByText(
+      within(banner).getByText(
         'Install with cargo install --locked --path . --bin mars.',
       ),
     ).toBeInTheDocument()
-    // MARS CLI has no automated installer, so no button or Settings detour link for it.
     expect(
-      within(panel).queryByRole('button', { name: 'Install MARS CLI' }),
-    ).not.toBeInTheDocument()
-    expect(
-      within(panel).queryByRole('link', {
-        name: 'Install the bundled MARS CLI in Settings',
-      }),
+      within(banner).queryByRole('button', { name: 'Install MARS CLI' }),
     ).not.toBeInTheDocument()
 
     await user.click(
-      screen.getByRole('button', { name: 'Install missing (1)' }),
+      within(banner).getByRole('button', { name: 'Set up environment (1)' }),
     )
     expect(tauri.installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
       'node',
@@ -587,8 +612,11 @@ describe('Providers one-button dependency installer', () => {
   it('refreshes dependency and provider detection on demand', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listDependencies)
-      .mockResolvedValueOnce([MISSING_CODEX])
-      .mockResolvedValueOnce([{ ...MISSING_CODEX, installed: true }])
+      .mockResolvedValueOnce([MISSING_NODE, MISSING_CODEX])
+      .mockResolvedValueOnce([
+        { ...MISSING_NODE, installed: true, resolvedPath: '/bin/node' },
+        { ...MISSING_CODEX, installed: true },
+      ])
     vi.mocked(tauri.listProviders)
       .mockResolvedValueOnce(SAMPLE_PROVIDERS)
       .mockResolvedValueOnce(
@@ -604,7 +632,10 @@ describe('Providers one-button dependency installer', () => {
       await screen.findByRole('button', { name: 'Install Codex CLI' }),
     ).toBeEnabled()
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
-    expect(await screen.findByText('All installed')).toBeInTheDocument()
+    expect(await screen.findByText('Environment ready')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).toBeNull()
     expect(
       screen.queryByRole('button', { name: 'Install Codex CLI' }),
     ).toBeNull()
@@ -617,15 +648,40 @@ describe('Providers one-button dependency installer', () => {
     expect(tauri.listDependencies).toHaveBeenCalledTimes(2)
   })
 
-  it('shows All installed once nothing is missing and hides Install missing', async () => {
+  it('shows Environment ready badge, hides setup banner, and reveals read-only host paths inside collapsed disclosure', async () => {
+    const user = userEvent.setup()
     vi.mocked(tauri.listDependencies).mockResolvedValue([
-      { ...MISSING_NODE, installed: true },
+      {
+        ...MISSING_NODE,
+        installed: true,
+        resolvedPath: '/opt/homebrew/bin/node',
+      },
+      MISSING_CODEX,
     ])
     renderProviders()
-    expect(await screen.findByText('All installed')).toBeInTheDocument()
+
+    expect(await screen.findByText('Environment ready')).toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: /Install missing/ }),
+      screen.queryByRole('region', { name: 'Required environment setup' }),
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /Set up environment/ }),
+    ).not.toBeInTheDocument()
+
+    // Disclosure summary shows Ready and is collapsed by default.
+    const summary = screen.getByText('Environment details & OS setup guide')
+    const disclosure = summary.closest('details')
+    expect(disclosure).not.toHaveAttribute('open')
+    expect(within(disclosure!).getByText('Ready')).toBeInTheDocument()
+
+    await user.click(summary)
+    expect(disclosure).toHaveAttribute('open')
+    expect(
+      within(disclosure!).getByText('/opt/homebrew/bin/node'),
+    ).toBeInTheDocument()
+    expect(
+      within(disclosure!).queryByRole('button', { name: /Install/ }),
+    ).toBeNull()
   })
 
   it('stays quiet about dependencies when detection is unavailable', async () => {
@@ -636,62 +692,11 @@ describe('Providers one-button dependency installer', () => {
       await screen.findByText(/Failed to load providers: Error: boom/),
     ).toBeInTheDocument()
     expect(screen.queryByText(/no tauri/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/missing/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/required missing/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Environment ready')).not.toBeInTheDocument()
   })
 
-  it('lists required Git in Host Prerequisites and includes it in bulk Install missing', async () => {
-    const user = userEvent.setup()
-    const missingGit = dependency({
-      id: 'git',
-      displayName: 'Git',
-      category: 'hostPrerequisite',
-      installCommandDisplay: 'brew install git',
-    })
-    vi.mocked(tauri.listDependencies)
-      .mockResolvedValueOnce([missingGit, MISSING_NODE])
-      .mockResolvedValue([
-        {
-          ...missingGit,
-          installed: true,
-          resolvedPath: '/opt/homebrew/bin/git',
-        },
-        {
-          ...MISSING_NODE,
-          installed: true,
-          resolvedPath: '/opt/homebrew/bin/node',
-        },
-      ])
-    vi.mocked(tauri.installMissingDependencies).mockResolvedValue([
-      installResult({
-        id: 'git',
-        displayName: 'Git',
-        commandDisplay: 'brew install git',
-      }),
-      installResult({
-        id: 'node',
-        displayName: 'Node.js & npm',
-        commandDisplay: 'brew install node',
-      }),
-    ])
-    renderProviders()
-
-    const hostPanel = await screen.findByRole('region', {
-      name: 'Host Prerequisites',
-    })
-    expect(within(hostPanel).getByText('Git')).toBeInTheDocument()
-    expect(within(hostPanel).getByText('brew install git')).toBeInTheDocument()
-
-    await user.click(
-      screen.getByRole('button', { name: 'Install missing (2)' }),
-    )
-    expect(tauri.installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
-      'git',
-      'node',
-    ])
-    expect(await screen.findByText('All installed')).toBeInTheDocument()
-  })
-
-  it('supports 1-click bundled MARS CLI install directly in Host Prerequisites', async () => {
+  it('installs bundled MARS CLI via Set up environment without per-item buttons', async () => {
     const user = userEvent.setup()
     const bundledMars = dependency({
       id: 'mars',
@@ -710,31 +715,37 @@ describe('Providers one-button dependency installer', () => {
           resolvedPath: '/Users/example/.local/bin/mars',
         },
       ])
-    vi.mocked(tauri.installDependency).mockResolvedValue(
+    vi.mocked(tauri.installMissingDependencies).mockResolvedValue([
       installResult({
         id: 'mars',
         displayName: 'MARS CLI',
         commandDisplay: 'Link bundled mars CLI to user PATH',
       }),
-    )
+    ])
     renderProviders()
 
-    const hostPanel = await screen.findByRole('region', {
-      name: 'Host Prerequisites',
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
     })
     expect(
-      within(hostPanel).queryByRole('link', {
-        name: /Install the bundled MARS CLI in Settings/i,
-      }),
+      within(banner).queryByRole('button', { name: 'Install MARS CLI' }),
     ).not.toBeInTheDocument()
 
     await user.click(
-      within(hostPanel).getByRole('button', { name: 'Install MARS CLI' }),
+      within(banner).getByRole('button', { name: 'Set up environment (1)' }),
     )
-    expect(tauri.installDependency).toHaveBeenCalledExactlyOnceWith('mars')
+    expect(tauri.installMissingDependencies).toHaveBeenCalledExactlyOnceWith([
+      'mars',
+    ])
     expect(tauri.installBundledCliToPath).not.toHaveBeenCalled()
+    expect(await screen.findByText('Environment ready')).toBeInTheDocument()
     expect(
-      await within(hostPanel).findByText('/Users/example/.local/bin/mars'),
+      screen.queryByRole('region', { name: 'Required environment setup' }),
+    ).toBeNull()
+
+    await user.click(screen.getByText('Environment details & OS setup guide'))
+    expect(
+      screen.getByText('/Users/example/.local/bin/mars'),
     ).toBeInTheDocument()
   })
 
@@ -776,22 +787,22 @@ describe('Providers one-button dependency installer', () => {
     })
     renderProviders()
 
-    const hostPanel = await screen.findByRole('region', {
-      name: 'Host Prerequisites',
+    const banner = await screen.findByRole('region', {
+      name: 'Required environment setup',
     })
-    // Conflicting mars is not auto-installable in bulk Install missing.
+    // Conflicting mars is not auto-installable in bulk Set up environment.
     expect(
-      screen.queryByRole('button', { name: /Install missing/ }),
+      within(banner).queryByRole('button', { name: /Set up environment/ }),
     ).not.toBeInTheDocument()
 
     await user.click(
-      within(hostPanel).getByRole('button', {
+      within(banner).getByRole('button', {
         name: 'Replace existing mars CLI',
       }),
     )
     expect(tauri.installBundledCliToPath).not.toHaveBeenCalled()
 
-    const dialog = within(hostPanel).getByRole('alertdialog', {
+    const dialog = within(banner).getByRole('alertdialog', {
       name: 'Confirm MARS CLI replacement',
     })
     expect(dialog).toHaveTextContent('/Users/example/.local/bin/mars')
@@ -802,21 +813,21 @@ describe('Providers one-button dependency installer', () => {
 
     // Confirming calls installBundledCliToPath(true) and refreshes.
     await user.click(
-      within(hostPanel).getByRole('button', {
+      within(banner).getByRole('button', {
         name: 'Replace existing mars CLI',
       }),
     )
     await user.click(
-      within(hostPanel).getByRole('button', { name: 'Confirm replacement' }),
+      within(banner).getByRole('button', { name: 'Confirm replacement' }),
     )
     expect(tauri.installBundledCliToPath).toHaveBeenCalledExactlyOnceWith(true)
     expect(
       await screen.findByRole('status', { name: 'Install result' }),
     ).toHaveTextContent('MARS CLI installed')
-    expect(await screen.findByText('All installed')).toBeInTheDocument()
+    expect(await screen.findByText('Environment ready')).toBeInTheDocument()
   })
 
-  it('renders Optional Git Services with connection badges, individual install, and excludes them from bulk Install missing', async () => {
+  it('renders Optional Git Services with connection badges, individual install, and excludes them from bulk Set up environment', async () => {
     const user = userEvent.setup()
     const installedGh = dependency({
       id: 'github-cli',
@@ -880,15 +891,15 @@ describe('Providers one-button dependency installer', () => {
     ).toBeInTheDocument()
     expect(within(optionalPanel).getByText('Not installed')).toBeInTheDocument()
 
-    // Bulk Install missing includes ONLY required Node.js, NEVER optional gitlab-cli.
-    expect(
-      screen.getByRole('button', { name: 'Install missing (1)' }),
-    ).toBeInTheDocument()
-    expect(screen.getByText('1 missing')).toBeInTheDocument()
-    const preview = screen.getByRole('region', {
-      name: 'Dependency install preview',
+    // Bulk Set up environment includes ONLY required Node.js, NEVER optional gitlab-cli.
+    const banner = screen.getByRole('region', {
+      name: 'Required environment setup',
     })
-    expect(within(preview).queryByText('GitLab CLI (glab)')).toBeNull()
+    expect(
+      within(banner).getByRole('button', { name: 'Set up environment (1)' }),
+    ).toBeInTheDocument()
+    expect(screen.getAllByText('1 required missing')).toHaveLength(2)
+    expect(within(banner).queryByText('GitLab CLI (glab)')).toBeNull()
 
     // Individual install button works for optional GitLab CLI.
     await user.click(

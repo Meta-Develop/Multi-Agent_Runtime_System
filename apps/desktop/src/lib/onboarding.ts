@@ -237,14 +237,20 @@ export function macosGuestCliCommand(cliLoginCommand: string): string {
   return `limactl shell --workdir / mars-linux -- ${cliLoginCommand}`
 }
 
-export function missingAutoInstallable(
+export function missingHostPrerequisites(
   dependencies: readonly DependencyStatus[],
 ): DependencyStatus[] {
   return dependencies.filter(
     (dependency) =>
-      dependency.category !== 'optionalIntegration' &&
-      !dependency.installed &&
-      dependency.canAutoInstall,
+      dependency.category === 'hostPrerequisite' && !dependency.installed,
+  )
+}
+
+export function missingAutoInstallable(
+  dependencies: readonly DependencyStatus[],
+): DependencyStatus[] {
+  return missingHostPrerequisites(dependencies).filter(
+    (dependency) => dependency.canAutoInstall,
   )
 }
 
