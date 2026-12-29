@@ -15,6 +15,7 @@ pub(super) use journal_observation::{observed_path_digest, validate_worker_journ
 pub(super) const MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS: usize = 1024;
 pub(super) const ENVIRONMENT_FAILURE_DIAGNOSTIC_TRUNCATION_MARKER: &str = "…<truncated>";
 const PRIMARY_BASE_SNAPSHOT_FINDING_PREFIX: &str = "Worker base snapshot ";
+pub(super) const CLOSED_LOOP_COORDINATION_FINDING_PREFIX: &str = "[closed-loop:";
 
 impl From<&PrimaryBaseSnapshotRecord> for PrimaryBaseSnapshotSummary {
     fn from(record: &PrimaryBaseSnapshotRecord) -> Self {
@@ -165,6 +166,25 @@ pub(super) fn render_supervisor_operator_summary(report: &SupervisorFinalReport)
                 "- gate: {} (self-corrected; correction attempts: {attempts})",
                 denial.denial_id.as_str()
             ));
+        }
+    }
+    let closed_loop_findings: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding
+                .message
+                .starts_with(CLOSED_LOOP_COORDINATION_FINDING_PREFIX)
+        })
+        .collect();
+    if !closed_loop_findings.is_empty() {
+        lines.push(String::new());
+        lines.push("## Closed-loop coordination".to_string());
+        lines.push(String::new());
+        for finding in closed_loop_findings {
+            let message = sanitize_report_diagnostic(&finding.message)
+                .unwrap_or_else(|| "<no message>".to_string());
+            lines.push(format!("- {message}"));
         }
     }
     lines.push(String::new());

@@ -739,7 +739,11 @@ fn execute_nested_worker_dispatch(
         )?;
         spawned = true;
         preflight.mandatory_worktree_controls.revalidate()?;
-        if let Some(expected) = context.worktree_creation.expected_source_head() {
+        if let Some(expected) = super::assignment_execution::effective_expected_source_head(
+            context.worktree_creation,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+        ) {
             if current_head_oid(&preflight.worktree.path)? != expected {
                 bail!("nested parent worktree no longer has the admitted source HEAD");
             }

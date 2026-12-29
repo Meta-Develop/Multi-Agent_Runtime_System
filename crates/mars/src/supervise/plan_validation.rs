@@ -302,6 +302,7 @@ pub(super) fn validate_supervisor_plan_in_repo(
     }
     validate_assignment_phase_contract(&plan)?;
     validate_primary_worktree_execution_target(&plan, &mut metadata)?;
+    validate_closed_loop_coordination_policy(&plan, &mut metadata)?;
     validate_review_lens_set(&plan.review_lenses, plan.review_lens_correlation)
         .context("supervisor review_lenses are invalid")?;
     if plan
@@ -881,6 +882,42 @@ pub(super) fn validate_assignment_decision_refs_for_repo(
             message: format!("{error:#}"),
         })?;
     validate_assignment_decision_refs(assignments, &registry).map_err(Into::into)
+}
+
+fn validate_closed_loop_coordination_policy(
+    plan: &SupervisorPlan,
+    metadata: &mut SupervisorPlanMetadata,
+) -> Result<()> {
+    let Some(policy) = metadata.closed_loop_coordination.as_ref() else {
+        return Ok(());
+    };
+    policy.validate()?;
+    if !policy.any_enabled() {
+        return Ok(());
+    }
+    if metadata.execution_target.is_some() {
+        bail!(
+            "closed_loop_coordination cannot be enabled with an explicit primary-worktree execution_target; isolated worktrees are mandatory"
+        );
+    }
+    if metadata.evidence_only_reaudit.is_some() {
+        bail!("closed_loop_coordination cannot be enabled during evidence_only_reaudit");
+    }
+    if plan.max_depth > MAX_RUN_SCOPED_HIERARCHY_DEPTH {
+        bail!(
+            "closed_loop_coordination requires fixed 3-tier hierarchy (max_depth <= {MAX_RUN_SCOPED_HIERARCHY_DEPTH}, got {})",
+            plan.max_depth
+        );
+    }
+    if (policy
+        .megafile_policy()
+        .is_some_and(crate::megafile::MegafileCoordinationPolicy::enables_auto_decompose)
+        || policy.runtime_breaking_change_policy().is_some())
+        && metadata.dynamic_o1_expansion.is_none()
+    {
+        metadata.dynamic_o1_expansion = Some(DynamicO1ExpansionPolicy::default());
+    }
+    Ok(())
 }
 
 fn validate_primary_worktree_execution_target(

@@ -587,15 +587,22 @@ pub(crate) mod operator_pricing;
 mod pricing_provenance;
 use dispatch::*;
 pub use dynamic_replan::{
-    plan_revision_artifact_relative_path, DynamicO1AdmissionOutcome, DynamicO1ExpansionController,
-    DynamicO1ExpansionPolicy, PlanRevision, PlanRevisionArtifact, DEFAULT_MAX_REPLAN_ROUNDS,
-    MAX_RUN_SCOPED_HIERARCHY_DEPTH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+    build_runtime_licensed_breakage_declaration, parse_compiler_diagnostics_for_dependents,
+    plan_revision_artifact_relative_path, ClosedLoopCoordinationPolicy, DetectedBreakingDependent,
+    DynamicO1AdmissionOutcome, DynamicO1ExpansionController, DynamicO1ExpansionPolicy,
+    IsolatedBreakingChangeDetectionResult, MegafileDecompositionWaveRecord,
+    MegafileDecompositionWaveState, MegafileDecompositionWaveStatus, PlanRevision,
+    PlanRevisionArtifact, RuntimeBreakingChangePolicy, RuntimeBreakingChangeRecord,
+    RuntimeBreakingChangeState, DEFAULT_MAX_REPLAN_ROUNDS, MAX_RUN_SCOPED_HIERARCHY_DEPTH,
+    MEGAFILE_DECOMPOSITION_WAVES_ARTIFACT_PATH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+    RUNTIME_BREAKING_CHANGES_ARTIFACT_PATH,
 };
 pub use escalation::{
     awaiting_human_proposal_ids, has_awaiting_human, has_unresolved_escalations,
-    unresolved_escalation_ids, EscalationDecisionReceipt, EscalationDispositionState,
-    EscalationProposal, EscalationProposalKind, EscalationRecord, OperatorEscalationAction,
-    OperatorEscalationDecision, RunEscalationLedger, OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+    unresolved_escalation_ids, BreakingChangeProposalSpec, EscalationDecisionReceipt,
+    EscalationDispositionState, EscalationProposal, EscalationProposalKind, EscalationRecord,
+    OperatorEscalationAction, OperatorEscalationDecision, RunEscalationLedger,
+    OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
 };
 pub(crate) use pricing_provenance::outcome_charge_schema_value;
 pub use pricing_provenance::{
@@ -2468,6 +2475,10 @@ struct AssignmentMetadata {
     /// Assignment-level mechanical duty for a direct Worker (empty nested list).
     /// Nested `worker_assignments` keep [`WorkerAssignmentMetadata::mechanical_duty`].
     direct_mechanical_duties: BTreeMap<String, MechanicalTerminalDuty>,
+    /// Verified isolated base commit OIDs bound to specific assignments (e.g.
+    /// deferred assignments resuming on a verified megafile decomposition commit
+    /// or follow-up assignments spawned on an isolated breaking-change commit).
+    isolated_base_oids: BTreeMap<String, Oid>,
     /// Validated explicit `depends_on` prerequisite assignment IDs per assignment,
     /// preserving both hand-written plan edges and planner-bound edges (including
     /// internal `Planning` `ChildOrchestrator` stages).
@@ -2528,6 +2539,14 @@ impl AssignmentMetadata {
         self.direct_mechanical_duties.get(assignment_id).copied()
     }
 
+    fn insert_isolated_base_oid(&mut self, assignment_id: String, base_oid: Oid) -> Option<Oid> {
+        self.isolated_base_oids.insert(assignment_id, base_oid)
+    }
+
+    fn isolated_base_oid(&self, assignment_id: &str) -> Option<Oid> {
+        self.isolated_base_oids.get(assignment_id).copied()
+    }
+
     fn insert_depends_on(&mut self, assignment_id: String, deps: Vec<String>) {
         if deps.is_empty() {
             self.depends_on.remove(&assignment_id);
@@ -2547,6 +2566,8 @@ impl AssignmentMetadata {
             .retain(|owner, _| owner == assignment_id);
         self.direct_mechanical_duties
             .retain(|owner, _| owner == assignment_id);
+        self.isolated_base_oids
+            .retain(|owner, _| owner == assignment_id);
         // Retaining a single assignment drops every other assignment in the plan,
         // so no cross-assignment prerequisite can remain valid in the projection.
         self.depends_on.clear();
@@ -2565,6 +2586,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
             executors: BTreeMap::new(),
             ssh_hosts: Vec::new(),
             direct_mechanical_duties: BTreeMap::new(),
+            isolated_base_oids: BTreeMap::new(),
             depends_on: BTreeMap::new(),
         }
     }
@@ -2599,6 +2621,7 @@ struct SupervisorPlanMetadata {
     path_proposal: planning::TaskPathProposalDiagnostics,
     router: SupervisorRouterConfig,
     dynamic_o1_expansion: Option<DynamicO1ExpansionPolicy>,
+    closed_loop_coordination: Option<ClosedLoopCoordinationPolicy>,
 }
 
 #[derive(Debug, Clone)]

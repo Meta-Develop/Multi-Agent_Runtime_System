@@ -4330,13 +4330,45 @@ fn escalation_proposal_schema_value() -> serde_json::Value {
                     "new_domain_needed",
                     "scope_expansion",
                     "architecture_conflict",
+                    "core_breaking_change",
                     "human_decision_required"
                 ]
             },
             "summary": {"type": "string", "minLength": 1},
             "evidence": {"type": "array", "items": {"type": "string"}},
             "suggested_paths": {"type": "array", "items": {"type": "string"}},
-            "blocking": {"type": "boolean"}
+            "blocking": {"type": "boolean"},
+            "breaking_change": {
+                "type": "object",
+                "description": "Structured core_breaking_change specification (allowed only when kind is core_breaking_change).",
+                "additionalProperties": false,
+                "required": [
+                    "migration_rationale",
+                    "target_files",
+                    "interface_symbols"
+                ],
+                "properties": {
+                    "migration_rationale": {"type": "string", "minLength": 1},
+                    "target_files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_LICENSED_BREAKAGE_PATHS_PER_DEPENDENT,
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "interface_symbols": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_LICENSED_BREAKAGE_INTERFACES_PER_DEPENDENT,
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "max_dependents": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LICENSED_BREAKAGE_DEPENDENTS
+                    },
+                    "targeted_patch": {"type": "string", "minLength": 1}
+                }
+            }
         }
     })
 }
