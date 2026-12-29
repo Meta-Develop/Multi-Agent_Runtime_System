@@ -9464,6 +9464,7 @@ fn reobserve_frozen_run_binding(
 
 /// Full binding check of an exact re-observation against the run's frozen
 /// binding: removal, replacement (incarnation) and selection drift all refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn validate_frozen_run_reobservation(
     frozen: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
@@ -9500,6 +9501,7 @@ pub(super) struct ObservedAccountSource {
 
 /// Unbound discovery observations, each with the source it was observed
 /// through, keyed by runtime and the complete observed binding.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) type ObservedAccountSources = Vec<(
     SupervisorRuntime,
@@ -9508,6 +9510,7 @@ pub(super) type ObservedAccountSources = Vec<(
 )>;
 
 /// The source carried with `runtime`'s observation of exactly `binding`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn carried_account_source<'a>(
     sources: &'a ObservedAccountSources,
@@ -9535,6 +9538,7 @@ fn require_carried_authority(source: &ObservedAccountSource, current: &str) -> R
 /// (provider, account, incarnation, selection revision) AND its authority. A
 /// mismatch means a concurrent discovery froze something else first; the
 /// losing observation is refused, never returned into selection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn require_recorded_winner(
     recorded: Option<(
@@ -9881,6 +9885,7 @@ fn runtime_accounts_unavailable(error: &anyhow::Error) -> bool {
 /// Complete accounts of `provider_id` that may launch it: managed Vibe launches
 /// require an isolated vendor home, so an API-key-only account (even the
 /// provider default) never becomes a candidate. Never substitutes an account.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn launchable_complete_accounts(
     provider_id: &str,
@@ -14410,6 +14415,7 @@ mod selection_policy_tests {
 
     const SELECTOR_TEST_TARGET: &str = "tests/selector.rs";
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn auto_selection_binding(
         account: &str,
         revision: u64,
@@ -14422,6 +14428,7 @@ mod selection_policy_tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn auto_selection_insert_only_winner_must_equal_the_complete_observation() {
         let observed = auto_selection_binding("acct-b", 4);
@@ -14460,6 +14467,7 @@ mod selection_policy_tests {
         assert!(require_recorded_winner(None, &observed, "authority").is_err());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn auto_selection_freeze_uses_the_carried_authority_and_refuses_a_replacement() {
         let observed = auto_selection_binding("acct-b", 4);
@@ -14489,6 +14497,7 @@ mod selection_policy_tests {
         assert!(require_carried_authority(&source, "replacement-authority").is_err());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn auto_selection_vibe_discovery_keeps_the_sole_managed_home_sibling() {
         use coding_agent_manager_lib::model::{
@@ -21012,13 +21021,20 @@ mod selection_policy_tests {
                 frozen.selection_revision,
                 "the launch must not bump the provider selection revision"
             );
+            // Intake froze the sibling for this run against the fixture
+            // registry's execution authority, exactly as production records it.
+            let run = "worker-then-lens";
+            crate::account_authority::record_observed_codex_selection_from_source(
+                Some(run),
+                "codex-cli",
+                Some(authority_id_for(registry.metadata_path())),
+                Some(&frozen),
+                None,
+            );
             // The live lens re-observes the frozen sibling and passes the full
             // binding check against the run's frozen binding.
-            let observed = account_observation_for_frozen_binding(
-                SupervisorRuntime::Codex,
-                "worker-then-lens",
-                &frozen,
-            )?;
+            let observed =
+                account_observation_for_frozen_binding(SupervisorRuntime::Codex, run, &frozen)?;
             assert_eq!(
                 crate::selection::routing_policy::AccountBinding::from(&observed.binding),
                 crate::selection::routing_policy::AccountBinding::from(&frozen)

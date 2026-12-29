@@ -120,7 +120,7 @@ impl AdvertisedCatalogSet {
     /// Record an optional runtime dropped for lack of an eligible launch
     /// account, so neither initial selection nor replay can rebuild its
     /// catalog from a frozen executable and operator priors.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(super) fn mark_runtime_dropped(&mut self, runtime: SupervisorRuntime) {
         self.dropped_runtimes
             .insert(runtime_name(runtime).to_string());
@@ -15956,6 +15956,7 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn limit_closed_source_pool_counts_as_unavailable() -> Result<()> {
         let mut pool = managed_account_pool(
@@ -17024,6 +17025,50 @@ pub(super) mod tests {
                 .and_then(|request| request.candidate.account_id.clone()),
             None
         );
+
+        // A sole legacy quota pool (unnamed key, operator-labelled reference)
+        // binds the unnamed key only when its label IS the launch account.
+        let mut labelled = sole.clone();
+        let codex_pools = labelled
+            .pools
+            .iter_mut()
+            .filter(|pool| pool.runtime == "codex")
+            .collect::<Vec<_>>();
+        assert_eq!(codex_pools.len(), 1, "fixture has one Codex pool");
+        for pool in codex_pools {
+            pool.account_id = None;
+            pool.pool_reference = Some(PoolReference {
+                runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                account: AccountId::new("acct-a")?,
+                window: ResetWindow::None,
+            });
+        }
+        bind_override_to_observed_account(&mut labelled, "acct-a")?;
+        assert_eq!(
+            labelled
+                .debug_override
+                .as_ref()
+                .and_then(|request| request.candidate.account_id.clone()),
+            None
+        );
+        let error = bind_override_to_observed_account(&mut labelled.clone(), "acct-other")
+            .expect_err(
+                "a sole quota pool labelled for another account is not the launch account's",
+            );
+        assert!(error.to_string().contains("acct-other"), "{error}");
+
+        // A sole NAMED pool of another account is still refused.
+        let mut named = labelled.clone();
+        for pool in named
+            .pools
+            .iter_mut()
+            .filter(|pool| pool.runtime == "codex")
+        {
+            pool.account_id = Some("acct-z".to_string());
+        }
+        let error = bind_override_to_observed_account(&mut named, "acct-a")
+            .expect_err("a sole named pool of another account is not the launch account's");
+        assert!(error.to_string().contains("acct-a"), "{error}");
         Ok(())
     }
 
@@ -24883,9 +24928,12 @@ pub(super) mod tests {
                     authorized_alternatives: Vec::new(),
                     declared_list_price_microunits: None,
                 },
+                // The quota pool names the bound CAM account itself: intake
+                // admits only `(runtime, account)` pairs that are both
+                // configured and observed.
                 EntitlementDescriptor {
                     runtime: RuntimeSlug::new("claude-code")?,
-                    account: AccountId::new("cam-claude")?,
+                    account: AccountId::new(claude_observation.binding.account_id.as_str())?,
                     pool_kind: PoolKind::SubscriptionIncluded,
                     window: ResetWindow::None,
                     nominal_capacity: NominalCapacity::Units(100),

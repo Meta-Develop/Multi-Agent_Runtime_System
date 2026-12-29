@@ -664,6 +664,7 @@ pub(crate) fn frozen_run_authority_id(provider_id: &str, run_id: &str) -> Option
 /// The exact selected account binding `run_id` froze for `provider_id`: the
 /// account a later discovery or lens must re-observe (never the provider's
 /// current default). Codex local-auth and missing states name no account.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn frozen_run_selected_binding(
     provider_id: &str,
@@ -750,7 +751,7 @@ static MANAGED_HOME_RUN_ACCOUNT_BINDINGS: Mutex<
 > = Mutex::new(BTreeMap::new());
 
 /// Admit or clear the immutable managed-home binding of one provider for a run.
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn admit_managed_home_run_account_binding(
     provider_id: &str,
     run_id: &str,

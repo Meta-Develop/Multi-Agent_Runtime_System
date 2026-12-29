@@ -277,7 +277,7 @@ pub(super) fn bind_override_to_resolved_account(input: &mut SelectionInput) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn apply_frozen_quota(
     input: &mut SelectionInput,
     runtime: SupervisorRuntime,

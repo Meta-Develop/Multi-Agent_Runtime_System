@@ -1616,7 +1616,8 @@ mod tests {
         assert!(
             message.contains("is stale")
                 || message.contains("is not the selected account")
-                || message.contains("does not match"),
+                || message.contains("does not match")
+                || message.contains("selection changed after account `account-a` was selected"),
             "unexpected refusal: {message}"
         );
         Ok(())
@@ -1802,7 +1803,9 @@ mod tests {
                     message.contains("is stale")
                         || message.contains("is not the selected account")
                         || message.contains("is not the account pinned")
-                        || message.contains("does not match"),
+                        || message.contains("does not match")
+                        || message
+                            .contains("selection changed after account `account-a` was selected"),
                     "unexpected refusal: {message}"
                 );
                 let missing = acquire_grok_launch_authority(None)

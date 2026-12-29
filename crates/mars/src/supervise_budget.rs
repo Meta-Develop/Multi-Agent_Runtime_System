@@ -3540,6 +3540,7 @@ impl RunBudgetLedger {
 
 /// Usage-ledger-safe identifier of a pool hold (the journal id contains path
 /// separators the strict identifier grammar rejects).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pool_hold_id(durable_id: &str) -> String {
     let digest = crate::artifacts::state_auth::sha256_hex(durable_id.as_bytes());
     format!("res-{}", &digest[..32])

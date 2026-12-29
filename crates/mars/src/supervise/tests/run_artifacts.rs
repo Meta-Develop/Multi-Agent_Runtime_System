@@ -5336,10 +5336,17 @@ fn verified_run_entry_materializes_worker_base(snapshot: bool) -> Result<()> {
             .expect("supplied positive fixture catalog"),
     )
     .expect("hold isolated injected CAM observation");
+    // Distinct run ids per mode: frozen run account bindings are
+    // process-global and keyed by run id, while each mode observes its own
+    // fixture registry.
     let mut options = injected_options(
         &repo_path,
         temp.path(),
-        "verified-capability-assignment-create",
+        if snapshot {
+            "verified-capability-snapshot-create"
+        } else {
+            "verified-capability-assignment-create"
+        },
     );
     options.allow_dirty_primary = false;
     let runtime_root = crate::process_runner::trusted_linux_runtime_root()
