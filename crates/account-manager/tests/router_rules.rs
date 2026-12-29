@@ -262,6 +262,73 @@ fn quota_uses_the_conservative_maximum_and_allows_equality() {
 }
 
 #[test]
+fn a_live_limit_change_applies_to_the_next_selection_without_rebuilding_the_router() {
+    use coding_agent_manager_lib::account_limits::AccountLimits;
+
+    let rules = vec![
+        rule("model", "provider-a", "upstream-a"),
+        rule("model", "provider-b", "upstream-b"),
+    ];
+    let accounts = vec![
+        account("provider-a", "account-a"),
+        account("provider-b", "account-b"),
+    ];
+    let quotas = vec![available(
+        "provider-a",
+        vec![snapshot("account-a", None, 0.5, None)],
+    )];
+    let router = &mut RouterState::default();
+    let handle = router.limits_handle();
+
+    assert_eq!(
+        router
+            .select_next(&rules, &accounts, &quotas, "model", 0, now())
+            .expect("unrestricted")
+            .provider_id,
+        "provider-a"
+    );
+
+    // Lowering the ceiling through the shared handle (what a running relay's
+    // refresher does) closes the account on the very next selection.
+    handle.replace([(
+        "provider-a".to_owned(),
+        "account-a".to_owned(),
+        AccountLimits {
+            soft_threshold: None,
+            hard_threshold: Some(0.4),
+            reserve_floor: None,
+        },
+    )]);
+    assert_eq!(
+        router
+            .select_next(&rules, &accounts, &quotas, "model", 0, now())
+            .expect("falls through the capped account")
+            .provider_id,
+        "provider-b"
+    );
+
+    // A ceiling with no verified utilization is unverifiable, not headroom.
+    let no_signal_quotas = vec![no_signal("provider-a")];
+    assert_eq!(
+        router
+            .select_next(&rules, &accounts, &no_signal_quotas, "model", 0, now())
+            .expect("unverifiable ceiling falls through")
+            .provider_id,
+        "provider-b"
+    );
+
+    // Clearing the limit lifts the cap again.
+    handle.replace(std::iter::empty());
+    assert_eq!(
+        router
+            .select_next(&rules, &accounts, &quotas, "model", 0, now())
+            .expect("cap lifted")
+            .provider_id,
+        "provider-a"
+    );
+}
+
+#[test]
 fn every_missing_or_unusable_quota_case_makes_a_gated_rule_ungateable() {
     let rules = vec![
         gated_rule("model", "provider-a", "upstream-a", 0.8),

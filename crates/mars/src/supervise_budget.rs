@@ -708,6 +708,10 @@ pub(super) enum BudgetError {
     QuotaConfigInvalid(String),
     #[error("operator quota pool is unavailable for runtime '{0}'")]
     QuotaPoolUnavailable(String),
+    #[error(
+        "operator quota config has several pools for runtime '{0}'; the launch account is ambiguous"
+    )]
+    QuotaPoolAmbiguous(String),
     #[error("failed to create a unique run-budget ledger session: {0}")]
     SessionIdentityUnavailable(String),
     #[error("shared-account quota configuration or authority is unavailable: {0}")]
@@ -906,7 +910,208 @@ struct AttachedRollingBudget {
     quota: Option<RollingBudgetQuota>,
     repo: PathBuf,
     run_id: String,
-    quota_pools: BTreeMap<String, PoolKey>,
+    /// Configured pools per runtime. A runtime with more than one pool (two
+    /// accounts) is ambiguous and never resolved by guessing.
+    quota_pools: BTreeMap<String, Vec<PoolKey>>,
+    /// Operator quota config the pools came from (capacity for ceilings).
+    quota_config: Option<QuotaConfig>,
+    /// Registered account incarnation of every pool, frozen at attachment.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    frozen_bindings: crate::account_usage_sink::FrozenPoolBindings,
+    /// Application data directory of the durable usage and limits documents;
+    /// `None` resolves the platform default. Only tests point it elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    usage_data_dir: Option<PathBuf>,
+}
+
+impl AttachedRollingBudget {
+    /// The single pool configured for `runtime`; zero or several fail closed.
+    fn pool_for_runtime(&self, runtime: &str) -> Result<PoolKey> {
+        match self.quota_pools.get(runtime).map(Vec::as_slice) {
+            Some([pool]) => Ok(pool.clone()),
+            Some([]) | None => Err(BudgetError::QuotaPoolUnavailable(runtime.to_string())),
+            Some(_) => Err(BudgetError::QuotaPoolAmbiguous(runtime.to_string())),
+        }
+    }
+
+    /// The pool an admitted dispatch settles into when no pool was frozen in
+    /// memory (a restored run, or a dispatch that never reached admission). The
+    /// pool durably bound to the reservation wins, and only while its account
+    /// incarnation is still the frozen one. Otherwise the runtime's unique pool
+    /// applies, unless it is bound to a registered account: its launch account was
+    /// never verified, so the settlement fails closed.
+    fn pool_for_unfrozen_dispatch(
+        &self,
+        runtime: &str,
+        durable_reservation_id: &str,
+    ) -> Result<PoolKey> {
+        if let Some((pool, incarnation)) =
+            self.ledger.pending_reservation_pool(durable_reservation_id)
+        {
+            if self.frozen_incarnation(&pool) != incarnation {
+                return Err(BudgetError::QuotaConfigInvalid(format!(
+                    "the account bound to the quota pool of runtime '{runtime}' changed since \
+                     this dispatch was admitted"
+                )));
+            }
+            return Ok(pool);
+        }
+        let pool = self.pool_for_runtime(runtime)?;
+        if self.frozen_incarnation(&pool).is_some() {
+            return Err(BudgetError::QuotaConfigInvalid(format!(
+                "the quota pool configured for runtime '{runtime}' is bound to a registered \
+                 account but this dispatch never verified the account it launches under"
+            )));
+        }
+        Ok(pool)
+    }
+
+    /// The configured pool of `runtime` that the launch's own account is bound
+    /// to. A pool frozen to a registered account must be launched under exactly
+    /// that account (provider, id and incarnation); any other account, or a
+    /// launch that is not bound to a registered account, fails closed instead of
+    /// charging the pool of an account the dispatch does not use.
+    fn pool_for_invocation(
+        &self,
+        runtime: &str,
+        account: &BudgetAccountIdentity,
+    ) -> Result<PoolKey> {
+        let candidates = self
+            .quota_pools
+            .get(runtime)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let bound: Vec<&PoolKey> = candidates
+            .iter()
+            .filter(|pool| self.frozen_incarnation(pool).is_some())
+            .collect();
+        if bound.is_empty() {
+            // No pool of this runtime is bound to a registered account: there is
+            // no account to compare, so the unique configured pool applies.
+            return self.pool_for_runtime(runtime);
+        }
+        let mismatch = || {
+            BudgetError::QuotaConfigInvalid(format!(
+                "the quota pool configured for runtime '{runtime}' is bound to a different \
+                 account than the one this dispatch launches under"
+            ))
+        };
+        let BudgetAccountIdentity::Selected {
+            provider_id,
+            account_id,
+            account_incarnation,
+            ..
+        } = account
+        else {
+            return Err(mismatch());
+        };
+        let mut matching = bound.into_iter().filter(|pool| {
+            self.frozen_binding_matches(pool, provider_id, account_id, account_incarnation)
+        });
+        match (matching.next(), matching.next()) {
+            (Some(pool), None) => Ok(pool.clone()),
+            (None, _) => Err(mismatch()),
+            (Some(_), Some(_)) => Err(BudgetError::QuotaPoolAmbiguous(runtime.to_string())),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn frozen_binding_matches(
+        &self,
+        pool: &PoolKey,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+    ) -> bool {
+        self.frozen_bindings.get(pool).is_some_and(|binding| {
+            binding.provider_id == provider_id
+                && binding.account_id == account_id
+                && binding.account_incarnation == account_incarnation
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn frozen_binding_matches(
+        &self,
+        _pool: &PoolKey,
+        _provider_id: &str,
+        _account_id: &str,
+        _account_incarnation: &str,
+    ) -> bool {
+        false
+    }
+
+    /// Registered account incarnation frozen for `pool` when the run attached
+    /// its quota configuration; `None` when the pool binds to no registered
+    /// account. Every journal entry of the pool is stamped with it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn frozen_incarnation(&self, pool: &PoolKey) -> Option<String> {
+        self.frozen_bindings
+            .get(pool)
+            .map(|binding| binding.account_incarnation.clone())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn frozen_incarnation(&self, _pool: &PoolKey) -> Option<String> {
+        None
+    }
+
+    /// Hold `tokens` against `pool`'s durable account ceiling under the usage
+    /// ledger lock. A refusal or an unverifiable limit blocks the dispatch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn hold_pool_tokens(
+        &self,
+        pool: &PoolKey,
+        durable_id: &str,
+        tokens: usize,
+        now: u64,
+    ) -> Result<()> {
+        let Some(quota_config) = self.quota_config.as_ref() else {
+            return Ok(());
+        };
+        let tokens = u64::try_from(tokens).unwrap_or(u64::MAX);
+        let held = match &self.usage_data_dir {
+            Some(data_dir) => crate::account_usage_sink::reserve_pool_tokens_in(
+                data_dir,
+                quota_config,
+                &self.frozen_bindings,
+                pool,
+                &pool_hold_id(durable_id),
+                tokens,
+                now,
+            ),
+            None => crate::account_usage_sink::reserve_pool_tokens(
+                quota_config,
+                &self.frozen_bindings,
+                pool,
+                &pool_hold_id(durable_id),
+                tokens,
+                now,
+            ),
+        };
+        match held {
+            Ok(crate::account_usage_sink::PoolHoldOutcome::Admitted) => Ok(()),
+            Ok(crate::account_usage_sink::PoolHoldOutcome::CeilingReached { .. }) => {
+                Err(BudgetError::QuotaConfigInvalid(
+                    "the operator account limit would be exceeded by this dispatch".to_string(),
+                ))
+            }
+            Err(error) => Err(BudgetError::QuotaConfigInvalid(format!(
+                "the operator account limit cannot be verified: {error}"
+            ))),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn hold_pool_tokens(
+        &self,
+        _pool: &PoolKey,
+        _durable_id: &str,
+        _tokens: usize,
+        _now: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The parent-held identity of a settled terminal Worker dispatch that has no
@@ -946,6 +1151,11 @@ struct LedgerState {
     depth_budget: Option<DepthRuntimeBudget>,
     charges: Vec<BudgetChargeReport>,
     dispatch_bindings: BTreeMap<BudgetReservationId, BudgetDispatchBinding>,
+    /// The exact configured quota pool each dispatch was admitted against,
+    /// frozen at admission/launch binding. Settlement charges this pool, never
+    /// one re-derived from the runtime name alone. Not persisted: a resumed
+    /// run falls back to the (fail-closed) unique pool of the runtime.
+    dispatch_pools: BTreeMap<BudgetReservationId, PoolKey>,
     durable_dispatches: BTreeSet<BudgetReservationId>,
     unbound_worker_settlements: BTreeSet<UnboundWorkerSettlement>,
     next_reservation_id: u64,
@@ -1158,6 +1368,7 @@ impl Default for LedgerState {
             depth_budget: None,
             charges: Vec::new(),
             dispatch_bindings: BTreeMap::new(),
+            dispatch_pools: BTreeMap::new(),
             durable_dispatches: BTreeSet::new(),
             unbound_worker_settlements: BTreeSet::new(),
             next_reservation_id: 1,
@@ -1539,6 +1750,11 @@ impl RunBudgetLedger {
             repo: binding.repo,
             run_id: binding.run_id,
             quota_pools: BTreeMap::new(),
+            quota_config: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            frozen_bindings: BTreeMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            usage_data_dir: None,
         };
         let now = unix_now().map_err(rolling_ledger_error)?;
         {
@@ -1569,11 +1785,15 @@ impl RunBudgetLedger {
                 "workspace quota run id cannot be empty".to_string(),
             ));
         }
-        let quota_pools = config
-            .pools
-            .iter()
-            .map(|pool| (pool.runtime.as_str().to_string(), pool.key()))
-            .collect::<BTreeMap<_, _>>();
+        let mut quota_pools = BTreeMap::<String, Vec<PoolKey>>::new();
+        for pool in &config.pools {
+            quota_pools
+                .entry(pool.runtime.as_str().to_string())
+                .or_default()
+                .push(pool.key());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let frozen_bindings = crate::account_usage_sink::freeze_pool_bindings(config);
         if let Some(rolling) = &self.rolling {
             if Arc::strong_count(rolling) != 1 {
                 return Err(BudgetError::QuotaConfigInvalid(
@@ -1591,6 +1811,11 @@ impl RunBudgetLedger {
                 ));
             }
             attached.quota_pools = quota_pools;
+            attached.quota_config = Some(config.clone());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                attached.frozen_bindings = frozen_bindings;
+            }
             return Ok(());
         }
 
@@ -1603,6 +1828,11 @@ impl RunBudgetLedger {
             repo: repo.to_path_buf(),
             run_id: run_id.to_string(),
             quota_pools,
+            quota_config: Some(config.clone()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            frozen_bindings,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            usage_data_dir: None,
         })));
         Ok(())
     }
@@ -2315,6 +2545,22 @@ impl RunBudgetLedger {
             charged_tokens: None,
             usage_complete: None,
         };
+        // The launch account is first known here: it must be the account the
+        // configured pool is bound to, and the proposed dispatch is checked
+        // against that exact pool's durable ceiling, whatever the number of
+        // configured pools.
+        // A live grant lets the worker spend up to its whole grant: the hold covers
+        // the granted ceiling, never only the smaller admission estimate.
+        let granted =
+            usize::try_from(binding.grant_tokens).map_err(|_| BudgetError::TokenOverflow)?;
+        if let Some(pool) = self.hold_dispatch_pool_tokens(
+            id,
+            &binding.invocation.runtime,
+            &binding.invocation.account,
+            binding.estimate_tokens.max(granted),
+        )? {
+            state.dispatch_pools.insert(id, pool);
+        }
         state.dispatch_bindings.insert(id, binding.clone());
         Ok(binding)
     }
@@ -2417,15 +2663,20 @@ impl RunBudgetLedger {
         runtime: &str,
         pricing: Option<ChargePricing>,
     ) -> Result<BudgetReconciliation> {
-        let pool = {
-            let rolling = self
-                .lock_rolling()?
-                .ok_or_else(|| BudgetError::QuotaPoolUnavailable(runtime.to_string()))?;
-            rolling
-                .quota_pools
-                .get(runtime)
-                .cloned()
-                .ok_or_else(|| BudgetError::QuotaPoolUnavailable(runtime.to_string()))?
+        // The pool frozen when the dispatch was admitted/bound is charged; the
+        // runtime name alone only resolves a dispatch that never froze one.
+        let frozen = self.lock_state()?.dispatch_pools.get(&id).cloned();
+        let pool = match frozen {
+            Some(pool) => pool,
+            None => {
+                let rolling = self
+                    .lock_rolling()?
+                    .ok_or_else(|| BudgetError::QuotaPoolUnavailable(runtime.to_string()))?;
+                rolling.pool_for_unfrozen_dispatch(
+                    runtime,
+                    &durable_reservation_id(&rolling.run_id, &self.session_id, id),
+                )?
+            }
         };
         self.reconcile_with_pool(id, measurement, Some(pool), Some(runtime), pricing)
     }
@@ -2478,9 +2729,23 @@ impl RunBudgetLedger {
                 "operator quota config is not attached to the run ledger".to_string(),
             ));
         }
+        // Settlement already mirrored each completion; this reconciles anything
+        // journaled by a previous session (best effort, idempotent per source).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::account_usage_sink::mirror_workspace_usage_best_effort(
+            &attached.ledger,
+            config,
+            &attached.frozen_bindings,
+            &crate::account_usage_sink::WorkspaceSource::for_repo(&attached.repo),
+            now_unix_seconds,
+        );
         attached
             .ledger
-            .quota_consumption_ledger(config, now_unix_seconds)
+            .quota_consumption_ledger(
+                config,
+                &|pool| attached.frozen_incarnation(pool),
+                now_unix_seconds,
+            )
             .map_err(rolling_ledger_error)
     }
 
@@ -2966,16 +3231,18 @@ impl RunBudgetLedger {
     ) -> Result<()> {
         let run_id = rolling.run_id.clone();
         let durable_id = durable_reservation_id(&run_id, &self.session_id, reservation_id);
-        if rolling.quota.is_some() {
+        let account_incarnation = pool.and_then(|pool| rolling.frozen_incarnation(pool));
+        if rolling.quota.is_some() || rolling.ledger.has_reservation(&durable_id) {
             rolling
                 .ledger
                 .reconcile_reservation_with_pricing(
                     DurableBudgetReconciliation {
-                        reservation_id: durable_id,
+                        reservation_id: durable_id.clone(),
                         tokens: charge.tokens,
                         requests: if pool.is_some() { 1 } else { 0 },
                         cost_usd: charge.cost_complete.then_some(charge.cost_usd),
                         pool: pool.cloned(),
+                        account_incarnation: account_incarnation.clone(),
                         unix_seconds: now,
                     },
                     Some(pricing.clone()),
@@ -2993,6 +3260,7 @@ impl RunBudgetLedger {
                             reservation_id.get()
                         ),
                         pool: pool.clone(),
+                        account_incarnation: account_incarnation.clone(),
                         tokens,
                         requests: 1,
                         cost_usd: charge.cost_complete.then_some(charge.cost_usd),
@@ -3002,6 +3270,39 @@ impl RunBudgetLedger {
                 )
                 .map_err(rolling_ledger_error)?;
         }
+        // Settlement-time reconciliation: the journaled actual replaces the
+        // pre-dispatch hold in one locked usage-ledger transaction, visible to
+        // every workspace right away.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(pool) = pool {
+            // A refused projection or write is a settlement failure, never a
+            // clean success: the hold would otherwise expire with no
+            // replacement charge in the shared ledger. The settlement stays
+            // pending (the supervisor stops new dispatch) and replays
+            // idempotently.
+            let source = crate::account_usage_sink::WorkspaceSource::for_repo(&rolling.repo);
+            let hold_id = pool_hold_id(&durable_id);
+            match &rolling.usage_data_dir {
+                Some(data_dir) => crate::account_usage_sink::settle_pool_hold_with_consumption_in(
+                    data_dir,
+                    &rolling.ledger,
+                    pool,
+                    &rolling.frozen_bindings,
+                    &source,
+                    &hold_id,
+                    now,
+                ),
+                None => crate::account_usage_sink::settle_pool_hold_with_consumption(
+                    &rolling.ledger,
+                    pool,
+                    &rolling.frozen_bindings,
+                    &source,
+                    &hold_id,
+                    now,
+                ),
+            }
+            .map_err(rolling_ledger_error)?;
+        }
         Ok(())
     }
 
@@ -3009,17 +3310,37 @@ impl RunBudgetLedger {
         let Some(mut rolling) = self.lock_rolling()? else {
             return Ok(());
         };
-        if rolling.quota.is_none() {
-            return Ok(());
-        }
         let now = unix_now().map_err(rolling_ledger_error)?;
         let reservation_id =
             durable_reservation_id(&rolling.run_id, &self.session_id, reservation.id);
-        let (pool, requests) = if rolling.quota_pools.len() == 1 {
-            (rolling.quota_pools.values().next().cloned(), 1_u64)
-        } else {
-            (None, 0)
+        let sole_pool = match rolling
+            .quota_pools
+            .values()
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [[pool]] => Some(pool.clone()),
+            _ => None,
         };
+        // Hold the proposed dispatch against the durable account ceiling under
+        // the usage-ledger lock; a refusal or unverifiable limit blocks it. The
+        // dispatched runtime is not known yet unless exactly one pool is
+        // configured; with several pools the hold is taken per runtime when the
+        // dispatch binds to its runtime (`hold_runtime_pool_tokens`).
+        if let Some(pool) = sole_pool.as_ref() {
+            rolling.hold_pool_tokens(pool, &reservation_id, reservation.tokens, now)?;
+        }
+        if rolling.quota.is_none() {
+            return Ok(());
+        }
+        let (pool, requests) = match sole_pool {
+            Some(pool) => (Some(pool), 1_u64),
+            None => (None, 0),
+        };
+        let account_incarnation = pool
+            .as_ref()
+            .and_then(|pool| rolling.frozen_incarnation(pool));
         rolling
             .ledger
             .record_reservation_with_pricing(
@@ -3029,11 +3350,96 @@ impl RunBudgetLedger {
                     requests,
                     cost_usd: reservation.cost_usd,
                     pool,
+                    account_incarnation,
                     unix_seconds: now,
                 },
                 Some(self.reservation_pricing(reservation)),
             )
             .map_err(rolling_ledger_error)?;
+        Ok(())
+    }
+
+    /// Hold the dispatch against the durable ceiling of the pool it consumes and
+    /// return that exact pool. With the launch `account` known the pool is the
+    /// one bound to that account (a mismatch fails closed); without it, the
+    /// runtime's unique configured pool. The hold id equals the sole-pool
+    /// admission hold, so it replaces rather than doubles it. A runtime without
+    /// a resolvable pool has no ceiling to check here; its settlement still
+    /// fails closed on the missing or ambiguous pool.
+    fn hold_dispatch_pool_tokens(
+        &self,
+        id: BudgetReservationId,
+        runtime: &str,
+        account: &BudgetAccountIdentity,
+        tokens: usize,
+    ) -> Result<Option<PoolKey>> {
+        let Some(mut rolling) = self.lock_rolling()? else {
+            return Ok(None);
+        };
+        // A runtime without any configured pool has no ceiling to check. An
+        // ambiguous pool (several accounts and no matching launch account) or a
+        // launch under another account fails closed instead of skipping the check.
+        let pool = match rolling.pool_for_invocation(runtime, account) {
+            Ok(pool) => pool,
+            Err(BudgetError::QuotaPoolUnavailable(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let now = unix_now().map_err(rolling_ledger_error)?;
+        let durable_id = durable_reservation_id(&rolling.run_id, &self.session_id, id);
+        rolling.hold_pool_tokens(&pool, &durable_id, tokens, now)?;
+        // Persist the binding so crash recovery charges the exact pool and
+        // account incarnation, with or without the optional rolling budget: the
+        // durable usage hold above is active either way.
+        let incarnation = rolling.frozen_incarnation(&pool);
+        if rolling.ledger.has_reservation(&durable_id) {
+            rolling
+                .ledger
+                .record_reservation_pool_binding(durable_id, pool.clone(), incarnation, now)
+                .map_err(rolling_ledger_error)?;
+        } else {
+            // The rolling budget is disabled, so admission recorded no durable
+            // reservation: record the pool-bound one here and let settlement
+            // replace it, exactly as the enabled budget does.
+            rolling
+                .ledger
+                .record_reservation_with_pricing(
+                    DurableBudgetReservation {
+                        reservation_id: durable_id,
+                        tokens,
+                        requests: 1,
+                        cost_usd: None,
+                        pool: Some(pool.clone()),
+                        account_incarnation: incarnation,
+                        unix_seconds: now,
+                    },
+                    Some(ChargePricing {
+                        basis: ChargePricingBasis::Unpriced,
+                        contract: self.operator_pricing.as_ref().map(|view| view.provenance()),
+                        runtime: None,
+                        model: None,
+                    }),
+                )
+                .map_err(rolling_ledger_error)?;
+        }
+        Ok(Some(pool))
+    }
+
+    /// Admission-time check of every managed launch (every runtime, not only the
+    /// live-granted Codex Supervisor Workers): the launch's own `account` must be
+    /// the account the runtime's pool is bound to, the proposed dispatch is held
+    /// against that pool's durable ceiling and the pool is frozen (and durably
+    /// recorded) for settlement. A refusal blocks the dispatch.
+    pub(crate) fn hold_runtime_pool_at_admission(
+        &self,
+        id: BudgetReservationId,
+        runtime: &str,
+        tokens: usize,
+        account: &BudgetAccountIdentity,
+    ) -> Result<()> {
+        let mut state = self.lock_state()?;
+        if let Some(pool) = self.hold_dispatch_pool_tokens(id, runtime, account, tokens)? {
+            state.dispatch_pools.insert(id, pool);
+        }
         Ok(())
     }
 
@@ -3044,11 +3450,13 @@ impl RunBudgetLedger {
         reservation: &BudgetReservation,
         tokens: usize,
     ) -> Result<()> {
-        if rolling.quota.is_none() {
-            return Ok(());
-        }
+        // An abandoned dispatch keeps its durable pool hold until the ledger
+        // expires it: its usage is unknown, so the hold stays conservative.
         let reservation_id =
             durable_reservation_id(&rolling.run_id, &self.session_id, reservation.id);
+        if rolling.quota.is_none() && !rolling.ledger.has_pending_reservation(&reservation_id) {
+            return Ok(());
+        }
         rolling
             .ledger
             .reconcile_reservation_with_pricing(
@@ -3058,6 +3466,7 @@ impl RunBudgetLedger {
                     requests: 0,
                     cost_usd: reservation.cost_usd,
                     pool: None,
+                    account_incarnation: None,
                     unix_seconds: now,
                 },
                 Some(self.reservation_pricing(reservation)),
@@ -3127,6 +3536,13 @@ impl RunBudgetLedger {
         rate_limit_result?;
         flush_result
     }
+}
+
+/// Usage-ledger-safe identifier of a pool hold (the journal id contains path
+/// separators the strict identifier grammar rejects).
+fn pool_hold_id(durable_id: &str) -> String {
+    let digest = crate::artifacts::state_auth::sha256_hex(durable_id.as_bytes());
+    format!("res-{}", &digest[..32])
 }
 
 fn durable_reservation_id(
@@ -3705,6 +4121,143 @@ fn checked_cost_sub(total: f64, amount: f64) -> Result<f64> {
         return Err(BudgetError::InconsistentState);
     }
     Ok(remaining.max(0.0))
+}
+
+/// Registered-account fixture shared by the quota-ceiling tests.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod account_ceiling_fixture {
+    use super::*;
+    use crate::account_usage_sink::DurableAccountBinding;
+    use crate::optimizer::quota_pools::{
+        AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+        RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+    };
+    use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
+    use coding_agent_manager_lib::account_limits::{AccountLimits, AccountLimitsStore};
+    use coding_agent_manager_lib::account_usage::{
+        Measurement, UsageRecorder, UsageUnit, WindowRef,
+    };
+    use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+    use coding_agent_manager_lib::paths::stored_accounts_path;
+
+    pub(crate) struct CeilingFixture {
+        pub data: tempfile::TempDir,
+        pub config: QuotaConfig,
+        pub pool: PoolKey,
+        pub binding: DurableAccountBinding,
+    }
+
+    /// A registered `provider` account `account_id` whose pool for `runtime` has
+    /// `capacity` tokens, a 50% hard ceiling and `consumed` tokens already used.
+    pub(crate) fn fixture(
+        runtime: &str,
+        provider: &str,
+        account_id: &str,
+        capacity: u64,
+        consumed: f64,
+    ) -> CeilingFixture {
+        let data = tempfile::tempdir().expect("data dir");
+        let incarnation = StoredAccountRegistry::new(stored_accounts_path(data.path()))
+            .enroll_complete_under_lock(
+                provider,
+                account_id,
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+                |_| Ok(Some(account_id.to_owned())),
+            )
+            .expect("enroll")
+            .expect("incarnation");
+        AccountLimitsStore::load(data.path())
+            .and_then(|mut store| {
+                store.set(
+                    provider,
+                    account_id,
+                    &incarnation,
+                    AccountLimits {
+                        hard_threshold: Some(0.5),
+                        ..AccountLimits::default()
+                    },
+                )
+            })
+            .expect("limits");
+        let now = unix_now().expect("now");
+        let binding = DurableAccountBinding {
+            provider_id: provider.to_owned(),
+            account_id: account_id.to_owned(),
+            account_incarnation: incarnation.clone(),
+        };
+        assert!(UsageRecorder::new(data.path())
+            .record_attributed(
+                &WindowRef {
+                    provider_id: provider,
+                    account_id,
+                    account_incarnation: &incarnation,
+                    window_label: "unbounded",
+                    resets_at_unix: None,
+                },
+                UsageUnit::Tokens,
+                "ws-existing",
+                consumed,
+                1,
+                Measurement::Observed,
+                i64::try_from(now).expect("now fits"),
+            )
+            .expect("record"));
+        let pool = EntitlementDescriptor {
+            runtime: crate::optimizer::ids::RuntimeSlug::new(runtime).expect("runtime"),
+            account: AccountId::new(account_id).expect("account"),
+            pool_kind: PoolKind::Metered,
+            window: ResetWindow::None,
+            nominal_capacity: NominalCapacity::Units(capacity),
+            rate_limits: RateLimits::default(),
+            priority_tier: None,
+            exhaustion_behavior: ExhaustionBehavior::FailClosed,
+            authorized_alternatives: Vec::new(),
+            declared_list_price_microunits: Some(1),
+        };
+        let key = pool.key();
+        CeilingFixture {
+            data,
+            config: QuotaConfig {
+                version: QUOTA_CONFIG_VERSION,
+                pools: vec![pool],
+            },
+            pool: key,
+            binding,
+        }
+    }
+
+    impl CeilingFixture {
+        /// The quota config with a second pool of another runtime, so the run has
+        /// several pools and the sole-pool admission hold does not apply.
+        pub(crate) fn multi_pool_config(&self) -> QuotaConfig {
+            let mut config = self.config.clone();
+            let mut other = config.pools[0].clone();
+            other.runtime = crate::optimizer::ids::RuntimeSlug::new("codex").expect("runtime");
+            other.account = AccountId::new("other").expect("account");
+            other.nominal_capacity = NominalCapacity::Unknown;
+            config.pools.push(other);
+            config
+        }
+    }
+
+    impl RunBudgetLedger {
+        /// Freeze `pool` to `binding` and point the durable documents at `data`,
+        /// as attaching the quota config does against the real data directory.
+        pub(crate) fn freeze_pool_for_test(
+            &self,
+            pool: PoolKey,
+            binding: DurableAccountBinding,
+            data: &Path,
+        ) -> Result<()> {
+            let mut rolling = self
+                .lock_rolling()?
+                .ok_or_else(|| BudgetError::QuotaConfigInvalid("no quota config".to_owned()))?;
+            rolling.frozen_bindings.insert(pool, binding);
+            rolling.usage_data_dir = Some(data.to_path_buf());
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7606,6 +8159,574 @@ mod tests {
         assert_eq!(usage.tokens, 12);
         assert_eq!(usage.requests, 1);
         assert_eq!(usage.cost_usd, Some(0.12));
+    }
+
+    #[test]
+    fn two_accounts_for_one_runtime_are_never_resolved_by_guessing() {
+        let (_temp, repo) = rolling_repo();
+        let mut config = quota_config("codex");
+        let mut sibling = config.pools[0].clone();
+        sibling.account = crate::optimizer::quota_pools::AccountId::new("second").expect("account");
+        config.pools.push(sibling);
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(&repo, "ambiguous-run", &config)
+            .expect("attach config");
+        let reservation =
+            admitted_reservation(ledger.reserve(request(20, Some(0.2))).expect("reserve"));
+        // The launch account is not bound, so completed usage is refused rather
+        // than charged to whichever pool is listed first.
+        assert!(matches!(
+            ledger.reconcile_for_runtime_if_configured(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 12,
+                    cost_usd: Some(0.12),
+                },
+                Some("codex"),
+            ),
+            Err(BudgetError::QuotaPoolAmbiguous(runtime)) if runtime == "codex"
+        ));
+        drop(ledger);
+        let workspace = WorkspaceBudgetLedger::open_or_create(&repo).expect("workspace ledger");
+        for pool in &config.pools {
+            let usage = workspace
+                .pool_usage(&pool.key(), crate::budget_ledger::unix_now().expect("now"))
+                .expect("pool usage");
+            assert_eq!(usage.tokens, 0, "no account was charged");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn admission_refuses_a_dispatch_whose_proposed_spend_passes_the_account_ceiling() {
+        use super::account_ceiling_fixture::fixture;
+        // A Claude dispatch (no live grant, no account bound yet): usage 100 is
+        // below the 500-token ceiling (50% of 1000) but 100 + 450 is not.
+        let fx = fixture("claude", "claude-code", "work", 1_000, 100.0);
+        let (_temp, repo) = rolling_repo();
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        // Two pools (two runtimes): the sole-pool hold at `reserve` does not
+        // apply, so only the admission-time runtime check can stop the dispatch.
+        ledger
+            .attach_quota_config(&repo, "claude-run", &fx.multi_pool_config())
+            .expect("attach config");
+        ledger
+            .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+            .expect("freeze");
+        let account = BudgetAccountIdentity::Selected {
+            authority_id: "authority".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            account_id: "work".to_owned(),
+            account_incarnation: fx.binding.account_incarnation.clone(),
+            selection_revision: 1,
+        };
+        let too_big = admitted_reservation(ledger.reserve(request(450, None)).expect("reserve"));
+        assert!(matches!(
+            ledger.hold_runtime_pool_at_admission(too_big.id, "claude", 450, &account),
+            Err(BudgetError::QuotaConfigInvalid(message)) if message.contains("would be exceeded")
+        ));
+        let fits = admitted_reservation(ledger.reserve(request(300, None)).expect("reserve"));
+        ledger
+            .hold_runtime_pool_at_admission(fits.id, "claude", 300, &account)
+            .expect("100 used + 300 proposed stays under the ceiling");
+        // The admitted hold counts for the next proposal: 100 + 300 + 150 > 500.
+        let next = admitted_reservation(ledger.reserve(request(150, None)).expect("reserve"));
+        assert!(matches!(
+            ledger.hold_runtime_pool_at_admission(next.id, "claude", 150, &account),
+            Err(BudgetError::QuotaConfigInvalid(_))
+        ));
+        // A launch under another account (or without a managed account) never
+        // reaches the bound pool: it is refused before any hold is taken.
+        let stray = admitted_reservation(ledger.reserve(request(10, None)).expect("reserve"));
+        for other in [
+            BudgetAccountIdentity::Selected {
+                authority_id: "authority".to_owned(),
+                provider_id: "claude-code".to_owned(),
+                account_id: "someone-else".to_owned(),
+                account_incarnation: fx.binding.account_incarnation.clone(),
+                selection_revision: 1,
+            },
+            BudgetAccountIdentity::LocalAuth,
+            BudgetAccountIdentity::Unspecified,
+        ] {
+            assert!(
+                matches!(
+                    ledger.hold_runtime_pool_at_admission(stray.id, "claude", 10, &other),
+                    Err(BudgetError::QuotaConfigInvalid(message))
+                        if message.contains("different account")
+                ),
+                "{other:?}"
+            );
+        }
+        assert!(!ledger
+            .lock_state()
+            .expect("state")
+            .dispatch_pools
+            .contains_key(&stray.id));
+        // The settlement charges the exact pool frozen at admission.
+        assert_eq!(
+            ledger
+                .lock_state()
+                .expect("state")
+                .dispatch_pools
+                .get(&fits.id),
+            Some(&fx.pool)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn launch_account_must_match_the_bound_pool_and_settlement_uses_the_frozen_pool() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("codex", "codex-cli", "work", 1_000, 0.0);
+        let mut config = fx.config.clone();
+        let mut sibling = config.pools[0].clone();
+        sibling.account = crate::optimizer::quota_pools::AccountId::new("second").expect("account");
+        config.pools.push(sibling);
+        let second = config.pools[1].key();
+        let (_temp, repo) = rolling_repo();
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(&repo, "bound-run", &config)
+            .expect("attach config");
+        ledger
+            .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+            .expect("freeze");
+        let selected = |account_id: &str, incarnation: &str| BudgetAccountIdentity::Selected {
+            authority_id: "authority".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            account_id: account_id.to_owned(),
+            account_incarnation: incarnation.to_owned(),
+            selection_revision: 1,
+        };
+        {
+            let rolling = ledger.lock_rolling().expect("lock").expect("rolling");
+            // The exact bound account resolves the exact pool.
+            assert_eq!(
+                rolling
+                    .pool_for_invocation(
+                        "codex",
+                        &selected("work", &fx.binding.account_incarnation)
+                    )
+                    .expect("bound pool"),
+                fx.pool
+            );
+            // Another account, a replaced incarnation, a local login and an
+            // unspecified launch all fail closed against the bound pool.
+            for account in [
+                selected("second", &fx.binding.account_incarnation),
+                selected("work", "ffffffffffffffffffffffffffffffff"),
+                BudgetAccountIdentity::LocalAuth,
+                BudgetAccountIdentity::Unspecified,
+            ] {
+                assert!(
+                    matches!(
+                        rolling.pool_for_invocation("codex", &account),
+                        Err(BudgetError::QuotaConfigInvalid(message))
+                            if message.contains("different account")
+                    ),
+                    "{account:?}"
+                );
+            }
+        }
+        // Two pools share the runtime, yet a dispatch bound to one settles into
+        // exactly that pool.
+        let reservation =
+            admitted_reservation(ledger.reserve(request(20, Some(0.2))).expect("reserve"));
+        ledger
+            .lock_state()
+            .expect("state")
+            .dispatch_pools
+            .insert(reservation.id, fx.pool.clone());
+        ledger
+            .reconcile_for_runtime_if_configured(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 12,
+                    cost_usd: Some(0.12),
+                },
+                Some("codex"),
+            )
+            .expect("settle into the frozen pool");
+        drop(ledger);
+        let workspace = WorkspaceBudgetLedger::open_or_create(&repo).expect("workspace ledger");
+        let now = crate::budget_ledger::unix_now().expect("now");
+        assert_eq!(
+            workspace.pool_usage(&fx.pool, now).expect("work").tokens,
+            12
+        );
+        assert_eq!(
+            workspace.pool_usage(&second, now).expect("second").tokens,
+            0
+        );
+        // The charge was journaled under the frozen incarnation.
+        assert_eq!(
+            workspace
+                .pool_usage_for_incarnation(&fx.pool, now, &fx.binding.account_incarnation)
+                .expect("incarnation")
+                .tokens,
+            12
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_runtime_pool_fails_closed_at_admission() {
+        let (_temp, repo) = rolling_repo();
+        let mut config = quota_config("claude");
+        let mut sibling = config.pools[0].clone();
+        sibling.account = crate::optimizer::quota_pools::AccountId::new("second").expect("account");
+        config.pools.push(sibling);
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(&repo, "ambiguous-admission", &config)
+            .expect("attach config");
+        let reservation =
+            admitted_reservation(ledger.reserve(request(20, Some(0.2))).expect("reserve"));
+        // Two accounts, none bound to the launch: the proposed spend can be held
+        // against no single pool, so the dispatch is refused instead of skipped.
+        assert!(matches!(
+            ledger.hold_runtime_pool_at_admission(
+                reservation.id,
+                "claude",
+                20,
+                &BudgetAccountIdentity::Unspecified,
+            ),
+            Err(BudgetError::QuotaPoolAmbiguous(runtime)) if runtime == "claude"
+        ));
+        // A runtime without any configured pool has no ceiling to check.
+        assert!(ledger
+            .hold_runtime_pool_at_admission(
+                reservation.id,
+                "vibe",
+                20,
+                &BudgetAccountIdentity::Unspecified,
+            )
+            .is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_live_grant_holds_its_whole_granted_ceiling_against_the_pool() {
+        use super::account_ceiling_fixture::fixture;
+        let selected =
+            |fx: &super::account_ceiling_fixture::CeilingFixture| BudgetDispatchInvocation {
+                run_id: "grant-run".into(),
+                assignment_id: "worker".into(),
+                parent_id: None,
+                attempt: 1,
+                runtime: "codex".into(),
+                account: BudgetAccountIdentity::Selected {
+                    authority_id: "authority".to_owned(),
+                    provider_id: "codex-cli".to_owned(),
+                    account_id: "work".to_owned(),
+                    account_incarnation: fx.binding.account_incarnation.clone(),
+                    selection_revision: 1,
+                },
+                command_sha256: "c".repeat(64),
+            };
+        let bound = |consumed: f64| {
+            let fx = fixture("codex", "codex-cli", "work", 1_000, consumed);
+            let (temp, repo) = rolling_repo();
+            let mut ledger = RunBudgetLedger::new(token_limits(450, 500)).expect("run ledger");
+            ledger
+                .attach_quota_config(&repo, "grant-run", &fx.config)
+                .expect("attach config");
+            ledger
+                .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+                .expect("freeze");
+            (fx, temp, ledger)
+        };
+
+        // 100 used + a 100-token estimate fits the 500-token ceiling, but the
+        // grant lets the worker spend far more than its estimate: the whole
+        // granted ceiling is held and refused.
+        let (fx, _temp, ledger) = bound(100.0);
+        let reservation =
+            admitted_reservation(ledger.reserve(request(100, None)).expect("reserve"));
+        let grant = ledger
+            .live_token_grant(reservation.id)
+            .expect("grant")
+            .expect("live");
+        assert!(grant.tokens > 400, "the grant is {}", grant.tokens);
+        let refused = ledger.bind_dispatch(reservation.id, selected(&fx), &grant);
+        assert!(
+            matches!(
+                &refused,
+                Err(BudgetError::QuotaConfigInvalid(message)) if message.contains("would be exceeded")
+            ),
+            "{refused:?}"
+        );
+        assert!(ledger
+            .lock_state()
+            .expect("state")
+            .dispatch_bindings
+            .is_empty());
+
+        // With room for the whole grant the durable hold is the grant, not the
+        // estimate, so concurrent dispatches see the ceiling it can reach.
+        let (fx, _temp, ledger) = bound(0.0);
+        let reservation =
+            admitted_reservation(ledger.reserve(request(100, None)).expect("reserve"));
+        let grant = ledger
+            .live_token_grant(reservation.id)
+            .expect("grant")
+            .expect("live");
+        ledger
+            .bind_dispatch(reservation.id, selected(&fx), &grant)
+            .expect("the grant fits under the ceiling");
+        let clock = coding_agent_manager_lib::account_usage::clock_from_unix(
+            i64::try_from(unix_now().expect("now")).expect("now fits"),
+        )
+        .expect("clock");
+        let usage = coding_agent_manager_lib::account_usage::AccountUsageLedger::load(
+            &coding_agent_manager_lib::paths::account_usage_path(fx.data.path()),
+            clock,
+        )
+        .expect("usage ledger");
+        let held = usage.reserved_total(
+            "codex-cli",
+            "work",
+            &fx.binding.account_incarnation,
+            "unbounded",
+            coding_agent_manager_lib::account_usage::UsageUnit::Tokens,
+            clock,
+        );
+        assert_eq!(held, grant.tokens as f64);
+        assert!(held > 100.0);
+    }
+
+    /// Two pools of one runtime (two accounts), no rolling budget attached.
+    #[cfg(target_os = "linux")]
+    fn disabled_rolling_budget_ledger(
+        fx: &super::account_ceiling_fixture::CeilingFixture,
+        repo: &Path,
+    ) -> (RunBudgetLedger, PoolKey, BudgetAccountIdentity) {
+        let mut config = fx.config.clone();
+        let mut sibling = config.pools[0].clone();
+        sibling.account = crate::optimizer::quota_pools::AccountId::new("second").expect("account");
+        config.pools.push(sibling);
+        let second = config.pools[1].key();
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(repo, "disabled-run", &config)
+            .expect("attach config");
+        ledger
+            .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+            .expect("freeze");
+        let account = BudgetAccountIdentity::Selected {
+            authority_id: "authority".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            account_id: "work".to_owned(),
+            account_incarnation: fx.binding.account_incarnation.clone(),
+            selection_revision: 1,
+        };
+        (ledger, second, account)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crash_recovery_binds_the_exact_pool_even_when_the_rolling_budget_is_disabled() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("codex", "codex-cli", "work", 1_000, 0.0);
+        let (_temp, repo) = rolling_repo();
+        let (ledger, second, account) = disabled_rolling_budget_ledger(&fx, &repo);
+        let reservation = admitted_reservation(ledger.reserve(request(20, None)).expect("reserve"));
+        ledger
+            .hold_runtime_pool_at_admission(reservation.id, "codex", 20, &account)
+            .expect("admitted");
+        // The process dies before the dispatch settles.
+        drop(ledger);
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).expect("recover");
+        let now = crate::budget_ledger::unix_now().expect("now");
+        let usage = recovered
+            .pool_usage_for_incarnation(&fx.pool, now, &fx.binding.account_incarnation)
+            .expect("bound pool");
+        assert_eq!((usage.tokens, usage.requests), (20, 1));
+        assert_eq!(
+            recovered.pool_usage(&second, now).expect("other").tokens,
+            0,
+            "the sibling account's pool is never charged"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disabled_rolling_budget_settlement_charges_the_bound_pool_exactly_once() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("codex", "codex-cli", "work", 1_000, 0.0);
+        let (_temp, repo) = rolling_repo();
+        let (ledger, second, account) = disabled_rolling_budget_ledger(&fx, &repo);
+        let reservation = admitted_reservation(ledger.reserve(request(20, None)).expect("reserve"));
+        ledger
+            .hold_runtime_pool_at_admission(reservation.id, "codex", 20, &account)
+            .expect("admitted");
+        ledger
+            .reconcile_for_runtime_if_configured(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 12,
+                    cost_usd: None,
+                },
+                Some("codex"),
+            )
+            .expect("settle");
+        drop(ledger);
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).expect("reopen");
+        let now = crate::budget_ledger::unix_now().expect("now");
+        let usage = reopened
+            .pool_usage_for_incarnation(&fx.pool, now, &fx.binding.account_incarnation)
+            .expect("bound pool");
+        assert_eq!(usage.tokens, 12, "the actual replaces the held estimate");
+        assert_eq!(reopened.pool_usage(&second, now).expect("other").tokens, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_shared_ledger_projection_fails_the_settlement_instead_of_succeeding() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("codex", "codex-cli", "work", 1_000, 0.0);
+        let (_temp, repo) = rolling_repo();
+        let (ledger, _second, account) = disabled_rolling_budget_ledger(&fx, &repo);
+        let reservation = admitted_reservation(ledger.reserve(request(20, None)).expect("reserve"));
+        ledger
+            .hold_runtime_pool_at_admission(reservation.id, "codex", 20, &account)
+            .expect("admitted");
+        // The shared usage ledger can no longer be updated (tampered document).
+        std::fs::write(
+            coding_agent_manager_lib::paths::account_usage_path(fx.data.path()),
+            b"{not json",
+        )
+        .expect("corrupt the shared ledger");
+        let settled = ledger.reconcile_for_runtime_if_configured(
+            reservation.id,
+            UsageMeasurement::Reliable {
+                tokens: 12,
+                cost_usd: None,
+            },
+            Some("codex"),
+        );
+        assert!(
+            settled.is_err(),
+            "a failed shared-ledger projection must not report a clean settlement"
+        );
+        assert!(
+            ledger
+                .lock_state()
+                .expect("state")
+                .active
+                .contains_key(&reservation.id),
+            "the reservation stays pending instead of silently expiring its hold"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_restored_dispatch_settles_into_its_durably_bound_pool() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("codex", "codex-cli", "work", 1_000, 0.0);
+        let mut config = fx.config.clone();
+        let mut sibling = config.pools[0].clone();
+        sibling.account = crate::optimizer::quota_pools::AccountId::new("second").expect("account");
+        config.pools.push(sibling);
+        let second = config.pools[1].key();
+        let (_temp, repo) = rolling_repo();
+        // A rolling budget journals every reservation, so a crash leaves it behind.
+        let guard = crate::budget_ledger::bind_rolling_budget(
+            &repo,
+            rolling_quota(1_000_000),
+            "restored-run",
+        )
+        .expect("bind rolling budget");
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(&repo, "restored-run-supervise", &config)
+            .expect("attach config");
+        ledger
+            .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+            .expect("freeze");
+        let reservation =
+            admitted_reservation(ledger.reserve(request(20, Some(0.2))).expect("reserve"));
+        ledger
+            .hold_runtime_pool_at_admission(
+                reservation.id,
+                "codex",
+                20,
+                &BudgetAccountIdentity::Selected {
+                    authority_id: "authority".to_owned(),
+                    provider_id: "codex-cli".to_owned(),
+                    account_id: "work".to_owned(),
+                    account_incarnation: fx.binding.account_incarnation.clone(),
+                    selection_revision: 1,
+                },
+            )
+            .expect("admitted");
+        // A restored run lost its in-memory pool freeze: the durable binding of
+        // the reservation still names the exact pool, so the settlement is not
+        // ambiguous between the two accounts of the runtime.
+        ledger
+            .lock_state()
+            .expect("state")
+            .dispatch_pools
+            .remove(&reservation.id);
+        ledger
+            .reconcile_for_runtime_if_configured(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 12,
+                    cost_usd: Some(0.12),
+                },
+                Some("codex"),
+            )
+            .expect("settle into the durably bound pool");
+        drop(ledger);
+        drop(guard);
+        let workspace = WorkspaceBudgetLedger::open_or_create(&repo).expect("workspace ledger");
+        let now = crate::budget_ledger::unix_now().expect("now");
+        assert_eq!(
+            workspace
+                .pool_usage_for_incarnation(&fx.pool, now, &fx.binding.account_incarnation)
+                .expect("bound")
+                .tokens,
+            12
+        );
+        assert_eq!(
+            workspace.pool_usage(&second, now).expect("second").tokens,
+            0
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_dispatch_that_never_verified_its_launch_account_cannot_settle_into_a_bound_pool() {
+        use super::account_ceiling_fixture::fixture;
+        let fx = fixture("claude", "claude-code", "work", 1_000, 0.0);
+        let (_temp, repo) = rolling_repo();
+        let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run ledger");
+        ledger
+            .attach_quota_config(&repo, "unverified-run", &fx.multi_pool_config())
+            .expect("attach config");
+        ledger
+            .freeze_pool_for_test(fx.pool.clone(), fx.binding.clone(), fx.data.path())
+            .expect("freeze");
+        let reservation =
+            admitted_reservation(ledger.reserve(request(20, Some(0.2))).expect("reserve"));
+        let refused = ledger.reconcile_for_runtime_if_configured(
+            reservation.id,
+            UsageMeasurement::Reliable {
+                tokens: 12,
+                cost_usd: Some(0.12),
+            },
+            Some("claude"),
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(BudgetError::QuotaConfigInvalid(message))
+                    if message.contains("never verified")
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

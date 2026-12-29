@@ -83,6 +83,8 @@ fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
         observation_revision: format!("{runtime}-pool-r1"),
         observation_source: None,
         admission_provenance: "deterministic fixture".to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     }
 }
@@ -2064,6 +2066,99 @@ fn codex_policy_ranks_gpt_6_3_astra_low_by_objective_and_enforces_cli_version_fl
     Ok(())
 }
 
+fn forbidden_for_account(input: &SelectionInput, account: Option<&str>, model: &str) -> bool {
+    [ReasoningEffort::High, ReasoningEffort::Xhigh]
+        .into_iter()
+        .all(|effort| {
+            input
+                .constraints
+                .forbidden_candidates
+                .contains(&CandidateKey {
+                    account_id: account.map(str::to_string),
+                    runtime: "codex".into(),
+                    model: model.into(),
+                    effort,
+                })
+        })
+}
+
+#[test]
+fn cli_version_gate_forbids_named_account_candidates_too() -> anyhow::Result<()> {
+    let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[
+        ("gpt-6.3-astra", efforts, true),
+        ("gpt-6.2-sol", efforts, true),
+    ];
+    let mut input =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].revision = "codex-0.176.9".into();
+    let named = |account: &str| {
+        let mut named = pool("codex", 0);
+        named.account_id = Some(account.to_string());
+        named
+    };
+    // Several accounts of one runtime generate named candidate keys.
+    input.pools = vec![named("acct-a"), named("acct-b")];
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut input, None);
+    for account in [None, Some("acct-a"), Some("acct-b")] {
+        assert!(
+            forbidden_for_account(&input, account, "gpt-6.3-astra"),
+            "version gate must name account {account:?}"
+        );
+        assert!(
+            !forbidden_for_account(&input, account, "gpt-6.2-sol"),
+            "compatible model stays eligible for account {account:?}"
+        );
+    }
+    // No named candidate can win with the model below the CLI floor.
+    for evaluation in &select(&input)?.candidate_set {
+        if evaluation.candidate.model == "gpt-6.3-astra" {
+            assert!(
+                !evaluation.eligible,
+                "named candidate {:?} bypassed the gate",
+                evaluation.candidate
+            );
+        }
+    }
+    let choice = select(&input)?.choice.expect("compatible sibling choice");
+    assert_eq!(choice.candidate.model, "gpt-6.2-sol");
+    assert!(choice.candidate.account_id.is_some());
+    // A single named pool (quota overlay of one configured account) is gated too.
+    input.pools = vec![named("acct-a")];
+    input.constraints.forbidden_candidates.clear();
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut input, None);
+    assert!(forbidden_for_account(
+        &input,
+        Some("acct-a"),
+        "gpt-6.3-astra"
+    ));
+    Ok(())
+}
+
+#[test]
+fn cli_gate_is_judged_per_catalog_before_siblings_are_combined() {
+    let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.3-astra", efforts, true)];
+    let mut older =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    older.catalogs[0].revision = "codex-0.176.9".into();
+    let mut newer = older.clone();
+    newer.catalogs[0].revision = "codex-0.180.0".into();
+    let gated = |input: &SelectionInput| {
+        runtime_model_policy::cli_gated_models_with_trusted_codex_version(&input.catalogs[0], None)
+    };
+    assert!(gated(&older).contains("gpt-6.3-astra"));
+    assert!(gated(&newer).is_empty());
+    // The trusted executable version still bounds a newer catalog claim.
+    assert!(
+        runtime_model_policy::cli_gated_models_with_trusted_codex_version(
+            &newer.catalogs[0],
+            Some("0.169.1")
+        )
+        .contains("gpt-6.3-astra")
+    );
+}
+
 #[test]
 fn current_sol_is_the_strongest_approved_no_evidence_judgment_fallback() {
     for authority in ALL_AUTHORITY_ROLES.into_iter().filter(|authority| {
@@ -2881,6 +2976,116 @@ fn fail_closed_exhaustion_refuses_even_with_unrelated_eligible_catalogs() {
         .ineligibility_reasons
         .iter()
         .any(|reason| reason.code == IneligibilityCode::QuotaFailClosed)));
+}
+
+/// The source pool is closed by an operator hard ceiling / reserve floor rather
+/// than by entitlement exhaustion: capacity remains, admission does not.
+fn configure_limit_closed_quota(
+    input: &mut SelectionInput,
+    behavior: ExhaustionBehavior,
+    authorized_runtimes: &[&str],
+) {
+    configure_exhausted_quota(input, behavior, authorized_runtimes);
+    let source = pool_reference("codex");
+    for pool in &mut input.pools {
+        if pool.pool_reference.as_ref() == Some(&source) {
+            pool.exhausted = false;
+            pool.entitlement_remaining_units = 100;
+            pool.admission_open = false;
+            pool.limit_closed = true;
+        }
+    }
+}
+
+#[test]
+fn limit_closed_source_fails_closed_and_never_routes_outside_its_authorization() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::FailClosed, &[]);
+
+    let decision = select(&input).expect("limit closure fail closed");
+    assert_eq!(decision.status, DecisionStatus::FailClosed);
+    assert!(
+        decision.choice.is_none(),
+        "no spend outside the source pool"
+    );
+    let quota = decision.quota.as_ref().expect("quota provenance");
+    assert_eq!(quota.disposition, QuotaDecisionDisposition::FailClosed);
+    assert!(
+        quota.reason.contains("operator limit"),
+        "the refusal names the limit, not an exhausted entitlement: {}",
+        quota.reason
+    );
+    assert!(decision.candidate_set.iter().all(|candidate| candidate
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::QuotaFailClosed)));
+}
+
+#[test]
+fn limit_closed_source_degrades_only_to_an_explicitly_authorized_pool() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &["grok"]);
+
+    let decision = select(&input).expect("authorized limit-closure degrade");
+    let choice = decision.choice.as_ref().expect("authorized alternative");
+    assert_eq!(choice.candidate.runtime, "grok");
+    assert_eq!(choice.reason, ChoiceReason::AuthorizedQuotaDegrade);
+    let quota = decision.quota.as_ref().expect("quota provenance");
+    assert_eq!(quota.disposition, QuotaDecisionDisposition::Degraded);
+    assert!(quota
+        .eligible_alternatives
+        .iter()
+        .all(|candidate| candidate.runtime == "grok"));
+    assert!(decision
+        .candidate_set
+        .iter()
+        .filter(|candidate| candidate.candidate.runtime == "cursor")
+        .all(|candidate| candidate
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::QuotaAlternativeNotAuthorized)));
+}
+
+#[test]
+fn limit_closed_degrade_without_any_authorized_alternative_is_refused_as_input() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &[]);
+
+    // A degrade policy with nothing authorized never reaches ordinary
+    // selection: it is refused outright, exactly like an exhausted source.
+    assert!(select(&input).is_err());
+}
+
+#[test]
+fn a_limit_closed_authorized_alternative_is_not_a_fallback_either() {
+    let mut input = base_input();
+    configure_limit_closed_quota(&mut input, ExhaustionBehavior::Degrade, &["grok"]);
+    let grok = pool_reference("grok");
+    for pool in &mut input.pools {
+        if pool.pool_reference.as_ref() == Some(&grok) {
+            pool.admission_open = false;
+            pool.limit_closed = true;
+        }
+    }
+
+    let decision = select(&input).expect("both pools closed by limits");
+    assert_eq!(decision.status, DecisionStatus::FailClosed);
+    assert!(decision.choice.is_none());
+}
+
+#[test]
+fn limit_closure_without_closed_admission_or_a_configured_pool_is_invalid_input() {
+    let mut open_admission = base_input();
+    configure_limit_closed_quota(&mut open_admission, ExhaustionBehavior::FailClosed, &[]);
+    for pool in &mut open_admission.pools {
+        pool.admission_open = true;
+    }
+    assert!(select(&open_admission).is_err());
+
+    let mut unconfigured = base_input();
+    unconfigured.pools[0].limit_closed = true;
+    unconfigured.pools[0].admission_open = false;
+    assert!(select(&unconfigured).is_err());
 }
 
 #[test]
@@ -4450,6 +4655,8 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
         observation_revision: format!("test-pool-{runtime}"),
         observation_source: None,
         admission_provenance: "test pool".to_string(),
+        limit_closed: false,
+        soft_reached: false,
         failover_provenance: None,
     };
 
@@ -4717,6 +4924,8 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
                 observation_revision: format!("trait-pool-{rt}"),
                 observation_source: None,
                 admission_provenance: "trait test pool".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
             .collect();
@@ -5344,6 +5553,8 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
                 observation_revision: format!("verify-pool-{rt}"),
                 observation_source: None,
                 admission_provenance: "verify".to_string(),
+                limit_closed: false,
+                soft_reached: false,
                 failover_provenance: None,
             })
             .collect();
@@ -7196,6 +7407,37 @@ fn same_runtime_equal_scores_break_ties_toward_smaller_reset_remaining() -> anyh
     input.pools = vec![named("aa-later", 1_000), named("zz-sooner", 9_000)];
     let decision = select(&input)?;
     assert_eq!(chosen_account(&decision), Some("aa-later"));
+    Ok(())
+}
+
+#[test]
+fn soft_reached_pool_ranks_below_an_otherwise_equal_within_pool() -> anyhow::Result<()> {
+    let named = |account: &str, reset: u16, soft: bool| {
+        let mut pool = account_pool("codex", account, PoolKind::Metered, false, 0, Some(reset));
+        pool.soft_reached = soft;
+        pool
+    };
+    // `zz-sooner` would win the reset tie-break, but it crossed its soft threshold.
+    let input = same_runtime_accounts_input(
+        vec![
+            named("aa-later", 9_000, false),
+            named("zz-sooner", 1_000, true),
+        ],
+        "aa-later",
+    );
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("aa-later"));
+
+    // Without the soft signal the reset tie-break picks `zz-sooner` again.
+    let input = same_runtime_accounts_input(
+        vec![
+            named("aa-later", 9_000, false),
+            named("zz-sooner", 1_000, false),
+        ],
+        "aa-later",
+    );
+    let decision = select(&input)?;
+    assert_eq!(chosen_account(&decision), Some("zz-sooner"));
     Ok(())
 }
 

@@ -12,10 +12,12 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::account_limits::AccountLimits;
 use crate::account_selection::{best_eligible, rank_accounts, AccountCandidateUsage};
 use crate::model::{
     ProviderQuotaList, QuotaListOutcome, QuotaSnapshot, ReasoningBudgetConfig, RouteRule,
@@ -123,9 +125,56 @@ impl RouteRuleField {
 #[derive(Debug, Default)]
 pub struct RouterState {
     throttled_until: HashMap<(String, String), OffsetDateTime>,
+    /// Operator limits per `(provider_id, account_id)`, resolved by the caller
+    /// for the live incarnation of each account.
+    limits: AccountLimitsHandle,
+}
+
+/// Shared, live view of the operator limits enforced during selection. Clones
+/// observe every [`Self::replace`], so a running relay picks up an operator's
+/// limit change without a restart.
+#[derive(Debug, Clone, Default)]
+pub struct AccountLimitsHandle {
+    inner: Arc<RwLock<HashMap<(String, String), AccountLimits>>>,
+}
+
+impl AccountLimitsHandle {
+    /// Replace every enforced limit. Accounts without an entry are unrestricted
+    /// by this layer.
+    pub fn replace(&self, limits: impl IntoIterator<Item = (String, String, AccountLimits)>) {
+        let next = limits
+            .into_iter()
+            .filter(|(_, _, limits)| !limits.is_empty())
+            .map(|(provider, account, limits)| ((provider, account), limits))
+            .collect();
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    pub(crate) fn get(&self, provider_id: &str, account_id: &str) -> Option<AccountLimits> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(provider_id.to_owned(), account_id.to_owned()))
+            .copied()
+    }
 }
 
 impl RouterState {
+    /// Replace the operator limits enforced during selection. Accounts without
+    /// an entry are unrestricted by this layer.
+    pub fn set_account_limits(
+        &mut self,
+        limits: impl IntoIterator<Item = (String, String, AccountLimits)>,
+    ) {
+        self.limits.replace(limits);
+    }
+
+    /// Handle through which the enforced limits can be refreshed while the
+    /// router is live.
+    pub fn limits_handle(&self) -> AccountLimitsHandle {
+        self.limits.clone()
+    }
+
     /// Select the first eligible matching rule at or after `start_index`.
     ///
     /// Equivalent to [`Self::select_next_excluding`] with no excluded accounts.
@@ -208,7 +257,7 @@ impl RouterState {
                 }) {
                     continue;
                 }
-                usages.push(AccountCandidateUsage {
+                let mut usage = AccountCandidateUsage {
                     account_id: account.account_id.clone(),
                     is_selected: false,
                     utilization: quota.as_ref().map(|quota| quota.utilization),
@@ -216,7 +265,13 @@ impl RouterState {
                     resets_at: quota.as_ref().and_then(|quota| quota.binding_resets_at),
                     throttled_until,
                     has_overage: false,
-                });
+                    soft_threshold: None,
+                    hard_ceiling: None,
+                };
+                if let Some(limits) = self.limits.get(&account.provider_id, &account.account_id) {
+                    usage = usage.with_limits(&limits);
+                }
+                usages.push(usage);
                 quota_by_account.insert(account.account_id.as_str(), quota);
             }
 

@@ -14,7 +14,9 @@
 //! testable without a webview and reusable from a future headless binary.
 
 pub mod account_authority;
+pub mod account_limits;
 pub mod account_selection;
+pub mod account_usage;
 pub mod backup;
 pub mod error;
 pub mod fsx;
@@ -25,8 +27,10 @@ pub mod providers;
 pub mod quota_cache;
 pub mod relay;
 pub mod router;
+pub mod state_integrity;
 pub mod storage;
 pub mod usage_ledger;
+pub mod usage_redaction;
 
 #[cfg(test)]
 mod tests {

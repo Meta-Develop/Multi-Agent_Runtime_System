@@ -1689,7 +1689,15 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
             "observation_revision": {"type": "string", "minLength": 1},
             "observation_source": {"const": "local_observed"},
             "admission_provenance": {"type": "string", "minLength": 1},
-            "failover_provenance": {"type": ["string", "null"], "minLength": 1}
+            "failover_provenance": {"type": ["string", "null"], "minLength": 1},
+            "limit_closed": {
+                "description": "Admission is closed by an operator hard threshold or reserve floor rather than by entitlement exhaustion; a limit-closed source never lets ordinary selection route outside its authorized alternatives.",
+                "type": "boolean"
+            },
+            "soft_reached": {
+                "description": "The pool crossed its operator soft threshold but remains open; it ranks below an otherwise equal pool within limits.",
+                "type": "boolean"
+            }
         }
     })
 }

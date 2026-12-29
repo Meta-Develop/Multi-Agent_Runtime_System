@@ -3,7 +3,7 @@
 //! Captures verified vendor rate-limit headers from live relay traffic (`QuotaSource::Header`)
 //! and merges them with direct provider adapter observations without ever fabricating numbers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -12,11 +12,15 @@ use axum::http::{HeaderMap, StatusCode};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+use crate::account_authority::lock::RegistryFileLock;
+use crate::error::{Error, Result};
 use crate::fsx;
 use crate::model::{QuotaSnapshot, QuotaSource};
 use crate::usage_ledger::UsageLedger;
 
 const MAX_CACHED_ENTRIES: usize = 512;
+/// Upper bound on remembered invalidations; the oldest is forgotten first.
+const MAX_INVALIDATION_MARKERS: usize = 1024;
 /// Snapshots without an explicit `resets_at` timestamp stay eligible for at most
 /// 15 minutes from `captured_at` so stale observations never linger indefinitely.
 const MAX_SNAPSHOT_AGE_WITHOUT_RESET: TimeDuration = TimeDuration::minutes(15);
@@ -64,6 +68,207 @@ struct CacheState {
     credential_fingerprints: BTreeMap<CredentialFingerprintKey, [u8; 32]>,
     /// Last ledger bytes written through, so unchanged state is not rewritten.
     last_persisted: Option<Vec<u8>>,
+    /// Durable (incarnation-bound) view this process last loaded or wrote. It is
+    /// the common ancestor of the three-way merge with the on-disk document:
+    /// what this process removed since is told apart from what another process
+    /// added.
+    base_entries: BTreeMap<CacheKey, QuotaSnapshot>,
+    base_throttles: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// Dispatch instant of the request behind each incarnation-bound cooldown,
+    /// when known. It is persisted with the cooldown so a process that merges
+    /// the ledger can discard one observed through a predecessor credential.
+    throttle_dispatched: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// When this process invalidated each `(provider, account, incarnation)`.
+    /// The three-way merge never re-imports an on-disk observation captured at
+    /// or before that instant: another process (a relay) may have written the
+    /// predecessor credential's observation after this process loaded the ledger
+    /// and before it invalidated, and the base alone cannot tell it from a new
+    /// one.
+    invalidated_at: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// When this process last evicted only the snapshots of each incarnation
+    /// (malformed rate-limit headers). The merge never re-imports an on-disk
+    /// snapshot captured at or before that instant, so a stale observation
+    /// another process wrote after this one loaded the ledger cannot resurface.
+    /// Deliberately separate from `invalidated_at`: cooldowns, including the
+    /// one carried by the response that triggered the eviction, stay valid.
+    snapshots_cleared_at: BTreeMap<ThrottleKey, OffsetDateTime>,
+    /// Incarnations whose on-disk cooldowns must be discarded by the next
+    /// successful write-through. A cooldown carries no capture time, so every
+    /// one on disk when the invalidation is first persisted predates it; the
+    /// marker is dropped once that write lands.
+    discard_disk_throttles: BTreeSet<ThrottleKey>,
+    /// Identity (modified time, length, inode) of the ledger file this process
+    /// last loaded or wrote. A different stamp means another process changed
+    /// the ledger, which readers reload before routing.
+    ledger_stamp: Option<LedgerStamp>,
+}
+
+/// Cheap change detector of the ledger file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LedgerStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    inode: Option<u64>,
+}
+
+fn ledger_stamp(path: &Path) -> Option<LedgerStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let inode = None;
+    Some(LedgerStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        inode,
+    })
+}
+
+/// Reload the ledger into `state` when its file changed since this process
+/// last loaded or wrote it, so a reader never routes on a snapshot another
+/// process already invalidated or evicted.
+fn refresh_from_disk_locked(state: &mut CacheState, path: &Path) {
+    let stamp = ledger_stamp(path);
+    if stamp == state.ledger_stamp {
+        return;
+    }
+    if let Ok(disk) = UsageLedger::load(path, OffsetDateTime::now_utc()) {
+        absorb_disk_invalidations(state, &disk);
+        merge_disk_into_state(state, &disk);
+    }
+    state.ledger_stamp = stamp;
+}
+
+/// Remember that `(provider, account, incarnation)` was invalidated now.
+/// `discard_throttles` also marks its on-disk cooldowns for the next write.
+fn note_invalidation_locked(
+    state: &mut CacheState,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: Option<&str>,
+    discard_throttles: bool,
+) {
+    let Some(incarnation) = incarnation else {
+        return;
+    };
+    let key = (
+        provider_id.to_owned(),
+        account_id.to_owned(),
+        Some(incarnation.to_owned()),
+    );
+    let now = OffsetDateTime::now_utc();
+    let marked = state
+        .invalidated_at
+        .get(&key)
+        .map_or(now, |earlier| (*earlier).max(now));
+    state.invalidated_at.insert(key.clone(), marked);
+    while state.invalidated_at.len() > MAX_INVALIDATION_MARKERS {
+        let oldest = state
+            .invalidated_at
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(oldest) => {
+                state.invalidated_at.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+    if discard_throttles {
+        state.discard_disk_throttles.insert(key);
+    }
+}
+
+/// Whether an on-disk `snapshot` of `key` was captured at or before this
+/// process invalidated that incarnation (so it must not be re-imported).
+fn captured_before_invalidation(
+    state: &CacheState,
+    key: &CacheKey,
+    snapshot: &QuotaSnapshot,
+) -> bool {
+    let Some(incarnation) = &key.account_incarnation else {
+        return false;
+    };
+    let Some(invalidated_at) = state.invalidated_at.get(&(
+        key.provider_id.clone(),
+        key.account_id.clone(),
+        Some(incarnation.clone()),
+    )) else {
+        return false;
+    };
+    // An unparsable capture time proves nothing about being newer: discard.
+    OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339)
+        .map(|captured| captured <= *invalidated_at)
+        .unwrap_or(true)
+}
+
+/// Whether an on-disk `snapshot` of `key` was captured at or before this
+/// process last evicted that incarnation's snapshots only (see
+/// `CacheState::snapshots_cleared_at`), so it must not be re-imported.
+fn captured_before_snapshot_clear(
+    state: &CacheState,
+    key: &CacheKey,
+    snapshot: &QuotaSnapshot,
+) -> bool {
+    let Some(cleared_at) = state.snapshots_cleared_at.get(&(
+        key.provider_id.clone(),
+        key.account_id.clone(),
+        key.account_incarnation.clone(),
+    )) else {
+        return false;
+    };
+    // An unparsable capture time proves nothing about being newer: discard.
+    OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339)
+        .map(|captured| captured <= *cleared_at)
+        .unwrap_or(true)
+}
+
+/// Whether a request dispatched at `dispatched_at` for `(provider, account,
+/// incarnation)` was already in flight when this process invalidated that
+/// incarnation. Such a request used the predecessor credential, so nothing it
+/// observes may be stored under the replacement, however late it completes.
+fn dispatched_before_invalidation(
+    state: &CacheState,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: Option<&str>,
+    dispatched_at: OffsetDateTime,
+) -> bool {
+    let Some(incarnation) = incarnation else {
+        return false;
+    };
+    state
+        .invalidated_at
+        .get(&(
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            Some(incarnation.to_owned()),
+        ))
+        .is_some_and(|invalidated_at| dispatched_at <= *invalidated_at)
+}
+
+/// Whether a request dispatched at `dispatched_at` was already in flight when
+/// this process last evicted that incarnation's snapshots only, so the
+/// snapshots it observed must not be stored (cooldowns are unaffected).
+fn dispatched_before_snapshot_clear(
+    state: &CacheState,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: Option<&str>,
+    dispatched_at: OffsetDateTime,
+) -> bool {
+    state
+        .snapshots_cleared_at
+        .get(&(
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            incarnation.map(str::to_owned),
+        ))
+        .is_some_and(|cleared_at| dispatched_at <= *cleared_at)
 }
 
 /// Process-local, secret-free cache of observed quota snapshots and explicit
@@ -108,8 +313,295 @@ impl Drop for PersistingLock<'_> {
     }
 }
 
+/// Cache key of a durable snapshot of `provider_id`.
+fn cache_key_of(provider_id: &str, snapshot: &QuotaSnapshot) -> CacheKey {
+    CacheKey {
+        provider_id: provider_id.to_owned(),
+        account_id: snapshot.account_id.clone(),
+        account_incarnation: snapshot.account_incarnation.clone(),
+        model: snapshot.model.clone(),
+        window_label: snapshot.window_label.clone(),
+    }
+}
+
+/// The incarnation-bound subset of `state`: exactly what the ledger persists.
+fn durable_view(
+    state: &CacheState,
+) -> (
+    BTreeMap<CacheKey, QuotaSnapshot>,
+    BTreeMap<ThrottleKey, OffsetDateTime>,
+) {
+    (
+        state
+            .entries
+            .iter()
+            .filter(|(key, _)| key.account_incarnation.is_some())
+            .map(|(key, snapshot)| (key.clone(), snapshot.clone()))
+            .collect(),
+        state
+            .throttles
+            .iter()
+            .filter(|((_, _, incarnation), _)| incarnation.is_some())
+            .map(|(key, until)| (key.clone(), *until))
+            .collect(),
+    )
+}
+
+/// Adopt the invalidation watermarks another process persisted (the latest per
+/// incarnation wins) and drop what this process holds from before them: a
+/// snapshot captured, or a cooldown whose request was dispatched, at or before
+/// the watermark was observed through the predecessor credential, however late
+/// this process learned of the invalidation.
+fn absorb_disk_invalidations(state: &mut CacheState, disk: &UsageLedger) {
+    for (provider, account, incarnation, at) in disk.invalidations() {
+        let key = (
+            provider.to_owned(),
+            account.to_owned(),
+            Some(incarnation.to_owned()),
+        );
+        let marked = state.invalidated_at.entry(key).or_insert(at);
+        if *marked < at {
+            *marked = at;
+        }
+    }
+    for (provider, account, incarnation, at) in disk.snapshots_cleared() {
+        let key = (
+            provider.to_owned(),
+            account.to_owned(),
+            Some(incarnation.to_owned()),
+        );
+        let marked = state.snapshots_cleared_at.entry(key).or_insert(at);
+        if *marked < at {
+            *marked = at;
+        }
+    }
+    let cleared_entries: Vec<CacheKey> = state
+        .entries
+        .iter()
+        .filter(|(key, snapshot)| captured_before_snapshot_clear(state, key, snapshot))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in cleared_entries {
+        state.entries.remove(&key);
+    }
+    while state.invalidated_at.len() > MAX_INVALIDATION_MARKERS {
+        let oldest = state
+            .invalidated_at
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(oldest) => {
+                state.invalidated_at.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+    let stale_entries: Vec<CacheKey> = state
+        .entries
+        .iter()
+        .filter(|(key, snapshot)| captured_before_invalidation(state, key, snapshot))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stale_entries {
+        state.entries.remove(&key);
+    }
+    let stale_throttles: Vec<ThrottleKey> = state
+        .throttle_dispatched
+        .iter()
+        .filter(|(key, dispatched_at)| {
+            dispatched_before_invalidation(state, &key.0, &key.1, key.2.as_deref(), **dispatched_at)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stale_throttles {
+        state.throttles.remove(&key);
+        state.throttle_dispatched.remove(&key);
+    }
+}
+
+/// Three-way merge of the on-disk ledger (`theirs`, written by another process)
+/// into this process's state (`ours`) against the view this process last
+/// loaded or wrote (the base). A key only on one side is kept unless that side
+/// is the stale one: ours-only and unchanged since the base means another
+/// process removed it; theirs-only and equal to the base means this process
+/// removed it. A key on both sides keeps the freshest observation.
+fn merge_disk_into_state(state: &mut CacheState, disk: &UsageLedger) {
+    let theirs: BTreeMap<CacheKey, QuotaSnapshot> = disk
+        .snapshots()
+        .map(|(provider, snapshot)| (cache_key_of(provider, snapshot), snapshot.clone()))
+        .collect();
+    let keys: BTreeSet<CacheKey> = theirs
+        .keys()
+        .cloned()
+        .chain(
+            state
+                .entries
+                .keys()
+                .filter(|key| key.account_incarnation.is_some())
+                .cloned(),
+        )
+        .collect();
+    for key in keys {
+        // An observation another process captured before this process
+        // invalidated the incarnation belongs to the predecessor credential:
+        // it is never imported, whatever the base says.
+        let theirs_entry = theirs.get(&key).filter(|snapshot| {
+            !captured_before_invalidation(state, &key, snapshot)
+                && !captured_before_snapshot_clear(state, &key, snapshot)
+        });
+        match (state.entries.get(&key), theirs_entry) {
+            (Some(ours), Some(theirs)) => {
+                if should_replace_snapshot(theirs, ours) {
+                    state.entries.insert(key, theirs.clone());
+                }
+            }
+            (Some(ours), None) => {
+                // Only a key the other process still holds (and this process has
+                // not changed) was removed by it; a discarded predecessor
+                // observation never counts as a removal of ours.
+                if !theirs.contains_key(&key) && state.base_entries.get(&key) == Some(ours) {
+                    state.entries.remove(&key);
+                }
+            }
+            (None, Some(theirs)) => {
+                if state.base_entries.get(&key) != Some(theirs) {
+                    state.entries.insert(key, theirs.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    while state.entries.len() > MAX_CACHED_ENTRIES {
+        match oldest_entry_key(&state.entries) {
+            Some(oldest) => {
+                state.entries.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+
+    let theirs: BTreeMap<ThrottleKey, OffsetDateTime> = disk
+        .throttles()
+        .map(|(provider, account, incarnation, until)| {
+            (
+                (
+                    provider.to_owned(),
+                    account.to_owned(),
+                    Some(incarnation.to_owned()),
+                ),
+                until,
+            )
+        })
+        .collect();
+    let disk_dispatched: BTreeMap<ThrottleKey, OffsetDateTime> = theirs
+        .keys()
+        .filter_map(|key| {
+            let incarnation = key.2.as_deref()?;
+            disk.throttle_dispatched_at(&key.0, &key.1, incarnation)
+                .map(|at| (key.clone(), at))
+        })
+        .collect();
+    let keys: BTreeSet<ThrottleKey> = theirs
+        .keys()
+        .cloned()
+        .chain(
+            state
+                .throttles
+                .keys()
+                .filter(|(_, _, incarnation)| incarnation.is_some())
+                .cloned(),
+        )
+        .collect();
+    for key in keys {
+        // Cooldowns carry no capture time: after an invalidation, every one the
+        // disk holds when it is first written through predates it.
+        let discarded = state.discard_disk_throttles.contains(&key);
+        // A cooldown whose request was dispatched at or before this process
+        // invalidated the incarnation was observed through the predecessor
+        // credential: never import it.
+        let predecessor_cooldown = match (&key.2, disk_dispatched.get(&key)) {
+            (Some(_), Some(dispatched_at)) => dispatched_before_invalidation(
+                state,
+                &key.0,
+                &key.1,
+                key.2.as_deref(),
+                *dispatched_at,
+            ),
+            _ => false,
+        };
+        match (
+            state.throttles.get(&key).copied(),
+            theirs
+                .get(&key)
+                .copied()
+                .filter(|_| !discarded && !predecessor_cooldown),
+        ) {
+            (Some(ours), Some(theirs)) => {
+                if theirs > ours {
+                    state.throttles.insert(key.clone(), theirs);
+                    if let Some(dispatched_at) = disk_dispatched.get(&key) {
+                        state.throttle_dispatched.insert(key, *dispatched_at);
+                    }
+                }
+            }
+            (Some(ours), None) => {
+                if !discarded
+                    && !theirs.contains_key(&key)
+                    && state.base_throttles.get(&key) == Some(&ours)
+                {
+                    state.throttles.remove(&key);
+                }
+            }
+            (None, Some(theirs)) => {
+                if state.base_throttles.get(&key) != Some(&theirs) {
+                    state.throttles.insert(key.clone(), theirs);
+                    if let Some(dispatched_at) = disk_dispatched.get(&key) {
+                        state.throttle_dispatched.insert(key, *dispatched_at);
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 /// Best-effort write-through; a failed write never affects live routing.
+///
+/// Another process (the CLI or the Desktop relay) may have written the same
+/// ledger since this process loaded it, so the write is a locked
+/// reload-merge-write: it takes the ledger's file lock, reloads the latest
+/// on-disk document, merges it into this state (freshest observation per key,
+/// keys that only the other process holds are preserved) and only then replaces
+/// the file atomically. Without the lock, nothing is written: a writer that
+/// cannot exclude others must not clobber them.
 fn persist_state(state: &mut CacheState, path: &Path) {
+    // Best effort: a failed write never affects live routing.
+    let _ = persist_state_checked(state, path);
+}
+
+fn ledger_write_error(path: &Path, what: &str, error: impl std::fmt::Display) -> Error {
+    Error::ConfigWrite {
+        provider: "usage-ledger".to_owned(),
+        reason: format!("{what} `{}`: {error}", path.display()),
+    }
+}
+
+/// [`persist_state`] that reports a lock or write failure, so an invalidation
+/// watermark that must be durable is never silently dropped.
+fn persist_state_checked(state: &mut CacheState, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fsx::create_dir_all_private(parent)?;
+    }
+    let _lock = RegistryFileLock::acquire(path)
+        .map_err(|error| ledger_write_error(path, "cannot lock", error))?;
+    let now = OffsetDateTime::now_utc();
+    // A missing file is an empty ledger; an unreadable or tampered one is
+    // replaced by this process's own state, as before.
+    if let Ok(disk) = UsageLedger::load(path, now) {
+        absorb_disk_invalidations(state, &disk);
+        merge_disk_into_state(state, &disk);
+    }
     let mut ledger = UsageLedger::new();
     for (key, snapshot) in &state.entries {
         if key.account_incarnation.is_some() {
@@ -118,23 +610,111 @@ fn persist_state(state: &mut CacheState, path: &Path) {
     }
     for ((provider, account, incarnation), until) in &state.throttles {
         if let Some(incarnation) = incarnation {
-            ledger.record_throttle(provider, account, incarnation, *until);
+            ledger.record_throttle_dispatched(
+                provider,
+                account,
+                incarnation,
+                *until,
+                state
+                    .throttle_dispatched
+                    .get(&(provider.clone(), account.clone(), Some(incarnation.clone())))
+                    .copied(),
+            );
         }
     }
-    let Ok(bytes) = ledger.encode(OffsetDateTime::now_utc()) else {
-        return;
-    };
-    if state.last_persisted.as_deref() == Some(bytes.as_slice()) {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        if fsx::create_dir_all_private(parent).is_err() {
-            return;
+    // The invalidation watermarks are written under the same lock as the
+    // cleaned entries, so no reader ever sees a pre-invalidation observation
+    // without the watermark that retires it. Recorded last: it also drops
+    // anything at or before a watermark from the document being written.
+    for ((provider, account, incarnation), at) in &state.invalidated_at {
+        if let Some(incarnation) = incarnation {
+            ledger.record_invalidation(provider, account, incarnation, *at);
         }
     }
-    if fsx::write_atomic(path, &bytes).is_ok() {
-        state.last_persisted = Some(bytes);
+    // Snapshot-only eviction watermarks are shared the same way, so a second
+    // process cannot persist a snapshot captured before this eviction.
+    for ((provider, account, incarnation), at) in &state.snapshots_cleared_at {
+        if let Some(incarnation) = incarnation {
+            ledger.record_snapshots_cleared(provider, account, incarnation, *at);
+        }
     }
+    let bytes = ledger
+        .encode(now)
+        .map_err(|error| ledger_write_error(path, "cannot encode", error))?;
+    // Unchanged state is not rewritten, but "unchanged" is judged against the
+    // document on disk: another process may have written entries this merge
+    // dropped (a predecessor's observation), which must be replaced.
+    if state.last_persisted.as_deref() == Some(bytes.as_slice())
+        && std::fs::read(path).is_ok_and(|on_disk| on_disk == bytes)
+    {
+        let (entries, throttles) = durable_view(state);
+        state.base_entries = entries;
+        state.base_throttles = throttles;
+        state.discard_disk_throttles.clear();
+        state.ledger_stamp = ledger_stamp(path);
+        return Ok(());
+    }
+    fsx::write_atomic(path, &bytes)?;
+    state.last_persisted = Some(bytes);
+    let (entries, throttles) = durable_view(state);
+    state.base_entries = entries;
+    state.base_throttles = throttles;
+    // The discarded predecessor cooldowns are gone from disk now.
+    state.discard_disk_throttles.clear();
+    state.ledger_stamp = ledger_stamp(path);
+    Ok(())
+}
+
+/// Evict the snapshots of one exact incarnation while preserving any active
+/// HTTP 429 cooldown deadline.
+fn evict_snapshots_only_locked(
+    state: &mut CacheState,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: Option<&str>,
+    cleared_at: Option<OffsetDateTime>,
+) {
+    state.entries.retain(|key, snapshot| {
+        let same = key.provider_id == provider_id
+            && key.account_id == account_id
+            && key.account_incarnation.as_deref() == incarnation;
+        // A dispatched eviction never removes a snapshot captured after it.
+        !same
+            || cleared_at.is_some_and(|cutoff| {
+                OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339)
+                    .is_ok_and(|captured| captured > cutoff)
+            })
+    });
+    // A dispatched eviction marks only what was observable at dispatch, so a
+    // replacement snapshot written later by another process is never erased.
+    let now = cleared_at.unwrap_or_else(OffsetDateTime::now_utc);
+    let key = (
+        provider_id.to_owned(),
+        account_id.to_owned(),
+        incarnation.map(str::to_owned),
+    );
+    let marked = state
+        .snapshots_cleared_at
+        .get(&key)
+        .map_or(now, |earlier| (*earlier).max(now));
+    state.snapshots_cleared_at.insert(key, marked);
+    while state.snapshots_cleared_at.len() > MAX_INVALIDATION_MARKERS {
+        let oldest = state
+            .snapshots_cleared_at
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(oldest) => {
+                state.snapshots_cleared_at.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+    // Snapshots only: an active cooldown is deliberately preserved, and the
+    // incarnation's invalidation marker is NOT advanced. Malformed headers say
+    // nothing about the credential, so the cooldown of the very response that
+    // carried them (dispatched before this instant) must still be recorded.
 }
 
 fn evict_incarnation_locked(
@@ -156,6 +736,14 @@ fn evict_incarnation_locked(
                 && account == account_id
                 && stored_inc.as_deref() == incarnation)
         });
+    state
+        .throttle_dispatched
+        .retain(|(provider, account, stored_inc), _| {
+            !(provider == provider_id
+                && account == account_id
+                && stored_inc.as_deref() == incarnation)
+        });
+    note_invalidation_locked(state, provider_id, account_id, incarnation, true);
     if clear_fingerprint {
         if let Some(inc) = incarnation {
             state.credential_fingerprints.remove(&(
@@ -244,6 +832,7 @@ impl ObservedQuotaCache {
         let now = OffsetDateTime::now_utc();
         let mut state = CacheState::default();
         if let Ok(ledger) = UsageLedger::load(&path, now) {
+            absorb_disk_invalidations(&mut state, &ledger);
             for (provider_id, snapshot) in ledger.snapshots() {
                 let key = CacheKey {
                     provider_id: provider_id.to_owned(),
@@ -265,10 +854,23 @@ impl ObservedQuotaCache {
                 );
             }
         }
+        let (base_entries, base_throttles) = durable_view(&state);
+        state.base_entries = base_entries;
+        state.base_throttles = base_throttles;
+        state.ledger_stamp = ledger_stamp(&path);
         Self {
             state: Mutex::new(state),
             persist_path: Some(path),
         }
+    }
+
+    /// Read lock that first reloads the ledger when another process changed it.
+    fn lock_reading(&self) -> Option<MutexGuard<'_, CacheState>> {
+        let mut guard = self.state.lock().ok()?;
+        if let Some(path) = self.persist_path.as_deref() {
+            refresh_from_disk_locked(&mut guard, path);
+        }
+        Some(guard)
     }
 
     /// Mutating lock that writes the ledger through (when persistent) on release.
@@ -303,6 +905,11 @@ impl ObservedQuotaCache {
         });
         state
             .throttles
+            .retain(|(provider, account, incarnation), _| {
+                is_live(provider, account, incarnation.as_deref())
+            });
+        state
+            .throttle_dispatched
             .retain(|(provider, account, incarnation), _| {
                 is_live(provider, account, incarnation.as_deref())
             });
@@ -347,6 +954,60 @@ impl ObservedQuotaCache {
             return;
         };
         insert_snapshots_locked(&mut state.entries, provider_id, incarnation, snapshots);
+    }
+
+    /// [`Self::record_all_for_incarnation`] for snapshots observed on the
+    /// response of a request dispatched at `dispatched_at`. A request that was
+    /// already in flight when its incarnation was invalidated used the
+    /// predecessor credential, so its snapshots are discarded however late the
+    /// response arrives. Accepted snapshots are attributed to the dispatch
+    /// instant (never later than their own capture time), so every process that
+    /// merges the durable ledger applies the same rule.
+    pub fn record_all_for_incarnation_dispatched(
+        &self,
+        provider_id: &str,
+        account_incarnation: Option<&str>,
+        dispatched_at: OffsetDateTime,
+        snapshots: impl IntoIterator<Item = QuotaSnapshot>,
+    ) {
+        if provider_id.trim().is_empty() {
+            return;
+        }
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let Some(mut state) = self.lock_persisting() else {
+            return;
+        };
+        let dispatched = dispatched_at.format(&Rfc3339).ok();
+        let accepted = snapshots
+            .into_iter()
+            .filter(|snapshot| {
+                !dispatched_before_invalidation(
+                    &state,
+                    provider_id,
+                    &snapshot.account_id,
+                    incarnation.as_deref(),
+                    dispatched_at,
+                ) && !dispatched_before_snapshot_clear(
+                    &state,
+                    provider_id,
+                    &snapshot.account_id,
+                    incarnation.as_deref(),
+                    dispatched_at,
+                )
+            })
+            .map(|mut snapshot| {
+                let captured_later = OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339)
+                    .is_ok_and(|captured| captured > dispatched_at);
+                if let (true, Some(dispatched)) = (captured_later, dispatched.as_ref()) {
+                    snapshot.captured_at.clone_from(dispatched);
+                }
+                snapshot
+            })
+            .collect::<Vec<_>>();
+        insert_snapshots_locked(&mut state.entries, provider_id, incarnation, accepted);
     }
 
     /// Record validated snapshots for `(provider_id, account_id, account_incarnation)`
@@ -682,6 +1343,55 @@ impl ObservedQuotaCache {
         state.throttles.insert(key, resets_at);
     }
 
+    /// [`Self::record_throttle_until_for_incarnation`] for a 429 observed on the
+    /// response of a request dispatched at `dispatched_at`. A cooldown from a
+    /// request that was already in flight when its incarnation was invalidated
+    /// belongs to the predecessor credential and is discarded. The dispatch
+    /// instant is persisted with the cooldown for other merging processes.
+    pub fn record_throttle_until_for_incarnation_dispatched(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+        dispatched_at: OffsetDateTime,
+    ) {
+        if provider_id.trim().is_empty() || account_id.trim().is_empty() {
+            return;
+        }
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let Some(mut state) = self.lock_persisting() else {
+            return;
+        };
+        // Merge on-disk invalidations / snapshot clears first so the fence sees
+        // watermarks another process wrote while this request was in flight.
+        if let Some(path) = self.persist_path.as_deref() {
+            refresh_from_disk_locked(&mut state, path);
+        }
+        if dispatched_before_invalidation(
+            &state,
+            provider_id,
+            account_id,
+            incarnation.as_deref(),
+            dispatched_at,
+        ) {
+            return;
+        }
+        let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
+        if let Some(existing) = state.throttles.get(&key) {
+            if *existing >= resets_at {
+                return;
+            }
+        }
+        if key.2.is_some() {
+            state.throttle_dispatched.insert(key.clone(), dispatched_at);
+        }
+        state.throttles.insert(key, resets_at);
+    }
+
     /// Return the active cooldown deadline for `(provider_id, account_id)` at `now`,
     /// pruning expired deadlines automatically.
     pub fn throttle_until_at(
@@ -706,9 +1416,7 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut state) = self.state.lock() else {
-            return None;
-        };
+        let mut state = self.lock_reading()?;
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
         match state.throttles.get(&key).copied() {
             Some(deadline) if deadline > now => Some(deadline),
@@ -761,11 +1469,47 @@ impl ObservedQuotaCache {
         let Some(mut state) = self.lock_persisting() else {
             return;
         };
-        state.entries.retain(|key, _| {
-            !(key.provider_id == provider_id
-                && key.account_id == account_id
-                && key.account_incarnation.as_deref() == incarnation)
-        });
+        evict_snapshots_only_locked(&mut state, provider_id, account_id, incarnation, None);
+    }
+
+    /// [`Self::invalidate_snapshots_only`] for malformed headers on the response
+    /// of a request dispatched at `dispatched_at`: a request already in flight
+    /// when its incarnation was invalidated used the predecessor credential, so
+    /// its verdict never evicts the replacement's snapshots.
+    pub fn invalidate_snapshots_only_dispatched(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        dispatched_at: OffsetDateTime,
+    ) {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(mut state) = self.lock_persisting() else {
+            return;
+        };
+        // Merge on-disk invalidations first so the fence sees watermarks
+        // another process wrote while this request was in flight.
+        if let Some(path) = self.persist_path.as_deref() {
+            refresh_from_disk_locked(&mut state, path);
+        }
+        if dispatched_before_invalidation(
+            &state,
+            provider_id,
+            account_id,
+            incarnation,
+            dispatched_at,
+        ) {
+            return;
+        }
+        evict_snapshots_only_locked(
+            &mut state,
+            provider_id,
+            account_id,
+            incarnation,
+            Some(dispatched_at),
+        );
     }
 
     /// Evict cached observations and cooldowns for one exact
@@ -784,6 +1528,29 @@ impl ObservedQuotaCache {
             return;
         };
         evict_incarnation_locked(&mut state, provider_id, account_id, incarnation, true);
+    }
+
+    /// [`Self::invalidate_account_incarnation`] that reports a failure to take
+    /// the cache lock or to persist the watermark. Deletion cleanup uses it so
+    /// an account can never be removed without a durable invalidation.
+    pub fn try_invalidate_account_incarnation(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+    ) -> Result<()> {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut state = self.state.lock().map_err(|_| Error::ConfigWrite {
+            provider: provider_id.to_owned(),
+            reason: "the observed quota cache lock is poisoned".to_owned(),
+        })?;
+        evict_incarnation_locked(&mut state, provider_id, account_id, incarnation, true);
+        match self.persist_path.as_deref() {
+            Some(path) => persist_state_checked(&mut state, path),
+            None => Ok(()),
+        }
     }
 
     /// Reconcile the verified backing credential fingerprint for one registered
@@ -830,7 +1597,7 @@ impl ObservedQuotaCache {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let Ok(state) = self.state.lock() else {
+        let Some(state) = self.lock_reading() else {
             return Vec::new();
         };
         state
@@ -852,7 +1619,7 @@ impl ObservedQuotaCache {
         provider_id: &str,
         now: OffsetDateTime,
     ) -> Vec<QuotaSnapshot> {
-        let Ok(state) = self.state.lock() else {
+        let Some(state) = self.lock_reading() else {
             return Vec::new();
         };
         state
@@ -877,7 +1644,7 @@ impl ObservedQuotaCache {
         live_incarnations: &[(String, String)],
         now: OffsetDateTime,
     ) -> Vec<QuotaSnapshot> {
-        let Ok(state) = self.state.lock() else {
+        let Some(state) = self.lock_reading() else {
             return Vec::new();
         };
         state
@@ -944,7 +1711,7 @@ impl ObservedQuotaCache {
 
     /// Return all provider IDs currently present in the cache.
     pub fn provider_ids(&self) -> Vec<String> {
-        let Ok(state) = self.state.lock() else {
+        let Some(state) = self.lock_reading() else {
             return Vec::new();
         };
         let mut ids: Vec<String> = state
@@ -1032,6 +1799,38 @@ pub fn parse_retry_after_deadline(
 pub fn global_observed_quota_cache() -> Arc<ObservedQuotaCache> {
     static CACHE: OnceLock<Arc<ObservedQuotaCache>> = OnceLock::new();
     Arc::clone(CACHE.get_or_init(|| Arc::new(ObservedQuotaCache::new())))
+}
+
+/// The one durable cache of `path` shared by every caller of this process: the
+/// relay that records response-header observations and the dashboard that reads
+/// them. A single instance per ledger path keeps one writer, so concurrent
+/// writers never clobber each other's observations.
+pub fn shared_persistent_observed_quota_cache(path: PathBuf) -> Arc<ObservedQuotaCache> {
+    static CACHES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<ObservedQuotaCache>>>> = OnceLock::new();
+    let caches = CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let Ok(mut caches) = caches.lock() else {
+        return Arc::new(ObservedQuotaCache::with_persistence(path));
+    };
+    Arc::clone(
+        caches
+            .entry(path.clone())
+            .or_insert_with(|| Arc::new(ObservedQuotaCache::with_persistence(path))),
+    )
+}
+
+/// Cache the relay records its live response-header observations into. It is
+/// written through to the durable secret-free usage ledger of the application
+/// data directory on receipt (for every registered, incarnation-bound target),
+/// so a restart before the dashboard copies the observations never loses them.
+/// Falls back to the disposable process-wide cache when the data directory
+/// cannot be resolved.
+pub fn relay_quota_cache() -> Arc<ObservedQuotaCache> {
+    match crate::paths::project_dirs() {
+        Some(dirs) => {
+            shared_persistent_observed_quota_cache(crate::paths::usage_ledger_path(dirs.data_dir()))
+        }
+        None => global_observed_quota_cache(),
+    }
 }
 
 /// Merge primary adapter snapshots with observed header snapshots, keeping the
@@ -1645,6 +2444,163 @@ mod tests {
             "acct-1",
             fixed_time() + TimeDuration::seconds(45),
         ));
+    }
+
+    fn durable_snapshot(captured: OffsetDateTime) -> QuotaSnapshot {
+        QuotaSnapshot {
+            account_id: "acct-1".to_owned(),
+            model: Some("m1".to_owned()),
+            utilization: 0.5,
+            window_label: Some("requests".to_owned()),
+            resets_at: Some(
+                (captured + TimeDuration::hours(1))
+                    .format(&Rfc3339)
+                    .expect("format reset"),
+            ),
+            captured_at: captured.format(&Rfc3339).expect("format capture"),
+            source: QuotaSource::Header,
+            account_incarnation: Some("inc-1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn running_cache_reloads_invalidations_written_by_another_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage-ledger.json");
+        let now = OffsetDateTime::now_utc();
+        let writer = ObservedQuotaCache::with_persistence(path.clone());
+        let relay = ObservedQuotaCache::with_persistence(path.clone());
+        writer.record_all_for_incarnation(
+            "codex-cli",
+            Some("inc-1"),
+            [durable_snapshot(now - TimeDuration::seconds(5))],
+        );
+        assert_eq!(
+            relay
+                .snapshots_for_account_incarnation_at("codex-cli", "acct-1", Some("inc-1"), now)
+                .len(),
+            1,
+            "the running relay picks up the other process's observation"
+        );
+
+        writer
+            .try_invalidate_account_incarnation("codex-cli", "acct-1", Some("inc-1"))
+            .expect("durable invalidation");
+        assert!(
+            relay
+                .snapshots_for_account_incarnation_at("codex-cli", "acct-1", Some("inc-1"), now)
+                .is_empty(),
+            "the relay drops the invalidated snapshot before routing"
+        );
+    }
+
+    #[test]
+    fn malformed_header_eviction_merges_disk_invalidations_before_the_fence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage-ledger.json");
+        let dispatched = OffsetDateTime::now_utc() - TimeDuration::seconds(30);
+        let writer = ObservedQuotaCache::with_persistence(path.clone());
+        let relay = ObservedQuotaCache::with_persistence(path.clone());
+        // Another process invalidates the incarnation after the request was
+        // dispatched, then records a newer snapshot for the replacement.
+        writer
+            .try_invalidate_account_incarnation("codex-cli", "acct-1", Some("inc-1"))
+            .expect("durable invalidation");
+        let now = OffsetDateTime::now_utc();
+        writer.record_all_for_incarnation("codex-cli", Some("inc-1"), [durable_snapshot(now)]);
+        // The late malformed response must be fenced out by the on-disk watermark.
+        relay.invalidate_snapshots_only_dispatched(
+            "codex-cli",
+            "acct-1",
+            Some("inc-1"),
+            dispatched,
+        );
+        let reader = ObservedQuotaCache::with_persistence(path);
+        assert_eq!(
+            reader
+                .snapshots_for_account_incarnation_at(
+                    "codex-cli",
+                    "acct-1",
+                    Some("inc-1"),
+                    now + TimeDuration::seconds(2),
+                )
+                .len(),
+            1,
+            "a late malformed response never erases newer snapshots"
+        );
+    }
+
+    #[test]
+    fn late_malformed_eviction_keeps_newer_in_memory_snapshot_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage-ledger.json");
+        let now = OffsetDateTime::now_utc();
+        let dispatched = now - TimeDuration::seconds(30);
+        let cache = ObservedQuotaCache::with_persistence(path.clone());
+        cache.record_all_for_incarnation("codex-cli", Some("inc-1"), [durable_snapshot(now)]);
+        cache.invalidate_snapshots_only_dispatched(
+            "codex-cli",
+            "acct-1",
+            Some("inc-1"),
+            dispatched,
+        );
+        assert_eq!(
+            cache
+                .snapshots_for_account_incarnation_at(
+                    "codex-cli",
+                    "acct-1",
+                    Some("inc-1"),
+                    now + TimeDuration::seconds(2),
+                )
+                .len(),
+            1,
+            "the newer in-memory snapshot survives"
+        );
+        let reader = ObservedQuotaCache::with_persistence(path);
+        assert_eq!(
+            reader
+                .snapshots_for_account_incarnation_at(
+                    "codex-cli",
+                    "acct-1",
+                    Some("inc-1"),
+                    now + TimeDuration::seconds(2),
+                )
+                .len(),
+            1,
+            "and stays on disk"
+        );
+    }
+
+    #[test]
+    fn running_cache_reloads_snapshots_cleared_written_by_another_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage-ledger.json");
+        let now = OffsetDateTime::now_utc();
+        let writer = ObservedQuotaCache::with_persistence(path.clone());
+        let relay = ObservedQuotaCache::with_persistence(path.clone());
+        writer.record_all_for_incarnation(
+            "codex-cli",
+            Some("inc-1"),
+            [durable_snapshot(now - TimeDuration::seconds(5))],
+        );
+        assert_eq!(relay.snapshots_for_provider_at("codex-cli", now).len(), 1);
+        writer.invalidate_snapshots_only("codex-cli", "acct-1", Some("inc-1"));
+        assert!(
+            relay.snapshots_for_provider_at("codex-cli", now).is_empty(),
+            "snapshotsClearedAt from another process evicts the snapshot"
+        );
+    }
+
+    #[test]
+    fn durable_invalidation_reports_a_persist_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The ledger path is a directory, so the atomic replace cannot succeed.
+        let path = dir.path().join("usage-ledger.json");
+        std::fs::create_dir(&path).expect("mkdir blocking the ledger");
+        let cache = ObservedQuotaCache::with_persistence(path);
+        assert!(cache
+            .try_invalidate_account_incarnation("codex-cli", "acct-1", Some("inc-1"))
+            .is_err());
     }
 
     #[test]

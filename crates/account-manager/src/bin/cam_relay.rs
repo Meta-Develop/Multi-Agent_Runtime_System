@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use coding_agent_manager_lib::model::{ReasoningBudgetConfig, RelaySettings};
 use coding_agent_manager_lib::paths;
-use coding_agent_manager_lib::quota_cache::global_observed_quota_cache;
+use coding_agent_manager_lib::quota_cache::relay_quota_cache;
 use coding_agent_manager_lib::relay::{
     load_relay_settings, load_route_rules, require_relay_settings, require_route_rules,
     routed_targets_from_environment, AdapterQuotaSource, CoreTranslator, RelayConfig, RelayServer,
@@ -877,7 +877,7 @@ async fn serve(settings: Settings, plan: Plan, auth: &str, summary: String) -> E
             settings: relay_settings,
             targets,
         } => {
-            let cache = global_observed_quota_cache();
+            let cache = relay_quota_cache();
             RelayServer::start_routed_with_settings(
                 settings.config,
                 rules,

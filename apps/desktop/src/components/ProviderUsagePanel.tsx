@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import InitialMark from '@/components/InitialMark'
+import {
+  AccountUsageDetailView,
+  hasAccountDetail,
+  UnitTotalsView,
+} from '@/components/AccountUsageDetail'
 import SelectionPolicyControl from '@/components/SelectionPolicyControl'
 import { partitionFreshSnapshots } from '@/lib/quotaExpiry'
 import {
@@ -9,13 +14,21 @@ import {
 } from '@/lib/tauri'
 import type {
   AccountSelectionMode,
+  AccountUsageDetail,
+  ExhaustionWarning,
   ProviderAccountUsage,
   QuotaSnapshot,
   RankedAccountUsage,
 } from '@/types'
 
 export type UsageBadge =
-  'Eligible' | 'Near limit' | 'Exhausted' | 'Throttled' | 'No signal'
+  | 'Eligible'
+  | 'Near limit'
+  | 'Exhausted'
+  | 'Limit reached'
+  | 'Limit unverifiable'
+  | 'Throttled'
+  | 'No signal'
 
 const CLOCK_TICK_MS = 30_000
 
@@ -52,11 +65,235 @@ export function governingSnapshot(
 export function usageBadge(
   account: RankedAccountUsage,
   hasSignal: boolean,
+  nowMs?: number | undefined,
 ): UsageBadge {
-  if (account.eligibility === 'throttled') return 'Throttled'
+  // The backend verdict was computed before the dashboard clock moved on. A
+  // cooldown that ended, or verified windows that all reset, no longer back it.
+  const throttleEnded =
+    nowMs !== undefined &&
+    account.throttledUntil !== null &&
+    Date.parse(account.throttledUntil) <= nowMs
+  const windowsReset =
+    nowMs !== undefined &&
+    account.quota.length > 0 &&
+    partitionFreshSnapshots(account.quota, nowMs).fresh.length === 0
+  if (account.eligibility === 'throttled' && !throttleEnded) return 'Throttled'
+  // A hard ceiling or reserve floor with no unexpired verified signal fails
+  // closed, exactly like the selector.
+  const gated = hasConfiguredCeiling(account)
+  if (windowsReset) return gated ? 'Limit unverifiable' : 'No signal'
+  // The throttled verdict said nothing about utilization: once the cooldown
+  // ended, the windows that are still fresh decide against the ceilings.
+  const cooldownEnded = throttleEnded && account.eligibility === 'throttled'
+  if (cooldownEnded && account.quota.length === 0 && gated) {
+    return 'Limit unverifiable'
+  }
+  const recomputed =
+    nowMs === undefined
+      ? null
+      : verdictAfterResets(account, nowMs, cooldownEnded)
+  if (recomputed !== null) return recomputed
   if (account.eligibility === 'exhausted') return 'Exhausted'
+  if (account.eligibility === 'limit-reached') return 'Limit reached'
+  if (account.eligibility === 'limit-unverifiable') return 'Limit unverifiable'
   if (account.nearExhaustion) return 'Near limit'
   return hasSignal ? 'Eligible' : 'No signal'
+}
+
+/** Whether the operator configured a hard ceiling or a reserve floor. */
+function hasConfiguredCeiling(account: RankedAccountUsage): boolean {
+  const limits = account.detail?.limits
+  return (
+    limits !== undefined &&
+    limits !== null &&
+    ((limits.hardThreshold ?? null) !== null ||
+      (limits.reserveFloor ?? null) !== null)
+  )
+}
+
+/** Utilization at which the backend ranks an account as near exhaustion. */
+const NEAR_EXHAUSTION_UTILIZATION = 0.9
+
+/** Active hold of `snapshot`'s window as a fraction of the window capacity. */
+function heldFraction(
+  account: RankedAccountUsage,
+  snapshot: QuotaSnapshot,
+  nowMs: number,
+): number {
+  const basisPoints = (account.detail?.reservations ?? [])
+    .filter(
+      (hold) =>
+        hold.unit === 'basis_points' &&
+        hold.windowLabel === snapshot.windowLabel &&
+        Date.parse(hold.expiresAt) > nowMs &&
+        !(hold.resetsAt !== null && Date.parse(hold.resetsAt) <= nowMs),
+    )
+    .reduce((sum, hold) => sum + hold.amount, 0)
+  return basisPoints / 10_000
+}
+
+/**
+ * The fresh window closest to its limit once its active holds are added
+ * (`consumed + holds`), judged per window before any is chosen.
+ */
+function governingEffectiveWindow(
+  account: RankedAccountUsage,
+  fresh: readonly QuotaSnapshot[],
+  nowMs: number,
+): { snapshot: QuotaSnapshot; utilization: number } | null {
+  let best: { snapshot: QuotaSnapshot; utilization: number } | null = null
+  for (const snapshot of fresh) {
+    if (!Number.isFinite(snapshot.utilization) || snapshot.utilization < 0) {
+      continue
+    }
+    const utilization =
+      snapshot.utilization + heldFraction(account, snapshot, nowMs)
+    if (best === null || utilization > best.utilization) {
+      best = { snapshot, utilization }
+    }
+  }
+  return best
+}
+
+/**
+ * The backend judged the account against its governing window. When that
+ * window has reset while another, lower-utilization window is still fresh, the
+ * verdict is derived again from the fresh windows alone, exactly like the
+ * selector: a blocked or near-limit label must not outlive the window that
+ * caused it. `null` when the backend verdict still stands.
+ */
+function verdictAfterResets(
+  account: RankedAccountUsage,
+  nowMs: number,
+  cooldownEnded: boolean,
+): UsageBadge | null {
+  const backendBlocked =
+    account.eligibility === 'limit-reached' ||
+    account.eligibility === 'exhausted' ||
+    account.nearExhaustion
+  const { fresh } = partitionFreshSnapshots(account.quota, nowMs)
+  if (fresh.length === 0) return null
+  // An ended cooldown always re-evaluates the fresh windows, and so does any
+  // hold in the payload, active or since expired: the backend verdict was
+  // computed with holds that may have lapsed (a `Limit reached` caused by a
+  // hold must fall back once it expires), and an unadjusted backend `Eligible`
+  // must never override a hold-adjusted limit check. Otherwise only a blocked
+  // backend verdict whose window partly reset is derived again.
+  const hasHolds = (account.detail?.reservations ?? []).length > 0
+  if (
+    !cooldownEnded &&
+    !hasHolds &&
+    (!backendBlocked || fresh.length === account.quota.length)
+  ) {
+    return null
+  }
+  // Holds count against EACH fresh window before the governing one is picked:
+  // a lower-consumption window with a large hold can be the binding one.
+  const governing = governingEffectiveWindow(account, fresh, nowMs)
+  if (governing === null) return null
+  const utilization = governing.utilization
+  if (
+    (account.eligibility === 'exhausted' || cooldownEnded) &&
+    utilization >= 1
+  )
+    return 'Exhausted'
+  const limits = account.detail?.limits
+  const ceilings: number[] = []
+  if (limits?.hardThreshold !== undefined) ceilings.push(limits.hardThreshold)
+  if (limits?.reserveFloor !== undefined) ceilings.push(1 - limits.reserveFloor)
+  if (ceilings.length > 0 && utilization >= Math.min(...ceilings)) {
+    return 'Limit reached'
+  }
+  const nearThreshold = Math.min(
+    limits?.softThreshold ?? NEAR_EXHAUSTION_UTILIZATION,
+    NEAR_EXHAUSTION_UTILIZATION,
+  )
+  return utilization >= nearThreshold ? 'Near limit' : 'Eligible'
+}
+
+/** Whether a utilization-based warning still holds at `utilization`. */
+function warningStillApplies(
+  level: ExhaustionWarning['level'],
+  utilization: number,
+  limits: AccountUsageDetail['limits'],
+): boolean {
+  switch (level) {
+    case 'exhausted':
+      return utilization >= 1
+    case 'hard':
+    case 'reserve_floor': {
+      const ceilings: number[] = []
+      if (limits?.hardThreshold !== undefined)
+        ceilings.push(limits.hardThreshold)
+      if (limits?.reserveFloor !== undefined)
+        ceilings.push(1 - limits.reserveFloor)
+      return ceilings.length > 0 && utilization >= Math.min(...ceilings)
+    }
+    case 'soft':
+      return (
+        limits?.softThreshold !== undefined &&
+        utilization >= limits.softThreshold
+      )
+    default:
+      return true
+  }
+}
+
+/**
+ * The detail's exhaustion warnings that still hold at `nowMs`. A threshold
+ * warning was derived by the backend from a window plus the holds active then;
+ * once that hold expires the window may sit below the ceiling again, so the
+ * warning is re-evaluated against the still-fresh window and the still-active
+ * holds (exactly like the badge) and dropped when it no longer applies.
+ * A `rate limited` warning ends with its cooldown deadline, and a threshold
+ * warning whose every verified snapshot has expired (reset passed, or older
+ * than the freshness window without a reset time) is dropped as well: the
+ * badge then reads `Eligible` or `Limit unverifiable`, never a stale limit.
+ * Warnings without any matching window (unverifiable, local-only windows) are
+ * kept as reported.
+ */
+export function liveWarnings(
+  account: RankedAccountUsage,
+  nowMs: number,
+): ExhaustionWarning[] {
+  const detail = account.detail
+  if (detail === undefined) return []
+  const fresh = freshQuota(account, nowMs)
+  return detail.warnings.filter((warning) => {
+    if (warning.level === 'throttled') {
+      return (
+        account.throttledUntil === null ||
+        Date.parse(account.throttledUntil) > nowMs
+      )
+    }
+    if (warning.level === 'unverifiable') return true
+    // An unlabeled warning is backed only by unlabeled windows; a labeled
+    // fresh window never keeps it alive.
+    const unlabeled = (label: string | null | undefined) =>
+      label === null || label === undefined || label === ''
+    const ofWindow = (snapshot: QuotaSnapshot) =>
+      unlabeled(warning.windowLabel)
+        ? unlabeled(snapshot.windowLabel)
+        : snapshot.windowLabel === warning.windowLabel
+    const verified = account.quota.filter(ofWindow)
+    const windows = fresh.filter(
+      (snapshot) =>
+        ofWindow(snapshot) &&
+        Number.isFinite(snapshot.utilization) &&
+        snapshot.utilization >= 0,
+    )
+    // Verified snapshots exist for the warned window but none is fresh any
+    // more: the limit can no longer be verified, so its warning is stale.
+    if (verified.length > 0 && windows.length === 0) return false
+    if (windows.length === 0) return true
+    const utilization = Math.max(
+      ...windows.map(
+        (snapshot) =>
+          snapshot.utilization + heldFraction(account, snapshot, nowMs),
+      ),
+    )
+    return warningStillApplies(warning.level, utilization, detail.limits)
+  })
 }
 
 function badgeClass(badge: UsageBadge): string {
@@ -67,6 +304,8 @@ function badgeClass(badge: UsageBadge): string {
     case 'Throttled':
       return 'chip chip-warn'
     case 'Exhausted':
+    case 'Limit reached':
+    case 'Limit unverifiable':
       return 'chip chip-warn'
     case 'No signal':
       return 'chip chip-muted'
@@ -161,7 +400,7 @@ function AccountUsageRow({
 }) {
   const fresh = freshQuota(account, nowMs)
   const governing = governingSnapshot(fresh)
-  const badge = usageBadge(account, governing !== null)
+  const badge = usageBadge(account, governing !== null, nowMs)
   const resetMs =
     governing?.resetsAt != null && governing.resetsAt !== ''
       ? Date.parse(governing.resetsAt)
@@ -172,6 +411,10 @@ function AccountUsageRow({
     : Number.NaN
   const throttledIn = formatCountdown(throttledMs, nowMs)
   const name = account.label.trim() === '' ? account.accountId : account.label
+  const liveDetail =
+    account.detail === undefined
+      ? undefined
+      : { ...account.detail, warnings: liveWarnings(account, nowMs) }
 
   return (
     <li
@@ -252,6 +495,11 @@ function AccountUsageRow({
           <p className="text-ink-muted">Reset unknown</p>
         )}
       </div>
+      {liveDetail !== undefined && hasAccountDetail(liveDetail, nowMs) && (
+        <div className="md:col-span-3">
+          <AccountUsageDetailView detail={liveDetail} nowMs={nowMs} />
+        </div>
+      )}
     </li>
   )
 }
@@ -278,9 +526,16 @@ export default function ProviderUsagePanel({
 }) {
   const nowMs = useNow()
   const headingId = `usage-heading-${usage.providerId}`
-  const eligible = usage.accounts.filter(
-    (account) => account.eligibility === 'eligible',
-  ).length
+  const eligible = usage.accounts.filter((account) => {
+    const badge = usageBadge(
+      account,
+      freshQuota(account, nowMs).length > 0,
+      nowMs,
+    )
+    return (
+      badge === 'Eligible' || badge === 'Near limit' || badge === 'No signal'
+    )
+  }).length
   const nextReset = earliestReset(usage.accounts, nowMs)
   const nextResetIn =
     nextReset === null ? null : formatCountdown(nextReset, nowMs)
@@ -329,6 +584,11 @@ export default function ProviderUsagePanel({
           />
         ))}
       </ul>
+      <UnitTotalsView
+        totals={usage.totalsByUnit ?? []}
+        accounts={usage.accounts}
+        nowMs={nowMs}
+      />
     </section>
   )
 }

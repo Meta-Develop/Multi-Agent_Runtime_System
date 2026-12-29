@@ -308,7 +308,7 @@ pub fn select_with_loaded_routing_policy(
     let catalogs_digest = &input_digests.catalogs.value;
     let mut triggers = selection_triggers(&normalized, catalogs_digest);
     let quota_source = quota_source_pool(&normalized)?;
-    let quota_exhausted = quota_source.is_some_and(|pool| pool.exhausted);
+    let quota_exhausted = quota_source.is_some_and(RuntimePoolState::source_unavailable);
     if quota_exhausted {
         triggers.push(SelectionTrigger::QuotaExhaustion);
         triggers.sort();
@@ -320,7 +320,8 @@ pub fn select_with_loaded_routing_policy(
     let decision_reason;
 
     if quota_source.is_some_and(|pool| {
-        pool.exhausted && pool.exhaustion_behavior == Some(ExhaustionBehavior::FailClosed)
+        pool.source_unavailable()
+            && pool.exhaustion_behavior == Some(ExhaustionBehavior::FailClosed)
     }) {
         if let Some(request) = &normalized.debug_override {
             debug_override = Some(DebugOverrideProvenance {
@@ -330,9 +331,12 @@ pub fn select_with_loaded_routing_policy(
                     .to_string(),
             });
         }
-        decision_reason =
+        decision_reason = if quota_source.is_some_and(|pool| pool.exhausted) {
             "configured source quota pool is exhausted and requires fail-closed refusal"
-                .to_string();
+        } else {
+            "configured source quota pool is closed by an operator limit and requires fail-closed refusal"
+        }
+        .to_string();
     } else if let Some(request) = &normalized.debug_override {
         let evaluation = candidate_set
             .iter()
@@ -398,7 +402,8 @@ pub fn select_with_loaded_routing_policy(
         automatic_choice(&normalized, &candidate_set)?
     } {
         if quota_source.is_some_and(|pool| {
-            pool.exhausted && pool.exhaustion_behavior == Some(ExhaustionBehavior::Degrade)
+            pool.source_unavailable()
+                && pool.exhaustion_behavior == Some(ExhaustionBehavior::Degrade)
         }) {
             selected.reason = ChoiceReason::AuthorizedQuotaDegrade;
         }
@@ -407,6 +412,9 @@ pub fn select_with_loaded_routing_policy(
                 "selected supported account-catalog candidate by frozen routing policy; absent quality/cost evidence remains explicitly unknown".to_string(),
             ChoiceReason::StrongestNoEvidenceJudgmentFallback =>
                 "no comparable exact judgment evidence was eligible; selected the strongest data-declared xhigh gate fallback"
+                    .to_string(),
+            ChoiceReason::AuthorizedQuotaDegrade if quota_source.is_some_and(|pool| !pool.exhausted) =>
+                "source quota pool is closed by an operator limit; selected the lowest-cost independently eligible operator-authorized alternative"
                     .to_string(),
             ChoiceReason::AuthorizedQuotaDegrade =>
                 "source quota pool is exhausted; selected the lowest-cost independently eligible operator-authorized alternative"
@@ -708,6 +716,12 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         if has_configured_field && !has_complete_configured_fields {
             return invalid(format!(
                 "configured quota pool '{}' is missing typed identity, kind, behavior, or observation source",
+                pool.runtime
+            ));
+        }
+        if pool.limit_closed && (pool.pool_reference.is_none() || pool.admission_open) {
+            return invalid(format!(
+                "quota pool '{}' declares an operator limit closure without a configured pool or with admission still open",
                 pool.runtime
             ));
         }
@@ -1103,6 +1117,31 @@ fn candidate_accounts(input: &SelectionInput, runtime: &str) -> Vec<Option<Strin
         many => many
             .iter()
             .map(|pool| effective_account_id(pool).map(str::to_string))
+            .collect(),
+    }
+}
+
+/// Candidate account entries of `runtime` as `(candidate key account, backing
+/// account identity)`. The key account is exactly what [`candidate_accounts`]
+/// puts into a [`CandidateKey`]; the identity is the account the backing pool
+/// names, from its `account_id` or its quota `pool_reference`. A sole pool that
+/// stays unnamed and has no quota reference has no recoverable identity.
+pub(crate) fn candidate_account_identities(
+    input: &SelectionInput,
+    runtime: &str,
+) -> Vec<(Option<String>, Option<String>)> {
+    let pools = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == runtime)
+        .collect::<Vec<_>>();
+    let identity = |pool: &RuntimePoolState| effective_account_id(pool).map(str::to_string);
+    match pools.as_slice() {
+        [] => vec![(None, None)],
+        [pool] => vec![(pool.account_id.clone(), identity(pool))],
+        many => many
+            .iter()
+            .map(|pool| (identity(pool), identity(pool)))
             .collect(),
     }
 }
@@ -2106,7 +2145,12 @@ fn quota_candidate_provenance(
             "configured quota source has no exhaustion behavior".to_string(),
         )
     })?;
-    let (authorized_alternative, disposition, reason) = if !source.exhausted {
+    let unavailable_cause = if source.exhausted {
+        "exhausted"
+    } else {
+        "closed by an operator limit"
+    };
+    let (authorized_alternative, disposition, reason) = if !source.source_unavailable() {
         (
             false,
             QuotaCandidateDisposition::SourceAvailable,
@@ -2117,13 +2161,12 @@ fn quota_candidate_provenance(
             ExhaustionBehavior::FailClosed => (
                 false,
                 QuotaCandidateDisposition::FailClosed,
-                "configured source pool is exhausted and fail-closed behavior forbids every target"
-                    .to_string(),
+                format!("configured source pool is {unavailable_cause} and fail-closed behavior forbids every target"),
             ),
             ExhaustionBehavior::Degrade if target_pool.as_ref() == Some(&source_pool) => (
                 false,
                 QuotaCandidateDisposition::SourceExhausted,
-                "source candidate belongs to the exhausted pool".to_string(),
+                format!("source candidate belongs to the {unavailable_cause} pool"),
             ),
             ExhaustionBehavior::Degrade
                 if target_pool
@@ -2189,7 +2232,7 @@ fn quota_decision_provenance(
         Some(ref target) => *target == source_pool,
         None => evaluation.candidate.runtime == source.runtime,
     };
-    if source.exhausted {
+    if source.source_unavailable() {
         for candidate in candidates
             .iter()
             .filter(|candidate| !in_source_pool(candidate))
@@ -2215,7 +2258,7 @@ fn quota_decision_provenance(
                 .is_none_or(|candidate| !in_source_pool(candidate))
         })
         .map(|choice| choice.candidate.clone());
-    if source.exhausted
+    if source.source_unavailable()
         && configured_behavior == ExhaustionBehavior::Degrade
         && selected_alternative.as_ref().is_some_and(|selected| {
             !candidates.iter().any(|candidate| {
@@ -2227,7 +2270,7 @@ fn quota_decision_provenance(
     {
         return invalid("quota degradation selected a target without exact authorization");
     }
-    let (disposition, reason) = if !source.exhausted {
+    let (disposition, reason) = if !source.source_unavailable() {
         (
             QuotaDecisionDisposition::SourceAvailable,
             "configured source pool remains available; ordinary selection applies".to_string(),
@@ -2241,8 +2284,12 @@ fn quota_decision_provenance(
         ) {
             (ExhaustionBehavior::FailClosed, _, _, _) => (
                 QuotaDecisionDisposition::FailClosed,
-                "configured fail-closed behavior refused the decision without considering unrelated alternatives"
-                    .to_string(),
+                if source.exhausted {
+                    "configured fail-closed behavior refused the decision without considering unrelated alternatives"
+                } else {
+                    "configured fail-closed behavior refused the decision because an operator limit closed the source pool, without considering unrelated alternatives"
+                }
+                .to_string(),
             ),
             (ExhaustionBehavior::Degrade, true, _, _) => (
                 QuotaDecisionDisposition::Degraded,
@@ -2681,6 +2728,10 @@ fn automatic_choice(
                     .cmp(&strong_gate_burndown_tier(input, right))
                     .then_with(|| prior_strength(input, left).cmp(&prior_strength(input, right)))
                     .then_with(|| {
+                        soft_reached_rank(input, &right.candidate)
+                            .cmp(&soft_reached_rank(input, &left.candidate))
+                    })
+                    .then_with(|| {
                         billing_pool_preference_rank(input, &right.candidate)
                             .cmp(&billing_pool_preference_rank(input, &left.candidate))
                     })
@@ -2823,6 +2874,9 @@ fn runner_ups(
             .total_score_microunits
             .cmp(&right.1.total_score_microunits)
             .then_with(|| {
+                soft_reached_rank(input, &left.0).cmp(&soft_reached_rank(input, &right.0))
+            })
+            .then_with(|| {
                 billing_pool_preference_rank(input, &left.0)
                     .cmp(&billing_pool_preference_rank(input, &right.0))
             })
@@ -2861,6 +2915,10 @@ fn candidate_score_order(
     evaluation_score(left)
         .cmp(&evaluation_score(right))
         .then_with(|| {
+            soft_reached_rank(input, &left.candidate)
+                .cmp(&soft_reached_rank(input, &right.candidate))
+        })
+        .then_with(|| {
             billing_pool_preference_rank(input, &left.candidate)
                 .cmp(&billing_pool_preference_rank(input, &right.candidate))
         })
@@ -2869,6 +2927,17 @@ fn candidate_score_order(
                 .cmp(&reset_remaining_tie_break(input, &right.candidate))
         })
         .then_with(|| left.candidate.cmp(&right.candidate))
+}
+
+/// `1` when the candidate's pool crossed its operator soft threshold, else
+/// `0`: a soft-reached pool ranks below an otherwise equal pool within limits.
+fn soft_reached_rank(input: &SelectionInput, candidate: &CandidateKey) -> u8 {
+    u8::from(
+        pool_for_candidate(input, candidate)
+            .ok()
+            .flatten()
+            .is_some_and(|pool| pool.soft_reached),
+    )
 }
 
 /// Exact total-score ties are broken by billing pool preference before the

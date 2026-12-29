@@ -15,9 +15,16 @@ use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use coding_agent_manager_core::account_limits::{
+    AccountLimits, AccountLimitsStore, ExhaustionWarning,
+};
 use coding_agent_manager_core::account_selection::{
     best_eligible, rank_accounts, AccountCandidateUsage, AccountEligibility, AccountSelectionMode,
     ProviderSelectionPolicy, SelectionPolicyStore,
+};
+use coding_agent_manager_core::account_usage::{
+    build_account_detail, totals_by_unit, AccountDetailInput, AccountUsageDetail,
+    AccountUsageLedger, GoverningWindow, UnitTotal,
 };
 use coding_agent_manager_core::quota_cache::{self, ObservedQuotaCache};
 
@@ -42,6 +49,10 @@ pub enum AccountEligibilityWire {
     Eligible,
     Throttled,
     Exhausted,
+    /// The operator's hard threshold or reserve floor was reached.
+    LimitReached,
+    /// A hard limit is configured but cannot be verified (no fresh evidence).
+    LimitUnverifiable,
 }
 
 impl From<AccountEligibility> for AccountEligibilityWire {
@@ -50,6 +61,8 @@ impl From<AccountEligibility> for AccountEligibilityWire {
             AccountEligibility::Eligible => Self::Eligible,
             AccountEligibility::Throttled => Self::Throttled,
             AccountEligibility::Exhausted => Self::Exhausted,
+            AccountEligibility::LimitReached => Self::LimitReached,
+            AccountEligibility::LimitUnverifiable => Self::LimitUnverifiable,
         }
     }
 }
@@ -75,6 +88,9 @@ pub struct RankedAccountUsage {
     pub quota: Vec<QuotaSnapshot>,
     /// The latest refresh probe for this account failed (set only by refresh).
     pub refresh_failed: bool,
+    /// Unit-tagged windows with provenance, active reservations, configured
+    /// limits and exhaustion warnings (additive to the fields above).
+    pub detail: AccountUsageDetail,
 }
 
 /// Per-provider multi-account usage summary.
@@ -87,6 +103,11 @@ pub struct ProviderAccountUsage {
     /// `Some` only in `Auto` mode when an eligible account exists.
     pub auto_selected_account_id: Option<String>,
     pub accounts: Vec<RankedAccountUsage>,
+    /// Cross-account totals grouped by unit; incomparable units are never
+    /// collapsed into one number.
+    pub totals_by_unit: Vec<UnitTotal>,
+    /// Every account's exhaustion warnings, most urgent accounts first.
+    pub warnings: Vec<ExhaustionWarning>,
 }
 
 /// Application data directory (non-secret documents and the usage ledger).
@@ -101,13 +122,16 @@ fn data_dir() -> Result<PathBuf> {
 
 /// Desktop observed-quota cache persisted to the secret-free `usage-ledger.json`
 /// so verified quota and 429 cooldowns survive restarts.
+///
+/// The very instance the relay records its live response-header observations
+/// into, so there is a single writer and an observation is durable on receipt.
 pub(crate) fn desktop_usage_cache() -> Arc<ObservedQuotaCache> {
     static CACHE: OnceLock<Arc<ObservedQuotaCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| {
-        Arc::new(match data_dir() {
-            Ok(dir) => ObservedQuotaCache::with_persistence(paths::usage_ledger_path(&dir)),
-            Err(_) => ObservedQuotaCache::new(),
-        })
+    Arc::clone(CACHE.get_or_init(|| match data_dir() {
+        Ok(dir) => {
+            quota_cache::shared_persistent_observed_quota_cache(paths::usage_ledger_path(&dir))
+        }
+        Err(_) => Arc::new(ObservedQuotaCache::new()),
     }))
 }
 
@@ -204,38 +228,45 @@ fn format_rfc3339(value: OffsetDateTime) -> Option<String> {
     value.format(&Rfc3339).ok()
 }
 
-/// Governing verified window for ranking: the snapshot closest to its limit.
+/// Governing verified window for ranking: the open window closest to its limit
+/// AFTER each window's own active holds are added, so a lower-consumption window
+/// with a large hold can be the binding one.
 fn candidate_for(
     account: &StoredAccountMetadata,
-    snapshots: &[QuotaSnapshot],
+    governing: Option<GoverningWindow<'_>>,
     throttled_until: Option<OffsetDateTime>,
 ) -> AccountCandidateUsage {
     let mut candidate = AccountCandidateUsage::unknown(account.id.clone());
     candidate.is_selected = account.is_selected;
     candidate.throttled_until = throttled_until;
-    if let Some(governing) = snapshots
-        .iter()
-        .filter(|snapshot| snapshot.utilization.is_finite())
-        .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
-    {
+    if let Some(governing) = governing {
         candidate.utilization = Some(governing.utilization);
-        candidate.window_label = governing.window_label.clone();
-        candidate.resets_at = governing.resets_at.as_deref().and_then(parse_rfc3339);
+        candidate.window_label = governing.snapshot.window_label.clone();
+        candidate.resets_at = governing
+            .snapshot
+            .resets_at
+            .as_deref()
+            .and_then(parse_rfc3339);
     }
     candidate
 }
 
-/// Build one provider's usage summary from verified cache contents. Pure with
-/// respect to the registry: callers pass the accounts and policy they read.
-pub(crate) fn provider_usage_from_cache(
+/// Build one provider's usage summary from verified cache contents, merging
+/// durable local consumption/reservations and enforcing per-account limits.
+/// Pure with respect to the registry: callers pass the accounts and policy they read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn provider_usage_with_accounting(
     provider_id: &str,
     accounts: &[StoredAccountMetadata],
     policy: &ProviderSelectionPolicy,
     cache: &ObservedQuotaCache,
+    usage: &AccountUsageLedger,
+    limits_for: &dyn Fn(&StoredAccountMetadata) -> AccountLimits,
     refresh_failed: &[String],
     now: OffsetDateTime,
 ) -> ProviderAccountUsage {
     let mut quotas: Vec<Vec<QuotaSnapshot>> = Vec::with_capacity(accounts.len());
+    let mut details: Vec<AccountUsageDetail> = Vec::with_capacity(accounts.len());
     let mut candidates = Vec::with_capacity(accounts.len());
     for account in accounts {
         let snapshots = cache.snapshots_for_account_incarnation_at(
@@ -250,7 +281,25 @@ pub(crate) fn provider_usage_from_cache(
             Some(account.account_incarnation.as_str()),
             now,
         );
-        candidates.push(candidate_for(account, &snapshots, throttled));
+        let limits = limits_for(account);
+        details.push(build_account_detail(&AccountDetailInput {
+            provider_id,
+            account_id: &account.id,
+            account_incarnation: &account.account_incarnation,
+            snapshots: &snapshots,
+            throttled_until: throttled,
+            ledger: usage,
+            limits,
+            now,
+        }));
+        let governing = usage.governing_window(
+            provider_id,
+            &account.id,
+            &account.account_incarnation,
+            &snapshots,
+            now,
+        );
+        candidates.push(candidate_for(account, governing, throttled).with_limits(&limits));
         quotas.push(snapshots);
     }
 
@@ -270,6 +319,7 @@ pub(crate) fn provider_usage_from_cache(
                 .position(|account| account.id == ranked_account.account_id)?;
             let account = accounts.get(position)?;
             let quota = quotas.get(position).cloned().unwrap_or_default();
+            let detail = details.get(position).cloned()?;
             Some(RankedAccountUsage {
                 account_id: account.id.clone(),
                 label: account.label.clone(),
@@ -283,8 +333,17 @@ pub(crate) fn provider_usage_from_cache(
                 throttled_until: ranked_account.throttled_until.and_then(format_rfc3339),
                 quota,
                 refresh_failed: refresh_failed.iter().any(|id| id == &account.id),
+                detail,
             })
         })
+        .collect::<Vec<_>>();
+    let totals = totals_by_unit(
+        rows.iter()
+            .map(|row| (row.account_id.as_str(), &row.detail)),
+    );
+    let warnings = rows
+        .iter()
+        .flat_map(|row| row.detail.warnings.iter().cloned())
         .collect();
 
     ProviderAccountUsage {
@@ -293,7 +352,43 @@ pub(crate) fn provider_usage_from_cache(
         pinned_account_id: policy.pinned_account_id.clone(),
         auto_selected_account_id: auto_selected,
         accounts: rows,
+        totals_by_unit: totals,
+        warnings,
     }
+}
+
+fn limits_of(
+    store: &AccountLimitsStore,
+    provider_id: &str,
+    account: &StoredAccountMetadata,
+) -> AccountLimits {
+    store.limits_for(provider_id, &account.id, &account.account_incarnation)
+}
+
+/// Operator limits for relay startup (fails closed on a malformed document).
+pub(crate) fn load_account_limits() -> Result<AccountLimitsStore> {
+    AccountLimitsStore::load(&data_dir()?)
+}
+
+/// Persist (or clear, when all three are `None`) the soft/hard thresholds and
+/// reserve floor of one complete account.
+pub(crate) fn set_limits_with(
+    registry: &StoredAccountRegistry,
+    data_dir: &Path,
+    provider_id: &str,
+    account_id: &str,
+    limits: AccountLimits,
+) -> Result<AccountLimits> {
+    adapter_for(provider_id)?;
+    let account = registry.complete(provider_id, account_id)?;
+    let mut store = AccountLimitsStore::load(data_dir)?;
+    store.set(
+        provider_id,
+        account_id,
+        &account.account_incarnation,
+        limits,
+    )?;
+    Ok(limits)
 }
 
 fn adapters_for(provider_id: Option<&str>) -> Result<Vec<Box<dyn ProviderAdapter>>> {
@@ -312,16 +407,20 @@ pub(crate) fn list_usage_with(
     now: OffsetDateTime,
 ) -> Result<Vec<ProviderAccountUsage>> {
     let policies = SelectionPolicyStore::load(data_dir)?;
+    let usage = AccountUsageLedger::load(&paths::account_usage_path(data_dir), now)?;
+    let limits = AccountLimitsStore::load(data_dir)?;
     adapters_for(provider_id)?
         .iter()
         .map(|adapter| {
             let accounts = registry.list_complete_accounts(adapter.id())?;
             let policy = policies.policy_for(adapter.id());
-            Ok(provider_usage_from_cache(
+            Ok(provider_usage_with_accounting(
                 adapter.id(),
                 &accounts,
                 &policy,
                 cache,
+                &usage,
+                &|account| limits_of(&limits, adapter.id(), account),
                 &[],
                 now,
             ))
@@ -340,6 +439,7 @@ pub(crate) fn refresh_usage_with(
     deadline_budget: Duration,
 ) -> Result<Vec<ProviderAccountUsage>> {
     let policies = SelectionPolicyStore::load(data_dir)?;
+    let limits = AccountLimitsStore::load(data_dir)?;
     let mut summaries = Vec::new();
     for adapter in adapters_for(provider_id)? {
         let accounts = registry.list_complete_accounts(adapter.id())?;
@@ -381,13 +481,17 @@ pub(crate) fn refresh_usage_with(
         }
         let accounts = registry.list_complete_accounts(adapter.id())?;
         let policy = policies.policy_for(adapter.id());
-        summaries.push(provider_usage_from_cache(
+        let now = OffsetDateTime::now_utc();
+        let usage = AccountUsageLedger::load(&paths::account_usage_path(data_dir), now)?;
+        summaries.push(provider_usage_with_accounting(
             adapter.id(),
             &accounts,
             &policy,
             cache,
+            &usage,
+            &|account| limits_of(&limits, adapter.id(), account),
             &failed,
-            OffsetDateTime::now_utc(),
+            now,
         ));
     }
     Ok(summaries)
@@ -572,6 +676,41 @@ pub async fn set_selection_policy(
     .map_err(|_| worker_failed("set selection policy"))?
 }
 
+/// Configure per-account soft/hard thresholds and a reserve floor (fractions of
+/// a provider window, `0.0..=1.0`). All `None` clears the account's limits. A
+/// running routed relay is updated in place, so a lowered ceiling applies to the
+/// very next request rather than after a relay restart.
+#[tauri::command]
+pub async fn set_account_limits(
+    provider_id: String,
+    account_id: String,
+    soft_threshold: Option<f64>,
+    hard_threshold: Option<f64>,
+    reserve_floor: Option<f64>,
+) -> Result<AccountLimits> {
+    let (limits, limits_dir) = tauri::async_runtime::spawn_blocking(move || {
+        let authority = in_process_authority()?;
+        let registry = authority.in_process_registry()?;
+        let data_dir = data_dir()?;
+        let limits = set_limits_with(
+            registry,
+            &data_dir,
+            &provider_id,
+            &account_id,
+            AccountLimits {
+                soft_threshold,
+                hard_threshold,
+                reserve_floor,
+            },
+        )?;
+        Ok::<_, Error>((limits, data_dir))
+    })
+    .await
+    .map_err(|_| worker_failed("set account limits"))??;
+    crate::relay::refresh_relay_account_limits(&limits_dir).await?;
+    Ok(limits)
+}
+
 fn worker_failed(what: &str) -> Error {
     Error::ConfigRead {
         provider: "selection-policy".to_owned(),
@@ -749,6 +888,228 @@ mod tests {
         let throttled = &gemini.accounts[3];
         assert_eq!(throttled.eligibility, AccountEligibilityWire::Throttled);
         assert!(throttled.throttled_until.is_some());
+    }
+
+    #[test]
+    fn list_usage_enforces_limits_and_reports_local_usage_totals_by_unit() {
+        use coding_agent_manager_core::account_usage::{
+            Measurement, UsageRecorder, UsageUnit, WindowRef,
+        };
+
+        let fx = fixture(&["a", "b", "c"]);
+        let cache = ObservedQuotaCache::new();
+        let (inc_a, inc_b) = (incarnation(&fx, "a"), incarnation(&fx, "b"));
+        cache.record_all_for_incarnation(
+            "gemini-cli",
+            Some(&inc_a),
+            [snapshot("a", &inc_a, 0.92, Duration::from_secs(3_600))],
+        );
+        cache.record_all_for_incarnation(
+            "gemini-cli",
+            Some(&inc_b),
+            [snapshot("b", &inc_b, 0.40, Duration::from_secs(3_600))],
+        );
+
+        // Operator limits: account `a` keeps a 10% reserve floor.
+        set_limits_with(
+            &fx.registry,
+            fx.dir.path(),
+            "gemini-cli",
+            "a",
+            AccountLimits {
+                soft_threshold: Some(0.5),
+                hard_threshold: None,
+                reserve_floor: Some(0.1),
+            },
+        )
+        .expect("set limits");
+        assert!(set_limits_with(
+            &fx.registry,
+            fx.dir.path(),
+            "gemini-cli",
+            "ghost",
+            AccountLimits::default(),
+        )
+        .is_err());
+
+        // Durable local consumption in different units, plus an active hold.
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let recorder = UsageRecorder::new(fx.dir.path());
+        let window = |account: &'static str, inc: &'static str| WindowRef {
+            provider_id: "gemini-cli",
+            account_id: account,
+            account_incarnation: inc,
+            window_label: "5h",
+            resets_at_unix: Some(now_unix + 3_600),
+        };
+        let inc_a_static: &'static str = Box::leak(inc_a.clone().into_boxed_str());
+        let inc_b_static: &'static str = Box::leak(inc_b.clone().into_boxed_str());
+        let observed = |window: &WindowRef<'_>, unit, amount, requests| {
+            recorder
+                .record_attributed(
+                    window,
+                    unit,
+                    "ws-test",
+                    amount,
+                    requests,
+                    Measurement::Observed,
+                    now_unix,
+                )
+                .expect("record usage")
+        };
+        observed(&window("a", inc_a_static), UsageUnit::Tokens, 900.0, 3);
+        observed(&window("b", inc_b_static), UsageUnit::Tokens, 100.0, 1);
+        observed(&window("b", inc_b_static), UsageUnit::Usd, 0.5, 1);
+        recorder
+            .reserve(
+                &[window("b", inc_b_static)],
+                UsageUnit::Tokens,
+                "run-1",
+                50.0,
+                now_unix,
+                600,
+            )
+            .expect("reserve");
+
+        let usages = list_usage_with(
+            &fx.registry,
+            fx.dir.path(),
+            &cache,
+            Some("gemini-cli"),
+            OffsetDateTime::now_utc(),
+        )
+        .expect("list usage");
+        let gemini = gemini_usage(usages);
+        assert_eq!(gemini.auto_selected_account_id.as_deref(), Some("b"));
+
+        let capped = gemini
+            .accounts
+            .iter()
+            .find(|account| account.account_id == "a")
+            .expect("a");
+        assert_eq!(capped.eligibility, AccountEligibilityWire::LimitReached);
+        assert_eq!(
+            capped.detail.limit_state,
+            coding_agent_manager_core::account_limits::LimitState::ReserveFloorReached
+        );
+        let warning = capped.detail.warnings.first().expect("warning");
+        assert!(
+            warning.message.contains("gemini-cli")
+                && warning.message.contains("`a`")
+                && warning.message.contains("5h")
+                && warning.resets_at.is_some(),
+            "{}",
+            warning.message
+        );
+        assert_eq!(gemini.warnings.len(), 1);
+
+        let silent = gemini
+            .accounts
+            .iter()
+            .find(|account| account.account_id == "c")
+            .expect("c");
+        assert!(silent.detail.windows.is_empty(), "no signal, no numbers");
+
+        let totals = &gemini.totals_by_unit;
+        let total = |unit| totals.iter().find(|t| t.unit == unit).expect("unit");
+        assert_eq!(total(UsageUnit::Tokens).consumed, Some(1_000.0));
+        assert_eq!(total(UsageUnit::Tokens).reserved, Some(50.0));
+        assert_eq!(total(UsageUnit::Usd).consumed, Some(0.5));
+        assert_eq!(total(UsageUnit::BasisPoints).consumed, Some(13_200.0));
+        // The account with no usage rows is an explicit unknown group, never
+        // omitted and never folded into a numeric bucket.
+        assert_eq!(total(UsageUnit::Unknown).accounts, 1);
+        assert_eq!(total(UsageUnit::Unknown).consumed, None);
+        assert_eq!(totals.len(), 4);
+
+        // Wire shape consumed by the UI.
+        let wire = serde_json::to_value(&gemini).expect("wire");
+        assert_eq!(wire["accounts"][0]["detail"]["limitState"], "unconfigured");
+        assert!(wire["totalsByUnit"].is_array());
+        assert_eq!(
+            serde_json::to_value(capped.eligibility).expect("eligibility"),
+            "limit-reached"
+        );
+    }
+
+    #[test]
+    fn a_hold_on_the_lower_window_makes_it_govern_before_the_governing_window_is_chosen() {
+        use coding_agent_manager_core::account_limits::LimitState;
+        use coding_agent_manager_core::account_usage::{UsageRecorder, UsageUnit, WindowRef};
+
+        let fx = fixture(&["a"]);
+        let cache = ObservedQuotaCache::new();
+        let inc = incarnation(&fx, "a");
+        // 83% daily window and 80% weekly window, no cooldown, 90% hard ceiling.
+        let with_label = |label: &str, utilization: f32| QuotaSnapshot {
+            window_label: Some(label.to_owned()),
+            ..snapshot("a", &inc, utilization, Duration::from_secs(3_600))
+        };
+        cache.record_all_for_incarnation(
+            "gemini-cli",
+            Some(&inc),
+            [with_label("1d", 0.83), with_label("7d", 0.80)],
+        );
+        set_limits_with(
+            &fx.registry,
+            fx.dir.path(),
+            "gemini-cli",
+            "a",
+            AccountLimits {
+                soft_threshold: None,
+                hard_threshold: Some(0.9),
+                reserve_floor: None,
+            },
+        )
+        .expect("set limits");
+        let state = |_: ()| {
+            let gemini = gemini_usage(
+                list_usage_with(
+                    &fx.registry,
+                    fx.dir.path(),
+                    &cache,
+                    Some("gemini-cli"),
+                    OffsetDateTime::now_utc(),
+                )
+                .expect("list usage"),
+            );
+            assert_eq!(gemini.accounts.len(), 1);
+            let row = gemini.accounts.into_iter().next().expect("row");
+            assert!(row.throttled_until.is_none(), "no cooldown is active");
+            row
+        };
+        let before = state(());
+        assert_eq!(before.eligibility, AccountEligibilityWire::Eligible);
+        assert_eq!(before.detail.limit_state, LimitState::Within);
+
+        // A 15-point hold on the weekly window: 80% + 15 points = 95% >= 90%,
+        // although the raw governing (daily) window is only 83%.
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let weekly = WindowRef {
+            provider_id: "gemini-cli",
+            account_id: "a",
+            account_incarnation: &inc,
+            window_label: "7d",
+            resets_at_unix: Some(now_unix + 3_600),
+        };
+        assert_eq!(
+            UsageRecorder::new(fx.dir.path())
+                .reserve(
+                    std::slice::from_ref(&weekly),
+                    UsageUnit::BasisPoints,
+                    "run-weekly",
+                    1_500.0,
+                    now_unix,
+                    600,
+                )
+                .expect("reserve"),
+            1
+        );
+        let after = state(());
+        assert_eq!(after.eligibility, AccountEligibilityWire::LimitReached);
+        assert_eq!(after.detail.limit_state, LimitState::HardReached);
+        let governing = after.detail.warnings.first().expect("warning");
+        assert!(governing.message.contains("7d"), "{}", governing.message);
     }
 
     #[test]

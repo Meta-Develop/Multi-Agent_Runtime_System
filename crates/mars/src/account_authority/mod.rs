@@ -408,17 +408,6 @@ impl FrozenGrokSelectedBinding {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn matches_selected_binding(
-        &self,
-        binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
-    ) -> bool {
-        self.provider_id == binding.provider_id
-            && self.account_id == binding.account_id
-            && self.account_incarnation == binding.account_incarnation
-            && self.selection_revision == binding.selection_revision
-    }
-
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn matches_selection_evidence(
         &self,
@@ -470,17 +459,6 @@ impl FrozenGeminiSelectedBinding {
             account_incarnation: self.account_incarnation.clone(),
             selection_revision: self.selection_revision,
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn matches_selected_binding(
-        &self,
-        binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
-    ) -> bool {
-        self.provider_id == binding.provider_id
-            && self.account_id == binding.account_id
-            && self.account_incarnation == binding.account_incarnation
-            && self.selection_revision == binding.selection_revision
     }
 
     pub(crate) fn matches_selection_evidence(
@@ -535,7 +513,7 @@ pub(crate) struct FrozenManagedHomeSelectedBinding {
 }
 
 impl FrozenManagedHomeSelectedBinding {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn from_selected_binding(
         authority_id: Option<String>,
         binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
@@ -550,6 +528,209 @@ impl FrozenManagedHomeSelectedBinding {
             selection_revision: binding.selection_revision,
             managed_home,
         }
+    }
+}
+
+/// Insert `frozen` for `key` unless a binding already exists, under the
+/// provider's own binding mutex, and return the binding that won.
+#[cfg(target_os = "linux")]
+fn insert_if_absent<K: Ord, T: Clone>(slots: &Mutex<BTreeMap<K, T>>, key: K, frozen: T) -> T {
+    slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key)
+        .or_insert(frozen)
+        .clone()
+}
+
+/// Discovery-time recording of one observed account for `run_id`, strictly
+/// INSERT-ONLY: the binding is inserted with `entry().or_insert()` inside the
+/// provider's own binding mutex, so a concurrent discovery can never replace
+/// or clear a binding another one inserted first (explicit cleanup stays with
+/// the `admit_*` primitives). Returns the run's binding after insertion (the
+/// winner) with its recorded authority ID, for the caller's full winner check;
+/// `None` for a provider without per-run account bindings or a Codex run
+/// already admitted without a selected account.
+#[cfg(target_os = "linux")]
+pub(crate) fn insert_observed_run_account_binding(
+    run_id: &str,
+    provider_id: &str,
+    authority_id: Option<String>,
+    binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    authority_socket: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+) -> Option<(
+    coding_agent_manager_lib::account_authority::SelectedAccountBinding,
+    Option<String>,
+)> {
+    if binding.provider_id != provider_id {
+        return None;
+    }
+    let socket = authority_socket.map(std::path::PathBuf::from);
+    let run = run_id.to_string();
+    match provider_id {
+        CODEX_CLI_PROVIDER_ID => {
+            let authority_id = authority_id?;
+            let frozen = CodexRunAccountBinding::Selected(FrozenCodexSelectedBinding {
+                authority_socket: socket,
+                authority_id,
+                provider_id: binding.provider_id.clone(),
+                account_id: binding.account_id.clone(),
+                account_incarnation: binding.account_incarnation.clone(),
+                selection_revision: binding.selection_revision,
+            });
+            match insert_if_absent(&CODEX_RUN_ACCOUNT_BINDINGS, run, frozen) {
+                CodexRunAccountBinding::Selected(winner) => {
+                    Some((winner.to_selected_binding(), Some(winner.authority_id)))
+                }
+                _ => None,
+            }
+        }
+        GROK_CLI_PROVIDER_ID => {
+            let mut frozen =
+                FrozenGrokSelectedBinding::from_selected_binding(authority_id, binding);
+            frozen.authority_socket = socket;
+            let winner = insert_if_absent(&GROK_RUN_ACCOUNT_BINDINGS, run, frozen);
+            freeze_observed_grok_selection(Some(winner.clone()));
+            Some((winner.to_selected_binding(), winner.authority_id))
+        }
+        CLAUDE_CODE_PROVIDER_ID => {
+            let mut frozen =
+                FrozenClaudeSelectedBinding::from_selected_binding(authority_id, binding);
+            frozen.authority_socket = socket;
+            let winner = insert_if_absent(&CLAUDE_RUN_ACCOUNT_BINDINGS, run, frozen);
+            Some((winner.to_selected_binding(), winner.authority_id))
+        }
+        GEMINI_CLI_PROVIDER_ID => {
+            let mut frozen =
+                FrozenGeminiSelectedBinding::from_selected_binding(authority_id, binding);
+            frozen.authority_socket = socket;
+            let winner = insert_if_absent(&GEMINI_RUN_ACCOUNT_BINDINGS, run, frozen);
+            Some((winner.to_selected_binding(), winner.authority_id))
+        }
+        CURSOR_PROVIDER_ID => {
+            let mut frozen =
+                FrozenCursorSelectedBinding::from_selected_binding(authority_id, binding);
+            frozen.authority_socket = socket;
+            let winner = insert_if_absent(&CURSOR_RUN_ACCOUNT_BINDINGS, run, frozen);
+            Some((winner.to_selected_binding(), winner.authority_id))
+        }
+        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+            let managed_home = data_dir
+                .and_then(|data_dir| managed_home::resolve_managed_home(data_dir, binding).ok());
+            let mut frozen = FrozenManagedHomeSelectedBinding::from_selected_binding(
+                authority_id,
+                binding,
+                managed_home,
+            );
+            frozen.authority_socket = socket;
+            let key = (provider_id.to_string(), run);
+            let winner = insert_if_absent(&MANAGED_HOME_RUN_ACCOUNT_BINDINGS, key, frozen);
+            Some((
+                coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+                    provider_id: winner.provider_id,
+                    account_id: winner.account_id,
+                    account_incarnation: winner.account_incarnation,
+                    selection_revision: winner.selection_revision,
+                },
+                winner.authority_id,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The execution authority ID recorded with the account binding `run_id`
+/// froze for `provider_id`; exact re-observation must match it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn frozen_run_authority_id(provider_id: &str, run_id: &str) -> Option<String> {
+    match provider_id {
+        // `CODEX_CLI_PROVIDER_ID` (Linux-only constant).
+        "codex-cli" => match codex_run_account_binding(run_id)? {
+            CodexRunAccountBinding::Selected(frozen) => Some(frozen.authority_id),
+            _ => None,
+        },
+        GROK_CLI_PROVIDER_ID => grok_run_account_binding(run_id)?.authority_id,
+        CLAUDE_CODE_PROVIDER_ID => claude_run_account_binding(run_id)?.authority_id,
+        GEMINI_CLI_PROVIDER_ID => gemini_run_account_binding(run_id)?.authority_id,
+        CURSOR_PROVIDER_ID => cursor_run_account_binding(run_id)?.authority_id,
+        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+            managed_home_run_account_binding(provider_id, run_id)?.authority_id
+        }
+        _ => None,
+    }
+}
+
+/// The exact selected account binding `run_id` froze for `provider_id`: the
+/// account a later discovery or lens must re-observe (never the provider's
+/// current default). Codex local-auth and missing states name no account.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn frozen_run_selected_binding(
+    provider_id: &str,
+    run_id: &str,
+) -> Option<coding_agent_manager_lib::account_authority::SelectedAccountBinding> {
+    let binding = |provider: String, account: String, incarnation: String, revision: u64| {
+        coding_agent_manager_lib::account_authority::SelectedAccountBinding {
+            provider_id: provider,
+            account_id: account,
+            account_incarnation: incarnation,
+            selection_revision: revision,
+        }
+    };
+    match provider_id {
+        // `CODEX_CLI_PROVIDER_ID` (Linux-only constant).
+        "codex-cli" => match codex_run_account_binding(run_id)? {
+            CodexRunAccountBinding::Selected(frozen) => Some(binding(
+                frozen.provider_id,
+                frozen.account_id,
+                frozen.account_incarnation,
+                frozen.selection_revision,
+            )),
+            _ => None,
+        },
+        GROK_CLI_PROVIDER_ID => grok_run_account_binding(run_id).map(|frozen| {
+            binding(
+                frozen.provider_id,
+                frozen.account_id,
+                frozen.account_incarnation,
+                frozen.selection_revision,
+            )
+        }),
+        CLAUDE_CODE_PROVIDER_ID => claude_run_account_binding(run_id).map(|frozen| {
+            binding(
+                frozen.provider_id,
+                frozen.account_id,
+                frozen.account_incarnation,
+                frozen.selection_revision,
+            )
+        }),
+        GEMINI_CLI_PROVIDER_ID => gemini_run_account_binding(run_id).map(|frozen| {
+            binding(
+                frozen.provider_id,
+                frozen.account_id,
+                frozen.account_incarnation,
+                frozen.selection_revision,
+            )
+        }),
+        CURSOR_PROVIDER_ID => cursor_run_account_binding(run_id).map(|frozen| {
+            binding(
+                frozen.provider_id,
+                frozen.account_id,
+                frozen.account_incarnation,
+                frozen.selection_revision,
+            )
+        }),
+        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+            managed_home_run_account_binding(provider_id, run_id).map(|frozen| {
+                binding(
+                    frozen.provider_id,
+                    frozen.account_id,
+                    frozen.account_incarnation,
+                    frozen.selection_revision,
+                )
+            })
+        }
+        _ => None,
     }
 }
 
@@ -569,7 +750,7 @@ static MANAGED_HOME_RUN_ACCOUNT_BINDINGS: Mutex<
 > = Mutex::new(BTreeMap::new());
 
 /// Admit or clear the immutable managed-home binding of one provider for a run.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn admit_managed_home_run_account_binding(
     provider_id: &str,
     run_id: &str,
@@ -606,8 +787,7 @@ pub(crate) fn managed_home_run_account_binding(
 /// Record or clear the Vibe / Antigravity binding admitted from selector
 /// observation for one run, resolving the account's isolated managed home from
 /// the registry under `data_dir` (matching incarnation, `Complete` only).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn record_observed_managed_home_selection(
     run_id: Option<&str>,
     provider_id: &str,
@@ -636,54 +816,7 @@ pub(crate) fn record_observed_managed_home_selection(
     frozen
 }
 
-/// Record or clear the Grok binding admitted from selector observation for one run.
-#[cfg(target_os = "linux")]
-pub(crate) fn record_observed_grok_selection(
-    run_id: Option<&str>,
-    provider_id: &str,
-    authority_id: Option<String>,
-    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
-    authority_socket: Option<&std::path::Path>,
-) -> Option<FrozenGrokSelectedBinding> {
-    if provider_id != GROK_CLI_PROVIDER_ID {
-        return None;
-    }
-    let frozen = binding.map(|binding| {
-        let mut frozen = FrozenGrokSelectedBinding::from_selected_binding(authority_id, binding);
-        frozen.authority_socket = authority_socket.map(Into::into);
-        frozen
-    });
-    freeze_observed_grok_selection(frozen.clone());
-    if let Some(run_id) = run_id {
-        admit_grok_run_account_binding(run_id, frozen.clone());
-    }
-    frozen
-}
-
-/// Record or clear the Claude binding admitted from selector observation for one run.
-#[cfg(target_os = "linux")]
-pub(crate) fn record_observed_claude_selection(
-    run_id: Option<&str>,
-    provider_id: &str,
-    authority_id: Option<String>,
-    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
-    authority_socket: Option<&std::path::Path>,
-) -> Option<FrozenClaudeSelectedBinding> {
-    if provider_id != CLAUDE_CODE_PROVIDER_ID {
-        return None;
-    }
-    let frozen = binding.map(|binding| {
-        let mut frozen = FrozenClaudeSelectedBinding::from_selected_binding(authority_id, binding);
-        frozen.authority_socket = authority_socket.map(Into::into);
-        frozen
-    });
-    if let Some(run_id) = run_id {
-        admit_claude_run_account_binding(run_id, frozen.clone());
-    }
-    frozen
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn admit_claude_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenClaudeSelectedBinding>,
@@ -726,33 +859,11 @@ pub(crate) fn require_carried_claude_launch_binding(
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn record_observed_gemini_selection(
-    run_id: Option<&str>,
-    provider_id: &str,
-    authority_id: Option<String>,
-    binding: Option<&coding_agent_manager_lib::account_authority::SelectedAccountBinding>,
-    authority_socket: Option<&std::path::Path>,
-) -> Option<FrozenGeminiSelectedBinding> {
-    if provider_id != GEMINI_CLI_PROVIDER_ID {
-        return None;
-    }
-    let frozen = binding.map(|binding| {
-        let mut frozen = FrozenGeminiSelectedBinding::from_selected_binding(authority_id, binding);
-        frozen.authority_socket = authority_socket.map(Into::into);
-        frozen
-    });
-    if let Some(run_id) = run_id {
-        admit_gemini_run_account_binding(run_id, frozen.clone());
-    }
-    frozen
-}
-
 /// Admit or clear the immutable Grok binding for one supervisor run id.
 ///
 /// Clearing another run id cannot drop this run's evidence. Multiple reads clone the
 /// same admitted binding. Launch still copies the value onto the run/launch contract.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn admit_grok_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenGrokSelectedBinding>,
@@ -781,7 +892,7 @@ pub(crate) fn grok_run_account_binding(run_id: &str) -> Option<FrozenGrokSelecte
         .cloned()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn admit_gemini_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenGeminiSelectedBinding>,
@@ -829,7 +940,7 @@ pub(crate) fn record_observed_cursor_selection(
     record_observed_cursor_selection_from_source(run_id, provider_id, authority_id, binding, None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn record_observed_cursor_selection_from_source(
     run_id: Option<&str>,
     provider_id: &str,
@@ -1139,6 +1250,82 @@ mod run_binding_tests {
         admit_gemini_run_account_binding(RUN_B, None);
         assert_eq!(gemini_run_account_binding(RUN_A), Some(binding_a));
         admit_gemini_run_account_binding(RUN_A, None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod insert_only_recording_tests {
+    use super::*;
+    use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+    fn binding(provider: &str, account: &str, revision: u64) -> SelectedAccountBinding {
+        SelectedAccountBinding {
+            provider_id: provider.to_string(),
+            account_id: account.to_string(),
+            account_incarnation: "0123456789abcdef0123456789abcdef".to_string(),
+            selection_revision: revision,
+        }
+    }
+
+    #[test]
+    fn concurrent_discoveries_insert_exactly_one_winner_per_provider() {
+        for provider in [
+            CODEX_CLI_PROVIDER_ID,
+            GROK_CLI_PROVIDER_ID,
+            CLAUDE_CODE_PROVIDER_ID,
+            GEMINI_CLI_PROVIDER_ID,
+            CURSOR_PROVIDER_ID,
+            VIBE_CLI_PROVIDER_ID,
+            ANTIGRAVITY_CLI_PROVIDER_ID,
+        ] {
+            let run = format!("insert-only-{provider}");
+            let winners: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8_u64)
+                    .map(|index| {
+                        let run = run.as_str();
+                        scope.spawn(move || {
+                            insert_observed_run_account_binding(
+                                run,
+                                provider,
+                                Some(format!("authority-{}", index % 2)),
+                                &binding(provider, &format!("acct-{index}"), index),
+                                None,
+                                None,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("recorder thread"))
+                    .collect()
+            });
+            let first = winners[0].clone().expect("a winner is recorded");
+            assert!(
+                winners.iter().all(|winner| winner.as_ref() == Some(&first)),
+                "{provider}: every discovery observes the same single winner"
+            );
+            // A later observation of the same account at another selection
+            // revision or authority neither replaces the winner nor passes the
+            // caller's complete winner comparison.
+            let mut drifted = first.0.clone();
+            drifted.selection_revision += 100;
+            let after = insert_observed_run_account_binding(
+                &run,
+                provider,
+                Some("authority-replacement".to_string()),
+                &drifted,
+                None,
+                None,
+            );
+            assert_eq!(after.as_ref(), Some(&first), "{provider}");
+            assert_ne!(after, Some((drifted, Some("authority-replacement".into()))));
+            assert_eq!(
+                frozen_run_selected_binding(provider, &run),
+                Some(first.0.clone())
+            );
+            assert_eq!(frozen_run_authority_id(provider, &run), first.1);
+        }
     }
 }
 

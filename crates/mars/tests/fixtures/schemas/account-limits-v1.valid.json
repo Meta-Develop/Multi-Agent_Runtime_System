@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "limits": [
+    {
+      "providerId": "codex-cli",
+      "accountId": "acct-1",
+      "accountIncarnation": "0123456789abcdef0123456789abcdef",
+      "softThreshold": 0.6,
+      "hardThreshold": 0.9,
+      "reserveFloor": 0.05
+    }
+  ],
+  "integrity": "hmac-sha256-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}

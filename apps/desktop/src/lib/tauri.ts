@@ -1,5 +1,6 @@
 import { invoke as nativeInvoke } from '@tauri-apps/api/core'
 import type {
+  AccountLimits,
   AccountObserveRequest,
   AccountObserveResult,
   AccountSelectionMode,
@@ -203,6 +204,21 @@ export function setSelectionPolicy(
       ? { providerId, mode, pinnedAccountId }
       : { providerId, mode },
   )
+}
+
+/** Configure per-account soft/hard thresholds and reserve floor; all omitted clears them. */
+export function setAccountLimits(
+  providerId: string,
+  accountId: string,
+  limits: AccountLimits,
+): Promise<AccountLimits> {
+  return invoke<AccountLimits>('set_account_limits', {
+    providerId,
+    accountId,
+    softThreshold: limits.softThreshold ?? null,
+    hardThreshold: limits.hardThreshold ?? null,
+    reserveFloor: limits.reserveFloor ?? null,
+  })
 }
 
 export function listRouteRules(): Promise<RouteRule[]> {

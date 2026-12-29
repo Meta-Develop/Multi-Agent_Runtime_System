@@ -75,26 +75,24 @@ pub(crate) fn acquire_codex_launch_authority(
 ) -> Result<CodexLaunchAuthority> {
     let socket_path = cam_socket_for_frozen_selection(frozen.authority_socket.as_deref())?;
     let registry = execution_registry()?;
-    // Multi-account `Auto` accepts any complete account of the frozen
-    // incarnation; `Pinned` and single-account providers stay strict.
-    let frozen = &reconcile_frozen(&registry, frozen)?;
+    // The ORIGINAL frozen binding reaches both the socket and the registry
+    // checks, so a provider revision change after selection is refused.
+    validate_frozen_launch(&registry, frozen)?;
     if let Some(path) = &socket_path {
         revalidate_socket(path, frozen)?;
     }
     finish_codex_launch_authority(&registry, frozen, socket_path, admission)
 }
 
-fn reconcile_frozen(
+fn validate_frozen_launch(
     registry: &StoredAccountRegistry,
     frozen: &FrozenCodexSelectedBinding,
-) -> Result<FrozenCodexSelectedBinding> {
-    let mut refreshed = frozen.clone();
-    refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
+) -> Result<()> {
+    super::auto_selection::validate_frozen_launch(
         registry,
         &frozen.to_selected_binding(),
         Some(frozen.authority_id.as_str()),
-    )?;
-    Ok(refreshed)
+    )
 }
 
 fn execution_registry() -> Result<StoredAccountRegistry> {
@@ -117,22 +115,26 @@ fn adapter_for_registry(registry: &StoredAccountRegistry) -> Result<CodexCliAdap
 }
 
 fn revalidate_socket(path: &Path, frozen: &FrozenCodexSelectedBinding) -> Result<()> {
-    let (authority_id, binding) =
-        super::selected_binding_via_authority_socket(path, CODEX_CLI_PROVIDER_ID)
-            .context("failed to revalidate selected Codex authority socket")?
-            .context("selected Codex authority has no complete account")?;
-    if authority_id != frozen.authority_id || binding != frozen.to_selected_binding() {
-        return Err(anyhow!(
-            "selected Codex socket authority or selection changed"
-        ));
-    }
-    Ok(())
+    super::socket_client::revalidate_frozen_launch_via_socket(
+        path,
+        &frozen.to_selected_binding(),
+        Some(frozen.authority_id.as_str()),
+    )
+    .context("selected Codex socket authority or selection changed")
 }
 
+/// Lease the exact binding a frozen Codex launch froze. The execution
+/// authority identity is checked first; the provider selection revision, the
+/// selection policy, the complete-account count and the exact incarnation are
+/// then validated atomically by [`StoredAccountRegistry::acquire_launch_use`]
+/// under the same registry lock that takes the lease. That admits a
+/// multi-account `Auto` winner even when no default account is selected, while
+/// legacy single-account and `Pinned` providers stay strictly bound to the
+/// selected account.
 fn require_registry_binding(
     registry: &StoredAccountRegistry,
     frozen: &FrozenCodexSelectedBinding,
-) -> Result<SelectedAccountBinding> {
+) -> Result<(SelectedAccountBinding, SelectedUseLease)> {
     if frozen.provider_id != CODEX_CLI_PROVIDER_ID
         || frozen.authority_id != authority_id_for(registry.metadata_path())
     {
@@ -140,16 +142,11 @@ fn require_registry_binding(
             "selected Codex execution authority does not match its frozen binding"
         ));
     }
-    let current = registry
-        .selected_binding(CODEX_CLI_PROVIDER_ID)
-        .context("failed to read selected Codex registry binding")?
-        .context("selected Codex registry has no complete account")?;
-    if current != frozen.to_selected_binding() {
-        return Err(anyhow!(
-            "selected Codex account incarnation or selection revision changed"
-        ));
-    }
-    Ok(current)
+    let binding = frozen.to_selected_binding();
+    let lease = registry.acquire_launch_use(&binding).map_err(|error| {
+        anyhow!("selected Codex account incarnation or selection revision changed: {error}")
+    })?;
+    Ok((binding, lease))
 }
 
 fn finish_codex_launch_authority(
@@ -158,10 +155,7 @@ fn finish_codex_launch_authority(
     socket_path: Option<PathBuf>,
     admission: Option<LaunchAdmission<'_>>,
 ) -> Result<CodexLaunchAuthority> {
-    let binding = require_registry_binding(registry, frozen)?;
-    let lease = registry
-        .acquire_selected_use(&binding)
-        .context("failed to acquire selected Codex account use lease")?;
+    let (binding, lease) = require_registry_binding(registry, frozen)?;
     let (launch, managed_codex_home) = SelectedLaunch::prepare(
         registry,
         &adapter_for_registry(registry)?,
@@ -285,6 +279,22 @@ mod tests {
         StoredAccountRegistry,
         FrozenCodexSelectedBinding,
     ) {
+        let (root, registry) = unselected_fixture();
+        let binding = registry
+            .select_complete_revision(CODEX_CLI_PROVIDER_ID, "work", None)
+            .unwrap();
+        let frozen = FrozenCodexSelectedBinding {
+            authority_socket: None,
+            authority_id: authority_id_for(registry.metadata_path()),
+            provider_id: binding.provider_id,
+            account_id: binding.account_id,
+            account_incarnation: binding.account_incarnation,
+            selection_revision: binding.selection_revision,
+        };
+        (root, registry, frozen)
+    }
+
+    fn unselected_fixture() -> (tempfile::TempDir, StoredAccountRegistry) {
         let root = tempfile::tempdir().unwrap();
         let registry = StoredAccountRegistry::new(stored_accounts_path(root.path()));
         for account in ["work", "personal"] {
@@ -312,18 +322,53 @@ mod tests {
                 .complete_add(CODEX_CLI_PROVIDER_ID, account)
                 .unwrap();
         }
-        let binding = registry
-            .select_complete_revision(CODEX_CLI_PROVIDER_ID, "work", None)
+        (root, registry)
+    }
+
+    #[test]
+    fn codex_launch_admits_a_multi_account_auto_winner_with_no_default_selected() {
+        let _socket =
+            super::super::authority_socket_config::CamAuthoritySocketTestGuard::install(None);
+        let (_root, registry) = unselected_fixture();
+        assert!(registry
+            .selected_binding(CODEX_CLI_PROVIDER_ID)
+            .unwrap()
+            .is_none());
+        let personal = registry
+            .complete(CODEX_CLI_PROVIDER_ID, "personal")
             .unwrap();
+        let revision = registry.selection_revision(CODEX_CLI_PROVIDER_ID).unwrap();
         let frozen = FrozenCodexSelectedBinding {
             authority_socket: None,
             authority_id: authority_id_for(registry.metadata_path()),
-            provider_id: binding.provider_id,
-            account_id: binding.account_id,
-            account_incarnation: binding.account_incarnation,
-            selection_revision: binding.selection_revision,
+            provider_id: CODEX_CLI_PROVIDER_ID.to_owned(),
+            account_id: personal.id,
+            account_incarnation: personal.account_incarnation,
+            selection_revision: revision,
         };
-        (root, registry, frozen)
+        validate_frozen_launch(&registry, &frozen).unwrap();
+        let authority = finish_codex_launch_authority(&registry, &frozen, None, None).unwrap();
+        assert_eq!(authority.selection_evidence().account_id, "personal");
+        assert!(
+            registry
+                .selected_binding(CODEX_CLI_PROVIDER_ID)
+                .unwrap()
+                .is_none(),
+            "the launch never promotes the frozen winner to the default"
+        );
+        assert_eq!(
+            registry.selection_revision(CODEX_CLI_PROVIDER_ID).unwrap(),
+            revision
+        );
+        drop(authority);
+        // A Pinned provider stays strictly bound to its selected account.
+        coding_agent_manager_lib::account_selection::SelectionPolicyStore::load(
+            registry.metadata_path().parent().unwrap(),
+        )
+        .unwrap()
+        .set_pinned(CODEX_CLI_PROVIDER_ID, "personal")
+        .unwrap();
+        assert!(require_registry_binding(&registry, &frozen).is_err());
     }
 
     #[test]
@@ -343,6 +388,46 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn codex_launch_leases_a_non_selected_sibling_without_promoting_it() {
+        let _socket =
+            super::super::authority_socket_config::CamAuthoritySocketTestGuard::install(None);
+        let (_root, registry, work) = selected_fixture();
+        let personal = registry
+            .complete(CODEX_CLI_PROVIDER_ID, "personal")
+            .unwrap();
+        let sibling = FrozenCodexSelectedBinding {
+            account_id: personal.id,
+            account_incarnation: personal.account_incarnation,
+            ..work.clone()
+        };
+        validate_frozen_launch(&registry, &sibling).unwrap();
+        let authority = finish_codex_launch_authority(&registry, &sibling, None, None).unwrap();
+        assert_eq!(authority.selection_evidence().account_id, "personal");
+        authority.verify_binding_unchanged().unwrap();
+        let selected = registry
+            .selected_binding(CODEX_CLI_PROVIDER_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.account_id, "work", "the default is not promoted");
+        assert_eq!(
+            selected.selection_revision, sibling.selection_revision,
+            "the launch must not bump the provider selection revision"
+        );
+        // The run's frozen revision still matches, so a later live lens
+        // re-observation of the sibling passes its full binding check.
+        assert_eq!(
+            registry.selection_revision(CODEX_CLI_PROVIDER_ID).unwrap(),
+            sibling.selection_revision
+        );
+        // A genuine external revision change is still refused.
+        registry
+            .select_complete_revision(CODEX_CLI_PROVIDER_ID, "personal", None)
+            .unwrap();
+        assert!(validate_frozen_launch(&registry, &sibling).is_err());
+        assert!(require_registry_binding(&registry, &sibling).is_err());
     }
 
     #[test]

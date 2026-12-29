@@ -366,6 +366,8 @@ pub fn select_critical_independent_auditor_with_cli_version(
             observation_source: None,
             admission_provenance:
                 "the inbox launch adapter admits one non-interactive read-only auditor".to_string(),
+            limit_closed: false,
+            soft_reached: false,
             failover_provenance: None,
         }],
         quota_source: None,

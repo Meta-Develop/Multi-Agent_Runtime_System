@@ -206,6 +206,34 @@ impl StoredAccountRegistry {
         validate_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
         remove_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
     ) -> Result<String> {
+        self.delete_hybrid_cleanup_then_commit(
+            provider_id,
+            account_id,
+            expected_incarnation,
+            validate_material,
+            |_| Ok(()),
+            remove_material,
+        )
+    }
+
+    /// [`Self::delete_hybrid_under_lock`] with a `cleanup` step for the account's
+    /// derived state (pin, limits, usage, receipts, durable ledger invalidation).
+    ///
+    /// Under the registry lock the account must exist, match the fence and not be
+    /// leased ([`Error::AccountAuthorityBusy`] fails before anything is touched).
+    /// The account is first persisted as `Deleting` (inactive, unselected), then
+    /// `cleanup` runs: if it fails the account stays safely `Deleting` and a retry
+    /// re-runs the cleanup. Only after `cleanup` succeeds is the material removed
+    /// and the entry dropped.
+    pub fn delete_hybrid_cleanup_then_commit(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: Option<&str>,
+        validate_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+        cleanup: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+        remove_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+    ) -> Result<String> {
         if let Some(expected) = expected_incarnation {
             if expected.trim().is_empty() {
                 return Err(Error::StaleAccount {
@@ -257,16 +285,21 @@ impl StoredAccountRegistry {
         }
         validate_material(&target)?;
         refuse_account_authority_mutations(&self.path, &target)?;
-
-        let was_selected = document.accounts[index].is_selected;
-        document.accounts[index].state = StoredAccountState::Deleting;
-        document.accounts[index].is_selected = false;
-        if was_selected {
-            bump_selection_revision(&mut document, provider_id)?;
+        // Persist Deleting + unselected BEFORE cleanup so the account is inactive
+        // and can never serve live traffic with cleared limits/usage if cleanup
+        // or the final registry write later fails; a retry re-runs cleanup.
+        if document.accounts[index].state != StoredAccountState::Deleting
+            || document.accounts[index].is_selected
+        {
+            let was_selected = document.accounts[index].is_selected;
+            document.accounts[index].state = StoredAccountState::Deleting;
+            document.accounts[index].is_selected = false;
+            if was_selected {
+                bump_selection_revision(&mut document, provider_id)?;
+            }
+            self.write_document(&document)?;
         }
-        // Persist Deleting + unselected before touching backing material so crash
-        // recovery cleans up cleanly if material removal is interrupted.
-        self.write_document(&document)?;
+        cleanup(&target)?;
 
         remove_material(&target)?;
 
@@ -917,6 +950,96 @@ impl StoredAccountRegistry {
             .map(|(lease, _account)| lease)
     }
 
+    /// Lease the exact account a launch froze, WITHOUT changing the provider's
+    /// selection. The selected account leases exactly as
+    /// [`Self::acquire_selected_use`]. Under the `Auto` policy with several
+    /// complete accounts, a non-selected sibling is leased in place when the
+    /// selection revision the launch carries is still the current one, so a
+    /// launch never promotes its account or bumps the provider selection
+    /// revision. `Pinned` and single-account providers stay strict.
+    pub fn acquire_launch_use(
+        &self,
+        expected: &SelectedAccountBinding,
+    ) -> Result<SelectedUseLease> {
+        self.acquire_launch_use_snapshot(expected)
+            .map(|(lease, _account)| lease)
+    }
+
+    /// [`Self::acquire_launch_use`] returning the metadata frozen with the lease.
+    ///
+    /// The provider selection revision, the provider's selection policy, the
+    /// complete-account count and the exact account incarnation are all
+    /// validated inside the SAME registry lock acquisition that takes the
+    /// lease, so a concurrent selection change can never admit a stale launch.
+    ///
+    /// The selection-policy lock is taken after the registry lock (the only
+    /// allowed order, see `account_selection`) and held through the lease, so
+    /// a concurrent pin can never land between the policy check and the
+    /// lease. An active pin must name the exact account on every path,
+    /// including the exact-selected one.
+    pub(crate) fn acquire_launch_use_snapshot(
+        &self,
+        expected: &SelectedAccountBinding,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let (_policy_lock, policy) = match self.path.parent() {
+            Some(data_dir) => {
+                let (lock, policy) =
+                    crate::account_selection::locked_policy_for(data_dir, &expected.provider_id)?;
+                (Some(lock), policy)
+            }
+            None => (
+                None,
+                crate::account_selection::ProviderSelectionPolicy::auto(&expected.provider_id),
+            ),
+        };
+        if policy.mode == crate::account_selection::AccountSelectionMode::Pinned
+            && policy.pinned_account_id.as_deref() != Some(expected.account_id.as_str())
+        {
+            return Err(Error::StaleSelection {
+                provider: expected.provider_id.clone(),
+            });
+        }
+        let document = self.read_document_under_lock()?;
+        let selected = selected_binding_from_document(&document, &expected.provider_id);
+        if selected.as_ref() == Some(expected) {
+            return self.lease_exact_account_under_lock(&document, expected);
+        }
+        if policy.mode == crate::account_selection::AccountSelectionMode::Auto
+            && exact_sibling_launch_allowed(&document, selected.as_ref(), expected)
+        {
+            return self.lease_exact_account_under_lock(&document, expected);
+        }
+        Err(strict_selection_mismatch(selected.as_ref(), expected))
+    }
+
+    /// Lease one exact complete account incarnation of `document`, which the
+    /// caller read while holding the registry lock it still holds.
+    fn lease_exact_account_under_lock(
+        &self,
+        document: &StoredAccountsDocument,
+        expected: &SelectedAccountBinding,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let account = document
+            .accounts
+            .iter()
+            .find(|account| {
+                account.provider_id == expected.provider_id && account.id == expected.account_id
+            })
+            .ok_or_else(|| Error::UnknownAccount(expected.account_id.clone()))?;
+        if account.state != StoredAccountState::Complete {
+            return Err(Error::UnknownAccount(expected.account_id.clone()));
+        }
+        if account.account_incarnation != expected.account_incarnation {
+            return Err(Error::StaleAccount {
+                account_id: expected.account_id.clone(),
+            });
+        }
+        let lease = SelectedUseLease::acquire_while_registry_held(&self.path, expected)?;
+        Ok((lease, account.clone()))
+    }
+
     /// Freeze launch metadata with the selection validation and lease acquisition.
     pub(crate) fn acquire_selected_use_snapshot(
         &self,
@@ -985,25 +1108,9 @@ impl StoredAccountRegistry {
             None => RegistryFileLock::acquire(&self.path)?,
         };
         let document = self.read_document_under_lock()?;
-        let binding = selected_binding_from_document(&document, &expected.provider_id)
-            .ok_or_else(|| Error::NoSelectedAccount(expected.provider_id.clone()))?;
-        if binding != *expected {
-            if binding.selection_revision != expected.selection_revision {
-                return Err(Error::StaleSelection {
-                    provider: expected.provider_id.clone(),
-                });
-            }
-            if binding.account_incarnation != expected.account_incarnation {
-                return Err(Error::StaleAccount {
-                    account_id: expected.account_id.clone(),
-                });
-            }
-            if binding.account_id != expected.account_id {
-                return Err(Error::UnknownAccount(expected.account_id.clone()));
-            }
-            return Err(Error::StaleSelection {
-                provider: expected.provider_id.clone(),
-            });
+        let binding = selected_binding_from_document(&document, &expected.provider_id);
+        if binding.as_ref() != Some(expected) {
+            return Err(strict_selection_mismatch(binding.as_ref(), expected));
         }
         let account = document
             .accounts
@@ -1280,6 +1387,61 @@ fn document_schema_version(bytes: &[u8]) -> Result<u32> {
             reason: "metadata is missing schemaVersion".to_string(),
         })
         .map(|version| version as u32)
+}
+
+/// The strict error for a launch whose frozen binding is not the provider's
+/// current selected binding.
+/// Whether `expected` names a non-selected sibling a multi-account `Auto`
+/// launch may lease in place: the provider selection revision is exactly the
+/// one the launch froze (whether or not a default account is selected) and the
+/// provider has at least two complete accounts. The caller holds the registry
+/// lock over `document` and has already checked the `Auto` policy under the
+/// selection-policy lock.
+fn exact_sibling_launch_allowed(
+    document: &StoredAccountsDocument,
+    selected: Option<&SelectedAccountBinding>,
+    expected: &SelectedAccountBinding,
+) -> bool {
+    let provider = expected.provider_id.as_str();
+    if selected.is_some_and(|selected| selected.account_id == expected.account_id) {
+        return false;
+    }
+    if selection_revision_for(document, provider) != expected.selection_revision {
+        return false;
+    }
+    document
+        .accounts
+        .iter()
+        .filter(|account| {
+            account.provider_id == provider && account.state == StoredAccountState::Complete
+        })
+        .count()
+        >= 2
+}
+
+fn strict_selection_mismatch(
+    selected: Option<&SelectedAccountBinding>,
+    expected: &SelectedAccountBinding,
+) -> Error {
+    let Some(binding) = selected else {
+        return Error::NoSelectedAccount(expected.provider_id.clone());
+    };
+    if binding.selection_revision != expected.selection_revision {
+        return Error::StaleSelection {
+            provider: expected.provider_id.clone(),
+        };
+    }
+    if binding.account_incarnation != expected.account_incarnation {
+        return Error::StaleAccount {
+            account_id: expected.account_id.clone(),
+        };
+    }
+    if binding.account_id != expected.account_id {
+        return Error::UnknownAccount(expected.account_id.clone());
+    }
+    Error::StaleSelection {
+        provider: expected.provider_id.clone(),
+    }
 }
 
 fn selected_binding_from_document(
@@ -1646,6 +1808,76 @@ mod pending_login_tests {
         assert_eq!(row.state, StoredAccountState::Complete);
         assert_eq!(row.account_incarnation, second.account_incarnation);
         assert!(!row.is_selected);
+    }
+
+    #[test]
+    fn cleanup_runs_only_after_the_lease_check_and_a_failed_cleanup_keeps_the_entry() {
+        let (_dir, registry) = registry();
+        let (first, lease) = registry
+            .begin_add_with_lease(
+                "gemini-cli",
+                "work",
+                "Work",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("begin with lease");
+        let incarnation = first.account_incarnation.clone();
+
+        let cleanup_ran = std::cell::Cell::new(false);
+        let busy = registry.delete_hybrid_cleanup_then_commit(
+            "gemini-cli",
+            "work",
+            Some(&incarnation),
+            |_| Ok(()),
+            |_| {
+                cleanup_ran.set(true);
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(busy, Err(Error::AccountAuthorityBusy { .. })),
+            "expected AccountAuthorityBusy, got {busy:?}"
+        );
+        assert!(!cleanup_ran.get(), "a busy account is never cleaned up");
+        drop(lease);
+
+        let failed = registry.delete_hybrid_cleanup_then_commit(
+            "gemini-cli",
+            "work",
+            Some(&incarnation),
+            |_| Ok(()),
+            |_| {
+                Err(Error::ConfigWrite {
+                    provider: "gemini-cli".to_owned(),
+                    reason: "cleanup failed".to_owned(),
+                })
+            },
+            |_| Ok(()),
+        );
+        assert!(failed.is_err());
+        let row = registry
+            .account("gemini-cli", "work")
+            .expect("the entry stays so a retry can finish the cleanup");
+        assert_eq!(
+            row.state,
+            StoredAccountState::Deleting,
+            "a failed cleanup leaves the account inactive (Deleting), never active"
+        );
+        assert!(!row.is_selected);
+        let deleted = registry
+            .delete_hybrid_cleanup_then_commit(
+                "gemini-cli",
+                "work",
+                Some(&incarnation),
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .expect("retry succeeds");
+        assert_eq!(deleted, incarnation);
+        assert!(registry.account("gemini-cli", "work").is_err());
     }
 
     #[test]

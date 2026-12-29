@@ -125,33 +125,22 @@ pub(crate) fn acquire_cursor_launch_authority(
         .map(|dirs| dirs.data_dir().to_path_buf())
         .context("Coding Agent Manager data directory is unavailable")?;
     let registry = StoredAccountRegistry::new(stored_accounts_path(&data_dir));
-    // Multi-account `Auto` accepts any complete account of the frozen
-    // incarnation; `Pinned` and single-account providers stay strict.
-    let reconciled = carried
-        .map(|frozen| {
-            let mut refreshed = frozen.clone();
-            refreshed.selection_revision = super::auto_selection::reconciled_selection_revision(
-                &registry,
-                &frozen.to_selected_binding(),
-                frozen.authority_id.as_deref(),
-            )?;
-            Ok::<_, anyhow::Error>(refreshed)
-        })
-        .transpose()?;
-    let carried = reconciled.as_ref();
+    // The ORIGINAL frozen binding reaches both the socket and the registry
+    // checks, so a provider revision change after selection is refused.
+    if let Some(frozen) = carried {
+        super::auto_selection::validate_frozen_launch(
+            &registry,
+            &frozen.to_selected_binding(),
+            frozen.authority_id.as_deref(),
+        )?;
+    }
     if let (Some(socket), Some(frozen)) = (socket.as_ref(), carried) {
-        let live = super::selected_binding_via_authority_socket(socket, CURSOR_PROVIDER_ID)
-            .context("failed to revalidate frozen Cursor selection via authority socket")?;
-        let Some((authority_id, binding)) = live else {
-            return Err(anyhow!(
-                "no complete Cursor account is selected via authority socket"
-            ));
-        };
-        if frozen.authority_id.as_deref() != Some(authority_id.as_str())
-            || frozen.to_selected_binding() != binding
-        {
-            return Err(anyhow!("frozen Cursor authority binding is stale"));
-        }
+        super::socket_client::revalidate_frozen_launch_via_socket(
+            socket,
+            &frozen.to_selected_binding(),
+            frozen.authority_id.as_deref(),
+        )
+        .context("frozen Cursor authority binding is stale")?;
     }
     acquire_from_registry(
         &registry,
@@ -171,11 +160,14 @@ fn acquire_from_registry(
 ) -> Result<CursorLaunchAuthority> {
     let current = registry
         .selected_binding(CURSOR_PROVIDER_ID)
-        .context("failed to read Coding Agent Manager Cursor selection")?
-        .ok_or_else(|| anyhow!("no complete Cursor account is selected"))?;
+        .context("failed to read Coding Agent Manager Cursor selection")?;
     let (binding, authority_id) = match frozen {
         Some(frozen) => {
-            if frozen.to_selected_binding() != current {
+            // A frozen multi-account `Auto` winner leases in place even with
+            // no default selected; the atomic launch lease is authoritative.
+            let expected = frozen.to_selected_binding();
+            if !super::auto_selection::launch_admits_current_selection(current.as_ref(), &expected)
+            {
                 return Err(anyhow!("Coding Agent Manager Cursor selection is stale"));
             }
             if let Some(expected) = &frozen.authority_id {
@@ -185,12 +177,15 @@ fn acquire_from_registry(
                     ));
                 }
             }
-            (current, frozen.authority_id.clone())
+            (expected, frozen.authority_id.clone())
         }
-        None => (current, None),
+        None => (
+            current.ok_or_else(|| anyhow!("no complete Cursor account is selected"))?,
+            None,
+        ),
     };
     let selected_use_lease = registry
-        .acquire_selected_use(&binding)
+        .acquire_launch_use(&binding)
         .map_err(map_cam_error)?;
     let (launch, (managed_home, auth_path, auth_file, auth_identity, launch_env_removals)) =
         SelectedLaunch::prepare(registry, adapter, &binding, admission, |spec| {

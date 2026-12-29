@@ -1514,3 +1514,222 @@ async fn start_routed_shares_production_quota_source_cache_with_header_recorder(
     primary_task.abort();
     secondary_task.abort();
 }
+
+/// A relay header observation for a registered (incarnation-bound) target is
+/// durable the moment it is received: a restart before the dashboard ever
+/// copies it from the relay cache loses nothing.
+#[tokio::test]
+async fn relay_header_observations_are_durable_on_receipt_and_survive_a_restart() {
+    const INC: &str = "0123456789abcdef0123456789abcdef";
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+            headers.insert(
+                "x-ratelimit-remaining-requests",
+                HeaderValue::from_static("5"),
+            );
+            headers.insert("x-ratelimit-reset-requests", HeaderValue::from_static("60s"));
+            let body = serde_json::to_vec(&json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "upstream-primary",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+            }))
+            .expect("response json");
+            (StatusCode::OK, headers, body).into_response()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let upstream = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data = tempfile::tempdir().expect("data dir");
+    let ledger = coding_agent_manager_lib::paths::usage_ledger_path(data.path());
+    // The relay's own cache is the durable one: nothing copies it anywhere.
+    let cache = Arc::new(ObservedQuotaCache::with_persistence(ledger.clone()));
+    let rules = vec![RouteRule {
+        match_model: "work-*".to_owned(),
+        provider_id: "codex-cli".to_owned(),
+        target_model: "upstream-primary".to_owned(),
+        max_utilization: None,
+        reasoning_budget: None,
+    }];
+    let targets = vec![RoutedRelayTarget::new(
+        "codex-cli",
+        "acct-primary",
+        RelayTarget::new(
+            &format!("http://{addr}/"),
+            WireFormat::OpenAiChatCompletions,
+        )
+        .expect("target"),
+    )
+    .expect("routed target")
+    .with_account_incarnation(INC)
+    .expect("incarnation")];
+    let server = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        RelaySettings::default(),
+        targets,
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start relay");
+    let port = server.status().port;
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = server.stop().await;
+    upstream.abort();
+
+    // A fresh process: nothing but the file on disk.
+    drop(cache);
+    let restarted = ObservedQuotaCache::with_persistence(ledger);
+    let observed = restarted.snapshots_for_account_incarnation_at(
+        "codex-cli",
+        "acct-primary",
+        Some(INC),
+        OffsetDateTime::now_utc(),
+    );
+    assert!(
+        observed.iter().any(|snapshot| {
+            snapshot.source == QuotaSource::Header
+                && (snapshot.utilization - 0.95).abs() < 1.0e-6
+                && snapshot.account_incarnation.as_deref() == Some(INC)
+        }),
+        "the header observation was lost across a restart: {observed:?}"
+    );
+}
+
+/// A 429 whose quota headers are malformed drops only the malformed snapshots:
+/// its own cooldown is still recorded and survives a restart.
+#[tokio::test]
+async fn a_429_with_malformed_quota_headers_still_records_and_persists_its_cooldown() {
+    const INC: &str = "0123456789abcdef0123456789abcdef";
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            headers.insert("retry-after", HeaderValue::from_static("600"));
+            headers.insert(
+                "x-ratelimit-limit-requests",
+                HeaderValue::from_static("100"),
+            );
+            headers.insert(
+                "x-ratelimit-remaining-requests",
+                HeaderValue::from_static("5"),
+            );
+            headers.insert(
+                "x-ratelimit-reset-requests",
+                HeaderValue::from_static("garbage-reset"),
+            );
+            (StatusCode::TOO_MANY_REQUESTS, headers, b"{}".to_vec()).into_response()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let upstream = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data = tempfile::tempdir().expect("data dir");
+    let ledger = coding_agent_manager_lib::paths::usage_ledger_path(data.path());
+    let cache = Arc::new(ObservedQuotaCache::with_persistence(ledger.clone()));
+    // A previously observed low-utilization window the malformed headers retire.
+    cache.record_all_for_incarnation(
+        "codex-cli",
+        Some(INC),
+        [coding_agent_manager_lib::model::QuotaSnapshot {
+            account_id: "acct-primary".to_owned(),
+            model: None,
+            utilization: 0.10,
+            window_label: Some("5h".to_owned()),
+            resets_at: Some(
+                (OffsetDateTime::now_utc() + time::Duration::hours(2))
+                    .format(&Rfc3339)
+                    .expect("reset"),
+            ),
+            captured_at: (OffsetDateTime::now_utc() - time::Duration::seconds(30))
+                .format(&Rfc3339)
+                .expect("captured"),
+            source: QuotaSource::Header,
+            account_incarnation: Some(INC.to_owned()),
+        }],
+    );
+    let rules = vec![RouteRule {
+        match_model: "work-*".to_owned(),
+        provider_id: "codex-cli".to_owned(),
+        target_model: "upstream-primary".to_owned(),
+        max_utilization: None,
+        reasoning_budget: None,
+    }];
+    let targets = vec![RoutedRelayTarget::new(
+        "codex-cli",
+        "acct-primary",
+        RelayTarget::new(
+            &format!("http://{addr}/"),
+            WireFormat::OpenAiChatCompletions,
+        )
+        .expect("target"),
+    )
+    .expect("routed target")
+    .with_account_incarnation(INC)
+    .expect("incarnation")];
+    let server = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        RelaySettings::default(),
+        targets,
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start relay");
+    let port = server.status().port;
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let _ = server.stop().await;
+    upstream.abort();
+
+    let now = OffsetDateTime::now_utc();
+    drop(cache);
+    let restarted = ObservedQuotaCache::with_persistence(ledger);
+    assert!(
+        restarted
+            .snapshots_for_account_incarnation_at("codex-cli", "acct-primary", Some(INC), now)
+            .is_empty(),
+        "the malformed headers must drop the stale snapshot"
+    );
+    assert!(
+        restarted
+            .throttle_until_for_incarnation_at("codex-cli", "acct-primary", Some(INC), now)
+            .is_some(),
+        "the 429's own cooldown must be recorded and persisted"
+    );
+}

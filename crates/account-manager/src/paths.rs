@@ -29,3 +29,15 @@ pub fn selection_policy_path(data_dir: &Path) -> PathBuf {
 pub fn usage_ledger_path(data_dir: &Path) -> PathBuf {
     data_dir.join("usage-ledger.json")
 }
+
+/// Secret-free durable per-account local consumption history and active
+/// reservations, keyed by `(provider, account, incarnation, reset window)`.
+pub fn account_usage_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("account-usage.json")
+}
+
+/// Secret-free operator-configured per-account soft/hard thresholds and
+/// reserve floors.
+pub fn account_limits_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("account-limits.json")
+}

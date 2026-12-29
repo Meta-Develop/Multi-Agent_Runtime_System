@@ -21,6 +21,13 @@ pub struct FrozenSupervisorSelectionInputs {
     pub roles: BTreeMap<AgentRole, FrozenRoleSelectionInput>,
     #[serde(default)]
     pub unavailable: BTreeMap<AgentRole, String>,
+    /// Frozen launch account of each runtime (`runtime name -> account id`):
+    /// the account the run's binding froze. A custom review lens is evaluated
+    /// on its runtime's launch account, never on the quota source's, and the
+    /// map travels with the snapshot so file replay binds the same account as
+    /// the in-memory evaluation. Absent in older snapshots (empty default).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_accounts: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,23 +142,183 @@ pub(super) fn freeze_quota_ledger(
         .transpose()
 }
 
+/// Account identity the selected launch of `runtime` is bound to, when the
+/// selection input already names one: the previous choice, an exact debug
+/// override, the single observed (pinned) account of that runtime, the account
+/// already frozen into `quota_source`, or the only account-named pool of that
+/// runtime. `None` leaves a runtime with several
+/// pools ambiguous (fail closed).
+pub(super) fn selected_source_account(
+    input: &SelectionInput,
+    runtime: &str,
+    observed_account: Option<&str>,
+) -> Option<String> {
+    let previous = input
+        .signals
+        .previous_choice
+        .as_ref()
+        .filter(|choice| choice.runtime == runtime)
+        .and_then(|choice| choice.account_id.clone());
+    if previous.is_some() {
+        return previous;
+    }
+    let requested = input
+        .debug_override
+        .as_ref()
+        .map(|request| &request.candidate)
+        .filter(|candidate| candidate.runtime == runtime)
+        .and_then(|candidate| candidate.account_id.clone());
+    if requested.is_some() {
+        return requested;
+    }
+    if let Some(observed) = observed_account {
+        return Some(observed.to_string());
+    }
+    // The account already frozen into `quota_source` for this runtime (for
+    // example by the assessed run) identifies the launch even when no previous
+    // choice exists yet, so a first live launch over several configured pools
+    // resolves instead of reporting ambiguity.
+    let frozen = input
+        .quota_source
+        .as_ref()
+        .filter(|source| source.runtime.as_str() == runtime)
+        .map(|source| source.account.as_str().to_string());
+    if frozen.is_some() {
+        return frozen;
+    }
+    let mut named = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == runtime)
+        .filter_map(|pool| pool.account_id.clone());
+    match (named.next(), named.next()) {
+        (Some(account), None) => Some(account),
+        _ => None,
+    }
+}
+
+/// Bind an authored role override (built without an account) to its runtime's
+/// frozen launch account (`launch_accounts`, keyed by runtime name) whenever
+/// the runtime has one, exactly as an authored review lens is bound, in both
+/// initial role selection and preflight replay. A runtime without a frozen
+/// launch account falls back to [`bind_override_to_resolved_account`].
+/// `quota_source` is never touched, so exhaustion routing stays independent.
+pub(in crate::supervise) fn bind_role_override_to_launch_account(
+    input: &mut SelectionInput,
+    launch_accounts: &BTreeMap<String, String>,
+) -> Result<()> {
+    let account = input
+        .debug_override
+        .as_ref()
+        .filter(|request| request.candidate.account_id.is_none())
+        .and_then(|request| launch_accounts.get(&request.candidate.runtime))
+        .cloned();
+    match account {
+        Some(account) => {
+            super::selection_bridge::bind_override_to_observed_account(input, &account)
+        }
+        None => {
+            bind_override_to_resolved_account(input);
+            Ok(())
+        }
+    }
+}
+
+/// Bind an authored `role_models` override (built without an account) to the
+/// account the selected launch already resolves to. With named pools the
+/// selector matches candidates exactly, so an unnamed override would never
+/// match; the resolved account is the frozen quota source when it names one of
+/// the runtime's pools, otherwise the runtime's only candidate account. Several
+/// unresolved candidates stay unbound (fail closed).
+pub(super) fn bind_override_to_resolved_account(input: &mut SelectionInput) {
+    let Some(request) = input.debug_override.as_ref() else {
+        return;
+    };
+    if request.candidate.account_id.is_some() {
+        return;
+    }
+    let runtime = request.candidate.runtime.clone();
+    let pools = input
+        .pools
+        .iter()
+        .filter(|pool| pool.runtime == runtime)
+        .collect::<Vec<_>>();
+    let candidates: BTreeSet<String> = match pools.as_slice() {
+        [] => return,
+        [pool] => pool.account_id.iter().cloned().collect(),
+        many => many
+            .iter()
+            .filter_map(|pool| {
+                pool.account_id.clone().or_else(|| {
+                    pool.pool_reference
+                        .as_ref()
+                        .map(|reference| reference.account.as_str().to_string())
+                })
+            })
+            .collect(),
+    };
+    let resolved = input
+        .quota_source
+        .as_ref()
+        .filter(|source| source.runtime.as_str() == runtime)
+        .map(|source| source.account.as_str().to_string())
+        .filter(|account| candidates.contains(account))
+        .or_else(|| {
+            let mut sole = candidates.iter();
+            match (sole.next(), sole.next()) {
+                (Some(account), None) => Some(account.clone()),
+                _ => None,
+            }
+        });
+    if let (Some(account), Some(request)) = (resolved, input.debug_override.as_mut()) {
+        request.candidate.account_id = Some(account);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn apply_frozen_quota(
     input: &mut SelectionInput,
     runtime: SupervisorRuntime,
     context: Option<&LiveQuotaSelectionContext>,
     ledger: Option<&crate::optimizer::quota_pools::ConsumptionLedger>,
+    observed_account: Option<&str>,
+) -> Result<()> {
+    apply_frozen_quota_choosing_account(input, runtime, context, ledger, |_| {
+        observed_account.map(str::to_owned)
+    })
+}
+
+/// Like [`apply_frozen_quota`], but the observed source account is chosen from
+/// the frozen ledger and durable accounting projection of the configured
+/// pools. The projection is made before any account is chosen and is the one
+/// the overlay applies, so an account that looks open in its observation but is
+/// exhausted or limit-closed in its durable pool never decides the source (and
+/// never refuses the run) while a healthy sibling remains.
+pub(super) fn apply_frozen_quota_choosing_account(
+    input: &mut SelectionInput,
+    runtime: SupervisorRuntime,
+    context: Option<&LiveQuotaSelectionContext>,
+    ledger: Option<&crate::optimizer::quota_pools::ConsumptionLedger>,
+    choose_account: impl FnOnce(&[RuntimePoolState]) -> Option<String>,
 ) -> Result<()> {
     if let Some(context) = context {
-        let source = live_quota_pool_for_runtime(context, runtime.as_str())?;
+        let ledger = ledger.context("frozen quota ledger is unavailable")?;
+        let accounting = super::selection_bridge::live_pool_accounting(&context.config)?;
+        let projected = project_durable_quota_pools(&context.config, ledger, &accounting)
+            .map_err(|error| anyhow!("frozen operator quota projection failed closed: {error}"))?;
+        let observed_account = choose_account(&projected);
+        let account = selected_source_account(input, runtime.as_str(), observed_account.as_deref());
+        let source = live_quota_pool_for_runtime(context, runtime.as_str(), account.as_deref())?;
         input.quota_source = Some(crate::optimizer::quota_pools::PoolReference {
             runtime: source.runtime.clone(),
             account: source.account.clone(),
             window: source.window,
         });
-        selection::apply_fail_closed_quota_pools(
+        selection::apply_fail_closed_quota_pools_with_accounting(
             input,
             &context.config.pools,
-            ledger.context("frozen quota ledger is unavailable")?,
+            ledger,
+            &accounting,
         )?;
         input.operational_observations = Some(live_operational_observations(input));
     }
@@ -360,11 +527,17 @@ pub(in crate::supervise) fn annotate_current_catalog_version(
 
 /// Evaluate an exact plan and frozen evidence. This function performs no I/O,
 /// selection sealing, budget reservation, or workload dispatch.
+///
+/// A custom review lens is evaluated on its runtime's frozen launch account
+/// (`frozen.launch_accounts`), never on the quota source's, exactly as live
+/// lens selection binds it; `quota_source` stays untouched. In-memory intake
+/// and file replay both consume the map from the snapshot itself.
 pub fn evaluate_supervisor_selection_preflight(
     plan: &SupervisorPlan,
     runtime: SupervisorRuntime,
     frozen: FrozenSupervisorSelectionInputs,
 ) -> Result<SupervisorSelectionPreflightReport> {
+    let launch_accounts = frozen.launch_accounts.clone();
     if frozen.schema_version != 1 || frozen.plan_sha256 != plan_digest(plan)? {
         bail!("selection preflight snapshot version or plan digest does not match");
     }
@@ -423,6 +596,17 @@ pub fn evaluate_supervisor_selection_preflight(
         match authored_role_selection(plan, role, runtime) {
             Ok((debug_override, model_only)) => {
                 entry.input.debug_override = debug_override;
+                if let Err(error) =
+                    bind_role_override_to_launch_account(&mut entry.input, &launch_accounts)
+                {
+                    let mut diagnostic =
+                        unavailable_diagnostic(role, None, request, format!("{error:#}"));
+                    diagnostic.task = Some(entry.input.task.clone());
+                    diagnostic.status = SelectionPreflightStatus::Rejected;
+                    diagnostic.rejection = Some(SelectionPreflightRejection::InvalidContract);
+                    diagnostics.push(diagnostic);
+                    continue;
+                }
                 if let Some(model) = model_only {
                     let gemini = SupervisorRuntime::GeminiCli.as_str();
                     let constraints = &mut entry.input.constraints;
@@ -547,6 +731,27 @@ pub fn evaluate_supervisor_selection_preflight(
                     lens.id
                 ),
             });
+            match launch_accounts.get(&runtime_name) {
+                Some(account) => {
+                    if let Err(error) = super::selection_bridge::bind_override_to_observed_account(
+                        &mut entry.input,
+                        account,
+                    ) {
+                        let mut diagnostic = unavailable_diagnostic(
+                            AgentRole::Auditor,
+                            Some(lens.id.clone()),
+                            request,
+                            format!("{error:#}"),
+                        );
+                        diagnostic.task = Some(entry.input.task.clone());
+                        diagnostic.status = SelectionPreflightStatus::Rejected;
+                        diagnostic.rejection = Some(SelectionPreflightRejection::InvalidContract);
+                        diagnostics.push(diagnostic);
+                        continue;
+                    }
+                }
+                None => bind_override_to_resolved_account(&mut entry.input),
+            }
             let mut diagnostic =
                 evaluate(AgentRole::Auditor, Some(lens.id.clone()), request, &entry);
             if diagnostics.iter().any(|entry| {
@@ -596,6 +801,7 @@ pub fn supervisor_selection_preflight_file(
             plan_sha256: plan_digest(&plan)?,
             roles: BTreeMap::new(),
             unavailable: BTreeMap::new(),
+            launch_accounts: BTreeMap::new(),
         },
     };
     let mut report = evaluate_supervisor_selection_preflight(&plan, runtime, frozen)?;

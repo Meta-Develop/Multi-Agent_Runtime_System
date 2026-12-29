@@ -343,7 +343,12 @@ export interface ProviderSelectionPolicy {
 }
 
 /** Why an account can or cannot be selected right now (Rust `AccountEligibility`). */
-export type AccountEligibility = 'eligible' | 'throttled' | 'exhausted'
+export type AccountEligibility =
+  | 'eligible'
+  | 'throttled'
+  | 'exhausted'
+  | 'limit-reached'
+  | 'limit-unverifiable'
 
 /** One registered account with its rank and verified usage. */
 export interface RankedAccountUsage {
@@ -365,6 +370,97 @@ export interface RankedAccountUsage {
   quota: QuotaSnapshot[]
   /** The latest refresh probe for this account failed. */
   refreshFailed: boolean
+  /** Local consumption, reservations, limits and warnings (Rust `AccountUsageDetail`). */
+  detail?: AccountUsageDetail
+}
+
+/** Unit of a usage amount; different units are never combined. */
+export type UsageUnit =
+  'tokens' | 'allowance_units' | 'basis_points' | 'usd' | 'unknown'
+
+/** Where a usage observation came from. */
+export type UsageProvenance =
+  | 'local_observed'
+  | 'local_estimated'
+  | 'provider_probe'
+  | 'relay_header'
+  | 'unknown'
+  | 'stale'
+
+/** One unit-tagged window of one account. `consumed` is null when unobserved. */
+export interface WindowUsage {
+  windowLabel: string
+  /** Provider quota scope (model-specific quota); null is the account-wide quota. */
+  quotaScope?: string | null
+  resetsAt: string | null
+  unit: UsageUnit
+  consumed: number | null
+  requests: number | null
+  reserved: number
+  provenance: UsageProvenance
+  observedAt: string | null
+}
+
+export interface ReservationView {
+  reservationId: string
+  windowLabel: string
+  resetsAt: string | null
+  unit: UsageUnit
+  amount: number
+  reservedAt: string
+  expiresAt: string
+}
+
+/** Operator limits as fractions (0.0-1.0) of a provider window. */
+export interface AccountLimits {
+  softThreshold?: number
+  hardThreshold?: number
+  reserveFloor?: number
+}
+
+export type LimitState =
+  | 'unconfigured'
+  | 'unverifiable'
+  | 'within'
+  | 'soft_reached'
+  | 'hard_reached'
+  | 'reserve_floor_reached'
+
+export type WarningLevel =
+  'unverifiable' | 'soft' | 'hard' | 'reserve_floor' | 'exhausted' | 'throttled'
+
+/** Names the exact account, provider, window and (when known) reset time. */
+export interface ExhaustionWarning {
+  providerId: string
+  accountId: string
+  level: WarningLevel
+  windowLabel: string | null
+  resetsAt: string | null
+  utilization: number | null
+  threshold: number | null
+  message: string
+}
+
+export interface AccountUsageDetail {
+  windows: WindowUsage[]
+  reservations: ReservationView[]
+  limits: AccountLimits | null
+  limitState: LimitState
+  warnings: ExhaustionWarning[]
+}
+
+/** Cross-account total of ONE unit; units are never collapsed together. */
+export interface UnitTotal {
+  unit: UsageUnit
+  /** Window shared by every row of the bucket; null for the `unknown` group. */
+  windowLabel?: string | null
+  /** Quota scope shared by every row; null is account-wide. */
+  quotaScope?: string | null
+  consumed: number | null
+  reserved: number | null
+  accounts: number
+  provenances: UsageProvenance[]
+  excludedStale: number
 }
 
 /** Per-provider multi-account usage summary from `list_account_usage`. */
@@ -375,4 +471,8 @@ export interface ProviderAccountUsage {
   /** Set only in `auto` mode when an eligible account exists. */
   autoSelectedAccountId: string | null
   accounts: RankedAccountUsage[]
+  /** Cross-account totals grouped by unit. */
+  totalsByUnit?: UnitTotal[]
+  /** Every account's exhaustion warnings. */
+  warnings?: ExhaustionWarning[]
 }

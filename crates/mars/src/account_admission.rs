@@ -21,6 +21,60 @@ pub struct CoordinatorAccountAdmission {
     host_id: u64,
     dispatch_units: u64,
     weekly_exhaustion: Option<WeeklyAllowanceExhausted>,
+    /// Operator-declared allowance units of the account's weekly window. Without
+    /// it a configured hard ceiling cannot be turned into units and the durable
+    /// sink fails closed.
+    weekly_capacity_units: Option<u64>,
+    durable_usage: Option<Arc<CoordinatorDurableUsage>>,
+}
+
+/// Mirrors a coordinator route's reservations and settlements into the durable
+/// account-keyed usage ledger. The registered account (and its incarnation) is
+/// frozen when the route is bound, so settlement and replay always address the
+/// exact account the dispatch was admitted against.
+#[derive(Debug, Clone)]
+struct CoordinatorDurableUsage {
+    sink: Arc<dyn DurableAccountUsageSink>,
+    key: SharedAllowanceKey,
+    namespace: String,
+}
+
+impl CoordinatorDurableUsage {
+    fn hold(
+        &self,
+        request: crate::peer_quota::PeerAdmissionRequest,
+        weekly_reset_at_secs: Option<u64>,
+        weekly_capacity_units: Option<u64>,
+    ) -> DurableUsageHold {
+        DurableUsageHold {
+            key: self.key.clone(),
+            namespace: self.namespace.clone(),
+            reservation_id: request.reservation_id,
+            units: request.reserved_units,
+            // The coordinator guards one account-wide weekly allowance; its
+            // reset boundary is recorded whenever the operator observed one.
+            windows: vec![(AllowanceWindow::Weekly, weekly_reset_at_secs)],
+            // The window's capacity is the operator-declared weekly allowance of
+            // the route; absent, the capacity stays unknown (and an operator
+            // ceiling over it fails closed in the sink).
+            window_capacity_units: weekly_capacity_units
+                .filter(|units| *units > 0)
+                .map(|units| vec![(AllowanceWindow::Weekly, units)])
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether a sink failure must stop the dispatch: the durable ledger is what
+    /// enforces the operator's hard limits for this registered account.
+    fn must_not_fail(error: &DurableUsageError) -> bool {
+        error.enforcement_required
+    }
+}
+
+fn unix_seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl CoordinatorAccountAdmission {
@@ -51,7 +105,34 @@ impl CoordinatorAccountAdmission {
             host_id,
             dispatch_units,
             weekly_exhaustion: None,
+            weekly_capacity_units: None,
+            durable_usage: None,
         })
+    }
+
+    /// Declare the allowance units of this account's weekly window (from the
+    /// operator's shared-quota configuration), so a hard ceiling configured as a
+    /// fraction of the window is evaluated truthfully by the durable ledger.
+    pub fn with_weekly_capacity_units(mut self, units: Option<u64>) -> Self {
+        self.weekly_capacity_units = units.filter(|units| *units > 0);
+        self
+    }
+
+    /// Record this route's reservations and settlements in the durable usage
+    /// ledger through `sink`, addressed by the frozen registered-account `key`.
+    /// Recording is best effort and never changes an admission decision.
+    pub fn with_durable_usage(
+        mut self,
+        sink: Arc<dyn DurableAccountUsageSink>,
+        key: SharedAllowanceKey,
+    ) -> Self {
+        let namespace = format!("coord-{}-{}", self.account_id, self.host_id);
+        self.durable_usage = Some(Arc::new(CoordinatorDurableUsage {
+            sink,
+            key,
+            namespace,
+        }));
+        self
     }
 
     pub(crate) fn with_weekly_exhaustion(
@@ -66,16 +147,43 @@ impl CoordinatorAccountAdmission {
         self.weekly_exhaustion
     }
 
+    /// Known weekly reset boundary of this route's account, when the operator
+    /// observed one that has not passed yet.
+    fn weekly_reset_at_secs(&self) -> Option<u64> {
+        let now = unix_seconds_now();
+        self.weekly_exhaustion
+            .and_then(|observation| observation.reset_at_secs)
+            .filter(|reset| *reset > now)
+    }
+
     pub fn reserve(
         &self,
     ) -> Result<CoordinatorAccountReservation, crate::peer_quota::PeerQuotaError> {
         let request = self
             .client
             .reserve(self.account_id, self.host_id, self.dispatch_units)?;
+        let weekly_reset_at_secs = self.weekly_reset_at_secs();
+        if let Some(durable) = &self.durable_usage {
+            if let Err(error) = durable.sink.reserved(
+                &durable.hold(request, weekly_reset_at_secs, self.weekly_capacity_units),
+                unix_seconds_now(),
+            ) {
+                // Hard limits live in the durable ledger: a hold that cannot be
+                // recorded for a limit-configured account is never dispatched.
+                // The coordinator hold is handed back instead of being leaked.
+                if CoordinatorDurableUsage::must_not_fail(&error) {
+                    let _ = self.client.cancel_unclaimed(request);
+                    return Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable);
+                }
+            }
+        }
         Ok(CoordinatorAccountReservation {
             client: self.client.clone(),
             request,
             claim_attempted: false,
+            durable_usage: self.durable_usage.clone(),
+            weekly_reset_at_secs,
+            weekly_capacity_units: self.weekly_capacity_units,
         })
     }
 
@@ -90,14 +198,51 @@ impl CoordinatorAccountAdmission {
         {
             return Err(crate::peer_quota::PeerQuotaError::ReservationConflict);
         }
-        self.client.settle_claim(request)
+        let receipt = self.client.settle_claim(request)?;
+        self.record_settlement(request, receipt.as_ref())?;
+        Ok(receipt)
+    }
+
+    /// Mirror an authority receipt into the durable ledger (idempotent replay).
+    /// A failure for a limit-configured account is surfaced so the consumption
+    /// is replayed (settlement recovery re-mirrors it) rather than lost.
+    fn record_settlement(
+        &self,
+        request: crate::peer_quota::PeerAdmissionRequest,
+        receipt: Option<&crate::peer_quota::PeerUsageReceipt>,
+    ) -> Result<(), crate::peer_quota::PeerQuotaError> {
+        if let (Some(durable), Some(receipt)) = (&self.durable_usage, receipt) {
+            if let Err(error) = durable.sink.settled(
+                &durable.hold(
+                    request,
+                    self.weekly_reset_at_secs(),
+                    self.weekly_capacity_units,
+                ),
+                receipt.settlement.actual_units,
+            ) {
+                if CoordinatorDurableUsage::must_not_fail(&error) {
+                    return Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn cancel_unclaimed(
         &self,
         request: crate::peer_quota::PeerAdmissionRequest,
     ) -> Result<(), crate::peer_quota::PeerQuotaError> {
-        self.client.cancel_unclaimed(request)
+        self.client.cancel_unclaimed(request)?;
+        if let Some(durable) = &self.durable_usage {
+            // A release only drops a hold; a hold that outlives a failed release
+            // is conservative and expires with its TTL.
+            let _ = durable.sink.released(&durable.hold(
+                request,
+                self.weekly_reset_at_secs(),
+                self.weekly_capacity_units,
+            ));
+        }
+        Ok(())
     }
 
     /// Recover settlement through a durable SSH attempt binding. Reserves nothing
@@ -107,8 +252,29 @@ impl CoordinatorAccountAdmission {
         attempt: crate::peer_quota::authority::QuotaAttempt,
     ) -> Result<Option<crate::peer_quota::PeerUsageReceipt>, crate::peer_quota::PeerQuotaError>
     {
-        self.client
-            .settle_attempt(self.account_id, self.host_id, attempt)
+        let receipt = self
+            .client
+            .settle_attempt(self.account_id, self.host_id, attempt)?;
+        if let (Some(durable), Some(receipt)) = (&self.durable_usage, receipt.as_ref()) {
+            if let Err(error) = durable.sink.settled(
+                &durable.hold(
+                    crate::peer_quota::PeerAdmissionRequest {
+                        account_id: self.account_id,
+                        host_id: self.host_id,
+                        reservation_id: receipt.settlement.reservation_id,
+                        reserved_units: receipt.reserved_units,
+                    },
+                    self.weekly_reset_at_secs(),
+                    self.weekly_capacity_units,
+                ),
+                receipt.settlement.actual_units,
+            ) {
+                if CoordinatorDurableUsage::must_not_fail(&error) {
+                    return Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable);
+                }
+            }
+        }
+        Ok(receipt)
     }
 
     pub(crate) fn host_id(&self) -> u64 {
@@ -125,6 +291,9 @@ pub struct CoordinatorAccountReservation {
     client: crate::peer_quota::authority::PeerQuotaClient,
     request: crate::peer_quota::PeerAdmissionRequest,
     claim_attempted: bool,
+    durable_usage: Option<Arc<CoordinatorDurableUsage>>,
+    weekly_reset_at_secs: Option<u64>,
+    weekly_capacity_units: Option<u64>,
 }
 
 impl CoordinatorAccountReservation {
@@ -157,7 +326,15 @@ impl Drop for CoordinatorAccountReservation {
         if !self.claim_attempted {
             // Failure deliberately leaves the hold at the authority. Never
             // synthesize a local refund or retry using a per-host allowance.
-            let _ = self.client.cancel_unclaimed(self.request);
+            if self.client.cancel_unclaimed(self.request).is_ok() {
+                if let Some(durable) = &self.durable_usage {
+                    let _ = durable.sink.released(&durable.hold(
+                        self.request,
+                        self.weekly_reset_at_secs,
+                        self.weekly_capacity_units,
+                    ));
+                }
+            }
         }
     }
 }
@@ -521,6 +698,101 @@ struct LedgerState {
     next_reservation_id: u64,
 }
 
+/// One in-memory admission reservation as seen by a durable usage sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableUsageHold {
+    pub key: SharedAllowanceKey,
+    /// Opaque, stable namespace of the producing ledger or coordinator route.
+    pub namespace: String,
+    /// Unique only within `namespace`.
+    pub reservation_id: u64,
+    pub units: u64,
+    /// Every window the hold counts against, with its known reset boundary.
+    pub windows: Vec<(AllowanceWindow, Option<u64>)>,
+    /// Total allowance units of each window whose capacity is known. A durable
+    /// sink turns the operator's fractional ceiling into units with it; a window
+    /// absent here has an unknown capacity.
+    pub window_capacity_units: Vec<(AllowanceWindow, u64)>,
+}
+
+/// A durable usage sink could not record a hold, a settlement or a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableUsageError {
+    /// Fixed, secret-free description.
+    pub message: String,
+    /// The account has operator limits configured (or its binding is required),
+    /// so the durable ledger is what enforces them and the failure must stop the
+    /// dispatch instead of being ignored.
+    pub enforcement_required: bool,
+}
+
+impl std::fmt::Display for DurableUsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DurableUsageError {}
+
+/// Receives admission reservations and reconciled consumption so they can be
+/// mirrored into the durable account-keyed usage ledger. A failure is reported
+/// to the caller: it is ignored only when `enforcement_required` is false (no
+/// operator limit depends on the record); otherwise the coordinator route
+/// refuses the dispatch (reservation) or surfaces the error (settlement).
+pub trait DurableAccountUsageSink: Send + Sync + std::fmt::Debug {
+    /// A reservation was admitted.
+    fn reserved(&self, hold: &DurableUsageHold, now_secs: u64) -> Result<(), DurableUsageError>;
+    /// The reservation was reconciled against `actual_units` of observed
+    /// allowance consumption and is no longer held.
+    fn settled(&self, hold: &DurableUsageHold, actual_units: u64) -> Result<(), DurableUsageError>;
+    /// The reservation was cancelled before any dispatch and charges nothing.
+    fn released(&self, hold: &DurableUsageHold) -> Result<(), DurableUsageError>;
+}
+
+impl DurableUsageHold {
+    /// Stable id of this hold in the durable ledger. Settlement replays after a
+    /// restart address the same id, so they stay idempotent.
+    pub fn durable_id(&self) -> String {
+        format!("{}-{}", self.namespace, self.reservation_id)
+    }
+}
+
+fn durable_hold(
+    state: &LedgerState,
+    namespace: &str,
+    request: &ReservationRequest,
+    id: ReservationId,
+) -> DurableUsageHold {
+    DurableUsageHold {
+        key: request.key.clone(),
+        namespace: namespace.to_owned(),
+        reservation_id: id.0,
+        units: request.units,
+        windows: state
+            .windows
+            .get(&request.key)
+            .map(|windows| {
+                windows
+                    .iter()
+                    .map(|(window, allowance)| (*window, allowance.known_reset_at_secs))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        window_capacity_units: state
+            .windows
+            .get(&request.key)
+            .map(|windows| {
+                windows
+                    .iter()
+                    .filter_map(|(window, allowance)| {
+                        allowance.ceiling.map(|ceiling| (*window, ceiling))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// All clones use the same mutex; a check and its reservation are one atomic operation.
 /// Every applicable session/weekly window must be registered, even when evidence is missing.
 /// Caller policy must not omit a limiting window. No account/window is created by `reserve`.
@@ -528,6 +800,8 @@ struct LedgerState {
 pub struct AccountAdmissionLedger {
     policy: AdmissionPolicy,
     state: Arc<Mutex<LedgerState>>,
+    durable_sink: Option<Arc<dyn DurableAccountUsageSink>>,
+    durable_namespace: String,
 }
 
 impl AccountAdmissionLedger {
@@ -535,7 +809,20 @@ impl AccountAdmissionLedger {
         Self {
             policy,
             state: Arc::new(Mutex::new(LedgerState::default())),
+            durable_sink: None,
+            durable_namespace: String::new(),
         }
+    }
+
+    /// Mirror reservations and reconciled consumption into a durable
+    /// account-keyed usage ledger (best effort; never affects admission).
+    pub fn with_durable_sink(mut self, sink: Arc<dyn DurableAccountUsageSink>) -> Self {
+        self.durable_sink = Some(sink);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        self.durable_namespace = format!("adm-{}-{nanos:x}", std::process::id());
+        self
     }
 
     /// Refresh authoritative evidence without minting quota by replaying a snapshot.
@@ -673,6 +960,14 @@ impl AccountAdmissionLedger {
             .checked_add(1)
             .ok_or(AdmissionError::ArithmeticOverflow)?;
         let id = ReservationId(next_id);
+        if let Some(sink) = &self.durable_sink {
+            // This in-memory ledger is itself the enforcement authority of its
+            // allowance; the mirror is informational here.
+            let _ = sink.reserved(
+                &durable_hold(state, &self.durable_namespace, &request, id),
+                request.now_secs,
+            );
+        }
         state.reservations.insert(id, Reservation { request });
         state.next_reservation_id = next_id;
         Ok(id)
@@ -862,6 +1157,12 @@ impl AccountAdmissionLedger {
             .remove(&reservation_id)
             .ok_or(AdmissionError::UnknownReservation)?
             .request;
+        if let Some(sink) = &self.durable_sink {
+            let _ = sink.settled(
+                &durable_hold(&state, &self.durable_namespace, &request, reservation_id),
+                actual_observed_units,
+            );
+        }
         if let Some(windows) = state.windows.get_mut(&request.key) {
             for allowance in windows.values_mut() {
                 allowance.consumed += actual_observed_units;
@@ -2197,5 +2498,76 @@ mod tests {
             CapacityStatus::Exhausted
         );
         assert!(evaluate_weekly_exhaustion(&explicit).warning.is_some());
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl DurableAccountUsageSink for RecordingSink {
+        fn reserved(
+            &self,
+            hold: &DurableUsageHold,
+            now_secs: u64,
+        ) -> Result<(), DurableUsageError> {
+            self.events.lock().unwrap().push(format!(
+                "reserved {} units={} at={now_secs} windows={:?}",
+                hold.reservation_id, hold.units, hold.windows
+            ));
+            Ok(())
+        }
+
+        fn settled(
+            &self,
+            hold: &DurableUsageHold,
+            actual_units: u64,
+        ) -> Result<(), DurableUsageError> {
+            self.events.lock().unwrap().push(format!(
+                "settled {} actual={actual_units}",
+                hold.reservation_id
+            ));
+            Ok(())
+        }
+
+        fn released(&self, hold: &DurableUsageHold) -> Result<(), DurableUsageError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("released {}", hold.reservation_id));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn durable_sink_mirrors_reservations_and_reconciliation_without_changing_admission() {
+        let sink = Arc::new(RecordingSink::default());
+        let ledger = ledger(100, 0).with_durable_sink(sink.clone());
+        let id = ledger
+            .reserve(request("workspace", ExecutionTierRole::Worker, 30))
+            .unwrap();
+        // A rejected reservation is never mirrored.
+        assert!(ledger
+            .reserve(request("workspace-2", ExecutionTierRole::Worker, 500))
+            .is_err());
+        ledger.reconcile(id, 20, false).unwrap();
+
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains("units=30") && events[0].contains("Weekly"));
+        assert!(
+            events[0].contains("Some(1000)"),
+            "reset boundary is carried"
+        );
+        assert!(events[1].ends_with("actual=20"));
+    }
+
+    #[test]
+    fn ledgers_without_a_sink_behave_exactly_as_before() {
+        let ledger = ledger(100, 0);
+        let id = ledger
+            .reserve(request("workspace", ExecutionTierRole::Worker, 30))
+            .unwrap();
+        assert_eq!(ledger.reconcile(id, 20, false).unwrap().released_units, 10);
     }
 }
