@@ -104,16 +104,180 @@ impl Token {
     }
 }
 
-fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrevLexeme {
+    RegexAllowed,
+    RegexAllowedKeyword,
+    Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LexMode {
+    Code,
+    TemplateExpr { brace_depth: usize },
+    JsxTag { tag: String },
+    JsxChildren { tag: String },
+    JsxExpr { brace_depth: usize },
+}
+
+fn is_regex_prefix_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "of"
+            | "else"
+            | "do"
+            | "export"
+            | "default"
+    )
+}
+
+fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
     let mut tokens = Vec::new();
     let mut brace_depth = 0usize;
-    // Track template-literal interpolation brace depths so `}` resumes template lexing.
-    let mut template_brace_depths: Vec<usize> = Vec::new();
+    let mut prev_lexeme = PrevLexeme::RegexAllowed;
+    let mut mode_stack: Vec<LexMode> = vec![LexMode::Code];
 
     while index < len {
+        // Handle JSX children text mode cleanly so apostrophes, quotes, slashes,
+        // and prose inside `<p>Don't fail</p>` never trigger string/regex lexing.
+        if matches!(mode_stack.last(), Some(LexMode::JsxChildren { .. })) {
+            let byte = bytes[index];
+            if byte == b'{' {
+                brace_depth = brace_depth.saturating_add(1);
+                if brace_depth > MAX_TS_NESTING_DEPTH || mode_stack.len() >= MAX_TS_NESTING_DEPTH {
+                    return Err((index, "JSX expression nesting depth exceeded".to_string()));
+                }
+                mode_stack.push(LexMode::JsxExpr { brace_depth });
+                prev_lexeme = PrevLexeme::RegexAllowed;
+                index += 1;
+                continue;
+            }
+            if byte == b'<' {
+                if index + 1 < len && bytes[index + 1] == b'/' {
+                    // Closing JSX tag `</Tag>` or `</>`
+                    index += 2;
+                    while index < len && bytes[index] != b'>' {
+                        if let Some(ch) = source.get(index..).and_then(|r| r.chars().next()) {
+                            index += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if index < len && bytes[index] == b'>' {
+                        index += 1;
+                    }
+                    mode_stack.pop();
+                    prev_lexeme = PrevLexeme::Value;
+                    continue;
+                }
+                if let Some((tag_name, after_name, is_fragment)) =
+                    try_start_jsx_opening_tag(source, index)
+                {
+                    if mode_stack.len() >= MAX_TS_NESTING_DEPTH {
+                        return Err((index, "JSX element nesting depth exceeded".to_string()));
+                    }
+                    index = after_name;
+                    if is_fragment {
+                        mode_stack.push(LexMode::JsxChildren { tag: tag_name });
+                    } else {
+                        mode_stack.push(LexMode::JsxTag { tag: tag_name });
+                    }
+                    continue;
+                }
+            }
+            if let Some(ch) = source.get(index..).and_then(|rest| rest.chars().next()) {
+                index += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Handle JSX opening tag attribute mode `<Tag attr="val" onClick={...}>`
+        if matches!(mode_stack.last(), Some(LexMode::JsxTag { .. })) {
+            let byte = bytes[index];
+            if byte.is_ascii_whitespace() {
+                index += 1;
+                continue;
+            }
+            if byte == b'/' && index + 1 < len && bytes[index + 1] == b'>' {
+                index += 2;
+                mode_stack.pop();
+                prev_lexeme = PrevLexeme::Value;
+                continue;
+            }
+            if byte == b'>' {
+                index += 1;
+                if let Some(LexMode::JsxTag { tag }) = mode_stack.pop() {
+                    mode_stack.push(LexMode::JsxChildren { tag });
+                }
+                continue;
+            }
+            if byte == b'{' {
+                brace_depth = brace_depth.saturating_add(1);
+                if brace_depth > MAX_TS_NESTING_DEPTH || mode_stack.len() >= MAX_TS_NESTING_DEPTH {
+                    return Err((index, "JSX attribute nesting depth exceeded".to_string()));
+                }
+                mode_stack.push(LexMode::JsxExpr { brace_depth });
+                prev_lexeme = PrevLexeme::RegexAllowed;
+                index += 1;
+                continue;
+            }
+            if byte == b'\'' || byte == b'"' {
+                let quote = byte;
+                let start = index;
+                index += 1;
+                let mut closed = false;
+                while index < len {
+                    let current = bytes[index];
+                    if current == b'\\' {
+                        index += 1;
+                        if let Some(escaped) =
+                            source.get(index..).and_then(|rest| rest.chars().next())
+                        {
+                            index += escaped.len_utf8();
+                            continue;
+                        }
+                        break;
+                    }
+                    if current == quote {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    if let Some(ch) = source.get(index..).and_then(|rest| rest.chars().next()) {
+                        index += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err((start, "unterminated JSX attribute string".to_string()));
+                }
+                continue;
+            }
+            if let Some(ch) = source.get(index..).and_then(|rest| rest.chars().next()) {
+                index += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
         let byte = bytes[index];
         if byte.is_ascii_whitespace() {
             index += 1;
@@ -145,6 +309,42 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
             }
             continue;
         }
+        // Regex literal `/pattern/flags` when `/` appears in expression-prefix position
+        if byte == b'/'
+            && matches!(
+                prev_lexeme,
+                PrevLexeme::RegexAllowed | PrevLexeme::RegexAllowedKeyword
+            )
+        {
+            if let Some(regex_end) = scan_regex_literal(source, index) {
+                index = regex_end;
+                prev_lexeme = PrevLexeme::Value;
+                continue;
+            }
+        }
+        // JSX element or fragment start in `.tsx` / `.jsx`
+        if is_jsx
+            && byte == b'<'
+            && matches!(
+                prev_lexeme,
+                PrevLexeme::RegexAllowed | PrevLexeme::RegexAllowedKeyword
+            )
+        {
+            if let Some((tag_name, after_name, is_fragment)) =
+                try_start_jsx_opening_tag(source, index)
+            {
+                if mode_stack.len() >= MAX_TS_NESTING_DEPTH {
+                    return Err((index, "JSX element nesting depth exceeded".to_string()));
+                }
+                index = after_name;
+                if is_fragment {
+                    mode_stack.push(LexMode::JsxChildren { tag: tag_name });
+                } else {
+                    mode_stack.push(LexMode::JsxTag { tag: tag_name });
+                }
+                continue;
+            }
+        }
         // Single or double quoted string
         if byte == b'\'' || byte == b'"' {
             let quote = byte;
@@ -155,9 +355,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
             while index < len {
                 let current = bytes[index];
                 if current == b'\\' {
-                    if index + 1 < len {
-                        value.push(bytes[index + 1] as char);
-                        index += 2;
+                    index += 1;
+                    if let Some(escaped) = source.get(index..).and_then(|rest| rest.chars().next())
+                    {
+                        value.push(escaped);
+                        index += escaped.len_utf8();
                         continue;
                     }
                     break;
@@ -185,6 +387,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                 start,
                 end: index,
             });
+            prev_lexeme = PrevLexeme::Value;
             continue;
         }
         // Template literal
@@ -194,17 +397,19 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
             let (end_pos, entered_expr) = scan_template_segment(source, index, start)?;
             index = end_pos;
             if entered_expr {
-                if template_brace_depths.len() >= MAX_TS_NESTING_DEPTH {
+                if mode_stack.len() >= MAX_TS_NESTING_DEPTH {
                     return Err((start, "template literal nesting depth exceeded".to_string()));
                 }
                 brace_depth = brace_depth.saturating_add(1);
-                template_brace_depths.push(brace_depth);
+                mode_stack.push(LexMode::TemplateExpr { brace_depth });
+                prev_lexeme = PrevLexeme::RegexAllowed;
             } else {
                 tokens.push(Token {
                     kind: TokenKind::StringLit(String::new()),
                     start,
                     end: index,
                 });
+                prev_lexeme = PrevLexeme::Value;
             }
             continue;
         }
@@ -216,6 +421,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                 end: index + 2,
             });
             index += 2;
+            prev_lexeme = PrevLexeme::RegexAllowed;
             continue;
         }
         // Identifier / keyword
@@ -231,8 +437,14 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                     break;
                 }
             }
+            let ident = source[start..index].to_string();
+            prev_lexeme = if is_regex_prefix_keyword(&ident) {
+                PrevLexeme::RegexAllowedKeyword
+            } else {
+                PrevLexeme::Value
+            };
             tokens.push(Token {
-                kind: TokenKind::Ident(source[start..index].to_string()),
+                kind: TokenKind::Ident(ident),
                 start,
                 end: index,
             });
@@ -248,9 +460,10 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
             {
                 index += 1;
             }
+            prev_lexeme = PrevLexeme::Value;
             continue;
         }
-        // Braces with template-literal resumption
+        // Braces with template-literal and JSX-expression resumption
         if byte == b'{' {
             brace_depth = brace_depth.saturating_add(1);
             if brace_depth > MAX_TS_NESTING_DEPTH {
@@ -262,11 +475,15 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                 end: index + 1,
             });
             index += 1;
+            prev_lexeme = PrevLexeme::RegexAllowed;
             continue;
         }
         if byte == b'}' {
-            if template_brace_depths.last().copied() == Some(brace_depth) {
-                template_brace_depths.pop();
+            if matches!(
+                mode_stack.last(),
+                Some(LexMode::TemplateExpr { brace_depth: d }) if *d == brace_depth
+            ) {
+                mode_stack.pop();
                 brace_depth = brace_depth.saturating_sub(1);
                 let start = index;
                 index += 1;
@@ -274,8 +491,21 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                 index = end_pos;
                 if entered_expr {
                     brace_depth = brace_depth.saturating_add(1);
-                    template_brace_depths.push(brace_depth);
+                    mode_stack.push(LexMode::TemplateExpr { brace_depth });
+                    prev_lexeme = PrevLexeme::RegexAllowed;
+                } else {
+                    prev_lexeme = PrevLexeme::Value;
                 }
+                continue;
+            }
+            if matches!(
+                mode_stack.last(),
+                Some(LexMode::JsxExpr { brace_depth: d }) if *d == brace_depth
+            ) {
+                mode_stack.pop();
+                brace_depth = brace_depth.saturating_sub(1);
+                index += 1;
+                prev_lexeme = PrevLexeme::Value;
                 continue;
             }
             if brace_depth == 0 {
@@ -288,12 +518,18 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
                 end: index + 1,
             });
             index += 1;
+            prev_lexeme = PrevLexeme::RegexAllowed;
             continue;
         }
 
         if let Some(ch) = source[index..].chars().next() {
             let start = index;
             index += ch.len_utf8();
+            prev_lexeme = if matches!(ch, ')' | ']') {
+                PrevLexeme::Value
+            } else {
+                PrevLexeme::RegexAllowed
+            };
             if matches!(
                 ch,
                 '(' | ')' | '[' | ']' | ';' | ',' | ':' | '=' | '.' | '*' | '<' | '>' | '?' | '@'
@@ -309,13 +545,121 @@ fn tokenize(source: &str) -> Result<Vec<Token>, (usize, String)> {
         }
     }
 
-    if brace_depth != 0 || !template_brace_depths.is_empty() {
+    if brace_depth != 0 || mode_stack.len() != 1 {
         return Err((
             len.saturating_sub(1),
-            "unclosed block or template literal".to_string(),
+            "unclosed block, JSX element, or template literal".to_string(),
         ));
     }
     Ok(tokens)
+}
+
+/// Scan a JS/TS regular expression literal `/pattern/flags` starting at `start`,
+/// respecting character classes `[...]` and UTF-8-safe `\` escapes.
+fn scan_regex_literal(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'/' {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut in_char_class = false;
+    while idx < len {
+        let current = bytes[idx];
+        if current == b'\n' || current == b'\r' {
+            return None;
+        }
+        if current == b'\\' {
+            idx += 1;
+            if idx >= len || bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+                return None;
+            }
+            if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                idx += ch.len_utf8();
+                continue;
+            }
+            return None;
+        }
+        if current == b'[' {
+            in_char_class = true;
+            idx += 1;
+            continue;
+        }
+        if current == b']' && in_char_class {
+            in_char_class = false;
+            idx += 1;
+            continue;
+        }
+        if current == b'/' && !in_char_class {
+            idx += 1;
+            while idx < len && bytes[idx].is_ascii_alphabetic() {
+                idx += 1;
+            }
+            return Some(idx);
+        }
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Check whether `<` at `start` begins a JSX opening tag (`<Tag ...>`) or
+/// fragment (`<>`), rejecting TypeScript generic parameter lists such as
+/// `<T,>(x: T) => ...` or `<T extends Foo>(x: T) => ...`.
+fn try_start_jsx_opening_tag(source: &str, start: usize) -> Option<(String, usize, bool)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'<' {
+        return None;
+    }
+    // Fragment `<>`
+    if start + 1 < len && bytes[start + 1] == b'>' {
+        return Some((String::new(), start + 2, true));
+    }
+    let name_start = start + 1;
+    if name_start >= len || !is_ts_ident_start(source, name_start) {
+        return None;
+    }
+    let mut idx = name_start;
+    while idx < len {
+        let b = bytes[idx];
+        if b == b'-' || b == b'.' || b == b':' {
+            idx += 1;
+            continue;
+        }
+        if is_ts_ident_continue(source, idx) {
+            if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                idx += ch.len_utf8();
+                continue;
+            }
+        }
+        break;
+    }
+    let tag_name = source[name_start..idx].to_string();
+    if idx >= len {
+        return None;
+    }
+    let next = bytes[idx];
+    // Immediate close `<p>` or `<br/>`
+    if next == b'>' || (next == b'/' && idx + 1 < len && bytes[idx + 1] == b'>') {
+        return Some((tag_name, idx, false));
+    }
+    // Reject `<T,>` generic arrow syntax immediately
+    if !next.is_ascii_whitespace() {
+        return None;
+    }
+    // Reject `<T extends ...>` generic arrow syntax
+    let rest = source[idx..].trim_start();
+    if rest
+        .strip_prefix("extends")
+        .is_some_and(|after| after.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    Some((tag_name, idx, false))
 }
 
 fn scan_template_segment(
@@ -328,7 +672,10 @@ fn scan_template_segment(
     while index < len {
         let current = bytes[index];
         if current == b'\\' {
-            index = (index + 2).min(len);
+            index += 1;
+            if let Some(escaped) = source.get(index..).and_then(|rest| rest.chars().next()) {
+                index += escaped.len_utf8();
+            }
             continue;
         }
         if current == b'`' {
@@ -337,7 +684,11 @@ fn scan_template_segment(
         if current == b'$' && index + 1 < len && bytes[index + 1] == b'{' {
             return Ok((index + 2, true));
         }
-        index += 1;
+        if let Some(ch) = source.get(index..).and_then(|rest| rest.chars().next()) {
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
     }
     Err((origin, "unterminated template literal".to_string()))
 }
@@ -363,7 +714,11 @@ fn parse_typescript(
     output: AdapterOutput<'_>,
 ) {
     let source_index = SourceIndex::new(source);
-    let tokens = match tokenize(source) {
+    let is_jsx = matches!(
+        file.extension().and_then(|ext| ext.to_str()),
+        Some("tsx" | "jsx")
+    );
+    let tokens = match tokenize(source, is_jsx) {
         Ok(tokens) => tokens,
         Err((offset, message)) => {
             *output.parse_error = Some(SemanticScanError {
@@ -1282,4 +1637,74 @@ fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
         out.push(part);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn ts_lexer_handles_escaped_multibyte_utf8_without_panicking() {
+        let src = concat!(
+            "export const accent = \"\\é\";\n",
+            "export const singleAccent = '\\é';\n",
+            "export const tmpl = `hello \\é \\日本語 ${1 + 1}`;\n",
+            "export function greet(): string { return accent + singleAccent + tmpl; }\n",
+        );
+        let map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/utf8.ts"),
+            src.to_string(),
+        )]));
+        assert!(
+            map.errors.is_empty(),
+            "multibyte UTF-8 escapes in TS must not panic or error: {:?}",
+            map.errors
+        );
+        assert!(map.symbols.iter().any(|s| s.name == "accent"));
+        assert!(map.symbols.iter().any(|s| s.name == "greet"));
+    }
+
+    #[test]
+    fn ts_lexer_handles_regex_literals_character_classes_division_and_jsx_text() {
+        let ts_src = concat!(
+            "export const q = /'/g;\n",
+            "export const r = /[{]/;\n",
+            "export const complex = /[\\/{']/g;\n",
+            "export function ratio(a: number, b: number): number { return a / b / 2; }\n",
+        );
+        let ts_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/patterns.ts"),
+            ts_src.to_string(),
+        )]));
+        assert!(
+            ts_map.errors.is_empty(),
+            "regex literals must not fail or unbalance braces: {:?}",
+            ts_map.errors
+        );
+        assert!(ts_map.symbols.iter().any(|s| s.name == "q"));
+        assert!(ts_map.symbols.iter().any(|s| s.name == "r"));
+        assert!(ts_map.symbols.iter().any(|s| s.name == "complex"));
+        assert!(ts_map.symbols.iter().any(|s| s.name == "ratio"));
+
+        let tsx_src = concat!(
+            "export function View() {\n",
+            "  const q = /'/g;\n",
+            "  const r = /[{]/;\n",
+            "  return <div className=\"card\"><p>Don't fail</p><span>{q.source}{r.source}</span></div>;\n",
+            "}\n",
+            "export function Helper(): number { return 42; }\n",
+        );
+        let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/View.tsx"),
+            tsx_src.to_string(),
+        )]));
+        assert!(
+            tsx_map.errors.is_empty(),
+            "TSX with apostrophes in JSX text and regexes must parse cleanly: {:?}",
+            tsx_map.errors
+        );
+        assert!(tsx_map.symbols.iter().any(|s| s.name == "View"));
+        assert!(tsx_map.symbols.iter().any(|s| s.name == "Helper"));
+    }
 }

@@ -1,5 +1,6 @@
 //! Observed local validation, deliberately separate from legacy synthetic scores.
 use super::{
+    benchmark_suite::{BenchmarkRunGovernanceTelemetry, EffectiveBenchmarkBudget},
     executed_measurements::{
         observed_run_measurements_from_captured_supervisor_final_report,
         observed_run_measurements_unavailable, parent_review_capture_proven,
@@ -208,6 +209,24 @@ pub fn run_experiment_with_held_out_and_source(
     artifact_repo: &Path,
     explicit_source: Option<&HeldOutExplicitSourceBaseline>,
 ) -> Result<ExecutedExperimentResults> {
+    run_experiment_with_held_out_source_and_budget(
+        manifest,
+        request,
+        artifact_repo,
+        explicit_source,
+        None,
+    )
+}
+
+/// Held-out execution with an optional explicit evaluated source baseline and
+/// explicit budget envelope audited against observed runs.
+pub fn run_experiment_with_held_out_source_and_budget(
+    manifest: &ExperimentManifest,
+    request: ExperimentRunRequest,
+    artifact_repo: &Path,
+    explicit_source: Option<&HeldOutExplicitSourceBaseline>,
+    budget: Option<&EffectiveBenchmarkBudget>,
+) -> Result<ExecutedExperimentResults> {
     manifest.validate()?;
     if request.execution != EvaluationExecution::DeterministicFake || request.allow_real_provider {
         bail!("held-out execution supports only deterministic-fake generation without real-provider opt-in");
@@ -246,6 +265,7 @@ pub fn run_experiment_with_held_out_and_source(
         Some(git2::Time::new(seconds, 0))
     };
     let mut runs = Vec::new();
+    let mut governance = Vec::new();
     let mut common_baseline: Option<(String, String)> = None;
     for (profile_index, profile) in manifest.profiles.iter().enumerate() {
         for repetition in 0..manifest.repetitions {
@@ -314,11 +334,17 @@ pub fn run_experiment_with_held_out_and_source(
             let held_out = authority.evidence()?;
             let admitted_dispatches = authority.dispatches()?;
             let prefix = PathBuf::from("held-out").join(format!("p{profile_index}-r{repetition}"));
-            let (supervisor_succeeded, supervisor_evidence, failure, measurements) = match report {
+            let (supervisor_succeeded, supervisor_evidence, failure, measurements, cell_governance) = match report {
                 Ok(report) => {
                     let reader = ArtifactRunReader::open(&isolated.repo, family, &isolated.run_id)?;
                     let report_relative = family.final_report_relative_path();
                     let report_bytes = reader.read(&report_relative)?;
+                    let cell_gov = extract_governance_telemetry_from_report(
+                        &profile.id,
+                        repetition,
+                        &report,
+                        &reader,
+                    );
                     let measurements = observed_run_measurements_from_captured_supervisor_final_report(
                         &held_out,
                         &report,
@@ -343,6 +369,7 @@ pub fn run_experiment_with_held_out_and_source(
                         Some(prefix.join(report_relative)),
                         None,
                         measurements,
+                        Some(cell_gov),
                     )
                 }
                 Err(_) => (
@@ -353,8 +380,12 @@ pub fn run_experiment_with_held_out_and_source(
                         &held_out,
                         "supervisor did not produce a verified finalized report",
                     )),
+                    None,
                 ),
             };
+            if let Some(cell_gov) = cell_governance {
+                governance.push(cell_gov);
+            }
             let run = ObservedExperimentRun {
                 profile_binding: None,
                 required_validation_passed: held_out.passed(),
@@ -389,6 +420,8 @@ pub fn run_experiment_with_held_out_and_source(
         false,
         RealProviderExecutionObservation::NotRequested,
         runs,
+        &governance,
+        budget,
         "Observed local argv validation of isolated synthetic Fake candidates. No provider execution, measured model quality, price, confidence, or production eligibility. Required unknown/failed validation cannot pass. No command replay or interrupted-run resume is supported; an unfinalized artifact run remains unknown and nonpublishable.".into(),
     )?;
     let mut writer = Arc::try_unwrap(writer)
@@ -431,10 +464,30 @@ pub(crate) fn run_held_out_real_provider_experiment_with_admission<F>(
 where
     F: FnOnce() -> Result<()>,
 {
+    run_held_out_real_provider_experiment_with_admission_and_budget(
+        manifest,
+        request,
+        artifact_repo,
+        None,
+        before_reservation,
+    )
+}
+
+pub(crate) fn run_held_out_real_provider_experiment_with_admission_and_budget<F>(
+    manifest: &ExperimentManifest,
+    request: HeldOutRealProviderExperimentRequest,
+    artifact_repo: &Path,
+    budget: Option<&EffectiveBenchmarkBudget>,
+    before_reservation: F,
+) -> Result<ExecutedExperimentResults>
+where
+    F: FnOnce() -> Result<()>,
+{
     run_held_out_real_provider_experiment_with_dispatch_and_admission(
         manifest,
         request,
         artifact_repo,
+        budget,
         supervise::run_held_out_production_experiment,
         |frozen, request| {
             let paid_comparison = pricing::admit_paid_comparison(manifest, request, frozen)?;
@@ -460,6 +513,7 @@ pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
         manifest,
         request,
         artifact_repo,
+        None,
         dispatch,
         // Synthetic dispatch fixtures exercise explicit pilot withholding without live pricing.
         |_, _| {
@@ -475,6 +529,7 @@ fn run_held_out_real_provider_experiment_with_dispatch_and_admission<F>(
     manifest: &ExperimentManifest,
     request: HeldOutRealProviderExperimentRequest,
     artifact_repo: &Path,
+    budget: Option<&EffectiveBenchmarkBudget>,
     mut dispatch: impl FnMut(
         supervise::SupervisorRunOptions,
         ParentValidationAuthority,
@@ -606,6 +661,7 @@ where
     let report_path = artifacts::final_report_path(&repo, family, &run_id);
     let writer = Arc::new(Mutex::new(writer));
     let mut runs = Vec::new();
+    let mut governance = Vec::new();
     let mut common_baseline: Option<(String, String)> = None;
     let mut any_target_launch_attempted = false;
     let mut any_native_runtime_result = false;
@@ -785,68 +841,84 @@ where
                     }),
                     ArtifactFileDisposition::PrivateEvidence,
                 )?;
-            let (supervisor_succeeded, supervisor_evidence, failure, measurements) = match report {
-                Ok(report) => (|| -> Result<_> {
-                    if report.run_id != isolated.run_id {
-                        bail!("supervisor report belongs to a different experiment cell");
-                    }
-                    let reader = ArtifactRunReader::open(&isolated.repo, family, &isolated.run_id)?;
-                    let report_relative = family.final_report_relative_path();
-                    let report_bytes = reader.read(&report_relative)?;
-                    let mut measurements =
-                        observed_run_measurements_from_captured_supervisor_final_report(
-                            &held_out,
+            let (supervisor_succeeded, supervisor_evidence, failure, measurements, cell_governance) =
+                match report {
+                    Ok(report) => (|| -> Result<_> {
+                        if report.run_id != isolated.run_id {
+                            bail!("supervisor report belongs to a different experiment cell");
+                        }
+                        let reader =
+                            ArtifactRunReader::open(&isolated.repo, family, &isolated.run_id)?;
+                        let report_relative = family.final_report_relative_path();
+                        let report_bytes = reader.read(&report_relative)?;
+                        let cell_gov = extract_governance_telemetry_from_report(
+                            &profile.id,
+                            repetition,
                             &report,
-                            &report_bytes,
-                            &isolated.repo,
-                            &BTreeSet::new(),
-                        )?;
-                    let mut retained = writer
-                        .lock()
-                        .map_err(|_| anyhow!("experiment artifact lock poisoned"))?;
-                    for record in &reader.finalization().files {
-                        retained.write_bytes(
-                            prefix.join(&record.path),
-                            &reader.read(&record.path)?,
+                            &reader,
+                        );
+                        let mut measurements =
+                            observed_run_measurements_from_captured_supervisor_final_report(
+                                &held_out,
+                                &report,
+                                &report_bytes,
+                                &isolated.repo,
+                                &BTreeSet::new(),
+                            )?;
+                        let mut retained = writer
+                            .lock()
+                            .map_err(|_| anyhow!("experiment artifact lock poisoned"))?;
+                        for record in &reader.finalization().files {
+                            retained.write_bytes(
+                                prefix.join(&record.path),
+                                &reader.read(&record.path)?,
+                                ArtifactFileDisposition::PrivateEvidence,
+                            )?;
+                        }
+                        retained.write_json(
+                            prefix.join("source-finalization.json"),
+                            reader.finalization(),
                             ArtifactFileDisposition::PrivateEvidence,
                         )?;
-                    }
-                    retained.write_json(
-                        prefix.join("source-finalization.json"),
-                        reader.finalization(),
-                        ArtifactFileDisposition::PrivateEvidence,
-                    )?;
-                    profile_binding.observe(&reader);
-                    measurements.bind_captured_role_identity(&profile_binding, paid_comparison)?;
-                    Ok((
-                        report.success,
-                        Some(prefix.join(report_relative)),
-                        None,
-                        Some(measurements),
-                    ))
-                })()
-                .unwrap_or_else(|error| {
-                    let reason = format!("supervisor evidence authentication failed: {error}");
-                    (
-                        false,
-                        None,
-                        Some(reason.clone()),
-                        Some(observed_run_measurements_unavailable(&held_out, &reason)),
-                    )
-                }),
-                Err(error) => {
-                    let reason =
-                        format!("supervisor did not produce a verified finalized report: {error}");
-                    (
+                        profile_binding.observe(&reader);
+                        measurements
+                            .bind_captured_role_identity(&profile_binding, paid_comparison)?;
+                        Ok((
+                            report.success,
+                            Some(prefix.join(report_relative)),
+                            None,
+                            Some(measurements),
+                            Some(cell_gov),
+                        ))
+                    })()
+                    .unwrap_or_else(|error| {
+                        let reason = format!("supervisor evidence authentication failed: {error}");
+                        (
+                            false,
+                            None,
+                            Some(reason.clone()),
+                            Some(observed_run_measurements_unavailable(&held_out, &reason)),
+                            None,
+                        )
+                    }),
+                    Err(error) => {
+                        let reason = format!(
+                            "supervisor did not produce a verified finalized report: {error}"
+                        );
+                        (
                         false,
                         None,
                         Some(format!(
                             "supervisor did not produce a verified finalized report; unfinished validation is unknown: {error}"
                         )),
                         Some(observed_run_measurements_unavailable(&held_out, &reason)),
+                        None,
                     )
-                }
-            };
+                    }
+                };
+            if let Some(cell_gov) = cell_governance {
+                governance.push(cell_gov);
+            }
             let mut run = ObservedExperimentRun {
                 profile_binding: Some(profile_binding),
                 required_validation_passed: held_out.passed(),
@@ -882,6 +954,8 @@ where
         any_native_runtime_result,
         real_provider_execution,
         runs,
+        &governance,
+        budget,
         REAL_PROVIDER_HELD_OUT_NOTICE.into(),
     )?;
     let mut writer = Arc::try_unwrap(writer)
@@ -897,6 +971,139 @@ where
     Ok(results)
 }
 
+fn extract_governance_telemetry_from_report(
+    profile_id: &str,
+    repetition: u32,
+    report: &supervise::SupervisorFinalReport,
+    reader: &ArtifactRunReader,
+) -> BenchmarkRunGovernanceTelemetry {
+    let mut attempts_by_assignment = std::collections::BTreeMap::<String, (u32, u32)>::new();
+    for file in &reader.finalization().files {
+        if !file.path.starts_with("selection-attempts")
+            || file.path.extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let Some(name) = file.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((assignment, ordinal)) = name
+            .strip_suffix(".json")
+            .and_then(|stem| stem.rsplit_once(".attempt-"))
+        else {
+            continue;
+        };
+        let Ok(ordinal) = ordinal.parse::<u32>() else {
+            continue;
+        };
+        if ordinal == 0 {
+            continue;
+        }
+        let entry = attempts_by_assignment
+            .entry(assignment.to_string())
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.max(ordinal);
+    }
+
+    let (retry_events, attempt_events) = if !attempts_by_assignment.is_empty() {
+        let mut total_attempts = 0u32;
+        let mut total_retries = 0u32;
+        for (count, max_ordinal) in attempts_by_assignment.values() {
+            total_attempts = total_attempts.saturating_add(*count);
+            total_retries = total_retries.saturating_add(max_ordinal.saturating_sub(1));
+        }
+        (Some(total_retries), Some(total_attempts))
+    } else if let Some(decisions) = report
+        .role_economics_profile
+        .as_ref()
+        .and_then(|profile| profile.execution.as_ref())
+        .map(|execution| &execution.selection_decisions)
+    {
+        let mut by_assignment = std::collections::BTreeMap::<String, (u32, u32)>::new();
+        for event in decisions {
+            let Some(assignment_id) = event.assignment_id.as_ref() else {
+                continue;
+            };
+            let ordinal = u32::try_from(event.attempt).unwrap_or(u32::MAX);
+            if ordinal == 0 {
+                continue;
+            }
+            let entry = by_assignment.entry(assignment_id.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.max(ordinal);
+        }
+        if by_assignment.is_empty() {
+            (None, None)
+        } else {
+            let mut total_attempts = 0u32;
+            let mut total_retries = 0u32;
+            for (count, max_ordinal) in by_assignment.values() {
+                total_attempts = total_attempts.saturating_add(*count);
+                total_retries = total_retries.saturating_add(max_ordinal.saturating_sub(1));
+            }
+            (Some(total_retries), Some(total_attempts))
+        }
+    } else {
+        (None, None)
+    };
+
+    let wave_count = report
+        .assignment_traceability
+        .len()
+        .max(report.orchestrator_reports.len());
+    let (conflict_events, total_waves) = if wave_count > 0 {
+        let mut seen_denial_ids = BTreeSet::new();
+        let is_conflict_denial = |denial: &crate::gate_denial::GateDenial| {
+            matches!(
+                denial.reason,
+                crate::gate_denial::GateDenialReason::ClaimConflict
+                    | crate::gate_denial::GateDenialReason::MergeRemediation {
+                        blocker: crate::merge::ApplyBlocker::ApplyCheckFailed
+                            | crate::merge::ApplyBlocker::StaleBase
+                            | crate::merge::ApplyBlocker::PrimaryStateChanged,
+                    }
+            )
+        };
+        let mut conflicts = 0u32;
+        for denial in &report.gate_denials {
+            if is_conflict_denial(denial) && seen_denial_ids.insert(denial.denial_id.clone()) {
+                conflicts = conflicts.saturating_add(1);
+            }
+        }
+        for orchestrator in &report.orchestrator_reports {
+            for denial in &orchestrator.gate_denials {
+                if is_conflict_denial(denial) && seen_denial_ids.insert(denial.denial_id.clone()) {
+                    conflicts = conflicts.saturating_add(1);
+                }
+            }
+        }
+        (Some(conflicts), u32::try_from(wave_count).ok())
+    } else {
+        (None, None)
+    };
+
+    let human_interventions =
+        if report.autonomy_kpis.observation == RoleUsageObservation::ProcessObserved {
+            report
+                .autonomy_kpis
+                .human_escalations
+                .and_then(|count| u32::try_from(count).ok())
+        } else {
+            None
+        };
+
+    BenchmarkRunGovernanceTelemetry {
+        profile_id: profile_id.to_string(),
+        repetition,
+        retry_events,
+        attempt_events,
+        conflict_events,
+        total_waves,
+        human_interventions,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_executed_results(
     manifest: &ExperimentManifest,
@@ -907,6 +1114,8 @@ fn finalize_executed_results(
     real_provider_executed: bool,
     real_provider_execution: RealProviderExecutionObservation,
     runs: Vec<ObservedExperimentRun>,
+    governance: &[BenchmarkRunGovernanceTelemetry],
+    budget: Option<&EffectiveBenchmarkBudget>,
     notice: String,
 ) -> Result<ExecutedExperimentResults> {
     let summary = summarize_executed_observation_runs(manifest, &manifest_sha256, &runs)?;
@@ -919,6 +1128,8 @@ fn finalize_executed_results(
         real_provider_executed,
         real_provider_execution,
         runs,
+        governance,
+        budget,
         notice,
         summary,
     ))
@@ -934,11 +1145,16 @@ pub(super) fn apply_executed_summary(
     real_provider_executed: bool,
     real_provider_execution: RealProviderExecutionObservation,
     runs: Vec<ObservedExperimentRun>,
+    governance: &[BenchmarkRunGovernanceTelemetry],
+    budget: Option<&EffectiveBenchmarkBudget>,
     notice: String,
     summary: ExecutedExperimentSummary,
 ) -> ExecutedExperimentResults {
     let economics_kpis =
-        super::benchmark_suite::compute_empirical_economics_kpis(manifest, &runs, &[], None).ok();
+        super::benchmark_suite::compute_empirical_economics_kpis_with_effective_budget(
+            manifest, &runs, governance, budget,
+        )
+        .ok();
     ExecutedExperimentResults {
         version: 3,
         schema: "evaluation_experiment_observations_v3".into(),

@@ -24,8 +24,10 @@ The current implementation covers a local-first command-line slice:
   local `.agents/temp`, `.agents/storage`, and `.agents/live` coordination data.
 - `mars repo map --semantic` builds a bounded, parser-backed semantic map for
   **Rust** (`.rs`), **Python** (`.py`, `.pyi`), **TypeScript/JavaScript**
-  (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`), and **Go** (`.go`), covering
-  modules/packages, symbols (functions, classes/structs, methods with receivers,
+  (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, including regex literals, JSX
+  text in `.tsx`/`.jsx`, and UTF-8-safe string/template escapes), and **Go**
+  (`.go`, including UTF-8-safe string/rune escapes), covering modules/packages,
+  symbols (functions, classes/structs, methods with receivers,
   interfaces/traits, type aliases, enums, exported consts/vars), impls, imports,
   re-exports, import dependencies, and typed parse/read/unsupported errors while
   enforcing no-follow and file/total byte limits.
@@ -452,10 +454,12 @@ tombstone.
 Hard path claims remain the write boundary. Semantic intents sit earlier in the
 workflow as a planning and coordination layer: blocking conflicts can prevent an
 intent from being claimed, while advisory conflicts can warn about likely
-overlap without reserving files. Built-in semantic analysis and symbol-level
-merge conflict classification cover Rust, Python, TypeScript/JavaScript, and Go
-(unadapted source languages emit typed `unsupported` diagnostics rather than
-failing the scan).
+overlap without reserving files. Built-in semantic analysis and strictly
+language-aware symbol-level merge conflict classification cover Rust, Python,
+TypeScript/JavaScript, and Go (so language-specific syntax such as Rust
+`#[...]` attributes, TypeScript `#private` fields, and Go `return "..."`
+statements are never misclassified as `ImportOnly`, while unadapted source
+languages emit typed `unsupported` diagnostics rather than failing the scan).
 
 ```bash
 mars coord preview agent-a --path crates/mars/src/lib.rs --symbol WorktreeManager --repo . --json

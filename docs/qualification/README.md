@@ -45,15 +45,24 @@ production gate against hand-dispatched leaves. It is not a live fixture and
 records no passed comparison.
 For multi-module, multi-wave Phase B benchmark qualification beyond small smoke
 repositories, `mars evaluation benchmark-fixture --out-dir <DIR>` generates a
-reproducible polyglot fixture (Rust, TypeScript, and Go across 3 waves) and
-bound manifest, and `mars evaluation experiment --execute-held-out --max-budget-usd <USD>`
-enforces manifest budgets and emits empirical economics KPIs (`cost_per_accepted_task_usd`,
-`held_out_pass_rate`, `planner_to_worker_amplification_ratio`, `churn_retry_rate`,
-`conflict_rate`, and `human_interventions_per_accepted_change`). Deterministic
-harness verification exercises fixture generation, budget enforcement, KPI
+reproducible polyglot fixture (Rust, TypeScript, and Go across 3 waves,
+refusing non-empty `<DIR>/repo` or existing `<DIR>/manifest.json` without
+overwriting, with untouched base stubs that fail all held-out checks until
+target edits are applied) and writes `manifest.json` with a persisted optional
+`benchmark_budget`. `mars evaluation experiment --execute-held-out` loads any
+persisted `benchmark_budget` alongside optional explicit CLI ceilings
+(`--max-budget-usd`, `--max-wall-time-seconds`, `--max-total-dispatches`,
+`--estimated-cost-per-dispatch-usd`), collects per-run governance telemetry
+from authenticated supervisor reports, and emits fail-closed `Option` empirical
+economics KPIs (`cost_per_accepted_task_usd`, `held_out_pass_rate`,
+`planner_to_worker_amplification_ratio`, `churn_retry_rate`, `conflict_rate`,
+`human_interventions_per_accepted_change`, and `budget_compliant`, staying
+`None` whenever underlying evidence or budget is absent). Deterministic harness
+verification exercises fixture generation, budget persistence/enforcement, KPI
 accounting, and synthetic dry-runs only; live provider benchmark runs still
-require explicit operator opt-in (`--execution real-provider --allow-real-provider`)
-and an operator-approved spend budget.
+require explicit operator opt-in (`--execution real-provider --allow-real-provider`),
+an explicit cost ceiling with positive `--estimated-cost-per-dispatch-usd`, and
+observed spend auditing.
 Plan validation is offline and does not assert account access, selector
 eligibility, containment, provider identity, usage, or successful acceptance.
 

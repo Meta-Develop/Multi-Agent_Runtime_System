@@ -850,20 +850,42 @@ fn touched_semantic_imports(
     imports
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemanticLanguage {
+    Rust,
+    Python,
+    TypeScript,
+    JavaScript,
+    Go,
+    Unknown,
+}
+
+fn semantic_language_for_path(path: &Path) -> SemanticLanguage {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("rs") => SemanticLanguage::Rust,
+        Some("py" | "pyi") => SemanticLanguage::Python,
+        Some("ts" | "tsx") => SemanticLanguage::TypeScript,
+        Some("js" | "jsx" | "mjs" | "cjs") => SemanticLanguage::JavaScript,
+        Some("go") => SemanticLanguage::Go,
+        _ => SemanticLanguage::Unknown,
+    }
+}
+
 fn semantic_import_only(
     map: Option<&repo_semantic::SemanticRepoMap>,
     path: &Path,
     changes: &FilePatchChanges,
     touched_imports: &[SemanticConflictImport],
 ) -> bool {
+    let language = semantic_language_for_path(path);
     let meaningful = changes
         .changed_text()
-        .filter(|line| meaningful_line(line))
+        .filter(|line| meaningful_line(line, language))
         .collect::<Vec<_>>();
     if meaningful.is_empty() {
         return false;
     }
-    if meaningful.iter().all(|line| import_line(line)) {
+    if meaningful.iter().all(|line| import_line(line, language)) {
         return true;
     }
     let Some(map) = map else {
@@ -873,59 +895,129 @@ fn semantic_import_only(
         return false;
     }
     let normalized_path = normalize_map_path(&map.root, path);
-    changes.current_lines.iter().all(|line| {
+    let line_in_parsed_imports = |line: usize| {
         map.imports.iter().any(|import| {
             normalize_map_path(&map.root, &import.file) == normalized_path
-                && import.span.start_line <= *line
-                && *line <= import.span.end_line
+                && import.span.start_line <= line
+                && line <= import.span.end_line
         }) || map.re_exports.iter().any(|import| {
             normalize_map_path(&map.root, &import.file) == normalized_path
-                && import.span.start_line <= *line
-                && *line <= import.span.end_line
+                && import.span.start_line <= line
+                && line <= import.span.end_line
         })
-    }) && changes
+    };
+    let meaningful_added_in_imports = changes
+        .added_text
+        .iter()
+        .filter(|(_, text)| meaningful_line(text, language))
+        .all(|(line, text)| line_in_parsed_imports(*line) || import_line(text, language));
+    if !meaningful_added_in_imports {
+        return false;
+    }
+    changes
         .removed_text
         .iter()
         .map(|(_, text)| text.as_str())
-        .filter(|line| meaningful_line(line))
-        .all(import_line)
+        .filter(|line| meaningful_line(line, language))
+        .all(|line| {
+            import_line(line, language)
+                || (language == SemanticLanguage::Go && is_go_grouped_import_spec_line(line))
+        })
 }
 
-fn meaningful_line(line: &str) -> bool {
+fn meaningful_line(line: &str, language: SemanticLanguage) -> bool {
     let line = line.trim();
-    !line.is_empty() && !line.starts_with("//") && !line.starts_with('#')
+    if line.is_empty() {
+        return false;
+    }
+    match language {
+        SemanticLanguage::Python => !line.starts_with('#'),
+        SemanticLanguage::Rust
+        | SemanticLanguage::TypeScript
+        | SemanticLanguage::JavaScript
+        | SemanticLanguage::Go => !line.starts_with("//"),
+        SemanticLanguage::Unknown => !line.starts_with("//") && !line.starts_with('#'),
+    }
 }
 
-fn import_line(line: &str) -> bool {
+fn import_line(line: &str, language: SemanticLanguage) -> bool {
     let line = line.trim_start();
-    // Rust
-    line.starts_with("use ")
-        || line.starts_with("pub use ")
-        || line.starts_with("pub(crate) use ")
-        || line.starts_with("pub(super) use ")
-        || line.starts_with("pub(self) use ")
-        || line.starts_with("extern crate ")
-        // TypeScript / JavaScript / Go / Python
-        || line.starts_with("import ")
-        || line.starts_with("import(")
-        || line.starts_with("import \"")
-        || line.starts_with("import '")
-        || line.starts_with("from ")
-        || (line.starts_with("export ") && line.contains(" from "))
-        // Quoted Go import spec inside `import ( ... )`
-        || (line.starts_with('"') && line.trim_end().ends_with('"'))
-        || (line.ends_with('"')
-            && line
-                .split_once('"')
-                .is_some_and(|(prefix, _)| {
-                    let prefix = prefix.trim();
-                    !prefix.is_empty()
-                        && (prefix == "."
-                            || prefix == "_"
-                            || prefix
-                                .chars()
-                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
-                }))
+    match language {
+        SemanticLanguage::Rust => {
+            line.starts_with("use ")
+                || line.starts_with("pub use ")
+                || line.starts_with("pub(crate) use ")
+                || line.starts_with("pub(super) use ")
+                || line.starts_with("pub(self) use ")
+                || line.starts_with("extern crate ")
+        }
+        SemanticLanguage::Python => line.starts_with("import ") || line.starts_with("from "),
+        SemanticLanguage::TypeScript | SemanticLanguage::JavaScript => {
+            line.starts_with("import ")
+                || line.starts_with("import(")
+                || line.starts_with("import \"")
+                || line.starts_with("import '")
+                || (line.starts_with("export ") && line.contains(" from "))
+        }
+        SemanticLanguage::Go => {
+            line.starts_with("import ")
+                || line.starts_with("import(")
+                || line.starts_with("import \"")
+                || line.starts_with("import `")
+        }
+        SemanticLanguage::Unknown => false,
+    }
+}
+
+/// Recognize a Go grouped import spec line (`"fmt"` or `alias "pkg"`) ONLY
+/// when already verified to sit in a file with parsed Go `import (...)` edits.
+/// Explicitly rejects Go keywords (such as `return "error"`).
+fn is_go_grouped_import_spec_line(line: &str) -> bool {
+    let line = line.trim();
+    let Some((prefix, rest)) = line.split_once('"') else {
+        return false;
+    };
+    if !rest.ends_with('"') || rest.len() < 2 {
+        return false;
+    }
+    let prefix = prefix.trim();
+    if prefix.is_empty() || prefix == "." || prefix == "_" {
+        return true;
+    }
+    if !prefix
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return false;
+    }
+    !matches!(
+        prefix,
+        "break"
+            | "case"
+            | "chan"
+            | "const"
+            | "continue"
+            | "default"
+            | "defer"
+            | "else"
+            | "fallthrough"
+            | "for"
+            | "func"
+            | "go"
+            | "goto"
+            | "if"
+            | "import"
+            | "interface"
+            | "map"
+            | "package"
+            | "range"
+            | "return"
+            | "select"
+            | "struct"
+            | "switch"
+            | "type"
+            | "var"
+    )
 }
 
 fn line_in_range(line: usize, start: usize, end: usize) -> bool {
@@ -1558,10 +1650,275 @@ mod tests {
             .iter()
             .any(|s| s.name == "Dispatch" && s.impl_target.as_deref() == Some("Pool")));
 
-        // Import-only recognition for TS and Go
-        assert!(import_line("import { Foo } from \"./foo\";"));
-        assert!(import_line("export * from \"./types\";"));
-        assert!(import_line("\t\"fmt\""));
-        assert!(import_line("\tt \"example.com/app/services/types\""));
+        // Language-aware import-only recognition for TS and Go
+        assert!(import_line(
+            "import { Foo } from \"./foo\";",
+            SemanticLanguage::TypeScript
+        ));
+        assert!(import_line(
+            "export * from \"./types\";",
+            SemanticLanguage::TypeScript
+        ));
+        assert!(import_line("import \"fmt\"", SemanticLanguage::Go));
+        assert!(!import_line("\t\"fmt\"", SemanticLanguage::Go));
+        assert!(!import_line("return \"error\"", SemanticLanguage::Go));
+        assert!(is_go_grouped_import_spec_line("\t\"fmt\""));
+        assert!(is_go_grouped_import_spec_line(
+            "\tt \"example.com/app/services/types\""
+        ));
+        assert!(!is_go_grouped_import_spec_line("\treturn \"error\""));
+    }
+
+    #[test]
+    fn language_aware_import_classification_never_misclassifies_rust_attrs_ts_private_or_go_return()
+    {
+        // (a) Editing `#[cfg(feature = "foo")]` in Rust is NOT ImportOnly.
+        let rs_path = PathBuf::from("src/lib.rs");
+        let rs_primary = concat!(
+            "use std::fmt;\n",
+            "#[cfg(feature = \"foo\")]\n",
+            "pub fn run() -> fmt::Result { Ok(()) }\n",
+        );
+        let rs_candidate = concat!(
+            "use std::fmt;\n",
+            "#[cfg(feature = \"bar\")]\n",
+            "pub fn run() -> fmt::Result { Ok(()) }\n",
+        );
+        let rs_p_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            rs_path.clone(),
+            rs_primary.to_string(),
+        )]));
+        let rs_c_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            rs_path.clone(),
+            rs_candidate.to_string(),
+        )]));
+        let mut rs_p_changes = PatchChangeSet::default();
+        rs_p_changes.paths.insert(
+            rs_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([1, 2]),
+                base_lines: BTreeSet::from([1, 2]),
+                added_text: vec![
+                    line(1, "use std::fmt;\n"),
+                    line(2, "#[cfg(feature = \"foo\")]\n"),
+                ],
+                removed_text: vec![
+                    line(1, "use std::io;\n"),
+                    line(2, "#[cfg(feature = \"base\")]\n"),
+                ],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut rs_c_changes = PatchChangeSet::default();
+        rs_c_changes.paths.insert(
+            rs_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([1, 2]),
+                base_lines: BTreeSet::from([1, 2]),
+                added_text: vec![
+                    line(1, "use std::fmt;\n"),
+                    line(2, "#[cfg(feature = \"bar\")]\n"),
+                ],
+                removed_text: vec![
+                    line(1, "use std::io;\n"),
+                    line(2, "#[cfg(feature = \"base\")]\n"),
+                ],
+                ..FilePatchChanges::default()
+            },
+        );
+        let rs_class = classify_semantic_pair(
+            vec![rs_path],
+            Some(&rs_p_map),
+            Some(&rs_c_map),
+            &rs_p_changes,
+            &rs_c_changes,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_ne!(
+            rs_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::ImportOnly,
+            "Rust #[cfg] attribute edit must never be classified as ImportOnly"
+        );
+
+        // (b) Editing `#secret = 1` in TypeScript is NOT ImportOnly.
+        let ts_path = PathBuf::from("web/src/vault.ts");
+        let ts_primary = concat!(
+            "import { Key } from \"./key\";\n",
+            "export class Vault {\n",
+            "  #secret = 1;\n",
+            "  read(): Key { return this.#secret as unknown as Key; }\n",
+            "}\n",
+        );
+        let ts_candidate = concat!(
+            "import { Key } from \"./key\";\n",
+            "export class Vault {\n",
+            "  #secret = 2;\n",
+            "  read(): Key { return this.#secret as unknown as Key; }\n",
+            "}\n",
+        );
+        let ts_p_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            ts_path.clone(),
+            ts_primary.to_string(),
+        )]));
+        let ts_c_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            ts_path.clone(),
+            ts_candidate.to_string(),
+        )]));
+        let mut ts_p_changes = PatchChangeSet::default();
+        ts_p_changes.paths.insert(
+            ts_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(3, "  #secret = 1;\n")],
+                removed_text: vec![line(3, "  #secret = 0;\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut ts_c_changes = PatchChangeSet::default();
+        ts_c_changes.paths.insert(
+            ts_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([3]),
+                base_lines: BTreeSet::from([3]),
+                added_text: vec![line(3, "  #secret = 2;\n")],
+                removed_text: vec![line(3, "  #secret = 0;\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let ts_class = classify_semantic_pair(
+            vec![ts_path],
+            Some(&ts_p_map),
+            Some(&ts_c_map),
+            &ts_p_changes,
+            &ts_c_changes,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_ne!(
+            ts_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::ImportOnly,
+            "TypeScript #private field edit must never be classified as ImportOnly"
+        );
+
+        // (c) Editing `return "error"` in Go is NOT ImportOnly, while editing
+        // inside a real parsed Go `import (...)` block IS ImportOnly.
+        let go_path = PathBuf::from("services/api/handler.go");
+        let go_primary = concat!(
+            "package api\n",
+            "import (\n",
+            "\t\"fmt\"\n",
+            "\t\"strings\"\n",
+            ")\n",
+            "func Handle() string {\n",
+            "\t_ = fmt.Sprint(strings.TrimSpace(\"ok\"))\n",
+            "\treturn \"error\"\n",
+            "}\n",
+        );
+        let go_candidate = concat!(
+            "package api\n",
+            "import (\n",
+            "\t\"fmt\"\n",
+            "\t\"strconv\"\n",
+            ")\n",
+            "func Handle() string {\n",
+            "\t_ = fmt.Sprint(strconv.Itoa(1))\n",
+            "\treturn \"failed\"\n",
+            "}\n",
+        );
+        let go_p_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            go_path.clone(),
+            go_primary.to_string(),
+        )]));
+        let go_c_map = repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            go_path.clone(),
+            go_candidate.to_string(),
+        )]));
+        let mut go_ret_p = PatchChangeSet::default();
+        go_ret_p.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([8]),
+                base_lines: BTreeSet::from([8]),
+                added_text: vec![line(8, "\treturn \"error\"\n")],
+                removed_text: vec![line(8, "\treturn \"ok\"\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut go_ret_c = PatchChangeSet::default();
+        go_ret_c.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([8]),
+                base_lines: BTreeSet::from([8]),
+                added_text: vec![line(8, "\treturn \"failed\"\n")],
+                removed_text: vec![line(8, "\treturn \"ok\"\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let go_ret_class = classify_semantic_pair(
+            vec![go_path.clone()],
+            Some(&go_p_map),
+            Some(&go_c_map),
+            &go_ret_p,
+            &go_ret_c,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_ne!(
+            go_ret_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::ImportOnly,
+            "Go `return \"error\"` edit must never be classified as ImportOnly"
+        );
+
+        let mut go_imp_p = PatchChangeSet::default();
+        go_imp_p.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([4]),
+                base_lines: BTreeSet::from([4]),
+                added_text: vec![line(4, "\t\"strings\"\n")],
+                removed_text: vec![line(4, "\t\"io\"\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let mut go_imp_c = PatchChangeSet::default();
+        go_imp_c.paths.insert(
+            go_path.clone(),
+            FilePatchChanges {
+                current_lines: BTreeSet::from([4]),
+                base_lines: BTreeSet::from([4]),
+                added_text: vec![line(4, "\t\"strconv\"\n")],
+                removed_text: vec![line(4, "\t\"io\"\n")],
+                ..FilePatchChanges::default()
+            },
+        );
+        let go_imp_class = classify_semantic_pair(
+            vec![go_path],
+            Some(&go_p_map),
+            Some(&go_c_map),
+            &go_imp_p,
+            &go_imp_c,
+            None,
+            None,
+            Vec::new(),
+            "primary",
+            "candidate",
+        );
+        assert_eq!(
+            go_imp_class.overlaps[0].kind,
+            SemanticConflictOverlapKind::ImportOnly,
+            "Go edit strictly inside parsed `import (...)` block should classify as ImportOnly"
+        );
     }
 }

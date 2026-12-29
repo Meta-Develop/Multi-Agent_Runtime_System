@@ -8446,6 +8446,12 @@ struct RunExperimentArgs {
     /// Optional strict upper bound on total experiment spend in USD; enforces manifest budget before execution.
     #[arg(long, value_name = "USD")]
     max_budget_usd: Option<f64>,
+    /// Optional explicit upper bound on total experiment wall time in seconds.
+    #[arg(long, value_name = "SECONDS")]
+    max_wall_time_seconds: Option<u64>,
+    /// Optional explicit upper bound on total experiment dispatches across all cells.
+    #[arg(long, value_name = "COUNT")]
+    max_total_dispatches: Option<u32>,
     /// Optional per-dispatch upper-bound cost estimate in USD paired with --max-budget-usd.
     #[arg(long, value_name = "USD")]
     estimated_cost_per_dispatch_usd: Option<f64>,
@@ -8521,7 +8527,8 @@ fn run_evaluation_experiment_command(
             &args.manifest,
             MAX_EVALUATION_MANIFEST_BYTES,
         )?;
-        let manifest = crate::evaluation::parse_observation_experiment_manifest(&bytes)?;
+        let (manifest, _budget) =
+            crate::evaluation::parse_experiment_manifest_with_budget(&bytes, true)?;
         let inputs = crate::evaluation::validate_held_out_comparison_inputs(&manifest, plan)?;
         return print_query_report(&inputs, args.json);
     }
@@ -8540,73 +8547,64 @@ fn run_evaluation_experiment_command(
                     args.manifest.display()
                 )
             })?;
-    let manifest = if real_provider.is_some() {
-        crate::evaluation::parse_observation_experiment_manifest(&manifest_bytes).with_context(
-            || {
-                format!(
-                    "failed to parse evaluation observation manifest {}",
-                    args.manifest.display()
-                )
-            },
-        )?
-    } else {
-        crate::evaluation::parse_experiment_manifest(&manifest_bytes).with_context(|| {
-            format!(
-                "failed to parse evaluation experiment manifest {}",
-                args.manifest.display()
-            )
-        })?
-    };
-    if let Some(max_total_cost_usd) = args.max_budget_usd {
-        let total_cells = manifest
-            .profiles
-            .len()
-            .checked_mul(manifest.repetitions as usize)
-            .context("experiment cell count overflowed")?;
-        let total_cells_u64 =
-            u64::try_from(total_cells).context("experiment cell count overflowed")?;
-        let total_cells_u32 =
-            u32::try_from(total_cells).context("experiment cell count overflowed")?;
-        let budget = crate::evaluation::BenchmarkBudget {
-            max_total_cost_usd,
-            max_wall_time_seconds: manifest
-                .limits
-                .wall_time_seconds
-                .saturating_mul(total_cells_u64)
-                .max(1),
-            max_total_dispatches: manifest
-                .limits
-                .max_dispatches
-                .saturating_mul(total_cells_u32)
-                .max(1),
-            max_amplification_ratio: None,
-            require_explicit_real_provider_opt_in: true,
-        };
-        crate::evaluation::enforce_benchmark_manifest_budget(
+    let (manifest, persisted_budget) = crate::evaluation::parse_experiment_manifest_with_budget(
+        &manifest_bytes,
+        real_provider.is_some(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to parse evaluation experiment manifest {}",
+            args.manifest.display()
+        )
+    })?;
+    let effective_budget = resolve_effective_experiment_budget(
+        persisted_budget.as_ref(),
+        args.max_budget_usd,
+        args.max_wall_time_seconds,
+        args.max_total_dispatches,
+    )?;
+    if let Some(request) = real_provider {
+        let source_repo = request.source.source_repo.clone();
+        let machine_global_config = request.machine_global_retention.config.clone();
+        let execution = args.execution;
+        let allow_real_provider = args.allow_real_provider;
+        let estimated_cost_per_dispatch_usd = args.estimated_cost_per_dispatch_usd;
+        let budget_for_preflight = effective_budget.clone();
+        let results =
+            crate::evaluation::run_held_out_real_provider_experiment_with_admission_and_budget(
+                &manifest,
+                request,
+                &args.repo,
+                effective_budget.as_ref(),
+                || {
+                    admit_evaluation_repository_state(
+                        &args.repo,
+                        Some(&source_repo),
+                        Some(&machine_global_config),
+                        state_dir,
+                    )?;
+                    let budget = budget_for_preflight.as_ref().context(
+                        "real-provider experiment execution requires an explicit cost ceiling (--max-budget-usd or manifest benchmark_budget)",
+                    )?;
+                    crate::evaluation::enforce_effective_benchmark_budget(
+                        &manifest,
+                        budget,
+                        execution,
+                        allow_real_provider,
+                        estimated_cost_per_dispatch_usd,
+                    )
+                },
+            )?;
+        return print_query_report(&results, args.json);
+    }
+    if let Some(budget) = effective_budget.as_ref() {
+        crate::evaluation::enforce_effective_benchmark_budget(
             &manifest,
-            &budget,
+            budget,
             args.execution,
             args.allow_real_provider,
             args.estimated_cost_per_dispatch_usd,
         )?;
-    }
-    if let Some(request) = real_provider {
-        let source_repo = request.source.source_repo.clone();
-        let machine_global_config = request.machine_global_retention.config.clone();
-        let results = crate::evaluation::run_held_out_real_provider_experiment_with_admission(
-            &manifest,
-            request,
-            &args.repo,
-            || {
-                admit_evaluation_repository_state(
-                    &args.repo,
-                    Some(&source_repo),
-                    Some(&machine_global_config),
-                    state_dir,
-                )
-            },
-        )?;
-        return print_query_report(&results, args.json);
     }
     if args.execute_held_out {
         admit_evaluation_repository_state(
@@ -8617,7 +8615,7 @@ fn run_evaluation_experiment_command(
             None,
             state_dir,
         )?;
-        let results = crate::evaluation::run_experiment_with_held_out_and_source(
+        let results = crate::evaluation::run_experiment_with_held_out_source_and_budget(
             &manifest,
             crate::evaluation::ExperimentRunRequest {
                 execution: args.execution,
@@ -8625,6 +8623,7 @@ fn run_evaluation_experiment_command(
             },
             &args.repo,
             held_out_explicit_source_baseline.as_ref(),
+            effective_budget.as_ref(),
         )?;
         return print_query_report(&results, args.json);
     }
@@ -8639,25 +8638,59 @@ fn run_evaluation_experiment_command(
     print_query_report(&results, args.json)
 }
 
+fn resolve_effective_experiment_budget(
+    persisted_budget: Option<&crate::evaluation::BenchmarkBudget>,
+    cli_max_budget_usd: Option<f64>,
+    cli_max_wall_time_seconds: Option<u64>,
+    cli_max_total_dispatches: Option<u32>,
+) -> Result<Option<crate::evaluation::EffectiveBenchmarkBudget>> {
+    let mut effective = match persisted_budget {
+        Some(budget) => crate::evaluation::EffectiveBenchmarkBudget::from(budget),
+        None => crate::evaluation::EffectiveBenchmarkBudget {
+            max_total_cost_usd: None,
+            max_wall_time_seconds: None,
+            max_total_dispatches: None,
+            max_amplification_ratio: None,
+            require_explicit_real_provider_opt_in: true,
+        },
+    };
+    if let Some(cli_cost) = cli_max_budget_usd {
+        if !cli_cost.is_finite() || cli_cost <= 0.0 {
+            bail!("--max-budget-usd must be finite and positive");
+        }
+        effective.max_total_cost_usd = Some(match effective.max_total_cost_usd {
+            Some(existing) => existing.min(cli_cost),
+            None => cli_cost,
+        });
+    }
+    if let Some(cli_wall) = cli_max_wall_time_seconds {
+        if cli_wall == 0 {
+            bail!("--max-wall-time-seconds must be greater than zero");
+        }
+        effective.max_wall_time_seconds = Some(match effective.max_wall_time_seconds {
+            Some(existing) => existing.min(cli_wall),
+            None => cli_wall,
+        });
+    }
+    if let Some(cli_dispatches) = cli_max_total_dispatches {
+        if cli_dispatches == 0 {
+            bail!("--max-total-dispatches must be greater than zero");
+        }
+        effective.max_total_dispatches = Some(match effective.max_total_dispatches {
+            Some(existing) => existing.min(cli_dispatches),
+            None => cli_dispatches,
+        });
+    }
+    effective.validate()?;
+    Ok(effective.has_any_limit().then_some(effective))
+}
+
 fn run_evaluation_benchmark_fixture_command(args: BenchmarkFixtureArgs) -> Result<()> {
     let mut spec = crate::evaluation::default_multi_workstream_benchmark_spec();
     if let Some(max_budget_usd) = args.max_budget_usd {
         spec.budget.max_total_cost_usd = max_budget_usd;
     }
-    let repo_dir = args.out_dir.join("repo");
-    let fixture = crate::evaluation::generate_multi_workstream_fixture_repo(&repo_dir, &spec)?;
-    let _languages = crate::evaluation::verify_fixture_language_coverage(&fixture, &spec)?;
-    let manifest_path = args.out_dir.join("manifest.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&fixture.manifest)?,
-    )
-    .with_context(|| {
-        format!(
-            "failed to write generated benchmark manifest {}",
-            manifest_path.display()
-        )
-    })?;
+    let fixture = crate::evaluation::write_multi_workstream_fixture_bundle(&args.out_dir, &spec)?;
     print_query_report(&fixture, args.json)
 }
 

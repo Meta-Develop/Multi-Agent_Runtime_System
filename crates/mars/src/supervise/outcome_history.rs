@@ -24,8 +24,11 @@ use std::sync::Mutex;
 
 pub(super) const ATTEMPT_EVIDENCE_VERSION: u32 = 1;
 pub(super) const ATTEMPT_AMPLIFICATION_VERSION: u32 = 1;
+pub(super) const ATTEMPT_LINEAGE_VERSION: u32 = 1;
 pub(super) const ATTEMPT_EVIDENCE_DIR: &str = "selection-attempts";
 pub(super) const ATTEMPT_AMPLIFICATION_INFIX: &str = ".amplification-";
+pub(super) const ATTEMPT_LINEAGE_INFIX: &str = ".lineage-";
+const MAX_LINEAGE_ANCESTOR_DEPTH: usize = 32;
 const PARENT_AUTHORIZED_RETRY_CAUSE: &str = "parent_authorized_retry";
 const PARENT_CAPACITY_RETRY_CAUSE: &str = "transient_provider_capacity:bounded_delay_then_reselect";
 const PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE: &str = "parent_auditor_authorized_retry";
@@ -43,6 +46,27 @@ pub(super) struct AttemptAmplificationEvidence {
     pub assignment_id: String,
     pub attempt: usize,
     pub telemetry: PlannerAmplificationTelemetry,
+}
+
+/// Companion runtime-neutral lineage and token observation record stored under
+/// `selection-attempts/<assignment>.lineage-<attempt>.json`.
+///
+/// Links child worker attempts back to their parent planner/coordinator
+/// assignment and retains runtime-neutral observed token and conflict counts
+/// without altering legacy `AttemptOutcomeEvidence` wire schemas.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttemptLineageEvidence {
+    pub version: u32,
+    pub run_id: String,
+    pub assignment_id: String,
+    pub attempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_assignment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_conflicts: Option<u32>,
 }
 
 /// Authenticated transition observation fitted from consecutive verified attempts.
@@ -456,16 +480,33 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
         settlement,
     )?;
     write_attempt_evidence(artifacts, &evidence)?;
-    if let Some(telemetry) =
-        observe_attempt_amplification_from_run(external_run, attempt, retried, &evidence)
-    {
-        record_attempt_amplification_telemetry(
+    let selection_event =
+        selection_event_for_attempt(role, assignment_id, attempt, events, initial_events);
+    let parent_assignment_id = selection_event.and_then(|event| event.parent_assignment_id.clone());
+    let settled_charge = match settlement {
+        Some((ledger, reservation_id)) => settled_outcome_charge(ledger, reservation_id)?,
+        None => None,
+    };
+    let observed_tokens = observed_attempt_tokens(
+        requested_runtime,
+        role,
+        requested_model,
+        external_run,
+        settled_charge.as_ref(),
+    );
+    if parent_assignment_id.is_some() || observed_tokens.is_some() {
+        record_attempt_lineage_evidence(
             artifacts,
             run_id,
             assignment_id,
             attempt,
-            telemetry,
+            parent_assignment_id.clone(),
+            observed_tokens,
+            None,
         )?;
+    }
+    if parent_assignment_id.is_some() {
+        refresh_linked_parent_amplification_telemetry(artifacts, run_id)?;
     }
     if worker_attempt_proven_no_environment_native_spend(
         execution_runtime,
@@ -478,46 +519,72 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     Ok(evidence)
 }
 
-fn observe_attempt_amplification_from_run(
+fn observed_attempt_tokens(
+    requested_runtime: &str,
+    role: AgentRole,
+    requested_model: Option<&str>,
     external_run: Option<&ExternalAgentRun>,
-    attempt: usize,
-    retried: bool,
-    evidence: &AttemptOutcomeEvidence,
-) -> Option<PlannerAmplificationTelemetry> {
-    if !evidence.verified_execution || attempt == 0 {
-        return None;
+    settled_charge: Option<&BudgetChargeReport>,
+) -> Option<u64> {
+    if let Some(charge) = settled_charge {
+        if charge.usage_complete && charge.tokens > 0 {
+            if let Ok(tokens) = u64::try_from(charge.tokens) {
+                return Some(tokens);
+            }
+        }
     }
     let external_run = external_run?;
-    let usage = external_run.authenticated_codex_usage()?;
-    let input_tokens = u64::try_from(usage.input_tokens).ok()?;
-    let output_tokens = u64::try_from(usage.output_tokens).ok()?;
-    let total_tokens = input_tokens.checked_add(output_tokens)?;
-    if total_tokens == 0 {
-        return None;
+    if let Some(usage) = external_run.authenticated_codex_usage() {
+        let total = u64::try_from(usage.input_tokens)
+            .ok()?
+            .checked_add(u64::try_from(usage.output_tokens).ok()?)?;
+        if total > 0 {
+            return Some(total);
+        }
     }
-    let attempt_cost = evidence
-        .costs
-        .execution_cost_microunits
-        .filter(|cost| *cost > 0)
-        .or_else(|| {
-            evidence
-                .costs
-                .rework_cost_microunits
-                .filter(|cost| *cost > 0)
-        })
-        .or(evidence.costs.execution_cost_microunits)
-        .or(evidence.costs.rework_cost_microunits)?;
-    let retry_count = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
-    let churn_count = u32::from(retried);
-    PlannerAmplificationTelemetry::from_observed(
-        total_tokens,
-        total_tokens,
-        attempt_cost,
-        retry_count,
-        churn_count,
-        0,
-        evidence.parent_result,
-    )
+    if let Some(usage) = external_run.authenticated_claude_usage() {
+        let total = u64::try_from(usage.input_tokens)
+            .ok()?
+            .checked_add(u64::try_from(usage.output_tokens).ok()?)?;
+        if total > 0 {
+            return Some(total);
+        }
+    }
+    if let Some((usage, complete)) = super::reporting::cursor_managed_usage(external_run) {
+        if complete {
+            let total = u64::try_from(usage.total_tokens).ok()?;
+            if total > 0 {
+                return Some(total);
+            }
+        }
+    }
+    if requested_runtime == "antigravity"
+        && external_run.exit_code == Some(0)
+        && !external_run.timed_out
+        && external_run.error.is_none()
+        && external_run.publishable
+        && external_run.stdout.target_launch_attempted
+        && !external_run.stdout.raw_capture_truncated()
+    {
+        let mode = if role == AgentRole::Worker {
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+        } else {
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+        };
+        if let Ok(parsed) = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            external_run.stdout_bytes(),
+            requested_model,
+            mode,
+        ) {
+            if let Some(usage) = parsed.usage {
+                let total = usage.input_tokens.checked_add(usage.output_tokens)?;
+                if total > 0 {
+                    return Some(total);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn settled_outcome_charge(
@@ -1331,7 +1398,9 @@ pub(super) fn authenticated_prior_dispatched_review_cycle_proof(
             .with_context(|| {
                 format!("attempt evidence path '{}' is invalid", file.path.display())
             })?;
-        if attempt_amplification_name_parts(name).is_some() {
+        if attempt_amplification_name_parts(name).is_some()
+            || attempt_lineage_name_parts(name).is_some()
+        {
             continue;
         }
         let (assignment, attempt_label) = name
@@ -1492,6 +1561,322 @@ fn attempt_amplification_name_parts(name: &str) -> Option<(&str, &str)> {
         .and_then(|stem| stem.rsplit_once(ATTEMPT_AMPLIFICATION_INFIX))
 }
 
+fn attempt_lineage_relative_path(assignment_id: &str, attempt: usize) -> PathBuf {
+    PathBuf::from(ATTEMPT_EVIDENCE_DIR).join(format!(
+        "{assignment_id}{ATTEMPT_LINEAGE_INFIX}{attempt}.json"
+    ))
+}
+
+fn attempt_lineage_name_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(".json")
+        .and_then(|stem| stem.rsplit_once(ATTEMPT_LINEAGE_INFIX))
+}
+
+pub(super) fn record_attempt_lineage_evidence(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+    assignment_id: &str,
+    attempt: usize,
+    parent_assignment_id: Option<String>,
+    observed_tokens: Option<u64>,
+    observed_conflicts: Option<u32>,
+) -> Result<AttemptLineageEvidence> {
+    if attempt == 0 {
+        bail!("attempt lineage evidence requires attempt >= 1");
+    }
+    let evidence = AttemptLineageEvidence {
+        version: ATTEMPT_LINEAGE_VERSION,
+        run_id: run_id.as_str().to_string(),
+        assignment_id: assignment_id.to_string(),
+        attempt,
+        parent_assignment_id,
+        observed_tokens,
+        observed_conflicts,
+    };
+    let relative = attempt_lineage_relative_path(assignment_id, attempt);
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        writer.write_json(
+            &relative,
+            &evidence,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        Ok(())
+    })?;
+    Ok(evidence)
+}
+
+fn refresh_linked_parent_amplification_telemetry(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+) -> Result<()> {
+    let run_dir =
+        with_supervisor_artifacts(artifacts, |writer, _| Ok(writer.run_dir().to_path_buf()))?;
+    let attempt_load = load_this_run_attempt_evidence(&run_dir)?;
+    let (lineage_map, _) = load_this_run_lineage_evidence(&run_dir)?;
+    let linked = compute_linked_planner_amplification_from_attempts(
+        &attempt_load.evidence,
+        &lineage_map,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    for ((linked_run_id, assignment_id, attempt), telemetry) in linked {
+        if linked_run_id == run_id.as_str() {
+            record_attempt_amplification_telemetry(
+                artifacts,
+                run_id,
+                &assignment_id,
+                attempt,
+                telemetry,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn attempt_observed_cost_microunits(costs: &AttemptAttributableCosts) -> Option<u64> {
+    if let Some([execution, review, rework, rereview, environment]) = costs.complete() {
+        return execution
+            .checked_add(review)?
+            .checked_add(rework)?
+            .checked_add(rereview)?
+            .checked_add(environment);
+    }
+    let parts = [
+        costs.execution_cost_microunits,
+        costs.review_cost_microunits,
+        costs.rework_cost_microunits,
+        costs.rereview_cost_microunits,
+        costs.environment_cost_microunits,
+    ];
+    if parts.iter().all(Option::is_none) {
+        return None;
+    }
+    parts.into_iter().flatten().try_fold(0u64, u64::checked_add)
+}
+
+fn is_descendant_of(
+    run_id: &str,
+    assignment_id: &str,
+    ancestor_id: &str,
+    parent_by_run_assignment: &BTreeMap<(String, String), String>,
+) -> bool {
+    if assignment_id == ancestor_id {
+        return false;
+    }
+    let mut current = assignment_id;
+    let mut visited = BTreeSet::new();
+    for _ in 0..MAX_LINEAGE_ANCESTOR_DEPTH {
+        if !visited.insert(current) {
+            return false;
+        }
+        let Some(parent) = parent_by_run_assignment.get(&(run_id.to_string(), current.to_string()))
+        else {
+            return false;
+        };
+        if parent == ancestor_id {
+            return true;
+        }
+        current = parent.as_str();
+    }
+    false
+}
+
+/// Compute real planner-to-worker amplification telemetry by linking each
+/// planner/coordinator attempt to its descendant child worker attempts via
+/// observed `parent_assignment_id` / schedule lineage across all runtimes.
+///
+/// Never self-counts a planner's own tokens or cost as downstream worker
+/// spend, and returns no entry (`None`) whenever an attempt has no linked
+/// downstream worker attempts or lacks complete observed tokens/cost.
+pub(super) fn compute_linked_planner_amplification_from_attempts(
+    attempts: &[AttemptOutcomeEvidence],
+    lineage_by_attempt: &BTreeMap<(String, String, usize), AttemptLineageEvidence>,
+    schedule_parents: &BTreeMap<String, String>,
+    conflict_counts_by_assignment: &BTreeMap<String, u32>,
+) -> BTreeMap<(String, String, usize), PlannerAmplificationTelemetry> {
+    let mut parent_by_run_assignment: BTreeMap<(String, String), String> = BTreeMap::new();
+    for row in attempts {
+        if let Some(parent) = schedule_parents.get(&row.assignment_id) {
+            parent_by_run_assignment
+                .entry((row.run_id.clone(), row.assignment_id.clone()))
+                .or_insert_with(|| parent.clone());
+        }
+        let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
+        if let Some(parent) = lineage_by_attempt
+            .get(&key)
+            .and_then(|lineage| lineage.parent_assignment_id.as_ref())
+        {
+            parent_by_run_assignment.insert(
+                (row.run_id.clone(), row.assignment_id.clone()),
+                parent.clone(),
+            );
+        }
+    }
+    for (child, parent) in schedule_parents {
+        for row in attempts {
+            parent_by_run_assignment
+                .entry((row.run_id.clone(), child.clone()))
+                .or_insert_with(|| parent.clone());
+        }
+    }
+
+    // Track the latest verified attempt per (run_id, assignment_id) so linked
+    // downstream children attach once to the parent's latest verified attempt
+    // rather than being double-counted onto superseded parent retries.
+    let mut latest_verified_attempt: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for row in attempts {
+        if row.verified_execution && row.attempt > 0 {
+            latest_verified_attempt
+                .entry((row.run_id.clone(), row.assignment_id.clone()))
+                .and_modify(|max_attempt| *max_attempt = (*max_attempt).max(row.attempt))
+                .or_insert(row.attempt);
+        }
+    }
+
+    let mut result = BTreeMap::new();
+    for parent in attempts {
+        if !parent.verified_execution || parent.attempt == 0 {
+            continue;
+        }
+        if latest_verified_attempt
+            .get(&(parent.run_id.clone(), parent.assignment_id.clone()))
+            .copied()
+            != Some(parent.attempt)
+        {
+            continue;
+        }
+        let parent_key = (
+            parent.run_id.clone(),
+            parent.assignment_id.clone(),
+            parent.attempt,
+        );
+        let Some(planner_tokens) = lineage_by_attempt
+            .get(&parent_key)
+            .and_then(|lineage| lineage.observed_tokens)
+            .filter(|tokens| *tokens > 0)
+        else {
+            continue;
+        };
+
+        let linked_children: Vec<&AttemptOutcomeEvidence> = attempts
+            .iter()
+            .filter(|candidate| {
+                candidate.verified_execution
+                    && candidate.attempt > 0
+                    && candidate.run_id == parent.run_id
+                    && candidate.assignment_id != parent.assignment_id
+                    && candidate
+                        .selection
+                        .as_ref()
+                        .is_none_or(|binding| binding.role == AgentRole::Worker)
+                    && is_descendant_of(
+                        &parent.run_id,
+                        &candidate.assignment_id,
+                        &parent.assignment_id,
+                        &parent_by_run_assignment,
+                    )
+            })
+            .collect();
+        if linked_children.is_empty() {
+            continue;
+        }
+
+        let mut downstream_worker_tokens = 0u64;
+        let mut downstream_worker_cost_microunits = 0u64;
+        let mut churn_count = 0u32;
+        let mut complete = true;
+        // Track per-child-assignment (max_attempt, rejected_attempt_count, attempt_conflicts).
+        let mut per_child_stats: BTreeMap<&str, (usize, u32, u32)> = BTreeMap::new();
+
+        for child in &linked_children {
+            let child_key = (
+                child.run_id.clone(),
+                child.assignment_id.clone(),
+                child.attempt,
+            );
+            let Some(child_tokens) = lineage_by_attempt
+                .get(&child_key)
+                .and_then(|lineage| lineage.observed_tokens)
+            else {
+                complete = false;
+                break;
+            };
+            let Some(child_cost) = attempt_observed_cost_microunits(&child.costs) else {
+                complete = false;
+                break;
+            };
+            let Some(next_tokens) = downstream_worker_tokens.checked_add(child_tokens) else {
+                complete = false;
+                break;
+            };
+            let Some(next_cost) = downstream_worker_cost_microunits.checked_add(child_cost) else {
+                complete = false;
+                break;
+            };
+            downstream_worker_tokens = next_tokens;
+            downstream_worker_cost_microunits = next_cost;
+
+            let is_rejected_or_retry = child.parent_result == Some(OutcomeResult::Rejected)
+                || matches!(
+                    child.parent_cause.as_deref(),
+                    Some(
+                        PARENT_AUTHORIZED_RETRY_CAUSE
+                            | PARENT_CAPACITY_RETRY_CAUSE
+                            | PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE
+                    )
+                );
+            if is_rejected_or_retry {
+                churn_count = churn_count.saturating_add(1);
+            }
+            let child_conflicts = lineage_by_attempt
+                .get(&child_key)
+                .and_then(|lineage| lineage.observed_conflicts)
+                .unwrap_or(0);
+            let entry = per_child_stats
+                .entry(child.assignment_id.as_str())
+                .or_insert((0, 0, 0));
+            entry.0 = entry.0.max(child.attempt);
+            if is_rejected_or_retry {
+                entry.1 = entry.1.saturating_add(1);
+            }
+            entry.2 = entry.2.saturating_add(child_conflicts);
+        }
+
+        if !complete {
+            continue;
+        }
+
+        let mut retry_count = 0u32;
+        let mut conflict_count = 0u32;
+        for (child_assignment, (max_attempt, rejected_attempts, attempt_conflicts)) in
+            per_child_stats
+        {
+            let retries_for_child =
+                u32::try_from(max_attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+            retry_count = retry_count.saturating_add(retries_for_child.max(rejected_attempts));
+            let report_conflicts = conflict_counts_by_assignment
+                .get(child_assignment)
+                .copied()
+                .unwrap_or(0);
+            conflict_count = conflict_count.saturating_add(attempt_conflicts.max(report_conflicts));
+        }
+
+        if let Some(telemetry) = PlannerAmplificationTelemetry::from_observed(
+            planner_tokens,
+            downstream_worker_tokens,
+            downstream_worker_cost_microunits,
+            retry_count,
+            churn_count,
+            conflict_count,
+            parent.parent_result,
+        ) {
+            result.insert(parent_key, telemetry);
+        }
+    }
+
+    result
+}
+
 /// Bind authenticated downstream planner-to-worker amplification telemetry onto
 /// `selection-attempts/<assignment>.amplification-<attempt>.json`.
 pub(super) fn record_attempt_amplification_telemetry(
@@ -1529,16 +1914,23 @@ pub(super) fn record_attempt_amplification_telemetry(
 /// Fit measured transition-cost samples and oscillation telemetry from a set of
 /// authenticated `AttemptOutcomeEvidence` rows.
 ///
-/// Unverified attempts, attempts whose observed identity disagrees with the
-/// requested candidate, and attempts with incomplete five-bucket costs are
-/// excluded fail-closed. Fitted class costs are emitted only once the class
-/// sample count reaches `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`.
+/// Only consecutive attempts (`attempt -> attempt + 1`) belonging to the exact
+/// same `(run_id, role, assignment_id)` are paired as transitions. Destination
+/// baselines strictly exclude the current transition row (using independent
+/// non-switch observations of the destination candidate), and any switch sample
+/// without an independent baseline is skipped rather than synthesizing a zero
+/// delta. Fitted class costs are emitted only once the class sample count
+/// reaches `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`.
 pub(super) fn fit_transition_calibration_from_attempts(
     attempts: &[AttemptOutcomeEvidence],
 ) -> AuthenticatedTransitionCalibration {
-    let mut verified_by_lane: BTreeMap<(String, AgentRole), Vec<(&AttemptOutcomeEvidence, u64)>> =
-        BTreeMap::new();
-    let mut baseline_costs: BTreeMap<(String, AgentRole, CandidateKey), Vec<u64>> = BTreeMap::new();
+    type AssignmentLaneKey = (String, AgentRole, String);
+    type BaselineEntry<'a> = (&'a str, &'a str, usize, u64);
+
+    let mut verified_by_assignment: BTreeMap<
+        AssignmentLaneKey,
+        Vec<(&AttemptOutcomeEvidence, u64)>,
+    > = BTreeMap::new();
     let mut observed_attempts = 0u32;
 
     for row in attempts {
@@ -1566,14 +1958,43 @@ pub(super) fn fit_transition_calibration_from_attempts(
             continue;
         };
         observed_attempts = observed_attempts.saturating_add(1);
-        verified_by_lane
-            .entry((row.run_id.clone(), binding.role))
+        verified_by_assignment
+            .entry((row.run_id.clone(), binding.role, row.assignment_id.clone()))
             .or_default()
             .push((row, total_cost));
-        baseline_costs
-            .entry((row.run_id.clone(), binding.role, observed.clone()))
-            .or_default()
-            .push(total_cost);
+    }
+
+    // Sort each assignment's attempts by ordinal and identify independent
+    // non-switch baseline costs per (role, candidate), strictly excluding
+    // switch attempts so newly seen destinations never produce a synthetic 0.
+    let mut non_switch_baselines: BTreeMap<(AgentRole, CandidateKey), Vec<BaselineEntry<'_>>> =
+        BTreeMap::new();
+    for ((_, role, _), sequence) in &mut verified_by_assignment {
+        sequence.sort_by_key(|(row, _)| row.attempt);
+        let mut prev_attempt: Option<(usize, &CandidateKey)> = None;
+        for (row, total_cost) in sequence.iter() {
+            let Some(observed) = row.observed_candidate.as_ref() else {
+                continue;
+            };
+            let is_switch = match prev_attempt {
+                Some((prev_ord, prev_cand)) if row.attempt == prev_ord.saturating_add(1) => {
+                    prev_cand.runtime != observed.runtime || prev_cand.model != observed.model
+                }
+                _ => false,
+            };
+            if !is_switch {
+                non_switch_baselines
+                    .entry((*role, observed.clone()))
+                    .or_default()
+                    .push((
+                        row.run_id.as_str(),
+                        row.assignment_id.as_str(),
+                        row.attempt,
+                        *total_cost,
+                    ));
+            }
+            prev_attempt = Some((row.attempt, observed));
+        }
     }
 
     let mut samples = Vec::new();
@@ -1583,16 +2004,18 @@ pub(super) fn fit_transition_calibration_from_attempts(
     let mut model_change_costs: Vec<u64> = Vec::new();
     let mut runtime_change_costs: Vec<u64> = Vec::new();
 
-    for ((run_id, role), mut sequence) in verified_by_lane {
-        sequence.sort_by(|(left, _), (right, _)| {
-            (&left.assignment_id, left.attempt).cmp(&(&right.assignment_id, right.attempt))
-        });
-        let mut trajectory: Vec<(&CandidateKey, u64, &AttemptOutcomeEvidence)> = Vec::new();
+    for ((run_id, role, _assignment_id), sequence) in verified_by_assignment {
+        let mut trajectory: Vec<(&CandidateKey, usize, u64, &AttemptOutcomeEvidence)> = Vec::new();
         for (row, total_cost) in sequence {
             let Some(observed) = row.observed_candidate.as_ref() else {
                 continue;
             };
-            if let Some((prev_candidate, prev_cost, _)) = trajectory.last() {
+            if let Some((prev_candidate, prev_attempt, _, _)) = trajectory.last().copied() {
+                if row.attempt != prev_attempt.saturating_add(1) {
+                    trajectory.clear();
+                    trajectory.push((observed, row.attempt, total_cost, row));
+                    continue;
+                }
                 transition_count = transition_count.saturating_add(1);
                 let class = if prev_candidate.runtime != observed.runtime {
                     TransitionClass::RuntimeAdapterChange
@@ -1613,41 +2036,62 @@ pub(super) fn fit_transition_calibration_from_attempts(
                             oscillation_count = oscillation_count.saturating_add(1);
                         }
                     }
-                    // Measured transition overhead: maximum of explicit
-                    // rework/rereview overhead on the switch attempt and the
-                    // positive total-cost delta over the destination candidate's
-                    // minimum observed baseline cost (or previous attempt cost
-                    // if no same-candidate baseline exists), avoiding double-
-                    // counting rework that is already included in `total_cost`.
-                    let baseline = baseline_costs
-                        .get(&(run_id.clone(), role, observed.clone()))
-                        .and_then(|costs| costs.iter().copied().min())
-                        .unwrap_or(*prev_cost);
-                    let rework_overhead = row
-                        .costs
-                        .rework_cost_microunits
-                        .unwrap_or(0)
-                        .saturating_add(row.costs.rereview_cost_microunits.unwrap_or(0));
-                    let delta_overhead = total_cost.saturating_sub(baseline);
-                    let observed_cost_microunits = rework_overhead.max(delta_overhead);
-                    match class {
-                        TransitionClass::ModelChangeSameRuntime => {
-                            model_change_costs.push(observed_cost_microunits);
+                    // Strictly leave-one-out independent non-switch baseline
+                    // for the destination candidate (preferring same-run
+                    // observations, then cross-run for the same role). Skip
+                    // any switch sample that lacks an independent baseline.
+                    let baseline = non_switch_baselines
+                        .get(&(role, observed.clone()))
+                        .and_then(|entries| {
+                            let same_run = entries
+                                .iter()
+                                .filter(|(b_run, b_assign, b_attempt, _)| {
+                                    *b_run == run_id.as_str()
+                                        && (*b_assign != row.assignment_id.as_str()
+                                            || *b_attempt != row.attempt)
+                                })
+                                .map(|(_, _, _, cost)| *cost)
+                                .min();
+                            same_run.or_else(|| {
+                                entries
+                                    .iter()
+                                    .filter(|(b_run, b_assign, b_attempt, _)| {
+                                        *b_run != row.run_id.as_str()
+                                            || *b_assign != row.assignment_id.as_str()
+                                            || *b_attempt != row.attempt
+                                    })
+                                    .map(|(_, _, _, cost)| *cost)
+                                    .min()
+                            })
+                        });
+                    if let Some(baseline) = baseline {
+                        let rework_overhead = row
+                            .costs
+                            .rework_cost_microunits
+                            .unwrap_or(0)
+                            .saturating_add(row.costs.rereview_cost_microunits.unwrap_or(0));
+                        let delta_overhead = total_cost.saturating_sub(baseline);
+                        let observed_cost_microunits = rework_overhead.max(delta_overhead);
+                        match class {
+                            TransitionClass::ModelChangeSameRuntime => {
+                                model_change_costs.push(observed_cost_microunits);
+                            }
+                            TransitionClass::RuntimeAdapterChange => {
+                                runtime_change_costs.push(observed_cost_microunits);
+                            }
+                            TransitionClass::Continue | TransitionClass::FreshSessionOrWorktree => {
+                            }
                         }
-                        TransitionClass::RuntimeAdapterChange => {
-                            runtime_change_costs.push(observed_cost_microunits);
-                        }
-                        TransitionClass::Continue | TransitionClass::FreshSessionOrWorktree => {}
+                        samples.push(AuthenticatedTransitionSample {
+                            class,
+                            from_candidate: prev_candidate.clone(),
+                            to_candidate: observed.clone(),
+                            observed_cost_microunits,
+                        });
                     }
-                    samples.push(AuthenticatedTransitionSample {
-                        class,
-                        from_candidate: (*prev_candidate).clone(),
-                        to_candidate: observed.clone(),
-                        observed_cost_microunits,
-                    });
                 }
             }
-            trajectory.push((observed, total_cost, row));
+            trajectory.push((observed, row.attempt, total_cost, row));
         }
     }
 
@@ -1903,6 +2347,8 @@ pub(super) fn load_frozen_outcome_history(
         let mut manifest_attempt_counts = BTreeMap::<(String, String, usize), usize>::new();
         let mut amplification_by_attempt =
             BTreeMap::<(String, String, usize), Option<PlannerAmplificationTelemetry>>::new();
+        let mut lineage_by_attempt =
+            BTreeMap::<(String, String, usize), AttemptLineageEvidence>::new();
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file
@@ -1960,6 +2406,33 @@ pub(super) fn load_frozen_outcome_history(
                 }
                 continue;
             }
+            if let Some((assignment, ordinal)) = attempt_lineage_name_parts(name) {
+                let Ok(ordinal) = ordinal.parse::<usize>() else {
+                    continue;
+                };
+                let Ok(bytes) = reader.read(&file.path) else {
+                    continue;
+                };
+                let Ok(lineage) = serde_json::from_slice::<AttemptLineageEvidence>(&bytes) else {
+                    continue;
+                };
+                let expected_path = attempt_lineage_relative_path(assignment, ordinal);
+                if lineage.version == ATTEMPT_LINEAGE_VERSION
+                    && lineage.run_id == run_id.as_str()
+                    && lineage.assignment_id == assignment
+                    && lineage.attempt == ordinal
+                    && lineage.attempt > 0
+                    && file.path == expected_path
+                {
+                    let key = (
+                        lineage.run_id.clone(),
+                        lineage.assignment_id.clone(),
+                        lineage.attempt,
+                    );
+                    lineage_by_attempt.insert(key, lineage);
+                }
+                continue;
+            }
             if let Ok(bytes) = reader.read(&file.path) {
                 if let Ok(attempt) = serde_json::from_slice::<AttemptOutcomeEvidence>(&bytes) {
                     if attempt.run_id == run_id.as_str() && attempt.attempt > 0 {
@@ -1982,6 +2455,7 @@ pub(super) fn load_frozen_outcome_history(
                     .or_insert(ordinal);
             }
         }
+        let mut run_validated_rows: Vec<(String, AttemptOutcomeEvidence)> = Vec::new();
         for file in &reader.finalization().files {
             if !file.path.starts_with(ATTEMPT_EVIDENCE_DIR)
                 || file.path.extension().and_then(|s| s.to_str()) != Some("json")
@@ -1992,7 +2466,10 @@ pub(super) fn load_frozen_outcome_history(
                 .path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| attempt_amplification_name_parts(name).is_some())
+                .is_some_and(|name| {
+                    attempt_amplification_name_parts(name).is_some()
+                        || attempt_lineage_name_parts(name).is_some()
+                })
             {
                 continue;
             }
@@ -2113,10 +2590,49 @@ pub(super) fn load_frozen_outcome_history(
                     .map(|_| FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
             }
             sources.push(source.clone());
+            run_validated_rows.push((source, row));
+        }
+
+        let mut schedule_parents = BTreeMap::<String, String>::new();
+        for trace in &report.assignment_traceability {
+            if let Some(parent) = &trace.parent_assignment_id {
+                schedule_parents.insert(trace.assignment_id.clone(), parent.clone());
+            }
+        }
+        if let Some(decisions) = report
+            .role_economics_profile
+            .as_ref()
+            .and_then(|profile| profile.execution.as_ref())
+            .map(|execution| &execution.selection_decisions)
+        {
+            for event in decisions {
+                if let (Some(assignment_id), Some(parent)) =
+                    (&event.assignment_id, &event.parent_assignment_id)
+                {
+                    schedule_parents
+                        .entry(assignment_id.clone())
+                        .or_insert_with(|| parent.clone());
+                }
+            }
+        }
+        let conflict_counts_by_assignment = observed_conflict_counts_from_final_report(&report);
+        let run_attempts_slice: Vec<AttemptOutcomeEvidence> = run_validated_rows
+            .iter()
+            .map(|(_, row)| row.clone())
+            .collect();
+        let linked_amplification = compute_linked_planner_amplification_from_attempts(
+            &run_attempts_slice,
+            &lineage_by_attempt,
+            &schedule_parents,
+            &conflict_counts_by_assignment,
+        );
+
+        for (source, row) in run_validated_rows {
             let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
             let amplification = amplification_by_attempt
                 .get(&key)
-                .and_then(|value| value.clone());
+                .and_then(|value| value.clone())
+                .or_else(|| linked_amplification.get(&key).cloned());
             let projected = project_numeric_row_with_amplification(&row, amplification);
             if projected.is_none() {
                 exclusions.push(format!("{}:unknown_or_ineligible_numeric_evidence", source));
@@ -2340,13 +2856,24 @@ pub(super) fn load_this_run_attempt_evidence(run_dir: &Path) -> Result<ThisRunAt
 pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOutcomeLoad> {
     let load = load_this_run_attempt_evidence(run_dir)?;
     let (amplification, amp_exclusions) = load_this_run_amplification_evidence(run_dir)?;
+    let (lineage, lineage_exclusions) = load_this_run_lineage_evidence(run_dir)?;
+    let linked_amplification = compute_linked_planner_amplification_from_attempts(
+        &load.evidence,
+        &lineage,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     let mut records = load
         .evidence
         .iter()
         .filter_map(|row| match row.parent_result {
             Some(OutcomeResult::Accepted | OutcomeResult::Rejected) => {
                 let key = (row.run_id.clone(), row.assignment_id.clone(), row.attempt);
-                project_numeric_row_with_amplification(row, amplification.get(&key).cloned())
+                let resolved_amp = amplification
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| linked_amplification.get(&key).cloned());
+                project_numeric_row_with_amplification(row, resolved_amp)
             }
             Some(OutcomeResult::Blocked) | None => None,
         })
@@ -2354,6 +2881,7 @@ pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOut
     records.sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
     let mut exclusions = load.exclusions;
     exclusions.extend(amp_exclusions);
+    exclusions.extend(lineage_exclusions);
     exclusions.sort();
     Ok(ThisRunOutcomeLoad {
         records,
@@ -2361,11 +2889,98 @@ pub(super) fn load_this_run_outcome_records(run_dir: &Path) -> Result<ThisRunOut
     })
 }
 
+fn observed_conflict_counts_from_final_report(
+    report: &SupervisorFinalReport,
+) -> BTreeMap<String, u32> {
+    let mut seen_denial_ids = BTreeSet::new();
+    let mut counts = BTreeMap::<String, u32>::new();
+    let is_conflict_denial = |denial: &crate::gate_denial::GateDenial| {
+        matches!(
+            denial.reason,
+            crate::gate_denial::GateDenialReason::ClaimConflict
+                | crate::gate_denial::GateDenialReason::MergeRemediation {
+                    blocker: crate::merge::ApplyBlocker::ApplyCheckFailed
+                        | crate::merge::ApplyBlocker::StaleBase
+                        | crate::merge::ApplyBlocker::PrimaryStateChanged,
+                }
+        )
+    };
+    for orchestrator in &report.orchestrator_reports {
+        for denial in &orchestrator.gate_denials {
+            if is_conflict_denial(denial) && seen_denial_ids.insert(denial.denial_id.clone()) {
+                *counts.entry(orchestrator.id.clone()).or_default() += 1;
+            }
+        }
+    }
+    for denial in &report.gate_denials {
+        if is_conflict_denial(denial) && seen_denial_ids.insert(denial.denial_id.clone()) {
+            *counts.entry(denial.context.owner.clone()).or_default() += 1;
+        }
+    }
+    counts
+}
+
 type AttemptAmplificationKey = (String, String, usize);
 type ThisRunAmplificationLoad = (
     BTreeMap<AttemptAmplificationKey, PlannerAmplificationTelemetry>,
     Vec<String>,
 );
+type ThisRunLineageLoad = (
+    BTreeMap<AttemptAmplificationKey, AttemptLineageEvidence>,
+    Vec<String>,
+);
+
+fn load_this_run_lineage_evidence(run_dir: &Path) -> Result<ThisRunLineageLoad> {
+    let attempts_dir = run_dir.join(ATTEMPT_EVIDENCE_DIR);
+    let entries = match std::fs::read_dir(&attempts_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok((BTreeMap::new(), Vec::new())),
+    };
+    let mut lineage_map = BTreeMap::new();
+    let mut exclusions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((assignment, ordinal)) = attempt_lineage_name_parts(name) else {
+            continue;
+        };
+        let Ok(ordinal) = ordinal.parse::<usize>() else {
+            exclusions.push(this_run_exclusion(name, "invalid_lineage_name"));
+            continue;
+        };
+        let bytes = read_bounded_regular_file_nofollow(&path, THIS_RUN_ATTEMPT_EVIDENCE_MAX_BYTES)
+            .with_context(|| {
+                format!("this-run lineage evidence '{name}' failed authenticated bounded read")
+            })?;
+        let Ok(evidence) = serde_json::from_slice::<AttemptLineageEvidence>(&bytes) else {
+            exclusions.push(this_run_exclusion(name, "invalid_lineage"));
+            continue;
+        };
+        if evidence.version != ATTEMPT_LINEAGE_VERSION
+            || evidence.attempt == 0
+            || evidence.attempt != ordinal
+            || evidence.assignment_id != assignment
+        {
+            exclusions.push(this_run_exclusion(name, "invalid_lineage_binding"));
+            continue;
+        }
+        lineage_map.insert(
+            (
+                evidence.run_id.clone(),
+                evidence.assignment_id.clone(),
+                evidence.attempt,
+            ),
+            evidence,
+        );
+    }
+    exclusions.sort();
+    Ok((lineage_map, exclusions))
+}
 
 fn load_this_run_amplification_evidence(run_dir: &Path) -> Result<ThisRunAmplificationLoad> {
     let attempts_dir = run_dir.join(ATTEMPT_EVIDENCE_DIR);
@@ -6564,6 +7179,212 @@ mod tests {
     }
 
     #[test]
+    fn linked_planner_amplification_aggregates_children_runtime_neutrally_and_omits_unlinked_leaves(
+    ) {
+        let make_row = |assignment: &str,
+                        attempt: usize,
+                        role: AgentRole,
+                        runtime: &str,
+                        model: &str,
+                        exec: u64,
+                        rework: u64,
+                        result: OutcomeResult| {
+            let mut row = fixture();
+            let candidate = CandidateKey {
+                account_id: None,
+                runtime: runtime.to_string(),
+                model: model.to_string(),
+                effort: ReasoningEffort::High,
+            };
+            row.run_id = "run-amp-linked".to_string();
+            row.assignment_id = assignment.to_string();
+            row.attempt = attempt;
+            row.requested_runtime = runtime.to_string();
+            row.requested_model = Some(model.to_string());
+            row.observed_candidate = Some(candidate.clone());
+            let binding = row.selection.as_mut().unwrap();
+            binding.role = role;
+            binding.requested_candidate = candidate;
+            row.parent_result = Some(result);
+            row.costs = AttemptAttributableCosts {
+                execution_cost_microunits: Some(exec),
+                review_cost_microunits: Some(1_000),
+                rework_cost_microunits: Some(rework),
+                rereview_cost_microunits: Some(0),
+                environment_cost_microunits: Some(0),
+            };
+            row
+        };
+
+        // Planner runs on claude-code (proving runtime neutrality, not Codex-only).
+        let planner = make_row(
+            "planner-1",
+            1,
+            AgentRole::ChildOrchestrator,
+            "claude-code",
+            "claude-sonnet-5-6",
+            10_000,
+            0,
+            OutcomeResult::Accepted,
+        );
+        // Child worker 1 retries once (attempt 1 rejected, attempt 2 accepted) with 1 conflict.
+        let worker_1_a1 = make_row(
+            "worker-1",
+            1,
+            AgentRole::Worker,
+            "codex",
+            "gpt-5.6-sol",
+            15_000,
+            0,
+            OutcomeResult::Rejected,
+        );
+        let worker_1_a2 = make_row(
+            "worker-1",
+            2,
+            AgentRole::Worker,
+            "codex",
+            "gpt-5.6-sol",
+            0,
+            20_000,
+            OutcomeResult::Accepted,
+        );
+        // Child worker 2 runs on grok with 2 observed conflicts.
+        let worker_2_a1 = make_row(
+            "worker-2",
+            1,
+            AgentRole::Worker,
+            "grok",
+            "grok-code-fast-1",
+            25_000,
+            0,
+            OutcomeResult::Accepted,
+        );
+        // Unlinked solo leaf worker and unlinked childless planner must both emit None.
+        let solo_leaf = make_row(
+            "solo-leaf",
+            1,
+            AgentRole::Worker,
+            "codex",
+            "gpt-5.6-sol",
+            8_000,
+            0,
+            OutcomeResult::Accepted,
+        );
+        let childless_planner = make_row(
+            "planner-empty",
+            1,
+            AgentRole::ChildOrchestrator,
+            "claude-code",
+            "claude-sonnet-5-6",
+            9_000,
+            0,
+            OutcomeResult::Accepted,
+        );
+
+        let attempts = vec![
+            planner,
+            worker_1_a1,
+            worker_1_a2,
+            worker_2_a1,
+            solo_leaf,
+            childless_planner,
+        ];
+        let mut lineage = BTreeMap::new();
+        let insert_lineage = |map: &mut BTreeMap<_, _>,
+                              assignment: &str,
+                              attempt: usize,
+                              parent: Option<&str>,
+                              tokens: u64,
+                              conflicts: Option<u32>| {
+            map.insert(
+                (
+                    "run-amp-linked".to_string(),
+                    assignment.to_string(),
+                    attempt,
+                ),
+                AttemptLineageEvidence {
+                    version: ATTEMPT_LINEAGE_VERSION,
+                    run_id: "run-amp-linked".to_string(),
+                    assignment_id: assignment.to_string(),
+                    attempt,
+                    parent_assignment_id: parent.map(str::to_string),
+                    observed_tokens: Some(tokens),
+                    observed_conflicts: conflicts,
+                },
+            );
+        };
+        insert_lineage(&mut lineage, "planner-1", 1, None, 2_000, None);
+        insert_lineage(
+            &mut lineage,
+            "worker-1",
+            1,
+            Some("planner-1"),
+            3_000,
+            Some(1),
+        );
+        insert_lineage(
+            &mut lineage,
+            "worker-1",
+            2,
+            Some("planner-1"),
+            4_000,
+            Some(0),
+        );
+        insert_lineage(
+            &mut lineage,
+            "worker-2",
+            1,
+            Some("planner-1"),
+            5_000,
+            Some(2),
+        );
+        insert_lineage(&mut lineage, "solo-leaf", 1, None, 1_500, None);
+        insert_lineage(&mut lineage, "planner-empty", 1, None, 1_000, None);
+
+        let computed = compute_linked_planner_amplification_from_attempts(
+            &attempts,
+            &lineage,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        // Only planner-1 has linked downstream children.
+        assert_eq!(computed.len(), 1);
+        let planner_amp = computed
+            .get(&("run-amp-linked".to_string(), "planner-1".to_string(), 1))
+            .expect("linked planner amplification telemetry");
+        assert_eq!(planner_amp.planner_tokens, 2_000);
+        // Strictly children's tokens: 3000 + 4000 + 5000 = 12000 (planner's 2000 NOT counted).
+        assert_eq!(planner_amp.downstream_worker_tokens, 12_000);
+        // Ratio: 12000 / 2000 = 6.0x -> 60_000 bp.
+        assert_eq!(planner_amp.amplification_ratio_bp, 60_000);
+        // Strictly children's total costs: (15000+1000) + (20000+1000) + (25000+1000) = 63_000.
+        // Planner's own 11_000 is NOT double-counted!
+        assert_eq!(planner_amp.downstream_worker_cost_microunits, 63_000);
+        assert_eq!(planner_amp.retry_count, 1);
+        assert_eq!(planner_amp.churn_count, 1);
+        assert_eq!(planner_amp.conflict_count, 3);
+        assert_eq!(
+            planner_amp.parent_review_outcome,
+            Some(OutcomeResult::Accepted)
+        );
+
+        // Unlinked leaf workers and childless planners emit None (no self-counting).
+        assert!(!computed.contains_key(&(
+            "run-amp-linked".to_string(),
+            "solo-leaf".to_string(),
+            1
+        )));
+        assert!(!computed.contains_key(&("run-amp-linked".to_string(), "worker-1".to_string(), 1)));
+        assert!(!computed.contains_key(&("run-amp-linked".to_string(), "worker-2".to_string(), 1)));
+        assert!(!computed.contains_key(&(
+            "run-amp-linked".to_string(),
+            "planner-empty".to_string(),
+            1
+        )));
+    }
+
+    #[test]
     fn transition_calibration_fits_at_threshold_detects_oscillation_and_falls_back_below() {
         let make_attempt = |assignment: &str,
                             attempt: usize,
@@ -6594,34 +7415,75 @@ mod tests {
             row
         };
 
-        // 2 model switches (< threshold 3) -> fitted_model_change_microunits stays None.
-        let below = vec![
+        // (i) Unrelated assignments with different models MUST NOT produce transition samples.
+        let unrelated = vec![
             make_attempt("a-1", 1, "codex", "model-a", 10_000, 0),
             make_attempt("a-2", 1, "codex", "model-b", 12_000, 3_000),
             make_attempt("a-3", 1, "codex", "model-a", 12_000, 4_000),
+            make_attempt("a-4", 1, "codex", "model-b", 12_000, 5_000),
+        ];
+        let cal_unrelated = fit_transition_calibration_from_attempts(&unrelated);
+        assert_eq!(cal_unrelated.telemetry.transition_count, 0);
+        assert_eq!(cal_unrelated.telemetry.switch_count, 0);
+        assert_eq!(cal_unrelated.telemetry.model_change_samples, 0);
+        assert!(cal_unrelated.samples.is_empty());
+        assert!(cal_unrelated
+            .telemetry
+            .fitted_model_change_microunits
+            .is_none());
+
+        // (ii) Newly seen destination models with no independent baseline MUST be skipped
+        // rather than producing delta=0 and replacing the 10_000/25_000 fallback with 0.
+        let single_seen = vec![
+            make_attempt("s-1", 1, "codex", "model-a", 10_000, 0),
+            make_attempt("s-1", 2, "codex", "model-new-1", 10_000, 0),
+            make_attempt("s-2", 1, "codex", "model-a", 10_000, 0),
+            make_attempt("s-2", 2, "codex", "model-new-2", 10_000, 0),
+            make_attempt("s-3", 1, "codex", "model-a", 10_000, 0),
+            make_attempt("s-3", 2, "codex", "model-new-3", 10_000, 0),
+        ];
+        let cal_single = fit_transition_calibration_from_attempts(&single_seen);
+        assert_eq!(cal_single.telemetry.switch_count, 3);
+        assert_eq!(cal_single.telemetry.model_change_samples, 0);
+        assert!(cal_single.samples.is_empty());
+        assert!(cal_single
+            .telemetry
+            .fitted_model_change_microunits
+            .is_none());
+
+        // (iii) Genuine same-assignment consecutive switches (attempt 1 -> 2 -> 3 -> 4)
+        // with independent non-switch baselines for both model-a and model-b.
+        // Independent non-switch baselines:
+        // - model-a: task-x attempt 1 -> total 11_000
+        // - model-b: base-b attempt 1 -> total 12_000
+        let below = vec![
+            make_attempt("base-b", 1, "codex", "model-b", 11_000, 0),
+            make_attempt("task-x", 1, "codex", "model-a", 10_000, 0),
+            make_attempt("task-x", 2, "codex", "model-b", 12_000, 3_000),
+            make_attempt("task-x", 3, "codex", "model-a", 12_000, 4_000),
         ];
         let cal_below = fit_transition_calibration_from_attempts(&below);
         assert_eq!(cal_below.telemetry.model_change_samples, 2);
         assert_eq!(cal_below.telemetry.oscillation_count, 1);
         assert!(cal_below.telemetry.fitted_model_change_microunits.is_none());
 
-        // 3 model switches (>= threshold 3) with A -> B -> A -> B oscillation -> fitted cost emitted.
+        // 3rd same-assignment consecutive switch reaches threshold (>= 3) -> fitted cost emitted.
         let mut calibrated = below;
-        calibrated.push(make_attempt("a-4", 1, "codex", "model-b", 12_000, 5_000));
+        calibrated.push(make_attempt("task-x", 4, "codex", "model-b", 12_000, 5_000));
         let cal = fit_transition_calibration_from_attempts(&calibrated);
         assert_eq!(cal.telemetry.model_change_samples, 3);
         assert_eq!(cal.telemetry.switch_count, 3);
         assert_eq!(cal.telemetry.oscillation_count, 2);
-        // Observed switch costs:
-        // - a-1 -> a-2 (model-b, baseline 16_000, total 16_000, rework 3_000): max(3_000, 0) = 3_000
-        // - a-2 -> a-3 (model-a, baseline 11_000, total 17_000, rework 4_000): max(4_000, 6_000) = 6_000
-        // - a-3 -> a-4 (model-b, baseline 16_000, total 18_000, rework 5_000): max(5_000, 2_000) = 5_000
-        // Rounded mean: (3_000 + 6_000 + 5_000) / 3 = 4_667.
-        assert_eq!(cal.telemetry.fitted_model_change_microunits, Some(4_667));
+        // Observed switch costs against independent non-switch baselines:
+        // - attempt 1 -> 2 (model-b, baseline 12_000, total 16_000, rework 3_000): max(3_000, 4_000) = 4_000
+        // - attempt 2 -> 3 (model-a, baseline 11_000, total 17_000, rework 4_000): max(4_000, 6_000) = 6_000
+        // - attempt 3 -> 4 (model-b, baseline 12_000, total 18_000, rework 5_000): max(5_000, 6_000) = 6_000
+        // Rounded mean: (4_000 + 6_000 + 6_000) / 3 = 5_333.
+        assert_eq!(cal.telemetry.fitted_model_change_microunits, Some(5_333));
         assert!(cal.telemetry.fitted_runtime_change_microunits.is_none());
 
         // Unverified or incomplete-cost attempts are ignored fail-closed.
-        let mut unverified = make_attempt("a-5", 1, "grok", "grok-1", 10_000, 9_000);
+        let mut unverified = make_attempt("task-x", 5, "grok", "grok-1", 10_000, 9_000);
         unverified.verified_execution = false;
         let mut with_unverified = calibrated;
         with_unverified.push(unverified);

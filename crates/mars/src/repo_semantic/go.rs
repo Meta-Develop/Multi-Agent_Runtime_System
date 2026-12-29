@@ -176,9 +176,11 @@ fn tokenize_go(source: &str) -> Result<Vec<GoToken>, (usize, String)> {
             while index < len {
                 let current = bytes[index];
                 if current == b'\\' {
-                    if index + 1 < len {
-                        value.push(bytes[index + 1] as char);
-                        index += 2;
+                    index += 1;
+                    if let Some(escaped) = source.get(index..).and_then(|rest| rest.chars().next())
+                    {
+                        value.push(escaped);
+                        index += escaped.len_utf8();
                         continue;
                     }
                     break;
@@ -241,8 +243,13 @@ fn tokenize_go(source: &str) -> Result<Vec<GoToken>, (usize, String)> {
             while index < len {
                 let current = bytes[index];
                 if current == b'\\' {
-                    index = (index + 2).min(len);
-                    continue;
+                    index += 1;
+                    if let Some(escaped) = source.get(index..).and_then(|rest| rest.chars().next())
+                    {
+                        index += escaped.len_utf8();
+                        continue;
+                    }
+                    break;
                 }
                 if current == b'\'' {
                     index += 1;
@@ -252,7 +259,11 @@ fn tokenize_go(source: &str) -> Result<Vec<GoToken>, (usize, String)> {
                 if current == b'\n' {
                     break;
                 }
-                index += 1;
+                if let Some(ch) = source.get(index..).and_then(|rest| rest.chars().next()) {
+                    index += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             if !closed {
                 return Err((start, "unterminated Go rune literal".to_string()));
@@ -991,4 +1002,35 @@ fn common_suffix_len(left: &[&str], right: &[&str]) -> usize {
         .zip(right.iter().rev())
         .take_while(|(a, b)| a == b)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn go_lexer_handles_escaped_multibyte_utf8_in_strings_and_runes_without_panicking() {
+        let src = concat!(
+            "package utf8demo\n",
+            "const Accent = \"\\é\"\n",
+            "const Wide = \"prefix \\日本語 suffix\"\n",
+            "const RuneEsc = '\\é'\n",
+            "func Greet() string {\n",
+            "\treturn Accent + Wide\n",
+            "}\n",
+        );
+        let map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("pkg/utf8demo/demo.go"),
+            src.to_string(),
+        )]));
+        assert!(
+            map.errors.is_empty(),
+            "multibyte UTF-8 escapes in Go must not panic or error: {:?}",
+            map.errors
+        );
+        assert!(map.symbols.iter().any(|s| s.name == "Accent"));
+        assert!(map.symbols.iter().any(|s| s.name == "Wide"));
+        assert!(map.symbols.iter().any(|s| s.name == "Greet"));
+    }
 }

@@ -651,24 +651,37 @@ Phase B multi-module qualification scaffolding is integrated with
 - `mars evaluation benchmark-fixture --out-dir <DIR> [--max-budget-usd <USD>] [--json]`
   generates a reproducible medium-scale, 3-wave, multi-module Git repository
   (18+ tracked files spanning Rust, TypeScript, and Go with cross-module imports
-  and interfaces) together with a validated `manifest.json` and strict
-  `BenchmarkBudget`.
-- `mars evaluation experiment` accepts `--max-budget-usd <USD>` (and optional
-  `--estimated-cost-per-dispatch-usd <USD>`) to enforce worst-case wall-time,
-  dispatch, and spend ceilings before launching any cell, and refuses
-  `--execution real-provider` unless explicit operator opt-in
-  (`--allow-real-provider`) and the full runtime/source/plan/retention tuple are
-  supplied.
-- Executed Phase B observation reports (`ExecutedExperimentResults`) compute and
-  retain `economics_kpis` (`EmpiricalEconomicsKpis`) across profiles and overall:
-  cost per accepted task (`None` fail-closed when cost is incomplete or zero
-  tasks are accepted), held-out pass rate, planner-to-worker token amplification
-  ratio, churn/retry rate, conflict rate, human interventions per accepted
-  change, and budget compliance violations.
-- Deterministic unit tests verify the fixture generator, budget enforcement,
-  KPI aggregation, and deterministic-fake Phase B dry-runs; live paid-provider
-  multi-hour runs remain strictly operator opt-in under an explicit budget and
-  are not claimed by deterministic harness checks.
+  and interfaces) together with a validated `manifest.json` that persists an
+  optional `benchmark_budget` (`BenchmarkBudget`). The generator fails closed
+  without overwriting if `<DIR>/repo` already exists non-empty or
+  `<DIR>/manifest.json` already exists, and the untouched base commit contains
+  incomplete stubs so every declared held-out check fails until the target
+  benchmark edits are implemented.
+- `mars evaluation experiment` loads any persisted `benchmark_budget` from
+  `manifest.json` (while staying backward-compatible with manifests that omit
+  it) and accepts optional explicit `--max-budget-usd <USD>`,
+  `--max-wall-time-seconds <SECONDS>`, `--max-total-dispatches <COUNT>`, and
+  `--estimated-cost-per-dispatch-usd <USD>` without synthesizing ceilings from
+  `manifest.limits`. It refuses `--execution real-provider` unless explicit
+  operator opt-in (`--allow-real-provider`), an explicit cost ceiling, a
+  positive `--estimated-cost-per-dispatch-usd`, and the full
+  runtime/source/plan/retention tuple are supplied, and audits actual observed
+  spend against the budget post-execution.
+- Executed Phase B observation reports (`ExecutedExperimentResults`) collect
+  per-run governance telemetry from authenticated supervisor reports and
+  compute `economics_kpis` (`EmpiricalEconomicsKpis`) with fail-closed `Option`
+  semantics across profiles and overall: `cost_per_accepted_task_usd`,
+  `held_out_pass_rate`, `planner_to_worker_amplification_ratio`,
+  `churn_retry_rate`, `conflict_rate`,
+  `human_interventions_per_accepted_change`, and `budget_compliant`
+  (`Option<bool>`) plus `budget_violations`. Any KPI whose underlying cost,
+  governance telemetry, or budget evidence is absent remains `None` (never
+  inferring retries from `dispatches - 1` or fabricating `0.0` / `true`).
+- Deterministic unit tests verify the fixture generator (including non-empty
+  target refusal and base-commit held-out failures), budget persistence and
+  enforcement, KPI aggregation, and deterministic-fake Phase B dry-runs; live
+  paid-provider multi-hour runs remain strictly operator opt-in under an
+  explicit budget and are not claimed by deterministic harness checks.
 Gate-policy/classifier corpus experiments remain separate and depend on the
 Issue #28 production broker path.
 
@@ -1127,19 +1140,24 @@ unauthenticated records:
   mismatched observed vs requested identity, or missing parent review outcome
   remain excluded from numeric scoring.
 - **Planner-to-worker amplification telemetry:** Companion authenticated
-  artifacts (`selection-attempts/<assignment>.amplification-<attempt>.json`)
-  bind `PlannerAmplificationTelemetry` (planner tokens, downstream worker tokens
-  and attributable cost, retry/churn/conflict counts, integer basis-point
-  amplification ratio where `10_000 = 1.0x`, and synced `parent_review_outcome`)
-  onto projected `OutcomeRecord`s. Invalid ratios or mismatched review outcomes
-  fail closed.
+  artifacts (`selection-attempts/<assignment>.lineage-<attempt>.json` and
+  `selection-attempts/<assignment>.amplification-<attempt>.json`) link
+  planner/coordinator attempts to their real descendant child worker attempts
+  via `parent_assignment_id` and schedule lineage across all runtimes, summing
+  only the linked children's observed tokens, attributable cost, retry/churn
+  counts, and observed conflict counts into `PlannerAmplificationTelemetry`
+  (with integer basis-point `amplification_ratio_bp` where `10_000 = 1.0x` and
+  synced `parent_review_outcome`). Unlinked leaf workers and childless planners
+  emit `None` (never self-counting a single attempt or double-counting its own
+  cost as downstream amplification), and invalid ratios or mismatched review
+  outcomes fail closed.
 - **Closed-loop numeric scoring:** Authenticated `OutcomeRecord`s with complete
-  costs, parent review outcomes, and optional amplification telemetry feed into
-  selector `LedgerSummary` and numeric scoring (`ScoreBreakdown`): historical
-  outcomes update posterior quality and expected cost per accepted task, and
-  observed downstream worker cost plus retry/churn/conflict overhead add
-  `downstream_amplification_cost_microunits` in both standard and loaded-policy
-  scoring.
+  costs, parent review outcomes, and optional linked amplification telemetry
+  feed into selector `LedgerSummary` and numeric scoring (`ScoreBreakdown`):
+  historical outcomes update posterior quality and expected cost per accepted
+  task, and observed downstream worker cost plus retry/churn/conflict overhead
+  add `downstream_amplification_cost_microunits` in both standard and
+  loaded-policy scoring.
 
 ### Same-run context-switch cost and measured transition fitting
 
@@ -1154,7 +1172,11 @@ When finalized authenticated `selection-attempts/` history is loaded for a run,
 MARS fits measured transition costs (`ModelChangeSameRuntime` and
 `RuntimeAdapterChange`) and oscillation telemetry (transition count, switch
 count, A->B->A oscillation count, per-class sample counts, and fitted class
-costs) from verified consecutive attempts and seeds `LiveSwitchCostSession`:
+costs) strictly from consecutive same-assignment verified attempts
+(`attempt -> attempt + 1` on the same `(run_id, role, assignment_id)`) using
+independent leave-one-out non-switch destination baselines (skipping any switch
+whose destination lacks an independent baseline rather than synthesizing a zero
+delta), and seeds `LiveSwitchCostSession`:
 
 - Once a transition class reaches at least `MIN_MEASURED_SWITCH_CALIBRATION_SAMPLES`
   (`3`) measured authenticated samples, the selector applies the fitted
