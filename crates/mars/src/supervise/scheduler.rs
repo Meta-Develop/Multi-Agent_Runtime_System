@@ -47,11 +47,22 @@ use preclaim::{
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_schedule;
 
+/// Calibrated default entrypoint ceiling for `SupervisorConcurrencyPolicy::Auto`.
+///
+/// This is an upper bound (never a fixed minimum): downstream admission
+/// preflight (`SupervisorAdmissionPolicyInput::resolve_with_quota`) composes
+/// it via `min(...)` with `provider_inflight_limit` (conservative default 4
+/// unless configured), live quota bounds, measured host RAM/FD/disk guardrails
+/// (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
+/// breaker.
+pub const DEFAULT_AUTO_CONCURRENCY_CEILING: usize = 8;
+
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Use the conservative network-bound child default before quota and host-resource inputs
-    /// are composed by admission preflight.
+    /// Use the calibrated network-bound entrypoint ceiling (`DEFAULT_AUTO_CONCURRENCY_CEILING`)
+    /// before provider, quota, and host-resource guardrails are composed downward
+    /// via `min(...)` by admission preflight.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
@@ -64,7 +75,21 @@ pub enum SupervisorConcurrencyPolicy {
 impl SupervisorConcurrencyPolicy {
     pub(crate) const fn resolve(self, capacity: HostProcessCapacity) -> usize {
         match self {
-            Self::Auto => capacity.supervisor_children(),
+            Self::Auto => {
+                // Scale the host network-bound baseline (`capacity.supervisor_children()`)
+                // and clamp to `DEFAULT_AUTO_CONCURRENCY_CEILING` so the constant acts
+                // strictly as an upper ceiling (never a fixed floor). Downstream
+                // admission preflight further clamps via `min(...)` against provider,
+                // quota, and measured host RAM/FD/disk guardrails.
+                let candidate = capacity.supervisor_children().saturating_mul(2);
+                if candidate == 0 {
+                    1
+                } else if candidate < DEFAULT_AUTO_CONCURRENCY_CEILING {
+                    candidate
+                } else {
+                    DEFAULT_AUTO_CONCURRENCY_CEILING
+                }
+            }
             Self::Fixed(limit) => limit.get(),
         }
     }

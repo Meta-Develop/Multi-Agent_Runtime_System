@@ -3303,15 +3303,12 @@ impl SyncStore {
             .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?;
         if root_exists {
             let authenticator = repository_authenticator_key_only(&self.repo_path)?;
-            let initialized = AuthenticatedSnapshotStore::<
+            if let Some(store) = AuthenticatedSnapshotStore::<
                 ClaimsSnapshotSpec,
                 AuthenticatedClaimsState,
-            >::initialized(&authenticator, CLAIMS_LOGICAL_ID)?;
-            if initialized {
-                let store = AuthenticatedSnapshotStore::<
-                    ClaimsSnapshotSpec,
-                    AuthenticatedClaimsState,
-                >::open_instance(authenticator, CLAIMS_LOGICAL_ID)?;
+            >::try_open_initialized(
+                authenticator, CLAIMS_LOGICAL_ID
+            )? {
                 self.validate_authenticated_store(&store)?;
                 self.ensure_legacy_retirement(&store, &lock)?;
                 return self.state.verify_lock(&lock);

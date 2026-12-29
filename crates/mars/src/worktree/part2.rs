@@ -1925,33 +1925,17 @@ struct WorktreeGcRemovalChecks<'a> {
 fn remove_gc_candidate(
     repo: &Repository,
     registry_store: &ManagedWorktreeRegistryStore,
-    registry_lock: &ManagedWorktreeRegistryLock,
-    registry: &mut ManagedWorktreeRegistry,
     candidate: &WorktreeGcCandidate,
     target: Option<&WorktreeGcTarget>,
     checks: WorktreeGcRemovalChecks<'_>,
 ) -> Result<WorktreeGcRemovalOutcome> {
-    if registry.operations.len() >= MAX_MANAGED_OPERATIONS {
-        bail!("managed worktree registry has no remaining operation capacity");
-    }
     let removal_lease = candidate
         .removal_lease
         .as_ref()
         .context("worktree GC removal candidate lacks removal authority")?;
     let binding = &candidate.binding;
-    let worktree_quarantine_path = deterministic_remove_quarantine_path(
-        &binding.root,
-        "worktree",
-        &binding.name,
-        &binding.path_identity,
-    );
-    let metadata_root = registry_store.repository.common_dir.join("worktrees");
-    let metadata_quarantine_path = deterministic_remove_quarantine_path(
-        &metadata_root,
-        "metadata",
-        &binding.name,
-        &binding.metadata_dir_identity,
-    );
+    // Run slow dirtiness, nested-repository, and target-liveness rechecks
+    // off-lock BEFORE acquiring `managed_worktrees.lock` for Phase 1 quarantine.
     if target.is_some_and(|target| !worktree_gc_target_identity_is_current(target)) {
         return Ok(WorktreeGcRemovalOutcome::TargetIdentityChanged);
     }
@@ -1979,6 +1963,12 @@ fn remove_gc_candidate(
         WorktreeGcDirtiness::UntrackedOnly(paths) => paths.clone(),
         WorktreeGcDirtiness::Clean | WorktreeGcDirtiness::TrackedDirty(_) => Vec::new(),
     };
+    if inspect_nested_repositories_and_submodules(&binding.path, &binding.metadata_dir)?.is_some() {
+        return Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
+            reason: WorktreeGcReason::Dirty,
+            untracked_paths: final_untracked_paths,
+        });
+    }
     let dirtiness = managed_gc_dirtiness_snapshot(&final_dirtiness)?;
     let target_snapshot = match target {
         Some(target) => ManagedGcTargetSnapshot::Present {
@@ -1986,69 +1976,48 @@ fn remove_gc_candidate(
         },
         None => ManagedGcTargetSnapshot::Absent,
     };
-    let operation = ManagedWorktreeOperation {
-        kind: ManagedWorktreeOperationKind::Remove,
-        relative_paths: false,
-        phase: ManagedWorktreeOperationPhase::RemovePrepared,
-        name: binding.name.clone(),
-        root: binding.root.clone(),
-        root_identity: binding.root_identity.clone(),
-        path: binding.path.clone(),
-        prepared_path_identity: Some(binding.path_identity.clone()),
-        staging_root: None,
-        staging_root_identity: None,
-        staging_path: None,
-        staged_path_identity: None,
-        staged_metadata: None,
-        branch: binding.branch.clone(),
-        base_oid: binding.base_oid.clone(),
-        branch_preexisting_oid: None,
-        branch_ownership: if binding.branch_created_by_mars {
-            ManagedBranchOwnership::CreatedByMars
-        } else {
-            ManagedBranchOwnership::Preexisting
-        },
-        owned_branch_oid: binding
-            .branch_created_by_mars
-            .then(|| binding.created_branch_oid.clone()),
-        created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
-        created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
-        binding: Some(binding.clone()),
-        delete_branch: false,
-        force: true,
-        expected_branch_oid: Some(candidate.branch_oid.to_string()),
-        gc_dirtiness_checksum: None,
-        removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
-            dirtiness,
-            target: target_snapshot,
-        }),
-        worktree_quarantine_path: Some(worktree_quarantine_path),
-        worktree_quarantine_identity: None,
-        metadata_quarantine_path: Some(metadata_quarantine_path),
-        metadata_quarantine_identity: None,
-    };
-    registry
-        .operations
-        .insert(binding.name.clone(), operation.clone());
-    registry_store.save(registry_lock, registry)?;
-    match recover_remove_operation_with_lease_and_claims_inner(
+    let rechecked_target = gc_target_if_present(&binding.path)?;
+    if ensure_gc_target_snapshot_matches(&binding.name, &target_snapshot, rechecked_target.as_ref())
+        .is_err()
+    {
+        return Ok(WorktreeGcRemovalOutcome::TargetIdentityChanged);
+    }
+    if let Some(target_dir) = rechecked_target.as_ref() {
+        if gc_target_liveness_protection(target_dir, &|target| (checks.target_liveness)(target))
+            .is_some()
+        {
+            return Ok(WorktreeGcRemovalOutcome::TargetIdentityChanged);
+        }
+    }
+    match execute_owned_gc_remove(
         repo,
         registry_store,
-        registry_lock,
-        registry,
-        operation,
-        Some(removal_lease),
+        binding,
+        candidate.branch_oid,
+        removal_lease,
+        dirtiness,
+        target_snapshot,
         checks.held_claims,
         checks.target_liveness,
-        true,
     )? {
         RemoveRecoveryOutcome::Completed => Ok(WorktreeGcRemovalOutcome::Removed {
+            untracked_paths: final_untracked_paths,
+        }),
+        RemoveRecoveryOutcome::AbortedPreserved {
+            reason: RunLanePreservationReason::TargetLiveOrUnknown,
+            ..
+        } => Ok(WorktreeGcRemovalOutcome::TargetIdentityChanged),
+        RemoveRecoveryOutcome::AbortedPreserved {
+            reason: RunLanePreservationReason::ActiveClaim,
+            ..
+        } => Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
+            reason: WorktreeGcReason::ActiveClaim,
             untracked_paths: final_untracked_paths,
         }),
         RemoveRecoveryOutcome::AbortedPreserved { .. }
         | RemoveRecoveryOutcome::DeferredPreserved { .. } => {
             Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
-                reason: WorktreeGcReason::ActiveClaim,
+                reason: WorktreeGcReason::Dirty,
                 untracked_paths: final_untracked_paths,
             })
         }

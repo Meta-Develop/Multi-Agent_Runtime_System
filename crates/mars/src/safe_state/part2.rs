@@ -61,27 +61,33 @@ fn open_existing_stable_private_file_at(
 }
 
 #[cfg(unix)]
-fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<()> {
+fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<bool> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("kernel state lock timeout overflowed")?;
+    let mut contended = false;
+    let mut retry_delay = LOCK_RETRY_INITIAL_INTERVAL;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(());
+            return Ok(contended);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::WouldBlock {
             return Err(error)
                 .with_context(|| format!("failed to acquire kernel lock {}", path.display()));
         }
-        if Instant::now() >= deadline {
+        contended = true;
+        let now = Instant::now();
+        if now >= deadline {
             bail!(
                 "timed out after {} seconds waiting for kernel state lock {}",
                 timeout.as_secs(),
                 path.display()
             );
         }
-        thread::sleep(LOCK_RETRY_INTERVAL);
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(retry_delay.min(remaining));
+        retry_delay = retry_delay.saturating_mul(2).min(LOCK_RETRY_INTERVAL);
     }
 }
 
@@ -138,7 +144,7 @@ fn unlock_file(file: &File) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<()> {
+fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<bool> {
     use windows_sys::Win32::{
         Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
         System::IO::OVERLAPPED,
@@ -147,6 +153,8 @@ fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("kernel state lock timeout overflowed")?;
+    let mut contended = false;
+    let mut retry_delay = LOCK_RETRY_INITIAL_INTERVAL;
     loop {
         let result = unsafe {
             LockFileEx(
@@ -159,16 +167,20 @@ fn lock_file(file: &File, path: &Path, timeout: Duration) -> Result<()> {
             )
         };
         if result != 0 {
-            return Ok(());
+            return Ok(contended);
         }
-        if Instant::now() >= deadline {
+        contended = true;
+        let now = Instant::now();
+        if now >= deadline {
             bail!(
                 "timed out after {} seconds waiting for kernel state lock {}",
                 timeout.as_secs(),
                 path.display()
             );
         }
-        thread::sleep(LOCK_RETRY_INTERVAL);
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(retry_delay.min(remaining));
+        retry_delay = retry_delay.saturating_mul(2).min(LOCK_RETRY_INTERVAL);
     }
 }
 
@@ -192,7 +204,7 @@ fn unlock_file(file: &File) -> Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn lock_file(_file: &File, path: &Path, _timeout: Duration) -> Result<()> {
+fn lock_file(_file: &File, path: &Path, _timeout: Duration) -> Result<bool> {
     bail!("kernel state locks are unsupported: {}", path.display())
 }
 

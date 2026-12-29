@@ -799,7 +799,7 @@ fn network_auto_policy_serializes_overlap_without_head_of_line_blocking() {
         SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::from_parallelism(
             NonZeroUsize::new(2).expect("test capacity is non-zero"),
         ));
-    assert_eq!(auto_bound, 4);
+    assert_eq!(auto_bound, 8);
 
     // Exercise the exact selector used by concurrent admission without coupling this scheduler
     // invariant to the environment-bound candidate capture and report-binding pipeline.

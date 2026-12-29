@@ -1,32 +1,38 @@
-//! Finite 12-cell Git-native worktree + merge operating envelope.
+//! Finite Git-native worktree + merge operating envelope with KernelStateLock
+//! wait/hold telemetry and high-fanout concurrency cells.
 //!
-//! Cells (do not expand):
+//! Cells:
 //!
 //! 1. Lifecycle create → list_managed_verified → remove(force=true) concurrency 1 on S
 //!
-//! 2-3. Same lifecycle, disjoint agent_ids, concurrency 4 and 8 on S
-//! (`cargo bench` measures 8; Criterion `--test` probes 1 and 4 only)
+//! 2-5. Same lifecycle, disjoint agent_ids, concurrency 4, 8, 16, and 32 on S
+//! (`cargo bench` measures 1/4/8/16/32; Criterion `--test` probes 1 and 4 only)
 //!
-//! 4-5. Merge preview (claim + commit + preview_merge_apply_with_evidence, validation off)
+//! 6-7. Merge preview (claim + commit + preview_merge_apply_with_evidence, validation off)
 //! concurrency 1 on S and M
 //!
-//! 6. Merge review+apply: CLI preview JSON watermark → CLI apply, concurrency 1 on S
+//! 8. Merge review+apply: CLI preview JSON watermark → CLI apply, concurrency 1 on S
 //!
-//! 7-8. Registry list with N∈{1,4} quiescent worktrees on S (list only)
+//! 9-10. Registry list with N∈{1,4} quiescent worktrees on S (list only)
 //!
 //! Optional probes (not extra factorial cells): 8-thread same-path claim overlap;
 //! 5th create while 4 lanes are retained.
 
 use crate::envelope_fixtures::{
     cli_merge_apply, create_managed, eprint_identity_once, force_remove, git_mars_state_bytes,
-    is_managed_worktree_lock_timeout, prepare_merge_lane, preview_merge, report_observed_latencies,
+    is_managed_worktree_lock_timeout, prepare_merge_lane, preview_merge,
+    report_kernel_lock_telemetry, report_materialization_telemetry, report_observed_latencies,
     reset_primary_hard, timed, timed_ok, try_force_remove, write_cli_preview_watermark,
     EnvelopeRepo, MergeLane, OperationLatencies, OutcomeCounters, MEDIUM_CLAIM_PATH,
     SMALL_CLAIM_PATH,
 };
 use crate::{bound_group, RepositoryFixture};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
-use multi_agent_runtime_system::{sync_store::SyncStore, worktree::WorktreeCreateOptions};
+use multi_agent_runtime_system::{
+    safe_state::kernel_lock_telemetry_snapshot,
+    sync_store::SyncStore,
+    worktree::{worktree_materialization_telemetry_snapshot, WorktreeCreateOptions},
+};
 use std::{
     hint::black_box,
     io::Write,
@@ -37,8 +43,8 @@ use std::{
 };
 
 /// Matches Criterion's `--test` vs `--bench` mode so `cargo bench` still
-/// measures 1/4/8 while `cargo test --bench` / `--test` skip the 8-way stampede.
-fn criterion_cli_test_mode() -> bool {
+/// measures 1/4/8/16/32 while `cargo test --bench` / `--test` keep smoke runs fast.
+pub(crate) fn criterion_cli_test_mode() -> bool {
     let mut bench = false;
     let mut test = false;
     for arg in std::env::args().skip(1) {
@@ -59,15 +65,15 @@ fn criterion_cli_test_mode() -> bool {
 /// benchmark ids. Criterion still calls every group function in list mode, so
 /// each envelope function registers no-op ids and returns before any fixture,
 /// probe or contained Git/worktree workload runs.
-fn criterion_list_mode() -> bool {
+pub(crate) fn criterion_list_mode() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--list")
 }
 
 fn lifecycle_worker_counts() -> impl Iterator<Item = usize> {
-    let skip_eight_way_stampede = criterion_cli_test_mode();
-    [1_usize, 4, 8]
+    let skip_high_fanout = criterion_cli_test_mode();
+    [1_usize, 4, 8, 16, 32]
         .into_iter()
-        .filter(move |&workers| !(skip_eight_way_stampede && workers == 8))
+        .filter(move |&workers| !(skip_high_fanout && workers >= 8))
 }
 
 pub fn worktree_lifecycle_s(criterion: &mut Criterion) {
@@ -92,7 +98,9 @@ pub fn worktree_lifecycle_s(criterion: &mut Criterion) {
         let create_latencies = OperationLatencies::new();
         let list_latencies = OperationLatencies::new();
         let remove_latencies = OperationLatencies::new();
-        let tolerate_lock_timeout = worker_count == 8;
+        let lock_before = kernel_lock_telemetry_snapshot();
+        let mat_before = worktree_materialization_telemetry_snapshot();
+        let tolerate_lock_timeout = worker_count >= 16;
         let cell = format!("lifecycle_s_workers_{worker_count}");
         let probe = run_lifecycle_round(
             &repo,
@@ -183,6 +191,10 @@ pub fn worktree_lifecycle_s(criterion: &mut Criterion) {
             );
         }
         report_lifecycle_latencies(&cell, &create_latencies, &list_latencies, &remove_latencies);
+        let lock_delta = kernel_lock_telemetry_snapshot().delta_since(&lock_before);
+        report_kernel_lock_telemetry(&cell, &lock_delta);
+        let mat_delta = worktree_materialization_telemetry_snapshot().delta_since(&mat_before);
+        report_materialization_telemetry(&cell, &mat_delta);
     }
 
     group.finish();

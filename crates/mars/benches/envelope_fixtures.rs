@@ -154,6 +154,10 @@ fn format_observed_ms(ns: Option<u64>) -> String {
 }
 
 pub fn report_observed_latencies(cell: &str, operation: &str, latencies: &OperationLatencies) {
+    report_observed_latencies_inner(cell, operation, latencies);
+}
+
+fn report_observed_latencies_inner(cell: &str, operation: &str, latencies: &OperationLatencies) {
     let mut samples = latencies.snapshot_ns();
     samples.sort_unstable();
     eprintln!(
@@ -165,6 +169,64 @@ pub fn report_observed_latencies(cell: &str, operation: &str, latencies: &Operat
         format_observed_ms(observed_percentile_ns(&samples, 50)),
         format_observed_ms(observed_percentile_ns(&samples, 95)),
         format_observed_ms(observed_percentile_ns(&samples, 99)),
+    );
+}
+
+fn format_opt_us(us: Option<u64>) -> String {
+    match us {
+        Some(value) => value.to_string(),
+        None => "UNAVAILABLE".to_string(),
+    }
+}
+
+pub fn report_kernel_lock_telemetry(
+    cell: &str,
+    delta: &multi_agent_runtime_system::safe_state::KernelLockTelemetrySnapshot,
+) {
+    for (class, metrics) in [
+        ("total", &delta.total),
+        ("managed_worktrees", &delta.managed_worktrees),
+        ("claims", &delta.claims),
+        ("snapshot_metadata", &delta.snapshot_metadata),
+        ("bounded_status", &delta.bounded_status),
+        ("worktree_lease", &delta.worktree_lease),
+    ] {
+        if metrics.acquisitions == 0 && metrics.timeouts == 0 {
+            continue;
+        }
+        eprintln!(
+            "coordination_envelope_lock cell={cell} class={class} \
+             acquisitions={} contentions={} timeouts={} \
+             wait_mean_us={:.1} wait_p50_us={} wait_p95_us={} wait_max_us={} \
+             hold_mean_us={:.1} hold_p50_us={} hold_p95_us={} hold_max_us={}",
+            metrics.acquisitions,
+            metrics.contentions,
+            metrics.timeouts,
+            metrics.wait.mean_us(),
+            format_opt_us(metrics.wait.approx_percentile_us(50)),
+            format_opt_us(metrics.wait.approx_percentile_us(95)),
+            metrics.wait.max_ns / 1_000,
+            metrics.hold.mean_us(),
+            format_opt_us(metrics.hold.approx_percentile_us(50)),
+            format_opt_us(metrics.hold.approx_percentile_us(95)),
+            metrics.hold.max_ns / 1_000,
+        );
+    }
+}
+
+pub fn report_materialization_telemetry(
+    cell: &str,
+    delta: &multi_agent_runtime_system::worktree::WorktreeMaterializationTelemetrySnapshot,
+) {
+    eprintln!(
+        "coordination_envelope_materialization cell={cell} \
+         reflink_successes={} portable_successes={} reflink_fallbacks={} \
+         cache_hits={} cache_builds={}",
+        delta.reflink_successes,
+        delta.portable_successes,
+        delta.reflink_fallbacks,
+        delta.cache_hits,
+        delta.cache_builds,
     );
 }
 
@@ -469,7 +531,7 @@ pub fn eprint_identity_once(sample_path: &Path) {
              p95=observed_nearest_rank_n>=20_else_UNAVAILABLE \
              p99=observed_nearest_rank_n>=100_else_UNAVAILABLE \
              criterion_bootstrap=not_an_operation_latency_percentile \
-             lock_wait_hold=UNAVAILABLE \
+             lock_wait_hold=KernelStateLock_atomic_histogram \
              ntfs3_sweep=UNAVAILABLE \
              classify_semantic_conflicts=UNAVAILABLE \
              continuity_commits_per_sec=UNAVAILABLE",
