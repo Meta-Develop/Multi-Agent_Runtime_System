@@ -11883,13 +11883,27 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         }
+        let Some(selected_model) = target_spec.model.as_deref() else {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_external_error(
+                &mut report,
+                "managed Claude execution requires an explicit selected model".to_string(),
+            );
+            return report;
+        };
+        // The auxiliary model is catalog-designated only; no model id is pinned
+        // here. It is covered by the launch digest so the binding is sealed.
+        let auxiliary_model = crate::macos_vm_cam::active_catalog()
+            .and_then(|catalog| catalog.auxiliary_model_id().map(str::to_string));
         let launch_digest = sha256_hex(
             format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}",
                 program_identity.display(),
                 argv_digest,
                 target_spec.cwd.display(),
-                reservation_id
+                reservation_id,
+                selected_model,
+                auxiliary_model.as_deref().unwrap_or("")
             )
             .as_bytes(),
         );
@@ -11915,17 +11929,24 @@ fn run_external_agent_runtime_inner(
                 return report;
             }
         };
-        let binding = if let Some(model) = target_spec.model.as_deref() {
-            match binding.with_requested_model(model) {
+        let binding = match binding.with_requested_model(selected_model) {
+            Ok(bound) => bound,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(&mut report, error);
+                return report;
+            }
+        };
+        let binding = match auxiliary_model.as_deref() {
+            Some(auxiliary) => match binding.with_auxiliary_model(auxiliary) {
                 Ok(bound) => bound,
                 Err(error) => {
                     report.duration_ms = duration_millis(started.elapsed());
                     record_external_error(&mut report, error);
                     return report;
                 }
-            }
-        } else {
-            binding
+            },
+            None => binding,
         };
         let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
             binding.with_read_only_tools()

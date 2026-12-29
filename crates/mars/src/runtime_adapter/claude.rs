@@ -66,14 +66,13 @@ const DUPLICATE_WIRE_KEY_ERROR: &str = "duplicate Claude native wire JSON object
 const MAX_BROKER_HTTP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BROKER_EXCHANGES: usize = 4_096;
 const MAX_BROKER_SSE_EVENTS: usize = 100_000;
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+/// Test-only primary model fixture; production binds the selected model
+/// explicitly through `ClaudeBrokerBinding::with_requested_model`.
+#[cfg(test)]
 pub(crate) const CLAUDE_MANAGED_PRIMARY_MODEL: &str = "claude-sonnet-4-6";
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use coding_agent_manager_lib::providers::claude_code::CLAUDE_MANAGED_AUXILIARY_MODEL;
-// The coding-agent-manager crate is only linked on Linux/macOS; mirror the pin
-// so the ungated non-test callers in this module compile on every target.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
+/// Test-only catalog-designated auxiliary model fixture.
+#[cfg(test)]
+pub(crate) const TEST_CLAUDE_AUXILIARY_MODEL: &str = "claude-test-aux";
 #[cfg(any(target_os = "linux", test))]
 const LOCAL_HEAD_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1279,6 +1278,7 @@ pub(crate) struct ClaudeBrokerBinding {
     auth_mode: ClaudeTransportAuthMode,
     read_only_tools_only: bool,
     requested_model: String,
+    auxiliary_model: Option<String>,
 }
 
 impl fmt::Debug for ClaudeBrokerBinding {
@@ -1293,6 +1293,7 @@ impl fmt::Debug for ClaudeBrokerBinding {
             .field("auth_mode", &self.auth_mode)
             .field("read_only_tools_only", &self.read_only_tools_only)
             .field("requested_model", &self.requested_model)
+            .field("auxiliary_model", &self.auxiliary_model)
             .finish()
     }
 }
@@ -1323,7 +1324,10 @@ impl ClaudeBrokerBinding {
             deadline_unix_millis,
             auth_mode,
             read_only_tools_only: false,
-            requested_model: CLAUDE_MANAGED_PRIMARY_MODEL.to_string(),
+            // Unbound until `with_requested_model`; an empty model never
+            // matches a request, so the broker fails closed.
+            requested_model: String::new(),
+            auxiliary_model: None,
         })
     }
 
@@ -1338,11 +1342,25 @@ impl ClaudeBrokerBinding {
         self.requested_model = valid.to_string();
         Ok(self)
     }
+
+    /// Designates the catalog-selected auxiliary model. Auxiliary requests are
+    /// admitted only for this exact model and only without declared tools.
+    pub(crate) fn with_auxiliary_model(mut self, model: impl AsRef<str>) -> Result<Self, String> {
+        let valid = validate_claude_model_id(Some(model.as_ref())).ok_or_else(|| {
+            "Claude broker binding received an invalid auxiliary model id".to_string()
+        })?;
+        self.auxiliary_model = Some(valid.to_string());
+        Ok(self)
+    }
 }
 
 impl ClaudeBrokerBinding {
     pub(crate) fn requested_model(&self) -> &str {
         &self.requested_model
+    }
+
+    pub(crate) fn auxiliary_model(&self) -> Option<&str> {
+        self.auxiliary_model.as_deref()
     }
 
     pub(crate) fn allowed_tools(&self) -> &'static [&'static str] {
@@ -1576,14 +1594,18 @@ impl ClaudeParentBroker {
         }
         let allowed_tools = self.grant.binding().allowed_tools();
         let primary_model = self.grant.binding().requested_model();
-        let known_primary = request.model.as_deref() == Some(primary_model)
+        let known_primary = !primary_model.is_empty()
+            && request.model.as_deref() == Some(primary_model)
             && request
                 .declared_tools
                 .iter()
                 .all(|tool| allowed_tools.contains(&tool.as_str()));
-        let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
-            && request.model.as_deref() == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
-            && request.declared_tools.is_empty();
+        let known_auxiliary =
+            !primary_model.is_empty()
+                && self.grant.binding().auxiliary_model().is_some_and(|aux| {
+                    aux != primary_model && request.model.as_deref() == Some(aux)
+                })
+                && request.declared_tools.is_empty();
         if !known_primary && !known_auxiliary {
             self.captures.push(ClaudeBrokerCapture {
                 request,
@@ -3054,9 +3076,13 @@ impl ClaudeWholeCallWitness {
                 let requested_model = capture.request.model.as_deref();
                 let primary_model = self.binding.requested_model();
                 let allowed_tools = self.binding.allowed_tools();
-                let known_primary = requested_model == Some(primary_model);
-                let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
-                    && requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
+                let known_primary =
+                    !primary_model.is_empty() && requested_model == Some(primary_model);
+                let known_auxiliary = !primary_model.is_empty()
+                    && self
+                        .binding
+                        .auxiliary_model()
+                        .is_some_and(|aux| aux != primary_model && requested_model == Some(aux))
                     && capture.request.declared_tools.is_empty();
                 if known_primary {
                     if capture
@@ -3078,9 +3104,12 @@ impl ClaudeWholeCallWitness {
             }
             let requested_model = capture.request.model.as_deref();
             let primary_model = self.binding.requested_model();
-            let known_primary = requested_model == Some(primary_model);
-            let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
-                && requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
+            let known_primary = !primary_model.is_empty() && requested_model == Some(primary_model);
+            let known_auxiliary = !primary_model.is_empty()
+                && self
+                    .binding
+                    .auxiliary_model()
+                    .is_some_and(|aux| aux != primary_model && requested_model == Some(aux))
                 && capture.request.declared_tools.is_empty();
             let allowed_tools = self.binding.allowed_tools();
             if known_primary {
@@ -3415,8 +3444,10 @@ impl ClaudeNativeEvidence {
         }
         let primary_model = expected_binding.requested_model();
         let mut admitted_models = BTreeSet::from([primary_model.to_string()]);
-        if primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL {
-            admitted_models.insert(CLAUDE_MANAGED_AUXILIARY_MODEL.to_string());
+        if let Some(aux) = expected_binding.auxiliary_model() {
+            if aux != primary_model {
+                admitted_models.insert(aux.to_string());
+            }
         }
         if summary.models.is_empty()
             || !summary.models.is_subset(&admitted_models)
@@ -4975,6 +5006,10 @@ mod tests {
             ClaudeTransportAuthMode::BareApiKey,
         )
         .unwrap()
+        .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+        .unwrap()
+        .with_auxiliary_model(TEST_CLAUDE_AUXILIARY_MODEL)
+        .unwrap()
     }
 
     pub(super) fn broker_request(model: &str, tools: &[&str]) -> Vec<u8> {
@@ -5070,7 +5105,7 @@ mod tests {
             .unwrap();
         assert_eq!(head, LOCAL_HEAD_RESPONSE);
         let calls = [
-            ("msg-aux", CLAUDE_MANAGED_AUXILIARY_MODEL, Vec::new()),
+            ("msg-aux", TEST_CLAUDE_AUXILIARY_MODEL, Vec::new()),
             ("msg-main-1", CLAUDE_MANAGED_PRIMARY_MODEL, vec!["Read"]),
             (
                 "msg-main-2",
@@ -5112,7 +5147,7 @@ mod tests {
         events.push(json!({"type":"result","subtype":"success","is_error":false,
             "session_id":"session-1","num_turns":3,"result":"done","modelUsage":{
                 (CLAUDE_MANAGED_PRIMARY_MODEL):{"inputTokens":30,"cacheCreationInputTokens":15,"cacheReadInputTokens":9,"outputTokens":21},
-                (CLAUDE_MANAGED_AUXILIARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,"cacheReadInputTokens":3,"outputTokens":7}
+                (TEST_CLAUDE_AUXILIARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,"cacheReadInputTokens":3,"outputTokens":7}
             }}));
         let mut evidence = collect_native_stream(&exact_stream(events), false);
         assert!(evidence
@@ -5140,6 +5175,8 @@ mod tests {
             9_999_999,
             ClaudeTransportAuthMode::OAuthBearer,
         )
+        .unwrap()
+        .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
         .unwrap();
         let grant = ClaudeTransportCredentialGrant::new(
             binding,
@@ -5170,11 +5207,11 @@ mod tests {
             )
             .unwrap();
         broker
-            .handle_http(&broker_request(CLAUDE_MANAGED_AUXILIARY_MODEL, &[]), |_| {
+            .handle_http(&broker_request(TEST_CLAUDE_AUXILIARY_MODEL, &[]), |_| {
                 Ok(ClaudeBrokerUpstreamResponse {
                     status: 200,
                     content_type: "text/event-stream".to_string(),
-                    body: broker_sse("msg-aux", CLAUDE_MANAGED_AUXILIARY_MODEL),
+                    body: broker_sse("msg-aux", TEST_CLAUDE_AUXILIARY_MODEL),
                     truncated: false,
                 })
             })
@@ -5212,7 +5249,7 @@ mod tests {
         events.push(json!({"type":"result","subtype":"success","is_error":false,
             "session_id":"session-1","num_turns":1,"result":"done","modelUsage":{
                 (CLAUDE_MANAGED_PRIMARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,"cacheReadInputTokens":3,"outputTokens":7},
-                (CLAUDE_MANAGED_AUXILIARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,"cacheReadInputTokens":3,"outputTokens":7}
+                (TEST_CLAUDE_AUXILIARY_MODEL):{"inputTokens":10,"cacheCreationInputTokens":5,"cacheReadInputTokens":3,"outputTokens":7}
             }}));
         let mut evidence = collect_native_stream(&exact_stream(events), false);
         evidence.attach_whole_call_witness(&witness, &binding);
@@ -5368,6 +5405,97 @@ mod tests {
         assert_eq!(usage.cache_creation_1h_input_tokens, 5);
     }
 
+    fn broker_refuses(binding: ClaudeBrokerBinding, model: &str, tools: &[&str]) -> bool {
+        let grant = ClaudeTransportCredentialGrant::new(binding, b"fake-key".to_vec()).unwrap();
+        let mut broker = ClaudeParentBroker::new(grant);
+        broker
+            .handle_http(
+                &broker_request(model, tools),
+                |_request| -> Result<ClaudeBrokerUpstreamResponse, String> {
+                    Ok(ClaudeBrokerUpstreamResponse {
+                        status: 200,
+                        content_type: "text/event-stream".to_string(),
+                        body: broker_sse("msg-probe", model),
+                        truncated: false,
+                    })
+                },
+            )
+            .is_err()
+    }
+
+    fn bare_binding() -> ClaudeBrokerBinding {
+        ClaudeBrokerBinding::new(
+            "parent-nonce-1".to_string(),
+            "launch-digest-1".to_string(),
+            "selected-account-binding-1".to_string(),
+            41,
+            9_999_999,
+            ClaudeTransportAuthMode::BareApiKey,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unbound_requested_model_fails_closed() {
+        let binding = bare_binding();
+        assert_eq!(binding.requested_model(), "");
+        assert_eq!(binding.auxiliary_model(), None);
+        assert!(broker_refuses(
+            binding.clone(),
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            &[]
+        ));
+        assert!(broker_refuses(binding, "", &[]));
+    }
+
+    #[test]
+    fn absent_auxiliary_model_refuses_toolless_non_primary_request() {
+        let binding = bare_binding()
+            .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+            .unwrap();
+        assert!(!broker_refuses(
+            binding.clone(),
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            &["Read"]
+        ));
+        assert!(broker_refuses(binding, TEST_CLAUDE_AUXILIARY_MODEL, &[]));
+    }
+
+    #[test]
+    fn designated_auxiliary_model_admits_only_toolless_requests() {
+        let binding = broker_binding();
+        assert_eq!(binding.auxiliary_model(), Some(TEST_CLAUDE_AUXILIARY_MODEL));
+        assert!(!broker_refuses(
+            binding.clone(),
+            TEST_CLAUDE_AUXILIARY_MODEL,
+            &[]
+        ));
+        assert!(broker_refuses(
+            binding.clone(),
+            TEST_CLAUDE_AUXILIARY_MODEL,
+            &["Read"]
+        ));
+        assert!(broker_refuses(binding, "claude-undesignated-other", &[]));
+        assert!(bare_binding().with_auxiliary_model("bad model").is_err());
+    }
+
+    #[test]
+    fn auxiliary_equal_to_primary_is_not_double_admitted() {
+        let binding = bare_binding()
+            .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+            .unwrap()
+            .with_auxiliary_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+            .unwrap();
+        // Primary rules apply: tools stay governed by the primary allowlist,
+        // and no auxiliary-only admission widens the model set.
+        assert!(!broker_refuses(
+            binding.clone(),
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            &["Read"]
+        ));
+        assert!(broker_refuses(binding, TEST_CLAUDE_AUXILIARY_MODEL, &[]));
+    }
+
     #[test]
     fn parent_broker_refuses_unknown_or_authoritative_auxiliary_traffic() {
         let binding = broker_binding();
@@ -5385,7 +5513,7 @@ mod tests {
         assert!(error.contains("unsupported"));
         let error = broker
             .handle_http(
-                &broker_request(CLAUDE_MANAGED_AUXILIARY_MODEL, &["Read"]),
+                &broker_request(TEST_CLAUDE_AUXILIARY_MODEL, &["Read"]),
                 |_request| -> Result<ClaudeBrokerUpstreamResponse, String> {
                     panic!("authoritative auxiliary traffic must not be forwarded")
                 },
@@ -5449,7 +5577,7 @@ mod tests {
                     Ok(ClaudeBrokerUpstreamResponse {
                         status: 200,
                         content_type: "text/event-stream".to_string(),
-                        body: broker_sse("msg-conflict", CLAUDE_MANAGED_AUXILIARY_MODEL),
+                        body: broker_sse("msg-conflict", TEST_CLAUDE_AUXILIARY_MODEL),
                         truncated: false,
                     })
                 },

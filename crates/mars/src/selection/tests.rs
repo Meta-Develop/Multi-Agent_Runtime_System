@@ -4355,6 +4355,66 @@ fn automatic_policy_and_bridge_contain_no_model_slug_constants() {
 }
 
 #[test]
+fn production_sources_contain_no_pinned_model_generations_or_fixture_paths() {
+    let sources = [
+        include_str!("selector.rs"),
+        include_str!("../supervise/model_policy.rs"),
+        include_str!("../supervise/selection_bridge.rs"),
+        include_str!("../optimizer/seed_evidence.rs"),
+        include_str!("../optimizer/objective.rs"),
+        include_str!("../runtime_adapter/claude.rs"),
+        include_str!("../llm/provider.rs"),
+        include_str!("../runtime_adapter/grok/identity.rs"),
+        include_str!("../supervise/grok_acp_qualification.rs"),
+        include_str!("../../../account-manager/src/providers/claude_code.rs"),
+        include_str!("../../../account-manager/src/account_authority/vm_relay.rs"),
+    ]
+    .into_iter()
+    .map(rust_source_excluding_cfg_test)
+    .collect::<Vec<_>>()
+    .join("\n");
+    for banned in [
+        "grok-4.6",
+        "grok-4.7",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+        "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-6.1-sol",
+        "CLAUDE_MANAGED_AUXILIARY_MODEL",
+        "DEFAULT_TERMINAL_",
+    ] {
+        assert!(
+            !sources.contains(banned),
+            "production source hardcodes pinned model identifier {banned}"
+        );
+    }
+    // Assembled so this guard's own source does not trip the scan.
+    let fixture_dir = ["tests/fixtures/", "model-data"].concat();
+    assert!(
+        !sources.contains(&fixture_dir),
+        "production source references the test-only model-data fixtures"
+    );
+}
+
+#[test]
+fn production_prior_baseline_is_schema_and_objective_profiles_only() {
+    let priors =
+        super::selector::production_built_in_prior_dataset().expect("shipped baseline parses");
+    validate_prior_dataset(&priors).expect("shipped baseline validates");
+    assert!(priors.models.is_empty());
+    assert_eq!(priors.revision, "baseline.1");
+    assert!(priors.public_benchmarks.is_empty());
+    assert_eq!(priors.objective_profiles.len(), 1);
+    assert_eq!(
+        priors.objective_profiles[0].name,
+        "accepted-task-total-cost"
+    );
+    assert_eq!(priors.objective_profiles[0].version, 3);
+}
+
+#[test]
 fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_boundaries() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     validate_prior_dataset(&priors).expect("valid built-in priors");

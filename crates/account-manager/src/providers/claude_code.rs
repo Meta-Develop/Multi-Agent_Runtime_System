@@ -85,14 +85,6 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
-/// DEPRECATED (pending Wave 2B mars adapter switch; not a `#[deprecated]`
-/// attribute only because the MARS adapter's call sites would then fail
-/// `clippy -D warnings`). Legacy hardcoded auxiliary slug, kept only so the MARS Claude adapter keeps
-/// compiling until it switches to the catalog-designated auxiliary model.
-/// Nothing inside this crate may use it; derive the auxiliary model from the
-/// live catalog with [`managed_auxiliary_model_id_from_catalog`].
-pub const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
-
 #[cfg(test)]
 #[derive(Clone)]
 struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
@@ -4623,7 +4615,7 @@ mod tests {
                             }
                         },
                         {
-                            "id": "claude-haiku-4-5-20251001",
+                            "id": "claude-aux-fixture",
                             "section": "overflow",
                             "auto_permission_mode": "off",
                             "thinking": {"type": "none"},
@@ -4644,7 +4636,7 @@ mod tests {
         // Present: the overflow non-thinking entry, whatever its slug.
         assert_eq!(
             aux(&native_catalog_fixture()).as_deref(),
-            Some("claude-haiku-4-5-20251001")
+            Some("claude-aux-fixture")
         );
         let mut renamed = native_catalog_fixture();
         renamed["catalog"]["config"]["models"][1]["id"] = "claude-aux-renamed".into();
@@ -4736,8 +4728,8 @@ mod tests {
         assert_eq!(
             models,
             [
+                ("claude-aux-fixture".to_string(), None),
                 ("claude-future-1".to_string(), None),
-                ("claude-haiku-4-5-20251001".to_string(), None),
                 ("claude-opus-5-5".to_string(), Some(efforts)),
             ]
         );

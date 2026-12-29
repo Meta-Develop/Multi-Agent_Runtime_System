@@ -236,25 +236,49 @@ impl ModelCapabilityPolicy {
     }
 }
 
-/// Shipped capability history plus the 2026-10-22 owner baseline for gpt-6.1-sol.
-///
-/// This table is fallback-only when no measured catalog/evidence prior exists
-/// for a slug. It must not authorize a model that dated evidence marks
-/// ineligible. Runtime selection separately requires gpt-6.1-sol for every
-/// Codex role. The historical `gpt-5.6-sol` is the judgment/planner tier. `gpt-5.6-luna` is a
-/// capable worker for tightly specified leaves, not a weak-mechanical-only
-/// model. `gpt-5.6-terra` is recorded as ineligible: weaker than luna on
-/// agentic coding and more expensive per solved task.
-pub fn default_model_capability_policy() -> ModelCapabilityPolicy {
-    ModelCapabilityPolicy::from_json(include_bytes!("../selection/data/model-capabilities.json"))
-        .expect("bundled dated model capability data must validate")
+const BUILT_IN_MODEL_CAPABILITIES: &str = include_str!("../selection/data/model-capabilities.json");
+
+#[cfg(test)]
+fn built_in_model_capabilities_json() -> &'static str {
+    include_str!("../../tests/fixtures/model-data/model-capabilities-fixture.json")
 }
 
-/// Shipped prohibitions cannot be relaxed by advertisements or input priors.
+#[cfg(not(test))]
+fn built_in_model_capabilities_json() -> &'static str {
+    BUILT_IN_MODEL_CAPABILITIES
+}
+
+fn empty_capability_policy() -> ModelCapabilityPolicy {
+    ModelCapabilityPolicy {
+        id: "mars-default-model-capability-v3".to_string(),
+        version: 3,
+        source: "empty baseline".to_string(),
+        models: Vec::new(),
+    }
+}
+
+/// Shipped capability baseline.
+///
+/// The shipped table is an empty baseline: no single-model lock exists, and
+/// model capability and prohibition rules come from the active operator
+/// policy/overlays, routing policy, and measured priors. Unknown slugs fail
+/// closed for judgment authority until such a source supplies an eligible row.
+pub fn default_model_capability_policy() -> ModelCapabilityPolicy {
+    ModelCapabilityPolicy::from_json(built_in_model_capabilities_json().as_bytes())
+        .unwrap_or_else(|_| empty_capability_policy())
+}
+
+/// Parses the shipped baseline directly so tests can guard the real JSON.
+#[cfg(test)]
+pub(crate) fn production_default_model_capability_policy() -> ModelCapabilityPolicy {
+    ModelCapabilityPolicy::from_json(BUILT_IN_MODEL_CAPABILITIES.as_bytes())
+        .unwrap_or_else(|_| empty_capability_policy())
+}
+
+/// Prohibitions come only from the active operator-bound capability policy
+/// and overlays; the shipped baseline carries none.
 pub(crate) fn model_is_policy_prohibited(model: &str) -> bool {
-    static POLICY: OnceLock<ModelCapabilityPolicy> = OnceLock::new();
-    POLICY
-        .get_or_init(default_model_capability_policy)
+    current_model_capability_policy()
         .lookup(model)
         .is_some_and(|entry| !entry.eligible)
 }
@@ -525,9 +549,9 @@ pub fn authorize_resolved_judgment_model(
 
 /// Whether the capability table records `model` as [`ModelCapabilityClass::WeakMechanical`].
 ///
-/// This includes ineligible shipped rows such as terra. Executor bind uses it to
-/// close the adapter skip without treating unclassified adapter slugs (Grok
-/// `grok-4.6`) as mechanical.
+/// This includes ineligible rows from the active capability policy. Executor
+/// bind uses it to close the adapter skip without treating unclassified adapter
+/// slugs as mechanical.
 pub fn recorded_model_is_weak_mechanical(model: &str) -> bool {
     // A historical tier is a recommendation, not a physical adapter constraint.
     if crate::selection::routing_policy::current_routing_policy().is_some() {
@@ -717,6 +741,39 @@ pub fn install_test_fixture_models(
 mod tests {
     use super::*;
     use crate::supervise::{ModelResolutionObservation, SupervisorRuntime, BALANCED_PROFILE_MODEL};
+
+    #[test]
+    fn production_baseline_is_empty_and_fails_closed() {
+        let policy = production_default_model_capability_policy();
+        assert!(policy.models.is_empty());
+        policy.validate().expect("production baseline validates");
+        assert_eq!(policy.capability_for("arbitrary-model-slug"), None);
+        assert!(!policy.content_hash().expect("hash").is_empty());
+        // Parsing must be real, not the empty-policy fallback.
+        assert!(ModelCapabilityPolicy::from_json(BUILT_IN_MODEL_CAPABILITIES.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn policy_prohibition_comes_only_from_active_overlays() {
+        let slug = "policy-prohibition-probe-model";
+        assert!(!model_is_policy_prohibited(slug));
+        let overlay = install_model_capability_policy(ModelCapabilityPolicy {
+            id: "mars-test-prohibit-v1".to_string(),
+            version: 1,
+            source: "test overlay".to_string(),
+            models: vec![ModelCapabilityEvidence {
+                model: slug.to_string(),
+                capability: ModelCapabilityClass::GeneralJudgment,
+                eligible: false,
+                evidence: "test prohibition".to_string(),
+                as_of: "test".to_string(),
+            }],
+        })
+        .expect("install overlay");
+        assert!(model_is_policy_prohibited(slug));
+        drop(overlay);
+        assert!(!model_is_policy_prohibited(slug));
+    }
 
     #[test]
     fn default_policy_ranks_luna_above_ineligible_terra() {

@@ -223,7 +223,7 @@ fn optimizer_preference_cli_rejects_quality_floor_relaxation() -> Result<()> {
 }
 
 #[test]
-fn optimizer_preference_select_emits_bound_scores_and_explicit_terminal_tie_break() -> Result<()> {
+fn optimizer_preference_select_emits_bound_scores_and_stable_identity_tie_break() -> Result<()> {
     let working = TempDir::new().context("tempdir")?;
     let store = working.path().join("prefs");
     fs::create_dir_all(&store)?;
@@ -346,10 +346,11 @@ fn optimizer_preference_select_emits_bound_scores_and_explicit_terminal_tie_brea
             .len(),
         3
     );
-    assert_eq!(decision["selected"]["runtime"], "grok");
-    assert_eq!(decision["selected"]["model"], "grok-4.6");
-    assert_eq!(decision["selected"]["effort"], "xhigh");
-    assert_eq!(decision["runner_up"]["runtime"], "codex");
+    // Equal scores break by stable candidate identity, never by a model pin.
+    assert_eq!(decision["selected"]["policy_id"], "codex-peer");
+    assert_eq!(decision["selected"]["runtime"], "codex");
+    assert_eq!(decision["runner_up"]["policy_id"], "grok-default");
+    assert_eq!(decision["runner_up"]["runtime"], "grok");
     assert_eq!(
         decision["authority_refusals"]
             .as_array()
@@ -449,7 +450,7 @@ fn optimizer_preference_select_scores_before_default_and_requires_grok_admission
     assert_eq!(unadmitted["eligible"], false);
     assert!(unadmitted["admitted"].is_null());
     assert_eq!(unadmitted["effective_admission"], false);
-    assert_eq!(unadmitted["default_terminal_preference"], false);
+    assert!(unadmitted.get("default_terminal_preference").is_none());
     assert!(unadmitted["rejection_reasons"]
         .as_array()
         .context("rejections")?

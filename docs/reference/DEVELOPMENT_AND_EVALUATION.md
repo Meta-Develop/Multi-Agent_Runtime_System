@@ -1008,7 +1008,8 @@ resolved scheduler fan-out.
 strict JSON snapshot owned by the operator. Its top-level fields are
 `schema_version: 1`, `dataset_id`, `revision`, `published_on`, `models`, and
 `capability_policy`. Each `models` entry uses the `ModelPrior` shape shown in
-[`crates/mars/src/selection/data/priors-2026-08-07.json`](../../crates/mars/src/selection/data/priors-2026-08-07.json);
+the test-only sample
+[`crates/mars/tests/fixtures/model-data/priors-fixture.json`](../../crates/mars/tests/fixtures/model-data/priors-fixture.json);
 `capability_policy` uses the existing `ModelCapabilityPolicy` shape with `id`,
 `version`, `source`, and dated model evidence rows. The path must be inside
 `--repo`; symlinks, traversal, hard-linked leaves, oversized files, unknown
@@ -1016,6 +1017,15 @@ fields, duplicate models, and malformed dates or evidence are refused.
 This feature requires Unix component-wise path confinement (including WSL);
 native Windows refuses `--prior-data` and continuation of a run containing
 prior data. Legacy runs without prior data retain their existing behavior.
+
+The shipped baseline
+([`priors-baseline.json`](../../crates/mars/src/selection/data/priors-baseline.json))
+contains only the schema and `objective_profiles`; its `models` list,
+`model-capabilities.json`, and `seed-evidence-v0.json` are intentionally empty.
+No model, generation, or runtime is pinned in the product. Operators supply
+`--prior-data` and capability overlays when using judgment roles or
+legacy-strict authorization; unknown models fail closed until an active
+operator policy, routing policy, or measured prior admits them.
 
 The snapshot may add or update dated model priors. Bundled objective
 calibration, model prohibitions, role and long-context vetoes, and judgment
