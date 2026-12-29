@@ -3616,6 +3616,24 @@ fn resolve_weekly_continuation_policy(
     Ok(continuation_policy)
 }
 
+pub(super) fn resolve_attempt_field_guide<'a>(
+    repo: &Path,
+    assigned_paths: &[PathBuf],
+    base: &'a SupervisorFieldGuidePrompt,
+    attempt: usize,
+) -> Result<std::borrow::Cow<'a, SupervisorFieldGuidePrompt>> {
+    if attempt > 1 {
+        if let Some(store) = FieldGuideStore::open_existing(repo, FieldGuideLimits::default())
+            .context("failed to refresh authenticated field guide for assignment retry")?
+        {
+            return Ok(std::borrow::Cow::Owned(
+                SupervisorFieldGuidePrompt::from_store_for_paths(&store, assigned_paths)?,
+            ));
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(base))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_child_attempt_with_purpose<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
@@ -3661,6 +3679,9 @@ fn prepare_child_attempt_with_purpose<'a>(
         ..
     } = context;
     let assignment = &preflight.assignment;
+    let resolved_field_guide =
+        resolve_attempt_field_guide(repo, &assignment.assigned_paths, field_guide, attempt)?;
+    let field_guide = resolved_field_guide.as_ref();
     super::sharded_exploration::verify_launch_head(assignment, &preflight.worktree.path)?;
     if let Some(continuation) = continuation {
         if retry_feedback.is_some() {
@@ -4030,6 +4051,16 @@ fn prepare_child_attempt_with_purpose<'a>(
             wave.mode_for(&assignment.id),
             serde_json::to_string(wave.commands(&assignment.id)?)?,
             serde_json::to_string(wave.frozen_paths(&assignment.id))?,
+        )
+    } else {
+        attempt_prompt
+    };
+    let attempt_prompt = if let Some((_, logical_channel, peer_limits)) =
+        super::sharded_exploration::scoped_peer_advisory_wave_for_assignment(run_dir, assignment)?
+    {
+        format!(
+            "{attempt_prompt}{}",
+            super::sharded_exploration::peer_advisory_instructions(&logical_channel, &peer_limits)
         )
     } else {
         attempt_prompt
@@ -5230,11 +5261,29 @@ fn bind_assignment_messaging_for_external_child_launch(
     let run_directory = with_supervisor_artifacts(context.artifacts, |writer, _| {
         Ok(writer.run_dir().to_path_buf())
     })?;
-    let server = super::messaging_bridge::start_assignment_messaging(
-        &run_directory,
-        context.options.run_id.as_str(),
-        task_id,
-    )?;
+    let server = if task_id == context.assignment.id {
+        if let Some(scoped) =
+            super::sharded_exploration::start_scoped_shard_peer_advisory_messaging(
+                &run_directory,
+                context.options.run_id.as_str(),
+                context.assignment,
+            )?
+        {
+            scoped
+        } else {
+            super::messaging_bridge::start_assignment_messaging(
+                &run_directory,
+                context.options.run_id.as_str(),
+                task_id,
+            )?
+        }
+    } else {
+        super::messaging_bridge::start_assignment_messaging(
+            &run_directory,
+            context.options.run_id.as_str(),
+            task_id,
+        )?
+    };
     *command = command.clone().with_assignment_messaging(server.launch());
     command.verify_assignment_messaging_protocol_instructions()?;
     Ok(server)

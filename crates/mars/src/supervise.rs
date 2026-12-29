@@ -4609,6 +4609,13 @@ impl SupervisorFieldGuidePrompt {
         Self::from_rendered(&rendered)
     }
 
+    fn from_store_for_paths(store: &FieldGuideStore, assigned_paths: &[PathBuf]) -> Result<Self> {
+        let rendered = store.render_for_prompt_scoped(assigned_paths).context(
+            "failed to render path-scoped authenticated field guide for supervise prompts",
+        )?;
+        Self::from_rendered(&rendered)
+    }
+
     fn from_rendered(rendered: &str) -> Result<Self> {
         Self::from_rendered_with_nonce_source(rendered, &mut random_identifier)
     }

@@ -2026,8 +2026,68 @@ pub(super) struct RunFieldGuidePropagationState {
 }
 
 impl RunFieldGuidePropagationState {
-    pub(super) fn mark_already_appended(&mut self, assignment_id: impl Into<String>) {
-        self.appended_assignment_ids.insert(assignment_id.into());
+    /// Restores run-scoped propagation tracking and appended entry/byte counters
+    /// from already-completed assignments on resume so resumed runs cannot reset
+    /// `MAX_FIELD_GUIDE_ENTRIES_PER_RUN` or `MAX_FIELD_GUIDE_RUN_BYTES`.
+    pub(super) fn restore_prior_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        report: &OrchestratorReviewReport,
+    ) -> Result<()> {
+        if !self.appended_assignment_ids.insert(assignment.id.clone()) {
+            return Ok(());
+        }
+        if report_failed(report) {
+            return Ok(());
+        }
+        for suggestion in &report.field_guide_entries {
+            self.record_restored_suggestion(suggestion)?;
+        }
+        for worker_assignment in &assignment.worker_assignments {
+            let Some(worker_report) = report
+                .worker_reports
+                .iter()
+                .find(|worker| worker.id == worker_assignment.id)
+            else {
+                continue;
+            };
+            if reviewed_worker_failed(report, worker_report) {
+                continue;
+            }
+            for suggestion in &worker_report.field_guide_entries {
+                self.record_restored_suggestion(suggestion)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_restored_suggestion(&mut self, suggestion: &FieldGuideEntrySuggestion) -> Result<()> {
+        let next_entries = self
+            .appended_entry_count
+            .checked_add(1)
+            .context("restored field-guide entry count overflowed")?;
+        let suggestion_bytes = suggestion
+            .finding
+            .len()
+            .checked_add(suggestion.context.len())
+            .context("restored field-guide suggestion byte count overflowed")?;
+        let next_bytes = self
+            .appended_bytes
+            .checked_add(suggestion_bytes)
+            .context("restored field-guide aggregate byte count overflowed")?;
+        self.appended_entry_count = next_entries;
+        self.appended_bytes = next_bytes;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn appended_entry_count(&self) -> usize {
+        self.appended_entry_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn appended_bytes(&self) -> usize {
+        self.appended_bytes
     }
 
     pub(super) fn contains_assignment(&self, assignment_id: &str) -> bool {
@@ -2035,7 +2095,7 @@ impl RunFieldGuidePropagationState {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn accepted_field_guide_drafts(
     plan: &SupervisorPlan,
     reports: &[OrchestratorReviewReport],
@@ -2170,7 +2230,7 @@ fn push_accepted_field_guide_draft(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn append_accepted_field_guide_drafts(
     plan: &SupervisorPlan,
     reports: &[OrchestratorReviewReport],
@@ -2273,6 +2333,65 @@ pub(super) fn append_accepted_field_guide_drafts_incremental(
     propagation.appended_entry_count = propagation.appended_entry_count.saturating_add(appended);
     propagation.appended_bytes = next_aggregate_bytes;
     Ok(appended)
+}
+
+pub(super) fn record_peer_advisory_run_summary(
+    run_directory: &Path,
+    run_id: &RunId,
+    journal: &mut Option<OrchestrationEventJournal>,
+    writer: &mut ArtifactRunWriter,
+    findings: &mut Vec<Finding>,
+) -> Result<Option<super::messaging_bridge::PeerAdvisoryRunMetrics>> {
+    let Some(metrics) = super::messaging_bridge::snapshot_peer_advisory_metrics(run_directory)?
+    else {
+        return Ok(None);
+    };
+    if !metrics.has_activity() {
+        return Ok(None);
+    }
+    let redacted_channels: Vec<String> = metrics
+        .channels
+        .iter()
+        .map(|channel| crate::messaging::redact_host_paths_in_text(channel, &[]))
+        .collect();
+    record_peer_advisory_event_strict(
+        journal,
+        writer,
+        run_id.as_str(),
+        None,
+        OrchestrationRole::Supervisor,
+        json!({
+            "peer_advisory_event_kind": "run_summary",
+            "channels": redacted_channels,
+            "published_messages": metrics.published_messages,
+            "read_batches": metrics.read_batches,
+            "delivered_messages": metrics.delivered_messages,
+            "acknowledged_messages": metrics.acknowledged_messages,
+            "chatter_limit_rejections": metrics.chatter_limit_rejections,
+            "batch_limit_rejections": metrics.batch_limit_rejections,
+            "hygiene_rejections": metrics.hygiene_rejections,
+            "other_rejections": metrics.other_rejections,
+            "per_lane_published": metrics.per_lane_published,
+            "per_lane_chatter_rejections": metrics.per_lane_chatter_rejections,
+        }),
+    )?;
+    if metrics.chatter_limit_rejections > 0 || metrics.hygiene_rejections > 0 {
+        let message = crate::messaging::redact_host_paths_in_text(
+            &format!(
+                "bounded peer-advisory channel recorded {} chatter-limit rejection(s) and {} hygiene rejection(s) across {} published advisory message(s)",
+                metrics.chatter_limit_rejections,
+                metrics.hygiene_rejections,
+                metrics.published_messages
+            ),
+            &[],
+        );
+        findings.push(Finding {
+            severity: FindingSeverity::Warning,
+            message,
+            paths: Vec::new(),
+        });
+    }
+    Ok(Some(metrics))
 }
 
 fn trusted_parent_utc_date(timestamp: SystemTime) -> Result<String> {

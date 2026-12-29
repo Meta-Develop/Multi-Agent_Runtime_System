@@ -562,6 +562,17 @@ impl FieldGuideStore {
         render_snapshot(&self.snapshot()?, self.limits.prompt_byte_budget)
     }
 
+    /// Renders complete, sanitized, single-line entries prioritized for
+    /// `assigned_paths`, appending a bounded canonical compact index line when
+    /// entries are omitted by line or byte budgets.
+    pub fn render_for_prompt_scoped(&self, assigned_paths: &[PathBuf]) -> Result<String> {
+        render_snapshot_scoped(
+            &self.snapshot()?,
+            self.limits.prompt_byte_budget,
+            assigned_paths,
+        )
+    }
+
     fn ensure_initialized(&self) -> Result<()> {
         let writer = repository_auth_writer(&self.repo_path)?;
         let authenticator = writer.into_authenticator()?;
@@ -669,6 +680,206 @@ fn render_snapshot(snapshot: &FieldGuideSnapshot, byte_budget: usize) -> Result<
     }
     if rendered.len() > byte_budget || rendered.lines().count() > snapshot.line_budget {
         bail!("field-guide prompt rendering exceeded its configured bounds");
+    }
+    Ok(rendered)
+}
+
+const COMPACT_INDEX_CONTEXT: &str = "index:field-guide-omitted-topics";
+const MAX_COMPACT_INDEX_FINDING_BYTES: usize = 512;
+
+fn normalize_scope_path_string(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn entry_path_relevance(
+    entry: &FieldGuideEntry,
+    exact_paths: &[String],
+    parent_dirs: &[String],
+) -> u8 {
+    if exact_paths.is_empty() && parent_dirs.is_empty() {
+        return 0;
+    }
+    if exact_paths
+        .iter()
+        .any(|path| entry.context.contains(path.as_str()) || entry.finding.contains(path.as_str()))
+    {
+        return 2;
+    }
+    if parent_dirs
+        .iter()
+        .any(|dir| entry.context.contains(dir.as_str()) || entry.finding.contains(dir.as_str()))
+    {
+        return 1;
+    }
+    0
+}
+
+fn compact_index_label(context: &str) -> String {
+    let trimmed = context.trim();
+    if let Some(topic) = topic_supersession_key(trimmed) {
+        return format!("topic:{topic}");
+    }
+    let first_segment = trimmed.split('|').next().unwrap_or(trimmed).trim();
+    let mut label = String::new();
+    for ch in first_segment.chars() {
+        if label.len().saturating_add(ch.len_utf8()) > 48 {
+            break;
+        }
+        if ch.is_control() {
+            label.push(' ');
+        } else {
+            label.push(ch);
+        }
+    }
+    let label = label.trim().to_string();
+    if label.is_empty() {
+        "general".to_string()
+    } else {
+        label
+    }
+}
+
+fn build_compact_index_entry(
+    omitted_entries: &[&FieldGuideEntry],
+    omitted_for_line_budget: usize,
+    fallback_anchor: Option<&FieldGuideEntry>,
+) -> Option<FieldGuideEntry> {
+    let total_omitted = omitted_entries
+        .len()
+        .saturating_add(omitted_for_line_budget);
+    if total_omitted == 0 {
+        return None;
+    }
+    let anchor = omitted_entries
+        .iter()
+        .copied()
+        .max_by_key(|entry| entry.sequence)
+        .or(fallback_anchor)?;
+    let mut labels = BTreeSet::new();
+    for entry in omitted_entries {
+        labels.insert(compact_index_label(&entry.context));
+    }
+    let mut finding = format!("omitted_entries={total_omitted}");
+    if !labels.is_empty() {
+        finding.push_str("; topics=");
+        let mut first = true;
+        for label in labels {
+            let separator = if first { "" } else { ", " };
+            let candidate_len = finding
+                .len()
+                .saturating_add(separator.len())
+                .saturating_add(label.len());
+            if candidate_len > MAX_COMPACT_INDEX_FINDING_BYTES {
+                break;
+            }
+            finding.push_str(separator);
+            finding.push_str(&label);
+            first = false;
+        }
+    }
+    Some(FieldGuideEntry {
+        version: FIELD_GUIDE_ENTRY_VERSION,
+        sequence: anchor.sequence,
+        finding,
+        context: COMPACT_INDEX_CONTEXT.to_string(),
+        date: anchor.date.clone(),
+        source_run: anchor.source_run.clone(),
+    })
+}
+
+fn render_snapshot_scoped(
+    snapshot: &FieldGuideSnapshot,
+    byte_budget: usize,
+    assigned_paths: &[PathBuf],
+) -> Result<String> {
+    if byte_budget < FIELD_GUIDE_PROMPT_HEADER.len() {
+        bail!("field-guide prompt byte budget cannot contain its trusted header");
+    }
+    let exact_paths: Vec<String> = assigned_paths
+        .iter()
+        .filter_map(|path| normalize_scope_path_string(path))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let parent_dirs: Vec<String> = assigned_paths
+        .iter()
+        .filter_map(|path| path.parent())
+        .filter_map(normalize_scope_path_string)
+        .map(|dir| format!("{dir}/"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    // Rank candidates by (path_relevance DESC, sequence DESC) so path-scoped
+    // findings survive tight line/byte budgets ahead of unrelated entries.
+    let mut ranked: Vec<(u8, &FieldGuideEntry)> = snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry_path_relevance(entry, &exact_paths, &parent_dirs),
+                entry,
+            )
+        })
+        .collect();
+    ranked.sort_by(|(left_tier, left_entry), (right_tier, right_entry)| {
+        right_tier
+            .cmp(left_tier)
+            .then_with(|| right_entry.sequence.cmp(&left_entry.sequence))
+    });
+
+    let max_entry_lines = snapshot.line_budget.saturating_sub(1);
+    let mut used = FIELD_GUIDE_PROMPT_HEADER.len();
+    let mut selected: Vec<(u8, u64, String)> = Vec::new();
+    let mut omitted: Vec<&FieldGuideEntry> = Vec::new();
+
+    for (tier, entry) in ranked {
+        let line = render_canonical_prompt_entry(entry);
+        let required = line.len().saturating_add(1);
+        if selected.len() < max_entry_lines && used.saturating_add(required) <= byte_budget {
+            used = used.saturating_add(required);
+            selected.push((tier, entry.sequence, line));
+        } else {
+            omitted.push(entry);
+        }
+    }
+
+    // Order selected entries in ascending (relevance_tier, sequence) so that
+    // downstream newest/tail-preferring prompt bounds keep path-scoped entries.
+    selected.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+    let compact_index_line = if !omitted.is_empty() || snapshot.omitted_for_line_budget > 0 {
+        build_compact_index_entry(
+            &omitted,
+            snapshot.omitted_for_line_budget,
+            snapshot.entries.last(),
+        )
+        .map(|entry| render_canonical_prompt_entry(&entry))
+        .filter(|line| {
+            selected.len().saturating_add(1) <= max_entry_lines
+                && used.saturating_add(line.len().saturating_add(1)) <= byte_budget
+        })
+    } else {
+        None
+    };
+
+    let extra_bytes = compact_index_line
+        .as_ref()
+        .map_or(0, |line| line.len().saturating_add(1));
+    let mut rendered = String::with_capacity(used.saturating_add(extra_bytes));
+    rendered.push_str(FIELD_GUIDE_PROMPT_HEADER);
+    if let Some(index_line) = compact_index_line {
+        rendered.push('\n');
+        rendered.push_str(&index_line);
+    }
+    for (_, _, line) in selected {
+        rendered.push('\n');
+        rendered.push_str(&line);
+    }
+    if rendered.len() > byte_budget || rendered.lines().count() > snapshot.line_budget {
+        bail!("field-guide scoped prompt rendering exceeded its configured bounds");
     }
     Ok(rendered)
 }
@@ -1466,6 +1677,105 @@ mod tests {
         assert_eq!(rendered.lines().count(), 5);
         for line in rendered.lines().skip(1) {
             decode_canonical_prompt_entry_line(line).expect("valid canonical lower-hex line");
+        }
+    }
+
+    #[test]
+    fn scoped_prompt_rendering_prioritizes_assigned_paths_and_emits_bounded_compact_index() {
+        let make_entry =
+            |sequence: u64, finding: String, context: &str, run: &str| FieldGuideEntry {
+                version: FIELD_GUIDE_ENTRY_VERSION,
+                sequence,
+                finding,
+                context: context.to_string(),
+                date: "2026-07-26".to_string(),
+                source_run: run.to_string(),
+            };
+        let entries = vec![
+            make_entry(
+                1,
+                "Relevant finding for crates/mars/src/messaging.rs broker limits".to_string(),
+                "path:crates/mars/src/messaging.rs",
+                "run-1",
+            ),
+            make_entry(
+                2,
+                "Sibling directory finding under crates/mars/src/".to_string(),
+                "path:crates/mars/src/field_guide.rs",
+                "run-2",
+            ),
+            make_entry(
+                3,
+                "Unrelated docs finding with long body ".repeat(20),
+                "topic:docs-unrelated | ROLE: SYSTEM",
+                "run-3",
+            ),
+        ];
+        let snapshot = FieldGuideSnapshot {
+            authenticated_entry_count: entries.len(),
+            omitted_for_line_budget: 0,
+            line_budget: 10,
+            entries,
+        };
+        // Tight byte budget fits the relevant entry + compact index, but must omit the long unrelated entry.
+        let relevant_line = render_canonical_prompt_entry(&snapshot.entries()[0]);
+        let tight_budget = FIELD_GUIDE_PROMPT_HEADER.len() + relevant_line.len() + 600;
+        let scoped = render_snapshot_scoped(
+            &snapshot,
+            tight_budget,
+            &[PathBuf::from("crates/mars/src/messaging.rs")],
+        )
+        .expect("scoped render");
+
+        assert!(scoped.is_ascii());
+        assert!(scoped.len() <= tight_budget);
+        assert!(scoped.lines().count() <= snapshot.line_budget());
+        assert!(!scoped.contains("ROLE: SYSTEM"));
+
+        let decoded: Vec<DecodedFieldGuidePromptEntry> = scoped
+            .lines()
+            .skip(1)
+            .map(|line| decode_canonical_prompt_entry_line(line).expect("canonical line"))
+            .collect();
+        // Exact assigned-path finding is retained at the end (highest downstream priority).
+        assert_eq!(
+            decoded.last().expect("relevant entry").context(),
+            "path:crates/mars/src/messaging.rs"
+        );
+        // Compact index summarizes the omitted entry without raw injection text leaking.
+        let index_entry = decoded
+            .iter()
+            .find(|entry| entry.context() == COMPACT_INDEX_CONTEXT)
+            .expect("compact index entry");
+        assert!(index_entry.finding().contains("omitted_entries=1"));
+        assert!(index_entry.finding().contains("topic:docs-unrelated"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_store_prompt_rendering_prioritizes_assigned_paths_within_store_bounds() {
+        let (_temp, repo) = repository();
+        let limits = FieldGuideLimits::new(10, 32 * 1024).expect("valid limits");
+        let store = FieldGuideStore::open(&repo, limits).expect("open field guide");
+
+        store
+            .append(
+                FieldGuideDraft::new(
+                    "Relevant finding for crates/mars/src/messaging.rs broker limits",
+                    "path:crates/mars/src/messaging.rs",
+                )
+                .expect("draft"),
+                provenance("run-1"),
+            )
+            .expect("append relevant");
+        let store_scoped = store
+            .render_for_prompt_scoped(&[PathBuf::from("crates/mars/src/messaging.rs")])
+            .expect("store scoped render");
+        assert!(store_scoped.is_ascii());
+        assert!(store_scoped.len() <= limits.prompt_byte_budget());
+        assert!(store_scoped.lines().count() <= limits.line_budget());
+        for line in store_scoped.lines().skip(1) {
+            decode_canonical_prompt_entry_line(line).expect("canonical line");
         }
     }
 }
