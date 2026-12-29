@@ -2479,6 +2479,10 @@ struct AssignmentMetadata {
     /// deferred assignments resuming on a verified megafile decomposition commit
     /// or follow-up assignments spawned on an isolated breaking-change commit).
     isolated_base_oids: BTreeMap<String, Oid>,
+    /// Validated explicit `depends_on` prerequisite assignment IDs per assignment,
+    /// preserving both hand-written plan edges and planner-bound edges (including
+    /// internal `Planning` `ChildOrchestrator` stages).
+    depends_on: BTreeMap<String, Vec<String>>,
 }
 
 impl AssignmentMetadata {
@@ -2543,6 +2547,14 @@ impl AssignmentMetadata {
         self.isolated_base_oids.get(assignment_id).copied()
     }
 
+    fn insert_depends_on(&mut self, assignment_id: String, deps: Vec<String>) {
+        if deps.is_empty() {
+            self.depends_on.remove(&assignment_id);
+        } else {
+            self.depends_on.insert(assignment_id, deps);
+        }
+    }
+
     fn retain_assignment(&mut self, assignment_id: &str) {
         self.executors
             .retain(|(owner, _), _| owner == assignment_id);
@@ -2556,6 +2568,9 @@ impl AssignmentMetadata {
             .retain(|owner, _| owner == assignment_id);
         self.isolated_base_oids
             .retain(|owner, _| owner == assignment_id);
+        // Retaining a single assignment drops every other assignment in the plan,
+        // so no cross-assignment prerequisite can remain valid in the projection.
+        self.depends_on.clear();
     }
 }
 
@@ -2572,6 +2587,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
             ssh_hosts: Vec::new(),
             direct_mechanical_duties: BTreeMap::new(),
             isolated_base_oids: BTreeMap::new(),
+            depends_on: BTreeMap::new(),
         }
     }
 }
