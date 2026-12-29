@@ -845,15 +845,26 @@ fn lima_vm_name(configured: Option<&str>) -> String {
 
 /// Resolve the macOS Lima instance and stat its record without executing `limactl`.
 ///
-/// Honors a valid explicit `MARS_LIMA_VM` without fallback. When unset, checks
-/// `mars-runtime` first and falls back to an existing `mars-linux` record when
-/// `mars-runtime` is absent.
+/// Honors a valid explicit `MARS_LIMA_VM` without fallback, and reports an
+/// invalid explicit `MARS_LIMA_VM` as `Unknown("invalid MARS_LIMA_VM")`. When
+/// unset, checks `mars-runtime` first and falls back to an existing
+/// `mars-linux` record only when the `<lima_home>/mars-runtime` directory is
+/// absent.
 #[cfg(any(target_os = "macos", test))]
 fn resolve_macos_lima_instance(
     configured: Option<&str>,
     lima_home: Option<&std::path::Path>,
 ) -> (String, Presence, Presence) {
-    let explicit = configured.filter(|name| is_valid_lima_vm_name(name));
+    let explicit = configured.filter(|name| !name.trim().is_empty());
+    if let Some(name) = explicit {
+        if !is_valid_lima_vm_name(name) {
+            return (
+                DEFAULT_LIMA_VM_NAME.to_string(),
+                Presence::Unknown("invalid MARS_LIMA_VM".into()),
+                Presence::Unknown("invalid MARS_LIMA_VM".into()),
+            );
+        }
+    }
     let Some(lima) = lima_home else {
         return (
             lima_vm_name(configured),
@@ -876,9 +887,14 @@ fn resolve_macos_lima_instance(
         );
     }
     let default_instance = lima.join(DEFAULT_LIMA_VM_NAME);
+    let default_dir_present = match std::fs::symlink_metadata(&default_instance) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
     let default_record = stat(default_instance.join("lima.yaml"));
     let default_running = stat(default_instance.join("ha.pid"));
-    if matches!(default_record, Presence::Absent) {
+    if !default_dir_present && matches!(default_record, Presence::Absent) {
         let legacy_instance = lima.join(LEGACY_LIMA_VM_NAME);
         let legacy_record = stat(legacy_instance.join("lima.yaml"));
         if matches!(legacy_record, Presence::Present(_)) {

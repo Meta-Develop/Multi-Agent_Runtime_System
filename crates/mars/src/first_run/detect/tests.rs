@@ -343,9 +343,30 @@ fn resolve_macos_lima_instance_prefers_mars_runtime_and_detects_legacy_mars_linu
     assert_eq!(name, "mars-runtime");
     assert_eq!(record, Presence::Absent);
 
-    // When both mars-runtime and mars-linux exist, mars-runtime wins when unset.
+    // Invalid explicit MARS_LIMA_VM returns Unknown("invalid MARS_LIMA_VM") and does NOT fall back.
+    for invalid in ["-vm", "../vm", "vm name", &"v".repeat(129)] {
+        let (name, record, running) = resolve_macos_lima_instance(Some(invalid), Some(lima_home));
+        assert_eq!(name, "mars-runtime", "{invalid}");
+        assert_eq!(
+            record,
+            Presence::Unknown("invalid MARS_LIMA_VM".into()),
+            "{invalid}"
+        );
+        assert_eq!(
+            running,
+            Presence::Unknown("invalid MARS_LIMA_VM".into()),
+            "{invalid}"
+        );
+    }
+
+    // Existing <lima_home>/mars-runtime directory without lima.yaml does NOT fall back to mars-linux.
     let rt_dir = lima_home.join("mars-runtime");
     std::fs::create_dir_all(&rt_dir).expect("create runtime dir");
+    let (name, record, _) = resolve_macos_lima_instance(None, Some(lima_home));
+    assert_eq!(name, "mars-runtime");
+    assert_eq!(record, Presence::Absent);
+
+    // When both mars-runtime and mars-linux exist with lima.yaml, mars-runtime wins when unset.
     std::fs::write(rt_dir.join("lima.yaml"), "mounts: []\n").expect("write runtime yaml");
     let (name, record, _) = resolve_macos_lima_instance(None, Some(lima_home));
     assert_eq!(name, "mars-runtime");

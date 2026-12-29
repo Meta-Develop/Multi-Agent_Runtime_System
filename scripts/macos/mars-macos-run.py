@@ -68,14 +68,25 @@ def validate_vm_name(value):
     return value
 
 
-def resolve_vm_name(explicit_vm, env=None, lock_dir=None):
+def list_lima_vms(run):
+    try:
+        res = run(['limactl', 'list', '-q'], capture=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not isinstance(res.stdout, str):
+        return None
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def resolve_vm_name(explicit_vm, env=None, lock_dir=None, run=None):
     """Resolve the target Lima VM name with backwards-compatible mars-linux fallback.
 
     Precedence:
     1. Explicit --vm flag (never falls back).
     2. Explicit non-empty MARS_LIMA_VM environment variable (never falls back).
     3. Default 'mars-runtime', falling back to an existing 'mars-linux' VM when
-       'mars-runtime' has no ownership record/markers in lock_dir and
+       'mars-runtime' has no ownership record/markers in lock_dir, is absent
+       from `limactl list -q` (when verified via run), and
        'mars-linux.vm-record' is present.
     """
     if explicit_vm is not None:
@@ -94,6 +105,10 @@ def resolve_vm_name(explicit_vm, env=None, lock_dir=None):
         )
         legacy_present = os.path.lexists(vm_record_path(lock_dir, LEGACY_VM_NAME))
         if not default_present and legacy_present:
+            if run is not None:
+                vms = list_lima_vms(run)
+                if vms is None or DEFAULT_VM_NAME in vms:
+                    return DEFAULT_VM_NAME
             return LEGACY_VM_NAME
     return DEFAULT_VM_NAME
 
@@ -1082,7 +1097,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
         lock_dir = args.lock_dir or env.get('HOME') or os.path.expanduser('~')
         require(clean_text(lock_dir) and os.path.isdir(lock_dir),
                 'Host lock directory must exist')
-        vm = resolve_vm_name(args.vm, env, lock_dir=lock_dir)
+        vm = resolve_vm_name(args.vm, env, lock_dir=lock_dir, run=run)
 
         with lock_manager(lock_dir, vm, exclusive=not read_only_low_load):
             creating_marker = vm_creating_path(lock_dir, vm)

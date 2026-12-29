@@ -122,6 +122,8 @@ class MarsMacosRunTests(unittest.TestCase):
         checked = []
 
         def runner(argv, **_kwargs):
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\n')
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
                 return FakeResult(0, self.machine_id + '\n')
             if MOD.GUEST_ISOLATION_PROBE in argv:
@@ -196,6 +198,8 @@ class MarsMacosRunTests(unittest.TestCase):
         publication = None
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\n')
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
                 return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
@@ -466,6 +470,8 @@ class MarsMacosRunTests(unittest.TestCase):
         dispatched = []
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\n')
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
                 return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
@@ -513,6 +519,8 @@ class MarsMacosRunTests(unittest.TestCase):
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
             calls.append(argv)
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\n')
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
                 return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
@@ -560,15 +568,17 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(identity_checks, [['/home/user/cfg/mg.json', 'runtime']])
         self.assertFalse(os.path.exists(MOD.vm_active_path(self.lock_dir, 'mars-linux')))
-        # Every limactl call used explicit --workdir
+        # Every limactl shell call used explicit --workdir
         for argv in calls:
-            if argv[0] == 'limactl':
+            if argv[0] == 'limactl' and argv != ['limactl', 'list', '-q']:
                 self.assertEqual(argv[1:3], ['shell', '--workdir'])
 
     def test_heavy_execute_refuses_runtime_identity_mismatch_and_verifies_sidecar_locally(self):
         dispatched = []
 
         def failing_identity_run(argv, capture=False, timeout=None, input_data=None):
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\n')
             if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
                 return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
@@ -962,6 +972,50 @@ class MarsMacosRunTests(unittest.TestCase):
             MOD.resolve_vm_name(None, {'MARS_LIMA_VM': 'mars-linux'}, lock_dir=self.lock_dir),
             'mars-linux',
         )
+
+    def test_execute_refuses_unrecorded_mars_runtime_instead_of_falling_back_to_mars_linux(self):
+        # setUp writes mars-linux.vm-record, and mars-runtime has no record/markers in lock_dir.
+        # When limactl list -q reports an unrecorded mars-runtime alongside mars-linux,
+        # resolve_vm_name must select mars-runtime and --execute must fail closed on ownership
+        # verification instead of falling back to mars-linux.
+        shell_calls = []
+
+        def unrecorded_runtime_runner(argv, **_kwargs):
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, 'mars-linux\nmars-runtime\n')
+            shell_calls.append(argv)
+            return FakeResult(0, self.machine_id + '\n')
+
+        self.assertEqual(
+            MOD.resolve_vm_name(None, {}, lock_dir=self.lock_dir, run=unrecorded_runtime_runner),
+            'mars-runtime',
+        )
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=unrecorded_runtime_runner, env={'MARS_MANAGED_EXECUTION': '1'})
+        self.assertEqual(rc, 1)
+        self.assertIn('mars-runtime.vm-record', err)
+        self.assertEqual(shell_calls, [])
+
+        # If limactl list -q fails or raises, do not silently fall back to mars-linux.
+        for label, failing_runner in (
+            ('nonzero', lambda argv, **_kw: FakeResult(1, '', 'limactl broken')),
+            ('oserror', lambda argv, **_kw: (_ for _ in ()).throw(FileNotFoundError('limactl'))),
+        ):
+            with self.subTest(failure=label):
+                self.assertEqual(
+                    MOD.resolve_vm_name(None, {}, lock_dir=self.lock_dir, run=failing_runner),
+                    'mars-runtime',
+                )
+                rc, _out, err = self._run_cli([
+                    '--repo', '/home/user/repo',
+                    '--lock-dir', self.lock_dir,
+                    '--execute', '--', 'doctor', '--repo', '.', '--json',
+                ], runner=failing_runner, env={'MARS_MANAGED_EXECUTION': '1'})
+                self.assertEqual(rc, 1)
+                self.assertIn('mars-runtime.vm-record', err)
 
 
 if __name__ == '__main__':
