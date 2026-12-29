@@ -197,62 +197,65 @@ function SessionsPage({
     if (error) errorFocus.current?.focus()
   }, [error])
 
-  const accept = useCallback((response: SessionResponse, replace = false) => {
-    setConfirmCancel(null)
-    setPreferenceWarning(response.route_preference_saved === false)
-    setConnected(true)
-    setCapabilities(response.capabilities)
-    setTopologyConnection((previous) => {
-      if (!response.capabilities.topology) return undefined
-      const binding = validSessionBinding(response.binding)
-        ? response.binding
-        : null
-      if (
-        previous?.route === route &&
-        ((!previous.binding && !binding) ||
-          sameSessionBinding(previous.binding, binding))
-      )
-        return previous
-      return { route, binding }
-    })
-    setRuns((old) => {
-      const incoming = response.runs
-        .map((next) => {
-          const prior = old.find((r) => r.run_id === next.run_id)
-          const pin = attemptPin.current
-          if (
-            (prior &&
-              (prior.attempt > next.attempt ||
-                (prior.attempt === next.attempt &&
-                  prior.native_run_id &&
-                  next.native_run_id &&
-                  prior.native_run_id !== next.native_run_id) ||
-                (prior.attempt === next.attempt &&
-                  (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
-            (pin?.run_id === next.run_id &&
-              pin.issue &&
-              !sameIssueSnapshot(pin.issue, next.issue)) ||
-            (pin?.run_id === next.run_id &&
-              (pin.attempt > next.attempt ||
-                (pin.attempt === next.attempt &&
-                  next.native_run_id &&
-                  pin.native_run_id !== next.native_run_id)))
-          )
-            return prior
-          return next
-        })
-        .filter((r): r is SessionRun => !!r)
-      return [
-        ...incoming,
-        ...old.filter(
-          (r) =>
-            !incoming.some((n) => n.run_id === r.run_id) &&
-            (!replace || r.run_id === selectedRef.current),
-        ),
-      ]
-    })
-    setObservedAt(new Date().toISOString())
-  }, [route])
+  const accept = useCallback(
+    (response: SessionResponse, replace = false) => {
+      setConfirmCancel(null)
+      setPreferenceWarning(response.route_preference_saved === false)
+      setConnected(true)
+      setCapabilities(response.capabilities)
+      setTopologyConnection((previous) => {
+        if (!response.capabilities.topology) return undefined
+        const binding = validSessionBinding(response.binding)
+          ? response.binding
+          : null
+        if (
+          previous?.route === route &&
+          ((!previous.binding && !binding) ||
+            sameSessionBinding(previous.binding, binding))
+        )
+          return previous
+        return { route, binding }
+      })
+      setRuns((old) => {
+        const incoming = response.runs
+          .map((next) => {
+            const prior = old.find((r) => r.run_id === next.run_id)
+            const pin = attemptPin.current
+            if (
+              (prior &&
+                (prior.attempt > next.attempt ||
+                  (prior.attempt === next.attempt &&
+                    prior.native_run_id &&
+                    next.native_run_id &&
+                    prior.native_run_id !== next.native_run_id) ||
+                  (prior.attempt === next.attempt &&
+                    (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
+              (pin?.run_id === next.run_id &&
+                pin.issue &&
+                !sameIssueSnapshot(pin.issue, next.issue)) ||
+              (pin?.run_id === next.run_id &&
+                (pin.attempt > next.attempt ||
+                  (pin.attempt === next.attempt &&
+                    next.native_run_id &&
+                    pin.native_run_id !== next.native_run_id)))
+            )
+              return prior
+            return next
+          })
+          .filter((r): r is SessionRun => !!r)
+        return [
+          ...incoming,
+          ...old.filter(
+            (r) =>
+              !incoming.some((n) => n.run_id === r.run_id) &&
+              (!replace || r.run_id === selectedRef.current),
+          ),
+        ]
+      })
+      setObservedAt(new Date().toISOString())
+    },
+    [route],
+  )
 
   // Discovery only lists registered choices. Even a remembered WSL route must
   // be explicitly connected; mounting never executes in a distribution.
