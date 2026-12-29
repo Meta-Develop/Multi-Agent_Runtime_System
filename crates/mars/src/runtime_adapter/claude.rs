@@ -66,7 +66,9 @@ const DUPLICATE_WIRE_KEY_ERROR: &str = "duplicate Claude native wire JSON object
 const MAX_BROKER_HTTP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BROKER_EXCHANGES: usize = 4_096;
 const MAX_BROKER_SSE_EVENTS: usize = 100_000;
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+/// Test-only primary model fixture. Production binds the selector-chosen model
+/// via `with_requested_model`; there is no silent default primary model.
+#[cfg(test)]
 pub(crate) const CLAUDE_MANAGED_PRIMARY_MODEL: &str = "claude-sonnet-4-6";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use coding_agent_manager_lib::providers::claude_code::CLAUDE_MANAGED_AUXILIARY_MODEL;
@@ -1323,7 +1325,8 @@ impl ClaudeBrokerBinding {
             deadline_unix_millis,
             auth_mode,
             read_only_tools_only: false,
-            requested_model: CLAUDE_MANAGED_PRIMARY_MODEL.to_string(),
+            // Unbound until `with_requested_model`; an empty model fails closed.
+            requested_model: String::new(),
         })
     }
 
@@ -1576,7 +1579,8 @@ impl ClaudeParentBroker {
         }
         let allowed_tools = self.grant.binding().allowed_tools();
         let primary_model = self.grant.binding().requested_model();
-        let known_primary = request.model.as_deref() == Some(primary_model)
+        let known_primary = !primary_model.is_empty()
+            && request.model.as_deref() == Some(primary_model)
             && request
                 .declared_tools
                 .iter()
@@ -4966,6 +4970,12 @@ mod tests {
     }
 
     pub(super) fn broker_binding() -> ClaudeBrokerBinding {
+        unbound_broker_binding()
+            .with_requested_model(CLAUDE_MANAGED_PRIMARY_MODEL)
+            .unwrap()
+    }
+
+    pub(super) fn unbound_broker_binding() -> ClaudeBrokerBinding {
         ClaudeBrokerBinding::new(
             "parent-nonce-1".to_string(),
             "launch-digest-1".to_string(),

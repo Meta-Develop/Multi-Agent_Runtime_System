@@ -236,15 +236,12 @@ impl ModelCapabilityPolicy {
     }
 }
 
-/// Shipped capability history plus the 2026-10-22 owner baseline for gpt-6.1-sol.
+/// Bundled dated capability history, used only as a fallback prior.
 ///
-/// This table is fallback-only when no measured catalog/evidence prior exists
-/// for a slug. It must not authorize a model that dated evidence marks
-/// ineligible. Runtime selection separately requires gpt-6.1-sol for every
-/// Codex role. The historical `gpt-5.6-sol` is the judgment/planner tier. `gpt-5.6-luna` is a
-/// capable worker for tightly specified leaves, not a weak-mechanical-only
-/// model. `gpt-5.6-terra` is recorded as ineligible: weaker than luna on
-/// agentic coding and more expensive per solved task.
+/// This table applies only when no measured catalog/evidence prior exists for a
+/// slug, and it must not authorize a model that dated evidence marks
+/// ineligible. It is not a model preference: runtime selection lets every
+/// catalog-eligible model compete on the adaptive objective.
 pub fn default_model_capability_policy() -> ModelCapabilityPolicy {
     ModelCapabilityPolicy::from_json(include_bytes!("../selection/data/model-capabilities.json"))
         .expect("bundled dated model capability data must validate")
@@ -526,8 +523,7 @@ pub fn authorize_resolved_judgment_model(
 /// Whether the capability table records `model` as [`ModelCapabilityClass::WeakMechanical`].
 ///
 /// This includes ineligible shipped rows such as terra. Executor bind uses it to
-/// close the adapter skip without treating unclassified adapter slugs (Grok
-/// `grok-4.6`) as mechanical.
+/// close the adapter skip without treating unclassified adapter slugs as mechanical.
 pub fn recorded_model_is_weak_mechanical(model: &str) -> bool {
     // A historical tier is a recommendation, not a physical adapter constraint.
     if crate::selection::routing_policy::current_routing_policy().is_some() {

@@ -15194,11 +15194,11 @@ pub(super) mod tests {
         let choice = worker.provenance.choice.as_ref().context("worker choice")?;
         assert_eq!(
             choice.candidate.runtime,
-            crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+            crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
         );
         assert_eq!(
             choice.candidate.model,
-            crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+            crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
         );
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
         assert_eq!(choice.reason, selection::ChoiceReason::LoadedRoutingPolicy);
@@ -15211,7 +15211,7 @@ pub(super) mod tests {
         assert!(evaluation.eligible);
         assert_eq!(
             evaluation.prior_source_id.as_deref(),
-            Some(crate::optimizer::objective::DEFAULT_TERMINAL_EVIDENCE_SOURCE_ID)
+            Some(crate::optimizer::objective::SEED_PRIOR_TERMINAL_EVIDENCE_SOURCE_ID)
         );
         let selected_score = evaluation.score.as_ref().context("selected worker score")?;
         assert_eq!(selected_score.posterior_quality_basis_points, 9_560);
@@ -15244,12 +15244,12 @@ pub(super) mod tests {
             .catalogs
             .iter()
             .any(|runtime_catalog| {
-                runtime_catalog.runtime == crate::optimizer::objective::DEFAULT_TERMINAL_RUNTIME
+                runtime_catalog.runtime == crate::optimizer::objective::SEED_PRIOR_TERMINAL_RUNTIME
                     && runtime_catalog
                         .revision
                         .starts_with("grok-advertised-sha256:")
                     && runtime_catalog.models.iter().any(|model| {
-                        model.model == crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                        model.model == crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
                             && model.supported_efforts == [SelectorEffort::Xhigh]
                     })
             }));
@@ -15286,7 +15286,7 @@ pub(super) mod tests {
             .find(|decision| decision.role == AgentRole::Worker)
             .context("worker decision")?;
         assert!(worker.provenance.candidate_set.iter().all(|evaluation| {
-            evaluation.candidate.model != crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+            evaluation.candidate.model != crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
         }));
         let choice = worker
             .provenance
@@ -15316,7 +15316,7 @@ pub(super) mod tests {
         ] {
             assert!(matches!(
                 priors.measured_authority_eligibility(
-                    crate::optimizer::objective::DEFAULT_TERMINAL_MODEL,
+                    crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL,
                     authority,
                 ),
                 selection::MeasuredAuthorityEligibility::Ineligible { .. }
@@ -15357,7 +15357,7 @@ pub(super) mod tests {
                 role.as_str()
             );
             assert!(decision.provenance.candidate_set.iter().all(|evaluation| {
-                evaluation.candidate.model != crate::optimizer::objective::DEFAULT_TERMINAL_MODEL
+                evaluation.candidate.model != crate::optimizer::objective::SEED_PRIOR_TERMINAL_MODEL
                     || !evaluation.eligible
             }));
         }
