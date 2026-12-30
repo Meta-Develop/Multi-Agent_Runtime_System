@@ -559,29 +559,23 @@ impl AuthorityClient {
                     | "antigravity-cli"
                     | "github-copilot"
             );
-        let mut payload = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "requestId": next_request_id(),
-            "operation": "login.start",
-            "providerId": request.provider_id,
-            "accountId": request.account_id,
-            "label": request.label,
-            "authKind": request.auth_kind,
-            "idempotencyKey": request.idempotency_key,
-        });
+        let mut payload = serde_json::Map::from_iter([
+            ("protocolVersion".to_string(), json!(PROTOCOL_VERSION)),
+            ("requestId".to_string(), json!(next_request_id())),
+            ("operation".to_string(), json!("login.start")),
+            ("providerId".to_string(), json!(request.provider_id)),
+            ("accountId".to_string(), json!(request.account_id)),
+            ("label".to_string(), json!(request.label)),
+            ("authKind".to_string(), json!(request.auth_kind)),
+            ("idempotencyKey".to_string(), json!(request.idempotency_key)),
+        ]);
         if caller_managed {
-            payload
-                .as_object_mut()
-                .expect("object")
-                .insert("browserMode".to_string(), json!("caller-managed"));
+            payload.insert("browserMode".to_string(), json!("caller-managed"));
         }
         if request.device_auth {
-            payload
-                .as_object_mut()
-                .expect("object")
-                .insert("deviceAuth".to_string(), json!(true));
+            payload.insert("deviceAuth".to_string(), json!(true));
         }
-        let response = self.exchange(payload)?;
+        let response = self.exchange(Value::Object(payload))?;
         let result = wire_result(response, "login.start")?;
         decode_login_ipc_status(result, "login.start")
     }
