@@ -210,6 +210,7 @@ mod tests {
             auth_kind: AuthKind::OAuth,
             idempotency_key: "retained-key".into(),
             device_auth: false,
+            reauthenticate: false,
         };
         assert!(service.start(request.clone()).is_err());
         assert!(service.start(request.clone()).is_err());

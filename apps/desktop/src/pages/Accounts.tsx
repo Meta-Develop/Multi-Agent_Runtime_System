@@ -1,4 +1,13 @@
-import { Plus, X } from 'lucide-react'
+import {
+  CheckCircle2,
+  Copy,
+  Check,
+  ExternalLink,
+  Loader2,
+  Plus,
+  RotateCcw,
+  X,
+} from 'lucide-react'
 import {
   Fragment,
   useEffect,
@@ -24,10 +33,13 @@ import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
 import { Badge, Button, Select } from '@/components/ui'
 import {
-  MutationNoticeContent,
   useAccountMutation,
+  type CompletedAccountInfo,
+  type Notice,
+  type OAuthLoginSession,
   type PendingConfirmation,
 } from '@/lib/accountMutation'
+import { isActiveLoginState } from '@/lib/oauthLoginLifecycle'
 import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
 import type {
   Account,
@@ -39,14 +51,29 @@ import type {
 } from '@/types'
 
 const RETIRED_PROVIDER_IDS = new Set(['gemini-cli'])
+const CODEX_PROVIDER_ID = 'codex-cli'
+
+type AuthModalState =
+  | {
+      mode: 'add'
+      providerId: string
+      lastAccountId: string
+    }
+  | {
+      mode: 'reauthenticate'
+      providerId: string
+      accountId: string
+      accountName: string
+      isIncomplete: boolean
+    }
 
 /**
  * Lists accounts from every adapter, grouped by provider. Empty, unfinished,
  * failed, listed-with-error, and API-key-only listings are distinct (`NFR-8`).
- * Add appears when the adapter advertises it. Activation is presented either
- * as a legacy tool-wide switch or as selection for an app-owned launch. Delete
- * appears when the adapter advertises it and the row is stored, including
- * incomplete slots (`FR-1`, `NFR-8`).
+ * Add and in-place Retry/Re-auth appear when the adapter advertises them.
+ * Activation is presented either as a legacy tool-wide switch or as selection
+ * for an app-owned launch. Delete appears when the adapter advertises it and
+ * the row is stored, including incomplete slots (`FR-1`, `NFR-8`).
  */
 export default function Accounts() {
   const [params, setParams] = useSearchParams()
@@ -55,22 +82,28 @@ export default function Accounts() {
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [addPanelOpen, setAddPanelOpen] = useState(false)
-  const [addProviderId, setAddProviderId] = useState('')
-  const [addPanelFocusCount, setAddPanelFocusCount] = useState(0)
-  const [addModalTrackingNotice, setAddModalTrackingNotice] = useState(false)
-  const addStartedEpochRef = useRef(0)
-  const addPanelRef = useRef<HTMLDivElement | null>(null)
+  const [modal, setModal] = useState<AuthModalState | null>(null)
+  const [modalFocusCount, setModalFocusCount] = useState(0)
+  const [modalAttempted, setModalAttempted] = useState(false)
+  const [modalFailureDismissed, setModalFailureDismissed] = useState(false)
+  const modalStartedCompletionIdRef = useRef(0)
+  const modalPanelRef = useRef<HTMLDivElement | null>(null)
   const {
     busy,
     notice,
     pending,
     oauth,
+    lastCompletedAccount,
+    clearLastCompletedAccount,
     listingEpoch,
     requestPending,
     cancelPending,
     runMutation,
     runLaunch,
+    cancelOAuthLogin,
+    checkOAuthLoginStatus,
+    openOAuthAuthorization,
+    openingAuthorization,
     setSuppressGlobalNotice,
   } = useAccountMutation()
 
@@ -139,21 +172,59 @@ export default function Accounts() {
   const addableProviders = providers.filter((provider) =>
     hasCapability(provider, 'add-account'),
   )
-  const activeAddProvider =
-    addableProviders.find((provider) => provider.id === addProviderId) ??
-    addableProviders[0] ??
-    null
+  const activeModalProvider =
+    modal === null
+      ? null
+      : (addableProviders.find(
+          (provider) => provider.id === modal.providerId,
+        ) ??
+        addableProviders[0] ??
+        null)
   const cannotSelectOrSwitch = visibleProviders.filter(
     (provider) =>
       !hasCapability(provider, 'switch-account') &&
       !hasCapability(provider, 'launch-tool'),
   )
 
+  const activeOAuthForModal =
+    modal !== null &&
+    activeModalProvider !== null &&
+    oauth !== null &&
+    oauth.providerId === activeModalProvider.id
+      ? oauth
+      : null
+
+  const completedForModal =
+    modal !== null &&
+    activeModalProvider !== null &&
+    lastCompletedAccount !== null &&
+    lastCompletedAccount.providerId === activeModalProvider.id &&
+    lastCompletedAccount.completionId > modalStartedCompletionIdRef.current
+      ? lastCompletedAccount
+      : null
+
+  const isModalInProgress =
+    activeOAuthForModal !== null &&
+    (isActiveLoginState(activeOAuthForModal.lastState) ||
+      activeOAuthForModal.pollStopped ||
+      activeOAuthForModal.lastState === 'unknown')
+
+  const isModalSuccess = !isModalInProgress && completedForModal !== null
+
+  const isModalFailure =
+    !isModalInProgress &&
+    !isModalSuccess &&
+    modalAttempted &&
+    !modalFailureDismissed &&
+    notice !== null &&
+    notice.tone === 'failure'
+
   const showModalNotice =
-    addPanelOpen &&
-    activeAddProvider !== null &&
-    (addModalTrackingNotice ||
-      (oauth !== null && oauth.providerId === activeAddProvider.id))
+    modal !== null &&
+    activeModalProvider !== null &&
+    (modalAttempted ||
+      activeOAuthForModal !== null ||
+      completedForModal !== null)
 
   useLayoutEffect(() => {
     setSuppressGlobalNotice(showModalNotice)
@@ -163,19 +234,8 @@ export default function Accounts() {
   }, [showModalNotice, setSuppressGlobalNotice])
 
   useEffect(() => {
-    if (
-      addPanelOpen &&
-      addModalTrackingNotice &&
-      listingEpoch > addStartedEpochRef.current
-    ) {
-      setAddPanelOpen(false)
-      setAddModalTrackingNotice(false)
-    }
-  }, [addPanelOpen, addModalTrackingNotice, listingEpoch])
-
-  useEffect(() => {
-    if (!addPanelOpen || addPanelFocusCount === 0) return
-    const panel = addPanelRef.current
+    if (modal === null || modalFocusCount === 0) return
+    const panel = modalPanelRef.current
     if (!panel) return
     const nameInput = panel.querySelector<HTMLInputElement>(
       'input[name="accountName"]',
@@ -185,27 +245,31 @@ export default function Accounts() {
     } else {
       panel.focus({ preventScroll: true })
     }
-  }, [addPanelOpen, addPanelFocusCount])
+  }, [modal, modalFocusCount])
 
   useEffect(() => {
-    if (!addPanelOpen) return
+    if (modal === null) return
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape' && !busy) {
         event.preventDefault()
-        setAddPanelOpen(false)
-        setAddModalTrackingNotice(false)
+        setModal(null)
+        setModalAttempted(false)
+        setModalFailureDismissed(false)
+        clearLastCompletedAccount()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [addPanelOpen, busy])
+  }, [modal, busy, clearLastCompletedAccount])
 
-  function closeAddPanel() {
+  function closeModal() {
     if (busy) return
-    setAddPanelOpen(false)
-    setAddModalTrackingNotice(false)
+    setModal(null)
+    setModalAttempted(false)
+    setModalFailureDismissed(false)
+    clearLastCompletedAccount()
   }
 
   function openAddPanel(preferredProviderId?: string) {
@@ -219,11 +283,49 @@ export default function Accounts() {
         : addableProviders[0]
     const target = preferred ?? fallback
     if (target === undefined) return
-    setAddProviderId(target.id)
-    addStartedEpochRef.current = listingEpoch
-    setAddModalTrackingNotice(oauth !== null && oauth.providerId === target.id)
-    setAddPanelOpen(true)
-    setAddPanelFocusCount((count) => count + 1)
+    modalStartedCompletionIdRef.current =
+      lastCompletedAccount?.completionId ?? 0
+    setModal({
+      mode: 'add',
+      providerId: target.id,
+      lastAccountId: '',
+    })
+    setModalAttempted(oauth !== null && oauth.providerId === target.id)
+    setModalFailureDismissed(false)
+    setModalFocusCount((count) => count + 1)
+  }
+
+  function openReauthPanel(provider: ProviderDescriptor, account: Account) {
+    if (busy) return
+    const name = accountDisplayName(account)
+    modalStartedCompletionIdRef.current =
+      lastCompletedAccount?.completionId ?? 0
+    setModal({
+      mode: 'reauthenticate',
+      providerId: provider.id,
+      accountId: account.id,
+      accountName: name,
+      isIncomplete: account.isIncomplete,
+    })
+    setModalFailureDismissed(false)
+    setModalFocusCount((count) => count + 1)
+
+    // Single-method OAuth providers jump straight into Step 2 progress.
+    // Codex CLI offers browser vs device-code choice in Step 1 first.
+    if (provider.id !== CODEX_PROVIDER_ID) {
+      setModalAttempted(true)
+      void runMutation(
+        'add',
+        provider,
+        account.id,
+        account.id,
+        'oauth',
+        undefined,
+        { reauthenticate: true },
+      )
+    } else {
+      setModalAttempted(oauth !== null && oauth.providerId === provider.id)
+    }
   }
 
   function handleConfirmPending() {
@@ -249,18 +351,27 @@ export default function Accounts() {
     )
   }
 
+  const modalHeading =
+    modal === null || activeModalProvider === null
+      ? ''
+      : modal.mode === 'reauthenticate'
+        ? modal.isIncomplete
+          ? `Finish sign-in: ${modal.accountName}`
+          : `Re-authenticate: ${modal.accountName}`
+        : `Add ${activeModalProvider.displayName} account`
+
   return (
     <>
       <PageHeader
         title="Accounts"
-        description="Every account this application can see, grouped by provider. Some adapters switch the tool itself; launch-selected adapters change only which account this application uses for a child process it launches."
+        description="Manage accounts, sign-in status, and quota across your coding agents."
         actions={
           addableProviders.length > 0 ? (
             <Button
               variant="primary"
               size="sm"
               disabled={loading || busy}
-              aria-expanded={addPanelOpen}
+              aria-expanded={modal !== null}
               onClick={() => openAddPanel(selected?.id)}
             >
               <Plus aria-hidden="true" />
@@ -270,88 +381,151 @@ export default function Accounts() {
         }
       />
       <LaunchOperations />
-      {addPanelOpen && activeAddProvider !== null && (
+      {modal !== null && activeModalProvider !== null && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
-              closeAddPanel()
+              closeModal()
             }
           }}
         >
           <div
-            ref={addPanelRef}
+            ref={modalPanelRef}
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-labelledby="add-account-panel-heading"
-            className="max-h-[min(42rem,90vh)] w-full max-w-xl overflow-y-auto rounded-[10px] border border-border-strong bg-surface-card p-5 text-ink shadow-sheet focus:outline-none"
+            className="max-h-[min(42rem,90vh)] w-full max-w-lg overflow-y-auto rounded-[10px] border border-border-strong bg-surface-card p-5 text-ink shadow-sheet focus:outline-none"
             data-testid="top-add-account-panel"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2
-                id="add-account-panel-heading"
-                className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
-              >
-                Add {activeAddProvider.displayName} account
-              </h2>
+              <div className="flex items-center gap-2.5">
+                <InitialMark name={activeModalProvider.displayName} />
+                <div>
+                  <h2
+                    id="add-account-panel-heading"
+                    className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+                  >
+                    {modalHeading}
+                  </h2>
+                  {modal.mode === 'reauthenticate' && (
+                    <p className="text-xs text-ink-muted">
+                      {activeModalProvider.displayName}
+                    </p>
+                  )}
+                </div>
+              </div>
               <Button
                 variant="ghost"
                 size="xs"
                 disabled={busy}
-                onClick={closeAddPanel}
+                onClick={closeModal}
               >
                 <X aria-hidden="true" />
                 Close
               </Button>
             </div>
-            {addableProviders.length > 1 && (
-              <label className="mt-3 flex flex-wrap items-center gap-3 text-[13px] font-medium">
-                Provider for new account
-                <Select
-                  className="w-auto min-w-48"
-                  value={activeAddProvider.id}
+
+            {isModalInProgress && activeOAuthForModal !== null ? (
+              <SignInProgressStep
+                oauth={activeOAuthForModal}
+                notice={notice}
+                openingAuthorization={openingAuthorization}
+                onOpenAuthorization={openOAuthAuthorization}
+                onCancel={cancelOAuthLogin}
+                onCheckStatus={checkOAuthLoginStatus}
+              />
+            ) : isModalSuccess && completedForModal !== null ? (
+              <SignInSuccessStep
+                completed={completedForModal}
+                notice={notice}
+                onDone={closeModal}
+              />
+            ) : isModalFailure && notice !== null ? (
+              <SignInFailureStep
+                message={notice.message}
+                onTryAgain={() => {
+                  setModalFailureDismissed(true)
+                  setModalFocusCount((count) => count + 1)
+                }}
+                onClose={closeModal}
+              />
+            ) : (
+              <>
+                {modal.mode === 'add' && addableProviders.length > 1 && (
+                  <label className="mt-4 flex flex-wrap items-center gap-3 text-[13px] font-medium">
+                    Provider for new account
+                    <Select
+                      className="w-auto min-w-48"
+                      value={activeModalProvider.id}
+                      disabled={busy}
+                      onChange={(event) => {
+                        const nextProviderId = event.target.value
+                        setModal({
+                          mode: 'add',
+                          providerId: nextProviderId,
+                          lastAccountId: '',
+                        })
+                        setModalAttempted(
+                          oauth !== null && oauth.providerId === nextProviderId,
+                        )
+                        setModalFailureDismissed(false)
+                      }}
+                    >
+                      {addableProviders.map((provider) => (
+                        <option key={provider.id} value={provider.id}>
+                          {provider.displayName}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                )}
+                {modalAttempted &&
+                  notice !== null &&
+                  notice.tone === 'success' && (
+                    <p
+                      role="status"
+                      className="notice mt-4 bg-surface-raised text-ink-muted"
+                    >
+                      {notice.message}
+                    </p>
+                  )}
+                <AddAccountForm
+                  key={`${modal.mode}:${activeModalProvider.id}:${modal.mode === 'reauthenticate' ? modal.accountId : ''}`}
+                  provider={activeModalProvider}
+                  mode={modal.mode}
+                  initialAccountId={
+                    modal.mode === 'reauthenticate'
+                      ? modal.accountId
+                      : modal.lastAccountId
+                  }
+                  isIncomplete={
+                    modal.mode === 'reauthenticate' ? modal.isIncomplete : false
+                  }
                   disabled={busy}
-                  onChange={(event) => {
-                    setAddProviderId(event.target.value)
-                    setAddModalTrackingNotice(
-                      oauth !== null && oauth.providerId === event.target.value,
+                  onAdd={async (accountId, authKind, options) => {
+                    if (modal.mode === 'add') {
+                      setModal((current) =>
+                        current !== null && current.mode === 'add'
+                          ? { ...current, lastAccountId: accountId }
+                          : current,
+                      )
+                    }
+                    setModalAttempted(true)
+                    setModalFailureDismissed(false)
+                    return runMutation(
+                      'add',
+                      activeModalProvider,
+                      accountId,
+                      accountId,
+                      authKind,
+                      undefined,
+                      options,
                     )
                   }}
-                >
-                  {addableProviders.map((provider) => (
-                    <option key={provider.id} value={provider.id}>
-                      {provider.displayName}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-            )}
-            <AddAccountForm
-              key={activeAddProvider.id}
-              provider={activeAddProvider}
-              disabled={busy}
-              onAdd={async (accountId, authKind, options) => {
-                addStartedEpochRef.current = listingEpoch
-                setAddModalTrackingNotice(true)
-                const succeeded = await runMutation(
-                  'add',
-                  activeAddProvider,
-                  accountId,
-                  accountId,
-                  authKind,
-                  undefined,
-                  options,
-                )
-                if (succeeded) {
-                  setAddPanelOpen(false)
-                  setAddModalTrackingNotice(false)
-                }
-                return succeeded
-              }}
-            />
-            {showModalNotice && notice !== null && (
-              <MutationNoticeContent className="mt-4" />
+                />
+              </>
             )}
           </div>
         </div>
@@ -367,7 +541,7 @@ export default function Accounts() {
         </p>
       )}
       {!loading && error === null && (
-        <div className="space-y-8" aria-busy={busy}>
+        <div className="space-y-6" aria-busy={busy}>
           {providers.length === 0 && (
             <p className="text-[13px] text-ink-muted">
               No providers were returned.
@@ -413,6 +587,7 @@ export default function Accounts() {
                   : null
               }
               onOpenAdd={() => openAddPanel(provider.id)}
+              onReauthenticate={(account) => openReauthPanel(provider, account)}
               onLaunch={(account) => {
                 void runLaunch(
                   provider,
@@ -448,6 +623,241 @@ export default function Accounts() {
   )
 }
 
+function SignInProgressStep({
+  oauth,
+  notice,
+  openingAuthorization,
+  onOpenAuthorization,
+  onCancel,
+  onCheckStatus,
+}: {
+  oauth: OAuthLoginSession
+  notice: Notice | null
+  openingAuthorization: boolean
+  onOpenAuthorization: () => void
+  onCancel: () => void
+  onCheckStatus: () => void
+}) {
+  const [copiedCode, setCopiedCode] = useState<string | null>(null)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const active = isActiveLoginState(oauth.lastState)
+  const activeUserCode =
+    active && !oauth.cancelRequested ? oauth.userCode : null
+  const copied = copiedCode !== null && copiedCode === activeUserCode
+  const isErrorState =
+    notice?.tone === 'failure' ||
+    oauth.pollStopped ||
+    oauth.lastState === 'unknown'
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (copiedCode !== null && copiedCode !== activeUserCode) {
+      setCopiedCode(null)
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [activeUserCode, copiedCode])
+
+  async function handleCopyUserCode(code: string) {
+    try {
+      if (
+        typeof navigator === 'undefined' ||
+        navigator.clipboard?.writeText === undefined
+      ) {
+        return
+      }
+      await navigator.clipboard.writeText(code)
+      setCopiedCode(code)
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopiedCode(null)
+      }, 2000)
+    } catch {
+      // Clipboard writes may be blocked in restricted webviews or tests.
+    }
+  }
+
+  return (
+    <div className="mt-5 space-y-4" data-testid="oauth-progress-step">
+      <div className="flex items-center gap-3">
+        {!isErrorState && (
+          <Loader2
+            className="h-5 w-5 shrink-0 animate-spin text-ink"
+            aria-hidden="true"
+          />
+        )}
+        <div>
+          <h3 className="text-[14px] font-semibold text-ink">
+            {oauth.cancelRequested
+              ? `Cancelling sign-in for ${oauth.accountId}…`
+              : `Signing in to ${oauth.displayName} as ${oauth.accountId}`}
+          </h3>
+          {!isErrorState && !oauth.cancelRequested && (
+            <p className="mt-0.5 text-xs text-ink-muted">
+              {oauth.browserOpened
+                ? `Finish signing in inside your browser to continue.`
+                : 'Starting sign-in…'}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {notice !== null && (
+        <p
+          key={notice.message}
+          role={notice.tone === 'failure' ? 'alert' : 'status'}
+          className={
+            notice.tone === 'failure'
+              ? 'notice notice-danger text-danger'
+              : 'notice bg-surface-raised text-ink-muted'
+          }
+        >
+          {notice.message}
+        </p>
+      )}
+
+      {activeUserCode !== null && (
+        <div className="surface-well-item flex flex-col items-center gap-2.5 px-4 py-4 text-center">
+          <p className="text-xs font-medium tracking-wide text-ink-muted uppercase">
+            Verification code
+          </p>
+          <p
+            data-testid="oauth-user-code"
+            className="select-all font-mono text-2xl font-semibold tracking-[0.18em] text-ink"
+          >
+            {activeUserCode}
+          </p>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              void handleCopyUserCode(activeUserCode)
+            }}
+          >
+            {copied ? (
+              <>
+                <Check aria-hidden="true" />
+                Copied
+              </>
+            ) : (
+              <>
+                <Copy aria-hidden="true" />
+                Copy code
+              </>
+            )}
+          </Button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        {active && !oauth.cancelRequested && oauth.authorizationAvailable && (
+          <Button
+            type="button"
+            variant="primary"
+            disabled={openingAuthorization}
+            aria-label={`Open ${oauth.displayName} sign-in`}
+            onClick={onOpenAuthorization}
+          >
+            <ExternalLink aria-hidden="true" />
+            Open browser again
+          </Button>
+        )}
+        {active && !oauth.cancelRequested && (
+          <Button type="button" variant="secondary" onClick={onCancel}>
+            Cancel sign-in
+          </Button>
+        )}
+        {(oauth.pollStopped || oauth.lastState === 'unknown') && (
+          <Button type="button" variant="primary" onClick={onCheckStatus}>
+            Check status
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function SignInSuccessStep({
+  completed,
+  notice,
+  onDone,
+}: {
+  completed: CompletedAccountInfo
+  notice: Notice | null
+  onDone: () => void
+}) {
+  const headline =
+    completed.authKind === 'api-key'
+      ? `Imported credentials for ${completed.accountId}`
+      : completed.reauthenticate
+        ? `Re-authenticated ${completed.displayName} as ${completed.accountId}`
+        : `Signed in to ${completed.displayName} as ${completed.accountId}`
+
+  return (
+    <div className="mt-5 space-y-4" data-testid="oauth-success-step">
+      <div className="flex items-start gap-3 rounded-inner border border-ok/30 bg-ok/8 p-4">
+        <CheckCircle2
+          className="mt-0.5 h-5 w-5 shrink-0 text-ok"
+          aria-hidden="true"
+        />
+        <div className="space-y-1">
+          <h3 className="text-[14px] font-semibold text-ink">{headline}</h3>
+          <p role="status" className="text-[13px] text-ink-muted">
+            {notice?.message ??
+              `${completed.accountId} is ready on ${completed.displayName}.`}
+          </p>
+        </div>
+      </div>
+      <div className="flex justify-end">
+        <Button type="button" variant="primary" autoFocus onClick={onDone}>
+          Done
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function SignInFailureStep({
+  message,
+  onTryAgain,
+  onClose,
+}: {
+  message: string
+  onTryAgain: () => void
+  onClose: () => void
+}) {
+  return (
+    <div className="mt-5 space-y-4" data-testid="oauth-failure-step">
+      <p role="alert" className="notice notice-danger text-danger">
+        {message}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="primary" onClick={onTryAgain}>
+          <RotateCcw aria-hidden="true" />
+          Try again
+        </Button>
+        <Button type="button" variant="secondary" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function ProviderAccounts({
   quota,
   quotaState,
@@ -456,6 +866,7 @@ function ProviderAccounts({
   busy,
   pending,
   onOpenAdd,
+  onReauthenticate,
   onLaunch,
   onRequest,
   onCancelPending,
@@ -468,6 +879,7 @@ function ProviderAccounts({
   busy: boolean
   pending: PendingConfirmation | null
   onOpenAdd: () => void
+  onReauthenticate: (account: Account) => void
   onLaunch: (account: Account) => void
   onRequest: (
     accountId: string,
@@ -483,10 +895,12 @@ function ProviderAccounts({
   const canSwitch = hasCapability(provider, 'switch-account')
   const canLaunch = hasCapability(provider, 'launch-tool')
   const canDelete = hasCapability(provider, 'delete-account')
+  const canOAuthReauth = canAdd && provider.authKinds.includes('oauth')
   const selectedAccount = listing?.accounts.find(
     (account) =>
       account.isSelectedForLaunch && account.isStored && !account.isIncomplete,
   )
+  const summaryBadge = accountSummaryBadge(listing)
 
   return (
     <section
@@ -494,20 +908,22 @@ function ProviderAccounts({
       data-provider={provider.id}
       className="provider-block rounded-panel bg-surface-card p-4"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
           <InitialMark name={provider.displayName} />
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2
-                id={headingId}
-                className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
-              >
-                {provider.displayName}
-              </h2>
-              <Badge>{provider.vendor}</Badge>
-            </div>
-            <p className="mt-1 text-xs text-ink-muted">{provider.maturity}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2
+              id={headingId}
+              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+            >
+              {provider.displayName}
+            </h2>
+            <Badge>{provider.vendor}</Badge>
+            {summaryBadge !== null && (
+              <span className={summaryBadge.className}>
+                {summaryBadge.label}
+              </span>
+            )}
           </div>
         </div>
         {canAdd && (
@@ -519,7 +935,7 @@ function ProviderAccounts({
             onClick={onOpenAdd}
           >
             <Plus aria-hidden="true" />
-            Add
+            Add account
           </Button>
         )}
       </div>
@@ -533,19 +949,23 @@ function ProviderAccounts({
         pending,
         canSwitch,
         canLaunch,
+        canOAuthReauth,
         canDelete,
         onRequest,
         onLaunch,
+        onReauthenticate,
         onCancelPending,
         onConfirmPending,
       })}
-      <MultiAccountUsage
-        providerId={provider.id}
-        providerNames={{ [provider.id]: provider.displayName }}
-        heading={`${provider.displayName} usage & selection`}
-        description="All registered accounts are ranked by verified usage and reset timing. Auto is the default; pin one account to opt out."
-        hideWhenEmpty
-      />
+      {listing !== undefined && listing.accounts.length > 0 && (
+        <MultiAccountUsage
+          providerId={provider.id}
+          providerNames={{ [provider.id]: provider.displayName }}
+          heading={`${provider.displayName} usage & selection`}
+          description="Ranked by verified usage and reset timing. Auto is the default; pin one account to opt out."
+          hideWhenEmpty
+        />
+      )}
       {canAdd && listingHasUnstored(listing) && (
         <p className="mt-3 text-[13px] text-ink-muted">
           {canLaunch
@@ -554,15 +974,53 @@ function ProviderAccounts({
         </p>
       )}
       {selectedAccount !== undefined && (
-        <SelectedAccountObservation
-          key={selectedAccount.id}
-          providerId={provider.id}
-          accountId={selectedAccount.id}
-          disabled={busy}
-        />
+        <details className="mt-3 rounded-inner border border-border-subtle bg-surface-raised/50 px-3 py-2">
+          <summary className="cursor-pointer text-xs font-medium text-ink-muted select-none">
+            Account details
+          </summary>
+          <SelectedAccountObservation
+            key={selectedAccount.id}
+            providerId={provider.id}
+            accountId={selectedAccount.id}
+            disabled={busy}
+          />
+        </details>
       )}
     </section>
   )
+}
+
+function accountSummaryBadge(
+  listing: ProviderAccountList | undefined,
+): { label: string; className: string } | null {
+  if (
+    listing === undefined ||
+    listing.outcome.kind === 'failed' ||
+    listing.outcome.kind === 'not-implemented'
+  ) {
+    return null
+  }
+  const total = listing.accounts.length
+  if (total === 0) {
+    return { label: 'Not connected', className: 'chip chip-muted' }
+  }
+  const incompleteCount = listing.accounts.filter(
+    (account) => account.isIncomplete,
+  ).length
+  const readyCount = total - incompleteCount
+  if (incompleteCount > 0 && readyCount > 0) {
+    return {
+      label: `${readyCount} ready · ${incompleteCount} incomplete`,
+      className: 'chip chip-warn',
+    }
+  }
+  if (incompleteCount > 0) {
+    return {
+      label: `${incompleteCount} incomplete`,
+      className: 'chip chip-warn',
+    }
+  }
+  return { label: `${readyCount} ready`, className: 'chip chip-ok' }
 }
 
 function listingBody({
@@ -575,9 +1033,11 @@ function listingBody({
   pending,
   canSwitch,
   canLaunch,
+  canOAuthReauth,
   canDelete,
   onRequest,
   onLaunch,
+  onReauthenticate,
   onCancelPending,
   onConfirmPending,
 }: {
@@ -590,6 +1050,7 @@ function listingBody({
   pending: PendingConfirmation | null
   canSwitch: boolean
   canLaunch: boolean
+  canOAuthReauth: boolean
   canDelete: boolean
   onRequest: (
     accountId: string,
@@ -598,6 +1059,7 @@ function listingBody({
     expectedIncarnation?: string | null,
   ) => void
   onLaunch: (account: Account) => void
+  onReauthenticate: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
 }): ReactElement {
@@ -620,9 +1082,11 @@ function listingBody({
       pending={pending}
       canSwitch={canSwitch}
       canLaunch={canLaunch}
+      canOAuthReauth={canOAuthReauth}
       canDelete={canDelete}
       onRequest={onRequest}
       onLaunch={onLaunch}
+      onReauthenticate={onReauthenticate}
       onCancelPending={onCancelPending}
       onConfirmPending={onConfirmPending}
     />
@@ -633,7 +1097,7 @@ function listingBody({
       if (listing.accounts.length === 0) {
         return (
           <p className="mt-3 text-[13px] text-ink-muted">
-            Nothing is configured for this provider on this machine.
+            No accounts connected yet.
           </p>
         )
       }
@@ -734,9 +1198,11 @@ function AccountTable({
   pending,
   canSwitch,
   canLaunch,
+  canOAuthReauth,
   canDelete,
   onRequest,
   onLaunch,
+  onReauthenticate,
   onCancelPending,
   onConfirmPending,
 }: {
@@ -749,6 +1215,7 @@ function AccountTable({
   pending: PendingConfirmation | null
   canSwitch: boolean
   canLaunch: boolean
+  canOAuthReauth: boolean
   canDelete: boolean
   onRequest: (
     accountId: string,
@@ -757,12 +1224,16 @@ function AccountTable({
     expectedIncarnation?: string | null,
   ) => void
   onLaunch: (account: Account) => void
+  onReauthenticate: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
 }) {
-  const unknownActiveId = `${headingId}-unknown-active`
   const activeKnown = accounts.some((account) => account.isActive)
   const showExpires = accounts.some(hasExpiry)
+  const rowCanReauth = (account: Account) =>
+    canOAuthReauth &&
+    account.isStored &&
+    (account.isIncomplete || account.authKind === 'oauth')
   const showActions = accounts.some(
     (account) =>
       (canSwitch && account.isStored && !account.isIncomplete) ||
@@ -770,245 +1241,241 @@ function AccountTable({
         account.isStored &&
         !account.isIncomplete &&
         account.isSelectedForLaunch) ||
+      rowCanReauth(account) ||
       (canDelete && account.isStored),
   )
   const columnCount = 5 + (showExpires ? 1 : 0) + (showActions ? 1 : 0)
 
   return (
-    <>
-      {!activeKnown && (
-        <p id={unknownActiveId} className="mt-3 text-[13px] text-ink-muted">
-          Active account is not known for this provider.
-        </p>
-      )}
-      <div className="table-frame mt-3 w-0 min-w-full overflow-x-auto">
-        <table
-          className="accounts-table text-left text-[13px]"
-          aria-labelledby={headingId}
-          aria-describedby={activeKnown ? undefined : unknownActiveId}
-        >
-          <colgroup>
-            <col className="col-label" />
-            <col className="col-identity" />
-            <col className="col-auth" />
-            <col className="col-status" />
-            <col />
-            {showExpires && <col className="col-expires" />}
-            {showActions && <col className="col-actions" />}
-          </colgroup>
-          <thead className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
-            <tr>
-              <th scope="col" className="py-2 pr-3 pl-3">
-                Label
+    <div className="table-frame mt-3 w-0 min-w-full overflow-x-auto">
+      <table
+        className="accounts-table text-left text-[13px]"
+        aria-labelledby={headingId}
+      >
+        <colgroup>
+          <col className="col-label" />
+          <col className="col-identity" />
+          <col className="col-auth" />
+          <col className="col-status" />
+          <col />
+          {showExpires && <col className="col-expires" />}
+          {showActions && <col className="col-actions" />}
+        </colgroup>
+        <thead className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
+          <tr>
+            <th scope="col" className="py-2 pr-3 pl-3">
+              Label
+            </th>
+            <th scope="col" className="py-2 pr-3">
+              Identity
+            </th>
+            <th scope="col" className="py-2 pr-3">
+              Auth
+            </th>
+            <th
+              scope="col"
+              className={showExpires || showActions ? 'py-2 pr-3' : 'py-2'}
+            >
+              Status
+            </th>
+            <th scope="col" className="py-2 pr-3">
+              Quota used
+            </th>
+            {showExpires && (
+              <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>
+                Expires
               </th>
-              <th scope="col" className="py-2 pr-3">
-                Identity
+            )}
+            {showActions && (
+              <th scope="col" className="py-2">
+                Actions
               </th>
-              <th scope="col" className="py-2 pr-3">
-                Auth
-              </th>
-              <th
-                scope="col"
-                className={showExpires || showActions ? 'py-2 pr-3' : 'py-2'}
-              >
-                Status
-              </th>
-              <th scope="col" className="py-2 pr-3">
-                Quota used
-              </th>
-              {showExpires && (
-                <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>
-                  Expires
-                </th>
-              )}
-              {showActions && (
-                <th scope="col" className="py-2">
-                  Actions
-                </th>
-              )}
-            </tr>
-          </thead>
-          <tbody>
-            {accounts.map((account) => {
-              const labelId = `${headingId}-label-${account.id}`
-              const rowId = `${headingId}-row-${account.id}`
-              const confirmId = `${headingId}-confirm-${account.id}`
-              const confirmRowId = `${headingId}-confirm-row-${account.id}`
-              const isPending =
-                pending !== null && pending.accountId === account.id
-              const pendingKind = isPending ? pending.kind : null
+            )}
+          </tr>
+        </thead>
+        <tbody>
+          {accounts.map((account) => {
+            const labelId = `${headingId}-label-${account.id}`
+            const rowId = `${headingId}-row-${account.id}`
+            const confirmId = `${headingId}-confirm-${account.id}`
+            const confirmRowId = `${headingId}-confirm-row-${account.id}`
+            const isPending =
+              pending !== null && pending.accountId === account.id
+            const pendingKind = isPending ? pending.kind : null
 
-              return (
-                <Fragment key={account.id}>
-                  <tr
-                    id={rowId}
-                    className={accountRowClass(account.isActive)}
-                    aria-owns={isPending ? confirmRowId : undefined}
-                    aria-describedby={isPending ? confirmId : undefined}
+            return (
+              <Fragment key={account.id}>
+                <tr
+                  id={rowId}
+                  className={accountRowClass(account.isActive)}
+                  aria-owns={isPending ? confirmRowId : undefined}
+                  aria-describedby={isPending ? confirmId : undefined}
+                >
+                  <th
+                    id={labelId}
+                    scope="row"
+                    className="py-2 pr-3 pl-3 text-left font-medium"
+                    title={
+                      account.label.trim() === '' ? undefined : account.label
+                    }
                   >
-                    <th
-                      id={labelId}
-                      scope="row"
-                      className="py-2 pr-3 pl-3 text-left font-medium"
-                      title={
-                        account.label.trim() === '' ? undefined : account.label
-                      }
-                    >
-                      {presentOrAbsent(account.label, 'No label')}
-                    </th>
-                    <td className="py-2 pr-3 text-ink-muted">
-                      {account.isIncomplete
-                        ? 'No usable credential'
-                        : presentOrAbsent(
-                            account.maskedIdentity,
-                            'Not established',
-                          )}
-                    </td>
-                    <td className="py-2 pr-3 whitespace-nowrap text-ink-muted">
-                      {account.authKind}
-                    </td>
+                    {presentOrAbsent(account.label, 'No label')}
+                  </th>
+                  <td className="py-2 pr-3 text-ink-muted">
+                    {account.isIncomplete
+                      ? 'No usable credential'
+                      : presentOrAbsent(
+                          account.maskedIdentity,
+                          'Not established',
+                        )}
+                  </td>
+                  <td className="py-2 pr-3 whitespace-nowrap text-ink-muted">
+                    {account.authKind}
+                  </td>
+                  <td
+                    className={
+                      showExpires || showActions
+                        ? 'py-2 pr-3 whitespace-nowrap'
+                        : 'py-2 whitespace-nowrap'
+                    }
+                  >
+                    {statusCell(account, activeKnown)}
+                  </td>
+                  <td className="py-2 pr-3">
+                    <AccountWindow
+                      accountId={account.id}
+                      accountIncarnation={account.accountIncarnation}
+                      result={quota}
+                      state={quotaState}
+                    />
+                  </td>
+                  {showExpires && (
                     <td
                       className={
-                        showExpires || showActions
-                          ? 'py-2 pr-3 whitespace-nowrap'
-                          : 'py-2 whitespace-nowrap'
+                        showActions
+                          ? 'py-2 pr-3 text-ink-muted'
+                          : 'py-2 text-ink-muted'
                       }
                     >
-                      {statusCell(account, activeKnown)}
+                      {formatExpiry(account.expiresAt)}
                     </td>
-                    <td className="py-2 pr-3">
-                      <AccountWindow
-                        accountId={account.id}
-                        accountIncarnation={account.accountIncarnation}
-                        result={quota}
-                        state={quotaState}
-                      />
-                    </td>
-                    {showExpires && (
-                      <td
-                        className={
-                          showActions
-                            ? 'py-2 pr-3 text-ink-muted'
-                            : 'py-2 text-ink-muted'
-                        }
-                      >
-                        {formatExpiry(account.expiresAt)}
-                      </td>
-                    )}
-                    {showActions && (
-                      <td className="py-2 whitespace-nowrap">
-                        {pendingKind === null && (
-                          <AccountActions
-                            account={account}
-                            canSwitch={
-                              canSwitch &&
-                              account.isStored &&
-                              !account.isIncomplete &&
-                              (!canLaunch || !account.isSelectedForLaunch)
-                            }
-                            canLaunch={
-                              canLaunch &&
-                              account.isStored &&
-                              !account.isIncomplete &&
-                              account.isSelectedForLaunch
-                            }
-                            usesLaunchSelection={canLaunch}
-                            canDelete={canDelete && account.isStored}
-                            forgetsMetadataOnly={retainsVendorHome(
-                              provider,
-                              account,
-                            )}
-                            disabled={busy}
-                            onRequest={(kind) =>
-                              onRequest(
-                                account.id,
-                                kind,
-                                account.authKind,
-                                account.accountIncarnation,
-                              )
-                            }
-                            onLaunch={() => onLaunch(account)}
-                          />
-                        )}
-                      </td>
-                    )}
-                  </tr>
-                  {pendingKind !== null && pending !== null && (
-                    <tr
-                      id={confirmRowId}
-                      className="border-t border-border-subtle bg-surface-raised"
-                    >
-                      <td
-                        colSpan={columnCount}
-                        headers={labelId}
-                        className="py-3 pr-4 pl-3"
-                      >
-                        <Confirmation
-                          id={confirmId}
-                          confirmDanger={pendingKind === 'delete'}
-                          label={
-                            pendingKind === 'switch'
-                              ? canLaunch
-                                ? `Confirm selection of ${accountDisplayName(account)} for app launch`
-                                : `Confirm switch to ${accountDisplayName(account)}`
-                              : retainsVendorHome(provider, account)
-                                ? `Confirm forgetting ${accountDisplayName(account)}`
-                                : `Confirm deletion of ${accountDisplayName(account)}`
-                          }
-                          confirmLabel={
-                            pendingKind === 'switch'
-                              ? canLaunch
-                                ? `Confirm selection of ${accountDisplayName(account)} for app launch`
-                                : `Confirm switch to ${accountDisplayName(account)}`
-                              : retainsVendorHome(provider, account)
-                                ? `Confirm forgetting ${accountDisplayName(account)}`
-                                : `Confirm deletion of ${accountDisplayName(account)}`
-                          }
-                          cancelLabel={
-                            pendingKind === 'switch'
-                              ? canLaunch
-                                ? 'Cancel launch selection'
-                                : 'Cancel switch'
-                              : retainsVendorHome(provider, account)
-                                ? 'Cancel forgetting'
-                                : 'Cancel deletion'
-                          }
-                          disabled={busy}
-                          onCancel={onCancelPending}
-                          onConfirm={onConfirmPending}
-                        >
-                          {pendingKind === 'switch' ? (
-                            canLaunch ? (
-                              <>
-                                Select {accountDisplayName(account)} for{' '}
-                                {provider.displayName} app launches? This
-                                changes manager metadata only, affects only a
-                                process launched by this application, and does
-                                not rewrite the tool&apos;s configuration or
-                                change already-running sessions.
-                              </>
-                            ) : (
-                              <>
-                                Switch {provider.displayName} to{' '}
-                                {accountDisplayName(account)}? This rewrites the
-                                live tool config, behind a restorable backup.{' '}
-                                {provider.displayName} must not be running.
-                              </>
-                            )
-                          ) : (
-                            deleteConfirmation(provider, account)
-                          )}
-                        </Confirmation>
-                      </td>
-                    </tr>
                   )}
-                </Fragment>
-              )
-            })}
-          </tbody>
-        </table>
-      </div>
-    </>
+                  {showActions && (
+                    <td className="py-2 whitespace-nowrap">
+                      {pendingKind === null && (
+                        <AccountActions
+                          account={account}
+                          canSwitch={
+                            canSwitch &&
+                            account.isStored &&
+                            !account.isIncomplete &&
+                            (!canLaunch || !account.isSelectedForLaunch)
+                          }
+                          canLaunch={
+                            canLaunch &&
+                            account.isStored &&
+                            !account.isIncomplete &&
+                            account.isSelectedForLaunch
+                          }
+                          usesLaunchSelection={canLaunch}
+                          canReauthenticate={rowCanReauth(account)}
+                          isIncomplete={account.isIncomplete}
+                          canDelete={canDelete && account.isStored}
+                          forgetsMetadataOnly={retainsVendorHome(
+                            provider,
+                            account,
+                          )}
+                          disabled={busy}
+                          onRequest={(kind) =>
+                            onRequest(
+                              account.id,
+                              kind,
+                              account.authKind,
+                              account.accountIncarnation,
+                            )
+                          }
+                          onLaunch={() => onLaunch(account)}
+                          onReauthenticate={() => onReauthenticate(account)}
+                        />
+                      )}
+                    </td>
+                  )}
+                </tr>
+                {pendingKind !== null && pending !== null && (
+                  <tr
+                    id={confirmRowId}
+                    className="border-t border-border-subtle bg-surface-raised"
+                  >
+                    <td
+                      colSpan={columnCount}
+                      headers={labelId}
+                      className="py-3 pr-4 pl-3"
+                    >
+                      <Confirmation
+                        id={confirmId}
+                        confirmDanger={pendingKind === 'delete'}
+                        label={
+                          pendingKind === 'switch'
+                            ? canLaunch
+                              ? `Confirm selection of ${accountDisplayName(account)} for app launch`
+                              : `Confirm switch to ${accountDisplayName(account)}`
+                            : retainsVendorHome(provider, account)
+                              ? `Confirm forgetting ${accountDisplayName(account)}`
+                              : `Confirm deletion of ${accountDisplayName(account)}`
+                        }
+                        confirmLabel={
+                          pendingKind === 'switch'
+                            ? canLaunch
+                              ? `Confirm selection of ${accountDisplayName(account)} for app launch`
+                              : `Confirm switch to ${accountDisplayName(account)}`
+                            : retainsVendorHome(provider, account)
+                              ? `Confirm forgetting ${accountDisplayName(account)}`
+                              : `Confirm deletion of ${accountDisplayName(account)}`
+                        }
+                        cancelLabel={
+                          pendingKind === 'switch'
+                            ? canLaunch
+                              ? 'Cancel launch selection'
+                              : 'Cancel switch'
+                            : retainsVendorHome(provider, account)
+                              ? 'Cancel forgetting'
+                              : 'Cancel deletion'
+                        }
+                        disabled={busy}
+                        onCancel={onCancelPending}
+                        onConfirm={onConfirmPending}
+                      >
+                        {pendingKind === 'switch' ? (
+                          canLaunch ? (
+                            <>
+                              Select {accountDisplayName(account)} for{' '}
+                              {provider.displayName} app launches? This changes
+                              manager metadata only, affects only a process
+                              launched by this application, and does not rewrite
+                              the tool&apos;s configuration or change
+                              already-running sessions.
+                            </>
+                          ) : (
+                            <>
+                              Switch {provider.displayName} to{' '}
+                              {accountDisplayName(account)}? This rewrites the
+                              live tool config, behind a restorable backup.{' '}
+                              {provider.displayName} must not be running.
+                            </>
+                          )
+                        ) : (
+                          deleteConfirmation(provider, account)
+                        )}
+                      </Confirmation>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
   )
 }
 
@@ -1078,20 +1545,19 @@ function accountRowClass(isActive: boolean): string {
 
 /**
  * Incomplete is a structural fact about the stored directory, not a
- * missing active-account probe. Say that first so a blank identity is
- * not the only clue. The visible label is the one word "Incomplete" so
- * the status cell stays on one line; the rest of the sentence is the
- * `title`, and the identity cell already says there is no usable
- * credential. `isActive: false` on every complete row is still not a
- * negative check — only say "Active" when at least one row is marked
- * active. The word "Active" is the state, not the colour.
+ * missing active-account probe. Say that first with an unmistakable warning
+ * pill and short inline hint. Complete rows show Active, Selected for app
+ * launch, or Ready so the user can scan status at a glance.
  */
 function statusCell(account: Account, activeKnown: boolean): ReactNode {
   if (account.isIncomplete) {
     const detail = 'Incomplete — sign-in pending or not completed'
     return (
-      <span className="chip chip-warn" title={detail}>
-        Incomplete
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <span className="chip chip-warn" title={detail}>
+          Incomplete
+        </span>
+        <span className="text-xs text-ink-muted">Sign-in not finished</span>
       </span>
     )
   }
@@ -1105,13 +1571,11 @@ function statusCell(account: Account, activeKnown: boolean): ReactNode {
           Selected for app launch
         </span>
       )}
-      {!activeKnown ? (
-        <span className="text-ink-muted">Not known</span>
-      ) : account.isActive ? (
-        <span className="chip">Active</span>
-      ) : (
-        <span className="text-ink-muted">—</span>
-      )}
+      {activeKnown && account.isActive ? (
+        <span className="chip chip-ok">Active</span>
+      ) : !account.isSelectedForLaunch ? (
+        <span className="chip chip-ok">Ready</span>
+      ) : null}
     </span>
   )
 }

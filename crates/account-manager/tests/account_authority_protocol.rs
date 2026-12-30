@@ -1890,3 +1890,63 @@ fn login_start_protocol_parses_device_auth_and_rejects_non_boolean() {
         assert_eq!(err.code, ErrorCode::InvalidRequest);
     }
 }
+
+#[test]
+fn login_start_reauthenticate_parses_strictly_and_forwards() {
+    let (_dir, registry) = isolated_registry();
+    let login = Arc::new(FakeLogin::new());
+    let ctx = AuthorityContext::new(registry)
+        .without_registry_fallback()
+        .with_login(login.clone());
+
+    let reauth_start = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "reauth-start",
+        "operation": "login.start",
+        "providerId": "claude-code",
+        "accountId": "work",
+        "label": "Work",
+        "authKind": "oauth",
+        "idempotencyKey": "reauth-key",
+        "reauthenticate": true
+    });
+    decode_request(reauth_start.to_string().as_bytes()).expect("decode reauthenticate");
+    let response = dispatch_json(&ctx, &reauth_start.to_string());
+    assert!(response["error"].is_null(), "unexpected error: {response}");
+
+    let default_start = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "default-start",
+        "operation": "login.start",
+        "providerId": "claude-code",
+        "accountId": "work-2",
+        "label": "Work 2",
+        "authKind": "oauth",
+        "idempotencyKey": "default-key"
+    });
+    decode_request(default_start.to_string().as_bytes()).expect("decode default reauthenticate");
+    let default_response = dispatch_json(&ctx, &default_start.to_string());
+    assert!(
+        default_response["error"].is_null(),
+        "unexpected error: {default_response}"
+    );
+
+    let starts = login.starts.lock().expect("starts");
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].reauthenticate);
+    assert!(!starts[1].reauthenticate);
+    drop(starts);
+
+    for invalid in [
+        serde_json::json!("true"),
+        serde_json::json!(1),
+        serde_json::json!(null),
+        serde_json::json!([]),
+    ] {
+        let mut bad = reauth_start.clone();
+        bad["reauthenticate"] = invalid;
+        let err = decode_request(bad.to_string().as_bytes())
+            .expect_err("non-boolean reauthenticate must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+    }
+}

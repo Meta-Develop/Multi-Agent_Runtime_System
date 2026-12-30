@@ -18,40 +18,48 @@ export default function AccountActions({
   canSwitch,
   canLaunch,
   usesLaunchSelection,
+  canReauthenticate = false,
+  isIncomplete,
   canDelete,
   forgetsMetadataOnly,
   disabled,
   onRequest,
   onLaunch,
+  onReauthenticate,
 }: {
   account: Account
   canSwitch: boolean
   canLaunch: boolean
   usesLaunchSelection: boolean
+  canReauthenticate?: boolean
+  isIncomplete?: boolean
   canDelete: boolean
   forgetsMetadataOnly: boolean
   disabled: boolean
   onRequest: (kind: PendingKind) => void
   onLaunch: () => void
+  onReauthenticate?: () => void
 }) {
   const name = accountDisplayName(account)
+  const incomplete = isIncomplete ?? account.isIncomplete
+  const showReauth =
+    canReauthenticate && account.isStored && onReauthenticate !== undefined
 
-  if (!canSwitch && !canLaunch && !canDelete) {
+  if (!canSwitch && !canLaunch && !canDelete && !showReauth) {
     return null
   }
 
   return (
-    <div className="flex w-max flex-nowrap items-center gap-2">
-      {canSwitch && (
+    <div className="flex w-max flex-nowrap items-center gap-1.5">
+      {showReauth && incomplete && (
         <button
           type="button"
           disabled={disabled}
-          className={quietButton}
-          onClick={() => onRequest('switch')}
+          className={primaryButton}
+          aria-label={`Retry sign-in for ${name}`}
+          onClick={onReauthenticate}
         >
-          {usesLaunchSelection
-            ? `Select ${name} for app launch`
-            : `Switch to ${name}`}
+          Retry sign-in
         </button>
       )}
       {canLaunch && (
@@ -59,9 +67,36 @@ export default function AccountActions({
           type="button"
           disabled={disabled}
           className={primaryButton}
+          aria-label={`Launch ${name}`}
           onClick={onLaunch}
         >
-          Launch {name}
+          Launch
+        </button>
+      )}
+      {canSwitch && (
+        <button
+          type="button"
+          disabled={disabled}
+          className={quietButton}
+          aria-label={
+            usesLaunchSelection
+              ? `Select ${name} for app launch`
+              : `Switch to ${name}`
+          }
+          onClick={() => onRequest('switch')}
+        >
+          {usesLaunchSelection ? 'Select' : 'Use'}
+        </button>
+      )}
+      {showReauth && !incomplete && (
+        <button
+          type="button"
+          disabled={disabled}
+          className={quietButton}
+          aria-label={`Re-authenticate ${name}`}
+          onClick={onReauthenticate}
+        >
+          Re-auth
         </button>
       )}
       {canDelete && (
@@ -69,9 +104,10 @@ export default function AccountActions({
           type="button"
           disabled={disabled}
           className={dangerButton}
+          aria-label={forgetsMetadataOnly ? `Forget ${name}` : `Delete ${name}`}
           onClick={() => onRequest('delete')}
         >
-          {forgetsMetadataOnly ? `Forget ${name}` : `Delete ${name}`}
+          {forgetsMetadataOnly ? 'Forget' : 'Remove'}
         </button>
       )}
     </div>

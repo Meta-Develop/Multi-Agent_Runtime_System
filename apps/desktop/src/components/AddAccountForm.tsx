@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from 'react'
 import { Button, Input } from '@/components/ui'
+import type { OAuthLoginOptions } from '@/lib/accountMutation'
 import {
   CLI_LOGIN_DISCLOSURE,
   macosGuestCliCommand,
@@ -27,53 +28,66 @@ const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
 const COPILOT_TOKEN_ENV = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']
 
 /**
- * Adds a stored account for one adapter. The nickname is the account id.
- * OAuth adapters use the core login lifecycle (including GitHub Copilot's
- * OAuth device flow). Mistral Vibe can also import MISTRAL_API_KEY and
- * GitHub Copilot can import a GitHub token from the native parent process.
- * Every added account joins the provider's multi-account usage ranking. This
- * webview never accepts a secret.
+ * Step 1 form for adding or re-authenticating an account. The nickname is the
+ * account id. OAuth adapters use the core login lifecycle; advanced fallbacks
+ * (parent-process key/token import, CLI commands) live in a collapsed
+ * disclosure so the primary sign-in flow stays uncluttered. This webview never
+ * accepts a secret.
  */
 export default function AddAccountForm({
   provider,
   disabled,
+  mode = 'add',
+  initialAccountId = '',
+  isIncomplete = false,
   onAdd,
 }: {
   provider: ProviderDescriptor
   disabled: boolean
+  mode?: 'add' | 'reauthenticate'
+  initialAccountId?: string
+  isIncomplete?: boolean
   onAdd: (
     accountId: string,
     authKind?: AuthKind,
-    options?: { deviceAuth?: boolean },
+    options?: OAuthLoginOptions,
   ) => Promise<boolean>
 }) {
   const id = useId()
   const nameId = `${id}-name`
   const rulesId = `${id}-rules`
-  const explanationId = `${id}-explanation`
-  const importExplanationId = `${id}-import-explanation`
   const errorId = `${id}-error`
-  const [name, setName] = useState('')
+  const isReauth = mode === 'reauthenticate'
+  const [name, setName] = useState(initialAccountId)
   const [validation, setValidation] = useState<string | null>(null)
   const flow = addFlow(provider)
-  const apiKeyEnv = Object.hasOwn(PARENT_API_KEY_ENV, provider.id)
-    ? (PARENT_API_KEY_ENV[provider.id] ?? null)
+  const apiKeyEnv =
+    !isReauth && Object.hasOwn(PARENT_API_KEY_ENV, provider.id)
+      ? (PARENT_API_KEY_ENV[provider.id] ?? null)
+      : null
+  const showCopilotTokenImport =
+    !isReauth && provider.id === COPILOT_PROVIDER_ID
+  const cliLoginCommand = !isReauth
+    ? (providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null)
     : null
-  const cliLoginCommand =
-    providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null
+  const hasOtherOptions =
+    apiKeyEnv !== null || showCopilotTokenImport || cliLoginCommand !== null
 
-  async function add(authKind?: AuthKind, options?: { deviceAuth?: boolean }) {
-    const accountId = name.trim()
+  async function add(authKind?: AuthKind, options?: OAuthLoginOptions) {
+    const accountId = isReauth ? initialAccountId.trim() : name.trim()
     const problem = accountIdProblem(accountId, provider.id)
     if (problem !== null) {
       setValidation(problem)
       return
     }
+    const mergedOptions: OAuthLoginOptions | undefined = isReauth
+      ? { ...options, reauthenticate: true }
+      : options
     const added =
-      options === undefined
+      mergedOptions === undefined
         ? await onAdd(accountId, authKind)
-        : await onAdd(accountId, authKind, options)
-    if (added) {
+        : await onAdd(accountId, authKind, mergedOptions)
+    if (added && !isReauth) {
       setName('')
       setValidation(null)
     }
@@ -84,31 +98,34 @@ export default function AddAccountForm({
     await add(provider.authKinds.includes('oauth') ? 'oauth' : undefined)
   }
 
-  const describedBy = [
-    rulesId,
-    explanationId,
-    validation !== null ? errorId : null,
-  ]
+  const describedBy = [rulesId, validation !== null ? errorId : null]
     .filter((value): value is string => value !== null)
     .join(' ')
 
   return (
     <form
-      className="surface-well mt-5 p-4"
+      className="mt-4 space-y-4"
       onSubmit={(event) => {
         void handleSubmit(event)
       }}
     >
-      <h3 className="text-[13px] font-semibold">{flow.heading}</h3>
-      <ol className="mt-3 list-decimal space-y-4 pl-5 text-[13px]">
-        <li>
-          <label htmlFor={nameId} className="block font-medium">
+      {isReauth ? (
+        <div className="surface-well-item flex items-center justify-between gap-3 px-3.5 py-2.5 text-[13px]">
+          <span className="text-ink-muted">Account</span>
+          <span className="font-mono font-semibold text-ink">
+            {initialAccountId}
+          </span>
+        </div>
+      ) : (
+        <div>
+          <label htmlFor={nameId} className="block text-[13px] font-medium">
             Nickname
           </label>
           <Input
             id={nameId}
             type="text"
             name="accountName"
+            placeholder="e.g. work or personal"
             value={name}
             maxLength={ACCOUNT_ID_MAX_LENGTH}
             autoComplete="off"
@@ -122,204 +139,188 @@ export default function AddAccountForm({
                 setValidation(null)
               }
             }}
-            className="mt-1 max-w-md"
+            className="mt-1.5"
           />
-          <p id={rulesId} className="mt-1.5 text-ink-muted">
-            The nickname becomes the account&apos;s id. Use letters, digits,{' '}
-            <code className="font-mono">-</code> and{' '}
-            <code className="font-mono">_</code>, at most{' '}
-            {ACCOUNT_ID_MAX_LENGTH} characters.
+          <p id={rulesId} className="mt-1.5 text-xs text-ink-muted">
+            Letters, digits, <code className="font-mono">-</code> and{' '}
+            <code className="font-mono">_</code> (max {ACCOUNT_ID_MAX_LENGTH}).
+            Used as the account ID.
           </p>
-        </li>
-        {flow.steps.map((step, index) => (
-          <li key={index} className="text-ink-muted">
-            {step}
-          </li>
-        ))}
-        <li>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" disabled={disabled} variant="primary">
-              {flow.submitLabel}
-            </Button>
-            {provider.id === CODEX_PROVIDER_ID && (
-              <Button
-                type="button"
-                disabled={disabled}
-                variant="secondary"
-                onClick={() => {
-                  void add('oauth', { deviceAuth: true })
-                }}
-              >
-                Sign in with device code
-              </Button>
-            )}
-          </div>
-          <p id={explanationId} className="mt-1.5 text-ink-muted">
-            {flow.submitHint}
-          </p>
-          {provider.id === CODEX_PROVIDER_ID && (
-            <p className="mt-1.5 text-ink-muted">
-              Can&apos;t complete browser callback? Sign in with a one-time
-              device code at{' '}
-              <code className="font-mono">auth.openai.com/codex/device</code>{' '}
-              instead.
-            </p>
-          )}
-        </li>
-      </ol>
-      {apiKeyEnv !== null && (
-        <div className="mt-6">
-          <h3 className="text-[13px] font-semibold">Import API key</h3>
-          <ol
-            className="mt-3 list-decimal space-y-4 pl-5 text-[13px]"
-            start={flow.steps.length + 2}
-          >
-            <li className="text-ink-muted">
-              Start or restart this application with{' '}
-              <code className="font-mono">{apiKeyEnv}</code> set in the native
-              parent process. Restart again with a different source key before
-              importing another account.
-            </li>
-            <li>
-              <Button
-                disabled={disabled}
-                variant="secondary"
-                onClick={() => {
-                  void add('api-key')
-                }}
-              >
-                Import API key for {provider.displayName}
-              </Button>
-              <p id={importExplanationId} className="mt-1.5 text-ink-muted">
-                This copies the parent-process key into CredentialStore. The key
-                is never typed into or returned to this webview.
-              </p>
-            </li>
-          </ol>
         </div>
       )}
-      {provider.id === COPILOT_PROVIDER_ID && (
-        <div className="mt-6">
-          <h3 className="text-[13px] font-semibold">Import GitHub token</h3>
-          <ol
-            className="mt-3 list-decimal space-y-4 pl-5 text-[13px]"
-            start={flow.steps.length + 2}
-          >
-            <li className="text-ink-muted">
-              Start or restart this application with{' '}
-              {COPILOT_TOKEN_ENV.map((envName, index) => (
-                <Fragment key={envName}>
-                  {index > 0 &&
-                    (index === COPILOT_TOKEN_ENV.length - 1 ? ' or ' : ', ')}
-                  <code className="font-mono">{envName}</code>
-                </Fragment>
-              ))}{' '}
-              set to that account&apos;s GitHub token in the native parent
-              process (the first one set is used). Restart again with a
-              different token before importing another account.
-            </li>
-            <li>
-              <Button
-                disabled={disabled}
-                variant="secondary"
-                onClick={() => {
-                  void add('api-key')
-                }}
-              >
-                Import GitHub token for {provider.displayName}
-              </Button>
-              <p id={importExplanationId} className="mt-1.5 text-ink-muted">
-                The token is copied into CredentialStore and used only for this
-                account&apos;s launches and live Copilot quota. It is never
-                typed into or returned to this window.
-              </p>
-            </li>
-          </ol>
-        </div>
-      )}
+
       {validation !== null && (
-        <p id={errorId} className="mt-3 text-[13px] text-danger" role="alert">
+        <p id={errorId} className="text-[13px] text-danger" role="alert">
           {validation}
         </p>
       )}
-      {cliLoginCommand !== null && (
-        <div className="surface-well-item mt-5 px-3 py-2.5 text-xs text-ink-muted">
-          <p className="font-medium text-ink">Prefer CLI sign-in?</p>
-          <p className="mt-1">
-            Run <code className="font-mono text-ink">{cliLoginCommand}</code> in
-            your terminal (or{' '}
-            <code className="font-mono text-ink">
-              {macosGuestCliCommand(cliLoginCommand)}
-            </code>{' '}
-            from your macOS host to authenticate inside the Lima guest VM).{' '}
-            {CLI_LOGIN_DISCLOSURE}
-          </p>
-        </div>
+
+      <p className="text-[13px] text-ink-muted">
+        {isReauth
+          ? isIncomplete
+            ? `Finish signing in to activate this ${provider.displayName} account. Your nickname stays the same.`
+            : `Start a fresh ${provider.displayName} sign-in to refresh credentials. Cancelling leaves your current session intact.`
+          : flow.summary}
+      </p>
+
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button type="submit" disabled={disabled} variant="primary">
+          {isReauth ? 'Sign in in browser' : flow.submitLabel}
+        </Button>
+        {provider.id === CODEX_PROVIDER_ID && (
+          <Button
+            type="button"
+            disabled={disabled}
+            variant="secondary"
+            onClick={() => {
+              void add('oauth', { deviceAuth: true })
+            }}
+          >
+            Sign in with device code
+          </Button>
+        )}
+      </div>
+
+      {provider.id === CODEX_PROVIDER_ID && (
+        <p className="text-xs text-ink-muted">
+          Can&apos;t complete the browser callback? Use a one-time device code
+          at <code className="font-mono">auth.openai.com/codex/device</code>.
+        </p>
+      )}
+
+      {hasOtherOptions && (
+        <details className="surface-well-item px-3.5 py-2.5 text-[13px]">
+          <summary className="cursor-pointer font-medium text-ink select-none">
+            Other sign-in options
+          </summary>
+          <div className="mt-3 space-y-4 border-t border-border-subtle pt-3">
+            {apiKeyEnv !== null && (
+              <div className="space-y-2">
+                <h3 className="text-[13px] font-semibold">Import API key</h3>
+                <p className="text-xs text-ink-muted">
+                  Start or restart this application with{' '}
+                  <code className="font-mono">{apiKeyEnv}</code> set in the
+                  native parent process. Restart again with a different source
+                  key before importing another account.
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={disabled}
+                  variant="secondary"
+                  onClick={() => {
+                    void add('api-key')
+                  }}
+                >
+                  Import API key for {provider.displayName}
+                </Button>
+                <p className="text-xs text-ink-muted">
+                  Copies the parent-process key into CredentialStore. The key is
+                  never typed into or returned to this webview.
+                </p>
+              </div>
+            )}
+            {showCopilotTokenImport && (
+              <div className="space-y-2">
+                <h3 className="text-[13px] font-semibold">
+                  Import GitHub token
+                </h3>
+                <p className="text-xs text-ink-muted">
+                  Start or restart this application with{' '}
+                  {COPILOT_TOKEN_ENV.map((envName, index) => (
+                    <Fragment key={envName}>
+                      {index > 0 &&
+                        (index === COPILOT_TOKEN_ENV.length - 1
+                          ? ' or '
+                          : ', ')}
+                      <code className="font-mono">{envName}</code>
+                    </Fragment>
+                  ))}{' '}
+                  set in the native parent process (first set wins).
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={disabled}
+                  variant="secondary"
+                  onClick={() => {
+                    void add('api-key')
+                  }}
+                >
+                  Import GitHub token for {provider.displayName}
+                </Button>
+                <p className="text-xs text-ink-muted">
+                  Copied into CredentialStore for this account&apos;s launches
+                  and live Copilot quota. Never typed into or returned to this
+                  window.
+                </p>
+              </div>
+            )}
+            {cliLoginCommand !== null && (
+              <div className="space-y-1 text-xs text-ink-muted">
+                <p className="font-medium text-ink">Prefer CLI sign-in?</p>
+                <p>
+                  Run{' '}
+                  <code className="font-mono text-ink">{cliLoginCommand}</code>{' '}
+                  in your terminal (or{' '}
+                  <code className="font-mono text-ink">
+                    {macosGuestCliCommand(cliLoginCommand)}
+                  </code>{' '}
+                  from your macOS host to authenticate inside the Lima guest
+                  VM). {CLI_LOGIN_DISCLOSURE}
+                </p>
+              </div>
+            )}
+          </div>
+        </details>
       )}
     </form>
   )
 }
 
 function addFlow(provider: ProviderDescriptor): {
-  heading: string
-  steps: ReactNode[]
+  summary: ReactNode
   submitLabel: string
-  submitHint: ReactNode
 } {
   if (provider.id === 'antigravity-cli') {
     return {
-      heading: `Sign in to ${provider.displayName}`,
-      steps: [
+      summary: (
         <>
-          Your browser opens automatically to complete{' '}
-          <code className="font-mono">agy login</code>. Each nickname gets its
-          own isolated Antigravity home, so you can register several Google
+          Opens your browser for <code className="font-mono">agy login</code> in
+          an isolated Antigravity home so you can register multiple Google
           accounts.
-        </>,
-      ],
+        </>
+      ),
       submitLabel: `Sign in to ${provider.displayName}`,
-      submitHint:
-        'Registered accounts are ranked by verified usage and reset timing. This window never takes a password or token.',
     }
   }
   if (provider.id === COPILOT_PROVIDER_ID) {
     return {
-      heading: `Sign in to ${provider.displayName}`,
-      steps: [
+      summary: (
         <>
-          Clicking Sign in opens{' '}
-          <code className="font-mono">github.com/login/device</code> in your
-          browser and displays a one-time verification code right here. Enter
-          that code in GitHub to finish signing in.
-        </>,
-      ],
+          Opens <code className="font-mono">github.com/login/device</code> in
+          your browser and shows a one-time verification code here.
+        </>
+      ),
       submitLabel: `Sign in to ${provider.displayName}`,
-      submitHint:
-        'Registered accounts are ranked by live Copilot quota and reset timing. This window never takes a password or token.',
     }
   }
   if (provider.id === 'vibe-cli') {
     return {
-      heading: `Sign in to ${provider.displayName}`,
-      steps: [
+      summary: (
         <>
-          Finish <code className="font-mono">vibe --setup</code> in the browser
-          or terminal that opens. Each nickname gets its own isolated Vibe home,
-          so you can register several Mistral accounts.
-        </>,
-      ],
+          Completes <code className="font-mono">vibe --setup</code> in an
+          isolated Vibe home so you can register multiple Mistral accounts.
+        </>
+      ),
       submitLabel: `Sign in to ${provider.displayName}`,
-      submitHint:
-        'Registered accounts are ranked by verified usage and reset timing. This window never takes a password or token.',
     }
   }
 
   return {
-    heading: `Sign in to ${provider.displayName}`,
-    steps: [],
+    summary:
+      'Opens your browser to sign in with the provider. This window tracks progress and never takes a password or token.',
     submitLabel: `Sign in to ${provider.displayName}`,
-    submitHint:
-      'Opens your browser automatically to complete sign-in with the provider. This window tracks progress and never takes a password or token.',
   }
 }
 

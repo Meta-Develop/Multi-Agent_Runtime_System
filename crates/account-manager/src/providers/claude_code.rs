@@ -63,6 +63,8 @@ use super::{
     ProviderAdapter,
 };
 use crate::account_authority::StoredAccountRegistry;
+#[cfg(any(target_os = "macos", test))]
+use crate::backup::BackupId;
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -104,6 +106,10 @@ type ClaudeAmbientLiveSnapshot = ([u8; 32], Option<Vec<u8>>);
 /// the runner.
 type QuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
 
+/// Hermetic seam for reading Keychain-backed Claude OAuth credentials JSON
+/// bytes when `<dir>/.credentials.json` is absent.
+type KeychainCredentialsReader = fn(&Path, bool) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
 const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -129,6 +135,10 @@ pub struct ClaudeCodeAdapter {
     /// Override for the live `/api/oauth/usage` probe. `None` means use the
     /// real HTTPS probe, except when `home` is injected (then no probe runs).
     quota_runner: Option<QuotaRunner>,
+    /// Override for reading Keychain-backed Claude OAuth credentials when
+    /// `.credentials.json` is absent. `None` consults macOS Keychain only in
+    /// non-hermetic (`home.is_none()`) macOS builds.
+    keychain_credentials_reader: Option<KeychainCredentialsReader>,
     #[cfg(test)]
     fault: SwitchFault,
     #[cfg(test)]
@@ -172,6 +182,13 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    /// Drive Keychain credential reads with a stub in hermetic tests.
+    #[doc(hidden)]
+    pub fn with_keychain_credentials_reader(mut self, reader: KeychainCredentialsReader) -> Self {
+        self.keychain_credentials_reader = Some(reader);
+        self
+    }
+
     /// Clone adapter configuration for a background login task.
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
@@ -180,6 +197,7 @@ impl ClaudeCodeAdapter {
             injected_tool_running: self.injected_tool_running,
             login_runner: self.login_runner,
             quota_runner: self.quota_runner,
+            keychain_credentials_reader: self.keychain_credentials_reader,
             #[cfg(test)]
             fault: self.fault,
             #[cfg(test)]
@@ -238,6 +256,100 @@ impl ClaudeCodeAdapter {
         ))
     }
 
+    fn validate_reauth_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() {
+            return Err(Error::UnknownProvider(account.provider_id.clone()));
+        }
+        if !account_id_is_safe(&account.id) {
+            return Err(self
+                .config_read("stored account metadata does not match the Claude Code lifecycle"));
+        }
+        if account.id == ON_DISK_ACCOUNT_ID {
+            return Err(self
+                .config_read("account id is reserved for the live on-disk Claude Code identity"));
+        }
+        if account.state == StoredAccountState::Deleting {
+            return Err(self.config_read(
+                "cannot re-authenticate a Claude Code account that is being deleted",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Err(self.config_read("Claude Code OAuth login requires an OAuth account"));
+        }
+        Ok(())
+    }
+
+    fn read_keychain_credentials(
+        &self,
+        dir: &Path,
+        is_default_live_dir: bool,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(reader) = self.keychain_credentials_reader {
+            return reader(dir, is_default_live_dir);
+        }
+        if self.home.is_some() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            claude_switch::read_macos_keychain_credentials(dir, is_default_live_dir)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dir, is_default_live_dir);
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn has_oauth_material(&self, home: &Path) -> bool {
+        if home.join(".credentials.json").is_file() {
+            return true;
+        }
+        matches!(
+            self.read_keychain_credentials(home, false),
+            Ok(Some(bytes)) if !bytes.is_empty()
+        )
+    }
+
+    fn load_stored_pair(&self, dir: &Path) -> Result<Option<claude_switch::StoredPair>> {
+        let dir_meta = match fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", dir.display(), error.kind())));
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(self.config_read(format!("{} is not a regular directory", dir.display())));
+        }
+        let paths = claude_switch::stored_paths(dir);
+        let identity =
+            match claude_switch::read_optional_regular_object(&paths.identity, self.id())? {
+                Some(object) => object,
+                None => return Ok(None),
+            };
+        let credentials =
+            match claude_switch::read_optional_regular_object(&paths.credentials, self.id())? {
+                Some(object) => object,
+                None => match self.read_keychain_credentials(dir, false)? {
+                    Some(bytes) => {
+                        claude_switch::parse_object_bytes(&bytes, &paths.credentials, self.id())?
+                    }
+                    None => return Ok(None),
+                },
+            };
+        claude_switch::stored_pair_from_objects(
+            &credentials,
+            &identity,
+            &paths.credentials,
+            &paths.identity,
+            self.id(),
+        )
+        .map(Some)
+    }
+
     /// Prepare an isolated `CLAUDE_CONFIG_DIR` for a pending OAuth account.
     pub(crate) fn prepare_pending_oauth_home(
         &self,
@@ -263,6 +375,21 @@ impl ClaudeCodeAdapter {
             }
         };
         Ok(PreparedPendingOAuthHome { path: home, plan })
+    }
+
+    /// Prepare an existing (or absent) managed `CLAUDE_CONFIG_DIR` for in-place
+    /// re-authentication, always running fresh interactive OAuth.
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_reauth_oauth_account(account)?;
+        let home = self.managed_oauth_home(account)?;
+        self.prepare_managed_dir_for_reauth(&home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
     }
 
     /// Run `claude auth login` for a prepared isolated config directory.
@@ -668,6 +795,103 @@ fn write_reason(error: Error) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct KeychainSwitchContext<'a> {
+    store: &'a BackupStore,
+    backup: &'a BackupId,
+    journal: &'a Path,
+    provider_id: &'a str,
+    paths: &'a claude_switch::LivePaths,
+    prior_kc: Option<Zeroizing<Vec<u8>>>,
+    next_kc: &'a Map<String, Value>,
+    next_credentials_if_file_exists: Option<&'a Map<String, Value>>,
+    next_identity: &'a Map<String, Value>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn activate_keychain_switch_with<W, D, C>(
+    ctx: KeychainSwitchContext<'_>,
+    mut write_kc_bytes: W,
+    mut delete_kc: D,
+    clear_journal_fn: C,
+) -> Result<()>
+where
+    W: FnMut(&[u8]) -> Result<()>,
+    D: FnMut() -> Result<()>,
+    C: FnOnce(&Path, &str) -> Result<()>,
+{
+    let next_kc_bytes = match serde_json::to_vec(&Value::Object(ctx.next_kc.clone())) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            return Err(claude_switch::abort_switch(
+                ctx.store,
+                ctx.backup,
+                ctx.journal,
+                ctx.provider_id,
+                "macOS Keychain credentials could not be serialized",
+            ));
+        }
+    };
+    if let Err(error) = write_kc_bytes(&next_kc_bytes) {
+        return Err(claude_switch::abort_switch(
+            ctx.store,
+            ctx.backup,
+            ctx.journal,
+            ctx.provider_id,
+            write_reason(error),
+        ));
+    }
+    let mut rollback_kc_and_fail = |reason: String| {
+        match &ctx.prior_kc {
+            Some(prior_bytes) => {
+                let _ = write_kc_bytes(prior_bytes);
+            }
+            None => {
+                let _ = delete_kc();
+            }
+        }
+        Err(claude_switch::abort_switch(
+            ctx.store,
+            ctx.backup,
+            ctx.journal,
+            ctx.provider_id,
+            reason,
+        ))
+    };
+    if let Some(next_credentials) = ctx.next_credentials_if_file_exists {
+        if let Err(error) = claude_switch::write_json_object(
+            &ctx.paths.credentials,
+            next_credentials,
+            ctx.provider_id,
+        ) {
+            return rollback_kc_and_fail(write_reason(error));
+        }
+    }
+    if let Err(error) =
+        claude_switch::write_json_object(&ctx.paths.identity, ctx.next_identity, ctx.provider_id)
+    {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    if let Some(next_credentials) = ctx.next_credentials_if_file_exists {
+        if let Err(error) = claude_switch::verify_json_object(
+            &ctx.paths.credentials,
+            next_credentials,
+            ctx.provider_id,
+        ) {
+            return rollback_kc_and_fail(write_reason(error));
+        }
+    }
+    if let Err(error) =
+        claude_switch::verify_json_object(&ctx.paths.identity, ctx.next_identity, ctx.provider_id)
+    {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    if let Err(error) = clear_journal_fn(ctx.journal, ctx.provider_id) {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    Ok(())
+}
+
 fn leftover_managed_path(dir: &Path) -> PathBuf {
     let mut current = dir.to_path_buf();
     for _ in 0..32 {
@@ -748,8 +972,14 @@ impl ClaudeCodeAdapter {
         };
         let paths = claude_switch::live_paths(&home);
         let cred_bytes = match fs::read(&paths.credentials) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return LiveSlot::Absent,
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match self.read_keychain_credentials(&home.join(".claude"), true) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return LiveSlot::Absent,
+                    Err(error) => return LiveSlot::Damaged(error),
+                }
+            }
             Err(error) => {
                 return LiveSlot::Damaged(self.config_read(format!(
                     "{} ({})",
@@ -903,7 +1133,14 @@ impl ClaudeCodeAdapter {
                         }
                         let cred_bytes = observed.files.first().and_then(|bytes| bytes.as_deref());
                         let id_bytes = observed.files.get(1).and_then(|bytes| bytes.as_deref());
-                        match (cred_bytes, id_bytes) {
+                        let keychain_cred = if cred_bytes.is_none() && id_bytes.is_some() {
+                            self.read_keychain_credentials(&dir, false).ok().flatten()
+                        } else {
+                            None
+                        };
+                        let effective_cred =
+                            cred_bytes.or_else(|| keychain_cred.as_deref().map(Vec::as_slice));
+                        match (effective_cred, id_bytes) {
                             (Some(cred), Some(id)) => {
                                 match claude_switch::parse_stored_pair_bytes(
                                     cred,
@@ -1095,6 +1332,41 @@ impl ClaudeCodeAdapter {
         })
     }
 
+    fn prepare_managed_dir_for_reauth(&self, dir: &Path) -> Result<()> {
+        match fs::symlink_metadata(dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(self.config_write(format!(
+                        "{} is not a regular managed account directory",
+                        dir.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(self.config_write(format!("{} ({})", dir.display(), error.kind())));
+            }
+        }
+        if let Some(parent) = dir.parent() {
+            fsx::create_dir_all_private(parent).map_err(|error| {
+                self.config_write(format!("could not create {}: {error}", parent.display()))
+            })?;
+        }
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(dir).map_err(|error| {
+            self.config_write(format!("could not create {}: {error}", dir.display()))
+        })
+    }
+
     fn slot_holds_identity(&self, dir: &Path) -> bool {
         let paths = claude_switch::stored_paths(dir);
         for path in [paths.credentials, paths.identity] {
@@ -1159,28 +1431,54 @@ impl ClaudeCodeAdapter {
 
     fn require_managed_identity(&self, dir: &Path) -> Result<()> {
         let paths = claude_switch::stored_paths(dir);
-        for path in [&paths.credentials, &paths.identity] {
-            let metadata = match fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
+        let identity_meta = match fs::symlink_metadata(&paths.identity) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(self.config_write(format!(
+                    "`claude auth login` finished but {} was not created",
+                    paths.identity.display()
+                )));
+            }
+            Err(error) => {
+                return Err(self.config_write(format!(
+                    "{} ({})",
+                    paths.identity.display(),
+                    error.kind()
+                )));
+            }
+        };
+        if identity_meta.file_type().is_symlink() || !identity_meta.is_file() {
+            return Err(self.config_write(format!(
+                "{} is not a regular file",
+                paths.identity.display()
+            )));
+        }
+        match fs::symlink_metadata(&paths.credentials) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(self.config_write(format!(
+                        "{} is not a regular file",
+                        paths.credentials.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.read_keychain_credentials(dir, false)?.is_none() {
                     return Err(self.config_write(format!(
                         "`claude auth login` finished but {} was not created",
-                        path.display()
+                        paths.credentials.display()
                     )));
                 }
-                Err(error) => {
-                    return Err(self.config_write(format!(
-                        "{} ({})",
-                        path.display(),
-                        error.kind()
-                    )));
-                }
-            };
-            if !metadata.is_file() {
-                return Err(self.config_write(format!("{} is not a regular file", path.display())));
+            }
+            Err(error) => {
+                return Err(self.config_write(format!(
+                    "{} ({})",
+                    paths.credentials.display(),
+                    error.kind()
+                )));
             }
         }
-        claude_switch::load_stored_pair(dir, self.id())?.ok_or_else(|| {
+        self.load_stored_pair(dir)?.ok_or_else(|| {
             self.config_write(format!(
                 "`claude auth login` finished but {} was not a complete stored pair",
                 dir.display()
@@ -1349,6 +1647,7 @@ impl ClaudeCodeAdapter {
     fn live_usage(
         &self,
         config_dir: &Path,
+        is_default_live_dir: bool,
         account_id: &str,
         incarnation: Option<&str>,
         deadline: Option<Instant>,
@@ -1368,7 +1667,12 @@ impl ClaudeCodeAdapter {
             return None;
         }
         let now = OffsetDateTime::now_utc();
-        let token = read_claude_oauth_access_token(config_dir, now)?;
+        let token = read_claude_oauth_access_token(config_dir, now).or_else(|| {
+            let bytes = self
+                .read_keychain_credentials(config_dir, is_default_live_dir)
+                .ok()??;
+            claude_oauth_access_token_from_credentials(&bytes, now)
+        })?;
         let body = match self.quota_runner {
             Some(runner) => {
                 drop(token);
@@ -1418,6 +1722,7 @@ impl ClaudeCodeAdapter {
         }
         Ok(self.live_usage(
             &dir,
+            false,
             &account.id,
             Some(account.account_incarnation.as_str()),
             deadline,
@@ -1456,7 +1761,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                     );
                 }
                 let dir = managed_account_dir(&data_dir, self.id(), &account.id);
-                if claude_switch::load_stored_pair(&dir, self.id())?.is_none() {
+                if self.load_stored_pair(&dir)?.is_none() {
                     return Err(Error::UnknownAccount(account.id.clone()));
                 }
                 Ok(LaunchSpec::new("claude")
@@ -1547,7 +1852,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             return Ok(Vec::new());
         };
         Ok(self
-            .live_usage(&home.join(".claude"), ON_DISK_ACCOUNT_ID, None, None)
+            .live_usage(&home.join(".claude"), true, ON_DISK_ACCOUNT_ID, None, None)
             .map(|(snapshots, _)| snapshots)
             .unwrap_or_default())
     }
@@ -1677,35 +1982,71 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 dir.display()
             )));
         }
-        let files = &[".credentials.json", ".claude.json"];
-        for rel in files {
-            let path = dir.join(rel);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                    return Err(
-                        self.config_read(format!("{} is not a regular file", path.display()))
-                    );
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(self.config_read(format!("{} ({})", path.display(), error.kind())));
-                }
+        let identity_path = dir.join(".claude.json");
+        match fs::symlink_metadata(&identity_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(
+                    self.config_read(format!("{} is not a regular file", identity_path.display()))
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!(
+                    "{} ({})",
+                    identity_path.display(),
+                    error.kind()
+                )));
             }
         }
+        let creds_path = dir.join(".credentials.json");
+        let creds_on_disk = match fs::symlink_metadata(&creds_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(
+                    self.config_read(format!("{} is not a regular file", creds_path.display()))
+                );
+            }
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(self.config_read(format!(
+                    "{} ({})",
+                    creds_path.display(),
+                    error.kind()
+                )));
+            }
+        };
+        let files: &[&str] = if creds_on_disk {
+            &[".credentials.json", ".claude.json"]
+        } else {
+            &[".claude.json"]
+        };
         let Some(before) = observe_legacy_slot_once(&dir, files) else {
             return Ok(None);
         };
-        let (Some(cred_bytes), Some(id_bytes)) = (
-            before.files.first().and_then(|bytes| bytes.as_deref()),
-            before.files.get(1).and_then(|bytes| bytes.as_deref()),
-        ) else {
-            return Ok(None);
+        let id_bytes = if creds_on_disk {
+            let Some(cred_bytes) = before.files.first().and_then(|bytes| bytes.as_deref()) else {
+                return Ok(None);
+            };
+            if !has_usable_claude_oauth_credentials(cred_bytes) {
+                return Ok(None);
+            }
+            let Some(id_bytes) = before.files.get(1).and_then(|bytes| bytes.as_deref()) else {
+                return Ok(None);
+            };
+            id_bytes
+        } else {
+            let Some(kc_bytes) = self.read_keychain_credentials(&dir, false)? else {
+                return Ok(None);
+            };
+            if !has_usable_claude_oauth_credentials(&kc_bytes) {
+                return Ok(None);
+            }
+            let Some(id_bytes) = before.files.first().and_then(|bytes| bytes.as_deref()) else {
+                return Ok(None);
+            };
+            id_bytes
         };
-        if !has_usable_claude_oauth_credentials(cred_bytes) {
-            return Ok(None);
-        }
-        let identity_path = dir.join(".claude.json");
         let identity = claude_switch::parse_object_bytes(id_bytes, &identity_path, self.id())?;
         let plan = self.plan_label_from_identity_object(&identity, &identity_path)?;
         #[cfg(test)]
@@ -1715,11 +2056,16 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let Some(after) = observe_legacy_slot_once(&dir, files) else {
             return Ok(None);
         };
-        let after_usable = after
-            .files
-            .first()
-            .and_then(|bytes| bytes.as_deref())
-            .is_some_and(has_usable_claude_oauth_credentials);
+        let after_usable = if creds_on_disk {
+            after
+                .files
+                .first()
+                .and_then(|bytes| bytes.as_deref())
+                .is_some_and(has_usable_claude_oauth_credentials)
+        } else {
+            self.read_keychain_credentials(&dir, false)?
+                .is_some_and(|bytes| has_usable_claude_oauth_credentials(&bytes))
+        };
         if before.token != after.token || before.files != after.files || !after_usable {
             return Ok(None);
         }
@@ -1794,7 +2140,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             ));
         };
         let dir = managed_account_dir(&data_dir, self.id(), account_id);
-        let stored = match claude_switch::load_stored_pair(&dir, self.id())? {
+        let stored = match self.load_stored_pair(&dir)? {
             Some(pair) => pair,
             None => return Err(Error::UnknownAccount(account_id.to_string())),
         };
@@ -1803,10 +2149,66 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         };
         let paths = claude_switch::live_paths(&home);
         let live = claude_switch::load_live_for_switch(&paths, self.id())?;
-        let next_credentials =
-            claude_switch::apply_member(&live.credentials, OAUTH_KEY, stored.oauth);
         let next_identity =
             claude_switch::apply_member(&live.identity, ACCOUNT_KEY, stored.account);
+        #[cfg(target_os = "macos")]
+        if self.home.is_none() {
+            let live_dir = home.join(".claude");
+            let live_credentials_exists = match fs::symlink_metadata(&paths.credentials) {
+                Ok(_) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(self.config_read(format!(
+                        "{} ({})",
+                        paths.credentials.display(),
+                        error.kind()
+                    )));
+                }
+            };
+            let prior_kc = claude_switch::read_macos_keychain_credentials(&live_dir, true)?;
+            if prior_kc.is_some() || !live_credentials_exists {
+                let existing_kc = match prior_kc.as_deref() {
+                    Some(bytes) => {
+                        claude_switch::parse_object_bytes(bytes, &paths.credentials, self.id())?
+                    }
+                    None => Map::new(),
+                };
+                let next_kc =
+                    claude_switch::apply_member(&existing_kc, OAUTH_KEY, stored.oauth.clone());
+                let next_credentials = live_credentials_exists.then(|| {
+                    claude_switch::apply_member(&live.credentials, OAUTH_KEY, stored.oauth)
+                });
+                let store = self.backup_store()?;
+                let backup = store.snapshot(self.id(), &self.config_paths())?;
+                let journal = claude_switch::journal_path(&data_dir);
+                if let Err(error) = claude_switch::write_journal(&journal, &backup, self.id()) {
+                    let _ = claude_switch::clear_journal(&journal, self.id());
+                    return Err(error);
+                }
+                return activate_keychain_switch_with(
+                    KeychainSwitchContext {
+                        store: &store,
+                        backup: &backup,
+                        journal: &journal,
+                        provider_id: self.id(),
+                        paths: &paths,
+                        prior_kc,
+                        next_kc: &next_kc,
+                        next_credentials_if_file_exists: next_credentials.as_ref(),
+                        next_identity: &next_identity,
+                    },
+                    |bytes| {
+                        claude_switch::write_macos_keychain_credentials_bytes(
+                            &live_dir, true, bytes,
+                        )
+                    },
+                    || claude_switch::delete_macos_keychain_credentials(&live_dir, true),
+                    claude_switch::clear_journal,
+                );
+            }
+        }
+        let next_credentials =
+            claude_switch::apply_member(&live.credentials, OAUTH_KEY, stored.oauth);
 
         let store = self.backup_store()?;
         let backup = store.snapshot(self.id(), &self.config_paths())?;
@@ -4890,5 +5292,230 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "cancel should terminate child promptly"
         );
+    }
+
+    #[test]
+    fn keychain_backed_claude_account_finishes_login_and_lists_complete() {
+        fn stub_keychain_reader(
+            _dir: &Path,
+            is_default_live_dir: bool,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            if is_default_live_dir {
+                return Ok(None);
+            }
+            Ok(Some(Zeroizing::new(
+                br#"{"claudeAiOauth":{"accessToken":"FAKE-keychain-token","expiresAt":1893456000000},"organizationUuid":"org-uuid-1234"}"#
+                    .to_vec(),
+            )))
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&data).expect("mkdir data");
+
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let account = registry
+            .begin_add(
+                "claude-code",
+                "mac-work",
+                "Mac Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let slot_dir = managed_account_dir(&data, "claude-code", "mac-work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        // Only `.claude.json` is written on disk (macOS Claude Code stores OAuth
+        // credentials in Keychain instead of `.credentials.json`).
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"user@example.com"}}"#,
+        )
+        .expect("write .claude.json");
+        assert!(!slot_dir.join(".credentials.json").exists());
+
+        let adapter = ClaudeCodeAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_keychain_credentials_reader(stub_keychain_reader);
+
+        adapter
+            .finish_pending_oauth_login(&slot_dir)
+            .expect("finish login with keychain-backed credentials");
+        assert!(adapter.has_oauth_material(&slot_dir));
+        registry
+            .complete_add("claude-code", "mac-work")
+            .expect("complete");
+
+        let listed = adapter.list_accounts().expect("list accounts");
+        let row = listed
+            .iter()
+            .find(|item| item.id == "mac-work")
+            .expect("keychain-backed managed account listed");
+        assert!(row.is_stored);
+        assert!(!row.is_incomplete);
+        assert_eq!(row.auth_kind, AuthKind::OAuth);
+        assert_eq!(row.masked_identity.as_deref(), Some("****1234"));
+        assert_eq!(
+            row.account_incarnation.as_deref(),
+            Some(account.account_incarnation.as_str())
+        );
+
+        let completed = registry
+            .complete("claude-code", "mac-work")
+            .expect("complete metadata");
+        let spec = adapter
+            .launch_spec(&completed)
+            .expect("launch_spec succeeds for keychain-backed account");
+        assert_eq!(spec.program, Path::new("claude"));
+    }
+
+    #[test]
+    fn keychain_switch_rollback_deletes_new_entry_when_no_prior_entry_existed() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let paths = claude_switch::live_paths(&home);
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        let original_identity = r#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#;
+        fs::write(&paths.identity, original_identity).expect("write identity");
+
+        let store = BackupStore::new(data.join("backups"));
+        let backup = store
+            .snapshot("claude-code", std::slice::from_ref(&paths.identity))
+            .expect("snapshot");
+        let journal = claude_switch::journal_path(&data);
+        claude_switch::write_journal(&journal, &backup, "claude-code").expect("journal");
+
+        let next_kc = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "FAKE-new-token"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let next_identity = serde_json::json!({
+            "oauthAccount": {"emailAddress": "new@example.com"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+
+        let keychain_state: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+        let delete_calls = RefCell::new(0usize);
+        let result = activate_keychain_switch_with(
+            KeychainSwitchContext {
+                store: &store,
+                backup: &backup,
+                journal: &journal,
+                provider_id: "claude-code",
+                paths: &paths,
+                prior_kc: None,
+                next_kc: &next_kc,
+                next_credentials_if_file_exists: None,
+                next_identity: &next_identity,
+            },
+            |bytes| {
+                *keychain_state.borrow_mut() = Some(bytes.to_vec());
+                Ok(())
+            },
+            || {
+                *delete_calls.borrow_mut() += 1;
+                *keychain_state.borrow_mut() = None;
+                Ok(())
+            },
+            |_journal, provider| {
+                Err(claude_switch::config_write(
+                    provider,
+                    "injected clear_journal failure",
+                ))
+            },
+        );
+        assert!(result.is_err(), "clear_journal failure must abort switch");
+        assert_eq!(
+            *delete_calls.borrow(),
+            1,
+            "rollback must delete newly created Keychain entry rather than writing empty JSON"
+        );
+        assert!(
+            keychain_state.borrow().is_none(),
+            "Keychain entry must be absent after rollback"
+        );
+        let restored_identity = fs::read_to_string(&paths.identity).expect("read identity");
+        assert_eq!(restored_identity, original_identity);
+    }
+
+    #[test]
+    fn keychain_switch_rollback_restores_exact_prior_bytes_and_files_on_clear_journal_failure() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let paths = claude_switch::live_paths(&home);
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        let original_identity = r#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#;
+        fs::write(&paths.identity, original_identity).expect("write identity");
+
+        let store = BackupStore::new(data.join("backups"));
+        let backup = store
+            .snapshot("claude-code", std::slice::from_ref(&paths.identity))
+            .expect("snapshot");
+        let journal = claude_switch::journal_path(&data);
+        claude_switch::write_journal(&journal, &backup, "claude-code").expect("journal");
+
+        let prior_raw = br#"{"claudeAiOauth":{"accessToken":"FAKE-prior-token"},"extra":true}"#;
+        let next_kc = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "FAKE-new-token"},
+            "extra": true
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let next_identity = serde_json::json!({
+            "oauthAccount": {"emailAddress": "new@example.com"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+
+        let keychain_state: RefCell<Option<Vec<u8>>> = RefCell::new(Some(prior_raw.to_vec()));
+        let result = activate_keychain_switch_with(
+            KeychainSwitchContext {
+                store: &store,
+                backup: &backup,
+                journal: &journal,
+                provider_id: "claude-code",
+                paths: &paths,
+                prior_kc: Some(Zeroizing::new(prior_raw.to_vec())),
+                next_kc: &next_kc,
+                next_credentials_if_file_exists: None,
+                next_identity: &next_identity,
+            },
+            |bytes| {
+                *keychain_state.borrow_mut() = Some(bytes.to_vec());
+                Ok(())
+            },
+            || {
+                *keychain_state.borrow_mut() = None;
+                Ok(())
+            },
+            |_journal, provider| {
+                Err(claude_switch::config_write(
+                    provider,
+                    "injected clear_journal failure",
+                ))
+            },
+        );
+        assert!(result.is_err(), "clear_journal failure must abort switch");
+        assert_eq!(
+            keychain_state.borrow().as_deref(),
+            Some(prior_raw.as_slice()),
+            "Keychain entry must be restored to exact prior bytes"
+        );
+        let restored_identity = fs::read_to_string(&paths.identity).expect("read identity");
+        assert_eq!(restored_identity, original_identity);
     }
 }

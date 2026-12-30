@@ -245,6 +245,24 @@ impl CursorAdapter {
         Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        validate_managed_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_write(
+                "cannot re-authenticate a Cursor account that is being deleted",
+            ));
+        }
+        let home = self.managed_home(account)?;
+        ensure_private_managed_cursor_home(&self.resolved_data_dir()?, &home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     pub(crate) async fn run_pending_oauth_login(
         &self,
         home: &Path,

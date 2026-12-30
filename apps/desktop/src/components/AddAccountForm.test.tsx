@@ -50,11 +50,10 @@ describe('AddAccountForm multi-account providers', () => {
       <AddAccountForm provider={ANTIGRAVITY} disabled={false} onAdd={onAdd} />,
     )
 
-    expect(
-      screen.getByRole('heading', { name: 'Sign in to Antigravity CLI' }),
-    ).toBeVisible()
     expect(screen.getByText(/isolated Antigravity home/)).toBeVisible()
     expect(screen.queryByText(/Import API key/)).toBeNull()
+
+    await user.click(screen.getByText('Other sign-in options'))
     expect(screen.getByText('agy login --no-browser')).toBeVisible()
 
     await user.type(screen.getByLabelText('Nickname'), 'personal-two')
@@ -64,14 +63,16 @@ describe('AddAccountForm multi-account providers', () => {
     expect(onAdd).toHaveBeenCalledWith('personal-two', 'oauth')
   })
 
-  it('offers OAuth and a parent-process MISTRAL_API_KEY import for Mistral Vibe', async () => {
+  it('offers OAuth and a parent-process MISTRAL_API_KEY import inside Other sign-in options for Mistral Vibe', async () => {
     const user = userEvent.setup()
     const onAdd = vi.fn().mockResolvedValue(true)
     render(<AddAccountForm provider={VIBE} disabled={false} onAdd={onAdd} />)
 
     expect(screen.getByText(/isolated Vibe home/)).toBeVisible()
-    expect(screen.getByText('MISTRAL_API_KEY')).toBeVisible()
     expect(screen.queryByText('GEMINI_API_KEY')).toBeNull()
+
+    await user.click(screen.getByText('Other sign-in options'))
+    expect(screen.getByText('MISTRAL_API_KEY')).toBeVisible()
     expect(screen.getAllByText('vibe --setup')).toHaveLength(2)
 
     await user.type(screen.getByLabelText('Nickname'), 'team')
@@ -115,23 +116,22 @@ describe('AddAccountForm multi-account providers', () => {
     expect(screen.queryByText(/Import API key/)).toBeNull()
   })
 
-  it('offers OAuth device sign-in as primary and parent-process token import as secondary for GitHub Copilot', async () => {
+  it('offers OAuth device sign-in as primary and parent-process token import inside Other sign-in options for GitHub Copilot', async () => {
     const user = userEvent.setup()
     const onAdd = vi.fn().mockResolvedValue(true)
     render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
 
-    expect(
-      screen.getByRole('heading', { name: 'Sign in to GitHub Copilot' }),
-    ).toBeVisible()
     expect(screen.getByText('github.com/login/device')).toBeVisible()
     expect(screen.getByText(/one-time verification code/)).toBeVisible()
+    expect(screen.queryByText(/Import API key/)).toBeNull()
+
+    await user.click(screen.getByText('Other sign-in options'))
     expect(
       screen.getByRole('heading', { name: 'Import GitHub token' }),
     ).toBeVisible()
     expect(screen.getByText('COPILOT_GITHUB_TOKEN')).toBeVisible()
     expect(screen.getByText('GH_TOKEN')).toBeVisible()
     expect(screen.getByText('GITHUB_TOKEN')).toBeVisible()
-    expect(screen.queryByText(/Import API key/)).toBeNull()
     expect(screen.getByText('copilot login')).toBeVisible()
 
     await user.type(screen.getByLabelText('Nickname'), 'personal')
@@ -211,6 +211,38 @@ describe('AddAccountForm multi-account providers', () => {
     )
     expect(onAdd).toHaveBeenLastCalledWith('work', 'oauth', {
       deviceAuth: true,
+    })
+  })
+
+  it('locks the nickname and passes reauthenticate: true in reauthenticate mode', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(
+      <AddAccountForm
+        provider={provider({})}
+        disabled={false}
+        mode="reauthenticate"
+        initialAccountId="existing-work"
+        isIncomplete
+        onAdd={onAdd}
+      />,
+    )
+
+    expect(screen.queryByLabelText('Nickname')).toBeNull()
+    expect(screen.getByText('existing-work')).toBeVisible()
+    expect(screen.queryByText('Other sign-in options')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Sign in in browser' }))
+    expect(onAdd).toHaveBeenLastCalledWith('existing-work', 'oauth', {
+      reauthenticate: true,
+    })
+
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in with device code' }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('existing-work', 'oauth', {
+      deviceAuth: true,
+      reauthenticate: true,
     })
   })
 })

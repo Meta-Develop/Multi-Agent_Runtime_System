@@ -414,6 +414,94 @@ impl StoredAccountRegistry {
         Ok((account, lease))
     }
 
+    /// Re-authenticate an existing `Pending` or `Complete` account in place
+    /// under the registry lock, holding a fresh exact-incarnation
+    /// [`super::use_lease::PendingLoginLease`] and running `prepare` before
+    /// committing the updated metadata.
+    ///
+    /// Preserves `is_selected` and preserves `Complete` state so cancelling a
+    /// re-authentication on an already-working account never downgrades it.
+    pub fn begin_reauthenticate_with_lease_and_prepare<R>(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        label: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+        prepare: impl FnOnce(&StoredAccountMetadata) -> Result<R>,
+    ) -> Result<(
+        StoredAccountMetadata,
+        super::use_lease::PendingLoginLease,
+        R,
+    )> {
+        let label_trimmed = label.trim();
+        let validation_label = if label_trimmed.is_empty() {
+            account_id
+        } else {
+            label
+        };
+        validate_metadata_fields(provider_id, account_id, validation_label)?;
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        let index = document
+            .accounts
+            .iter()
+            .position(|account| account.provider_id == provider_id && account.id == account_id)
+            .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+        let existing = document.accounts[index].clone();
+        if existing.state == StoredAccountState::Deleting {
+            return Err(metadata_write_error(
+                provider_id,
+                format!("account `{account_id}` is being deleted and cannot be re-authenticated"),
+            ));
+        }
+        if existing.state == StoredAccountState::Complete
+            && (existing.auth_kind != auth_kind || existing.material != material)
+        {
+            return Err(metadata_write_error(
+                provider_id,
+                format!(
+                    "complete account `{account_id}` cannot change auth kind or material during re-authentication"
+                ),
+            ));
+        }
+        refuse_account_authority_mutations(&self.path, &existing)?;
+
+        let updated = StoredAccountMetadata {
+            id: existing.id.clone(),
+            provider_id: existing.provider_id.clone(),
+            label: if label_trimmed.is_empty() {
+                existing.label.clone()
+            } else {
+                label.to_string()
+            },
+            auth_kind,
+            state: existing.state,
+            material,
+            is_selected: existing.is_selected,
+            account_incarnation: new_account_incarnation(),
+        };
+        let binding = super::use_lease::PendingLoginBinding {
+            provider_id: updated.provider_id.clone(),
+            account_id: updated.id.clone(),
+            account_incarnation: updated.account_incarnation.clone(),
+        };
+        let lease = if existing.state == StoredAccountState::Complete {
+            super::use_lease::PendingLoginLease::acquire_exclusive_while_registry_files_held(
+                &self.path, &binding,
+            )?
+        } else {
+            super::use_lease::PendingLoginLease::acquire_while_registry_files_held(
+                &self.path, &binding,
+            )?
+        };
+        let prepared = prepare(&updated)?;
+        document.accounts[index] = updated.clone();
+        self.write_document(&document)?;
+        Ok((updated, lease, prepared))
+    }
+
     /// Atomically verify one pending account's exact incarnation and lifecycle
     /// binding under the registry lock, run `commit_material` before marking the
     /// row complete, and persist `Complete`.
@@ -608,6 +696,59 @@ impl StoredAccountRegistry {
                     provider_id,
                     "login completion cannot change account selection",
                 ));
+            }
+            if account.auth_kind != auth_kind || account.material != material {
+                return Err(metadata_write_error(
+                    provider_id,
+                    "stored account metadata does not match the login attempt",
+                ));
+            }
+            account.state = StoredAccountState::Complete;
+            Ok(())
+        })
+    }
+
+    /// Atomically complete a login or in-place re-authentication when the
+    /// account's incarnation and lifecycle binding still match.
+    ///
+    /// Promotes `Pending -> Complete` (preserving unselected) and preserves
+    /// `Complete -> Complete` (preserving `is_selected` for re-authenticated
+    /// accounts).
+    pub fn complete_login_if_incarnation_matches(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+    ) -> Result<()> {
+        self.with_locked_mut(|document| {
+            let account = document
+                .accounts
+                .iter_mut()
+                .find(|account| account.provider_id == provider_id && account.id == account_id)
+                .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+            if account.account_incarnation != expected_incarnation {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+            match account.state {
+                StoredAccountState::Pending => {
+                    if account.is_selected {
+                        return Err(metadata_write_error(
+                            provider_id,
+                            "login completion cannot change account selection",
+                        ));
+                    }
+                }
+                StoredAccountState::Complete => {}
+                StoredAccountState::Deleting => {
+                    return Err(metadata_write_error(
+                        provider_id,
+                        format!("account `{account_id}` is being deleted"),
+                    ));
+                }
             }
             if account.auth_kind != auth_kind || account.material != material {
                 return Err(metadata_write_error(

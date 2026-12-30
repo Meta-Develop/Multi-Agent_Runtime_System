@@ -575,6 +575,9 @@ impl AuthorityClient {
         if request.device_auth {
             payload.insert("deviceAuth".to_string(), json!(true));
         }
+        if request.reauthenticate {
+            payload.insert("reauthenticate".to_string(), json!(true));
+        }
         let response = self.exchange(Value::Object(payload))?;
         let result = wire_result(response, "login.start")?;
         decode_login_ipc_status(result, "login.start")
@@ -2315,6 +2318,7 @@ mod tests {
                         auth_kind: AuthKind::OAuth,
                         idempotency_key: "test-request".into(),
                         device_auth: false,
+                        reauthenticate: false,
                     })
                     .unwrap();
                 assert_eq!(
@@ -2366,6 +2370,7 @@ mod tests {
                         auth_kind: AuthKind::OAuth,
                         idempotency_key: "test-claude-auto".into(),
                         device_auth: false,
+                        reauthenticate: false,
                     })
                     .unwrap();
                 assert!(status.authorization.is_none());
@@ -2415,12 +2420,54 @@ mod tests {
                         auth_kind: AuthKind::OAuth,
                         idempotency_key: "test-codex-device".into(),
                         device_auth: true,
+                        reauthenticate: false,
                     })
                     .unwrap();
                 assert_eq!(
                     serde_json::to_value(status.authorization.as_ref().unwrap()).unwrap(),
                     expected_authorization
                 );
+                server.join().unwrap();
+            }
+
+            // Re-authentication forwards reauthenticate: true over the authority protocol.
+            {
+                let (_guard, root) = private_tempdir();
+                let socket = root.join("authority.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let client = AuthorityClient::connect(&socket).unwrap();
+                let binding = json!({"providerId":"claude-code","accountId":"work","accountIncarnation":"a".repeat(32)});
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_nonblocking(false).unwrap();
+                    let deadline = std::time::Instant::now() + REQUEST_IO_DEADLINE;
+                    apply_io_deadline(&stream, deadline).unwrap();
+                    let request = read_framed(&mut stream, MAX_REQUEST_BYTES, deadline).unwrap();
+                    crate::account_authority::decode_request(&request)
+                        .expect("strict protocol accepts reauthenticate");
+                    let request: Value = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(request["reauthenticate"], true);
+                    let result = json!({"handle":"test-handle", "binding":binding, "state":"waiting-for-user"});
+                    let response =
+                        AuthorityResponse::result(request["requestId"].as_str().unwrap(), result);
+                    write_framed(
+                        &mut stream,
+                        &serde_json::to_vec(&response).unwrap(),
+                        deadline,
+                    )
+                    .unwrap();
+                });
+                let _status = client
+                    .login_start(LoginStartRequest {
+                        provider_id: "claude-code".into(),
+                        account_id: "work".into(),
+                        label: "Work".into(),
+                        auth_kind: AuthKind::OAuth,
+                        idempotency_key: "test-claude-reauth".into(),
+                        device_auth: false,
+                        reauthenticate: true,
+                    })
+                    .unwrap();
                 server.join().unwrap();
             }
         }
