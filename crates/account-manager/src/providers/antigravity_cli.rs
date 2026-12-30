@@ -662,7 +662,7 @@ pub fn parse_antigravity_models_observation(
         }
     } else {
         for raw_line in cleaned.lines() {
-            let line = raw_line.trim();
+            let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
             if line.is_empty()
                 || line.starts_with("Available")
                 || line.starts_with("MODEL")
@@ -920,7 +920,7 @@ fn parse_usage_json(trimmed: &str) -> Option<Vec<UsageGroup>> {
 fn parse_usage_text(cleaned: &str) -> Vec<UsageGroup> {
     let mut groups: Vec<UsageGroup> = Vec::new();
     for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
         if line.is_empty() || line.starts_with("---") || line.starts_with("===") {
             continue;
         }

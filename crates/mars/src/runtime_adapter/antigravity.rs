@@ -299,7 +299,7 @@ pub fn parse_antigravity_model_catalog(
         }
     } else {
         for raw_line in cleaned.lines() {
-            let line = raw_line.trim();
+            let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
             if line.is_empty()
                 || line.starts_with("Available")
                 || line.starts_with("MODEL")
@@ -783,7 +783,7 @@ fn parse_antigravity_usage_json(trimmed: &str) -> Result<Vec<AntigravityQuotaGro
 fn parse_antigravity_usage_text(cleaned: &str) -> Vec<AntigravityQuotaGroup> {
     let mut groups: Vec<AntigravityQuotaGroup> = Vec::new();
     for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
         if line.is_empty() || line.starts_with("---") || line.starts_with("===") {
             continue;
         }
@@ -2534,6 +2534,23 @@ mod tests {
             Some(1_797_889_999_000),
         )?;
         assert_eq!(discovered, parsed);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_parsers_handle_carriage_return_spinner_prefixes() -> Result<()> {
+        let spinner_models = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\ngemini-4-neon-medium  Gemini Neon (Medium)\n";
+        let parsed = parse_antigravity_model_catalog(spinner_models.as_bytes(), 1_797_889_999_000)?;
+        assert_eq!(
+            parsed.slugs().collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high", "gemini-4-neon-medium"]
+        );
+
+        let spinner_usage = "\r⠋ Fetching usage...\r⠙ Fetching usage...\rGemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\nGemini Models\tFive Hour Limit Remaining\t91%\t2026-12-27T17:31:31Z\n";
+        let now = parse_rfc3339_unix_seconds("2026-12-27T13:22:00Z").expect("valid timestamp");
+        let usage = parse_antigravity_usage(spinner_usage.as_bytes(), (now as u64) * 1_000)?;
+        let summary = usage.gemini_group_summary_at(now).expect("gemini summary");
+        assert_eq!(summary.remaining_basis_points, 3_600);
         Ok(())
     }
 

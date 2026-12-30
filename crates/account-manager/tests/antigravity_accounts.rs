@@ -21,10 +21,8 @@ use coding_agent_manager_lib::model::{
 #[cfg(unix)]
 use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
 use coding_agent_manager_lib::paths::stored_accounts_path;
-#[cfg(unix)]
-use coding_agent_manager_lib::providers::antigravity_cli::parse_antigravity_models_observation;
 use coding_agent_manager_lib::providers::antigravity_cli::{
-    parse_antigravity_usage_snapshots, AntigravityCliAdapter,
+    parse_antigravity_models_observation, parse_antigravity_usage_snapshots, AntigravityCliAdapter,
 };
 #[cfg(unix)]
 use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
@@ -982,4 +980,32 @@ fn observe_models_for_account_runs_in_isolated_home_and_supports_text_and_json()
     );
     assert!(parse_antigravity_models_observation(b"", CAPTURED).is_none());
     assert!(parse_antigravity_models_observation(b"Not authenticated", CAPTURED).is_none());
+}
+
+#[test]
+fn parsers_handle_carriage_return_spinner_prefixes() {
+    let spinner_models = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\ngemini-4-neon-medium  Gemini Neon (Medium)\n";
+    let observed = parse_antigravity_models_observation(spinner_models.as_bytes(), CAPTURED)
+        .expect("spinner-prefixed models");
+    let model_ids: Vec<&str> = observed
+        .models
+        .iter()
+        .map(|model| model.model_id.as_str())
+        .collect();
+    assert_eq!(
+        model_ids,
+        vec!["gemini-4-neon-high", "gemini-4-neon-medium"]
+    );
+    assert_eq!(
+        observed.models[0].supported_efforts.as_deref(),
+        Some(&["high".to_string()][..])
+    );
+
+    let spinner_usage = "\r⠋ Fetching usage...\r⠙ Fetching usage...\rGemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\n";
+    let snapshots =
+        parse_antigravity_usage_snapshots("work", None, spinner_usage.as_bytes(), CAPTURED)
+            .expect("spinner-prefixed usage");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("weekly"));
+    assert!((snapshots[0].utilization - 0.64).abs() < 1e-4);
 }
