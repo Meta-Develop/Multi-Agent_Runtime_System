@@ -4575,11 +4575,43 @@ impl WorktreeManager {
     /// Inspects authenticated managed worktree registry records and pending
     /// durable operations for candidate agent identifiers without mutating
     /// repository/registry state, recovering pending operations, or deleting
-    /// any worktree.
+    /// any worktree. Waits up to `MANAGED_WORKTREE_REGISTRY_LOCK_TIMEOUT` when
+    /// another concurrent run transiently holds the registry lock.
     pub fn inspect_managed_worktree_conflicts<I, S>(
         &self,
         candidate_agent_ids: I,
     ) -> Result<Vec<ManagedWorktreeConflict>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Ok(self
+            .inspect_managed_worktree_conflicts_inner(candidate_agent_ids, false)?
+            .into_iter()
+            .map(|(conflict, _)| conflict)
+            .collect())
+    }
+
+    /// Read-only conflict inspection that also resolves verified, unleased
+    /// `WorktreeRecord` bindings for `ExistingRegistryBinding` conflicts so
+    /// callers can distinguish legitimately reusable clean/current worktrees
+    /// without mutating registry state.
+    pub(crate) fn inspect_managed_worktree_conflict_records<I, S>(
+        &self,
+        candidate_agent_ids: I,
+    ) -> Result<Vec<(ManagedWorktreeConflict, Option<WorktreeRecord>)>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.inspect_managed_worktree_conflicts_inner(candidate_agent_ids, true)
+    }
+
+    fn inspect_managed_worktree_conflicts_inner<I, S>(
+        &self,
+        candidate_agent_ids: I,
+        resolve_reusable_records: bool,
+    ) -> Result<Vec<(ManagedWorktreeConflict, Option<WorktreeRecord>)>>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -4595,7 +4627,11 @@ impl WorktreeManager {
         let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
             return Ok(Vec::new());
         };
-        let Some(registry) = registry_store.load_existing_read_only()? else {
+        let Some((registry, incarnations)) = registry_store
+            .load_existing_read_only_with_incarnations_with_timeout(
+                MANAGED_WORKTREE_REGISTRY_LOCK_TIMEOUT,
+            )?
+        else {
             return Ok(Vec::new());
         };
         registry_store.state_root.verify()?;
@@ -4605,15 +4641,33 @@ impl WorktreeManager {
         let mut conflicts = Vec::new();
         for name in normalized_candidates {
             if registry.operations.contains_key(&name) {
-                conflicts.push(ManagedWorktreeConflict {
-                    name,
-                    kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
-                });
-            } else if registry.records.contains_key(&name) {
-                conflicts.push(ManagedWorktreeConflict {
-                    name,
-                    kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
-                });
+                conflicts.push((
+                    ManagedWorktreeConflict {
+                        name,
+                        kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+                    },
+                    None,
+                ));
+            } else if let Some(binding) = registry.records.get(&name) {
+                let reusable_record = if resolve_reusable_records {
+                    let active_lease = registry_store
+                        .worktree_has_active_execution_lease_from_incarnations(&incarnations, &name)
+                        .unwrap_or(true);
+                    if active_lease {
+                        None
+                    } else {
+                        verified_worktree_record(&repo, &registry_store.repository, binding).ok()
+                    }
+                } else {
+                    None
+                };
+                conflicts.push((
+                    ManagedWorktreeConflict {
+                        name,
+                        kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+                    },
+                    reusable_record,
+                ));
             }
         }
         Ok(conflicts)
