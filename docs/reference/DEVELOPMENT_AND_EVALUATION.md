@@ -313,15 +313,17 @@ authenticated state integrity, and crash-safe quarantine recovery:
     portable checkout on any mismatch), and writes a stat-populated Git index
     so `git status`, `git diff`, and patch/commit recapture behave identically
     to `git worktree`.
-- **Calibrated `auto` concurrency ceiling:**
-  - `SupervisorConcurrencyPolicy::Auto` uses an entrypoint ceiling of
-    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4, independent of raw
-    CPU core count). It acts strictly as an upper bound (never a fixed
-    minimum): downstream admission preflight composes it via `min(...)` with
-    `provider_inflight_limit` (conservative default 4 unless configured), live
-    quota bounds, measured host RAM/FD/disk guardrails
-    (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
-    breaker.
+- **Measured host-resource `auto` concurrency:**
+  - `SupervisorConcurrencyPolicy::Auto` derives its entrypoint concurrency
+    directly from measured host memory, file-descriptor, and disk headroom
+    (`HostProcessCapacity::supervisor_resources`) with no hardcoded 4/8 ceiling
+    and independent of raw CPU core count. If any of host memory, FD, or disk
+    cannot be measured (and is not explicitly overridden), admission fails
+    closed to `fallback_children` (default `1`). Downstream admission preflight
+    composes the host bound via `min(...)` with explicit plan/CLI limits,
+    `provider_inflight_limit` (unbounded by default unless explicitly
+    configured), live quota bounds, and runtime HTTP 429 / budget backoff plus
+    the swarm-health circuit breaker.
 - **Verification scope vs. measured Criterion baselines:**
   - Deterministic concurrency stress tests exercise 8, 16, and 32 concurrent
     disjoint managed-worktree admission/materialization/lifecycle threads

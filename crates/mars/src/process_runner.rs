@@ -212,12 +212,19 @@ impl HostProcessCapacity {
         let fd_bound = fd_available.map(|available| (available / inputs.fds_per_child).max(1));
         let disk_bound =
             disk_available_mib.map(|available| (available / inputs.disk_per_child_mib).max(1));
-        let resolved_children = [memory_bound, fd_bound, disk_bound]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(inputs.fallback_children)
-            .max(1);
+        // Require all three host resource dimensions (memory, FD, and disk) to be known
+        // before exceeding `fallback_children`. When any dimension is unmeasured (for
+        // example disk-only `statvfs` on platforms without `/proc/meminfo` or
+        // `/proc/self/fd`), fail closed by folding `fallback_children` into the minimum
+        // alongside any known bounds.
+        let resolved_children = match (memory_bound, fd_bound, disk_bound) {
+            (Some(memory), Some(fd), Some(disk)) => memory.min(fd).min(disk),
+            _ => [memory_bound, fd_bound, disk_bound]
+                .into_iter()
+                .flatten()
+                .fold(inputs.fallback_children, usize::min),
+        }
+        .max(1);
         HostResourceCapacity {
             resolved_children,
             memory_available_mib,

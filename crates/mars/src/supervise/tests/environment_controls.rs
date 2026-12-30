@@ -974,6 +974,117 @@ fn concurrency_policy_auto_scales_past_legacy_caps_and_respects_explicit_and_hos
 }
 
 #[test]
+fn concurrency_policy_auto_fails_closed_on_partial_host_measurements_and_scales_when_complete() {
+    let base_inputs = HostResourceInputs {
+        memory_available_mib: None,
+        memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+        fd_available: None,
+        fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+        disk_available_mib: None,
+        disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+        fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+    };
+
+    // Disk-only measured (e.g., macOS statvfs without /proc/meminfo or /proc/self/fd)
+    // must fail closed to fallback_children = 1, never admitting 1953 children.
+    let disk_only_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        None,
+        None,
+        Some(1_000_000),
+    );
+    assert_eq!(disk_only_host.disk_bound, Some(1_953));
+    assert_eq!(SupervisorConcurrencyPolicy::Auto.resolve(disk_only_host), 1);
+    let disk_only_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            disk_only_host,
+            None,
+        )
+        .expect("resolve with disk-only host measurement");
+    assert_eq!(disk_only_admission.entrypoint_bound, 1);
+    assert_eq!(disk_only_admission.host.disk_bound, Some(1_953));
+    assert_eq!(disk_only_admission.host.resolved_bound, 1);
+    assert_eq!(
+        disk_only_admission.resolved_bound, 1,
+        "disk-only measurement must fail closed to fallback_children = 1"
+    );
+
+    // Memory-only, FD-only, and two-of-three partial measurements must all fail closed to 1.
+    for (label, measured_memory, measured_fds, measured_disk) in [
+        ("memory-only", Some(32_768), None, None),
+        ("fd-only", None, Some(4_096), None),
+        ("memory+fd without disk", Some(32_768), Some(4_096), None),
+        (
+            "memory+disk without fd",
+            Some(32_768),
+            None,
+            Some(1_000_000),
+        ),
+        ("fd+disk without memory", None, Some(4_096), Some(1_000_000)),
+    ] {
+        let partial_host = HostProcessCapacity::supervisor_resources_from_measurements(
+            base_inputs,
+            measured_memory,
+            measured_fds,
+            measured_disk,
+        );
+        assert_eq!(
+            SupervisorConcurrencyPolicy::Auto.resolve(partial_host),
+            1,
+            "{label} must fail closed to fallback_children = 1"
+        );
+        let admission =
+            SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+                SupervisorConcurrencyPolicy::Auto,
+                SupervisorAdmissionConfig::default(),
+                SupervisorAdmissionConfig::default(),
+                partial_host,
+                None,
+            )
+            .expect("resolve with partial host measurement");
+        assert_eq!(
+            admission.resolved_bound, 1,
+            "{label} admission must fail closed to fallback_children = 1"
+        );
+    }
+
+    // When all three dimensions are measured, Auto scales freely past 4 and 8 to
+    // min(memory_bound, fd_bound, disk_bound).
+    let complete_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        Some(32_768),
+        Some(2_048),
+        Some(1_000_000),
+    );
+    assert_eq!(complete_host.memory_bound, Some(32));
+    assert_eq!(complete_host.fd_bound, Some(16));
+    assert_eq!(complete_host.disk_bound, Some(1_953));
+    let complete_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            complete_host,
+            None,
+        )
+        .expect("resolve with complete host measurements");
+    assert_eq!(complete_admission.entrypoint_bound, 16);
+    assert_eq!(complete_admission.host.resolved_bound, 16);
+    assert_eq!(complete_admission.provider_inflight_bound, None);
+    assert_eq!(
+        complete_admission.provider_inflight_source,
+        AdmissionInputSource::Unbounded
+    );
+    assert_eq!(
+        complete_admission.resolved_bound, 16,
+        "complete host measurements must scale freely past 4 and 8 to min(memory, fd, disk)"
+    );
+}
+
+#[test]
 fn external_containment_gate_accepts_only_verified_empty_evidence() {
     assert!(
         ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::SystemdUserService)

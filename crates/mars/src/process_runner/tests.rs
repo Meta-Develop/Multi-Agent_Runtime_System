@@ -1293,6 +1293,112 @@ fn supervisor_resource_capacity_uses_the_strictest_explicit_host_bound() {
     assert_eq!(capacity.resolved_children, 5);
 }
 
+#[test]
+fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() {
+    let base_inputs = HostResourceInputs {
+        memory_available_mib: None,
+        memory_per_child_mib: 1_024,
+        fd_available: None,
+        fds_per_child: 128,
+        disk_available_mib: None,
+        disk_per_child_mib: 512,
+        fallback_children: 1,
+    };
+
+    // Disk-only measured (e.g., macOS statvfs without /proc/meminfo or /proc/self/fd)
+    // must fail closed to fallback_children (1), never scaling to 1953.
+    let disk_only = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        None,
+        None,
+        Some(1_000_000),
+    );
+    assert_eq!(disk_only.memory_bound, None);
+    assert_eq!(disk_only.fd_bound, None);
+    assert_eq!(disk_only.disk_bound, Some(1_953));
+    assert_eq!(disk_only.resolved_children, 1);
+
+    // Memory-only measured with FD/disk missing must fail closed to fallback_children (1).
+    let memory_only = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        Some(32_768),
+        None,
+        None,
+    );
+    assert_eq!(memory_only.memory_bound, Some(32));
+    assert_eq!(memory_only.fd_bound, None);
+    assert_eq!(memory_only.disk_bound, None);
+    assert_eq!(memory_only.resolved_children, 1);
+
+    // FD-only measured with memory/disk missing must fail closed to fallback_children (1).
+    let fd_only = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        None,
+        Some(4_096),
+        None,
+    );
+    assert_eq!(fd_only.memory_bound, None);
+    assert_eq!(fd_only.fd_bound, Some(32));
+    assert_eq!(fd_only.disk_bound, None);
+    assert_eq!(fd_only.resolved_children, 1);
+
+    // Any two of three measured with the remaining dimension missing must still fail closed.
+    for (measured_memory, measured_fds, measured_disk) in [
+        (Some(32_768), Some(4_096), None),
+        (Some(32_768), None, Some(1_000_000)),
+        (None, Some(4_096), Some(1_000_000)),
+    ] {
+        let partial = HostProcessCapacity::supervisor_resources_from_measurements(
+            base_inputs,
+            measured_memory,
+            measured_fds,
+            measured_disk,
+        );
+        assert_eq!(
+            partial.resolved_children, 1,
+            "partial measurements ({measured_memory:?}, {measured_fds:?}, {measured_disk:?}) must fail closed to fallback_children"
+        );
+    }
+
+    // When fallback_children > 1, a stricter measured dimension still clamps downward.
+    let clamped_partial = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            fallback_children: 4,
+            ..base_inputs
+        },
+        Some(2_048),
+        None,
+        Some(1_000_000),
+    );
+    assert_eq!(clamped_partial.memory_bound, Some(2));
+    assert_eq!(clamped_partial.fd_bound, None);
+    assert_eq!(clamped_partial.disk_bound, Some(1_953));
+    assert_eq!(clamped_partial.resolved_children, 2);
+}
+
+#[test]
+fn supervisor_resource_capacity_scales_freely_when_all_dimensions_measured() {
+    let capacity = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: None,
+            memory_per_child_mib: 1_024,
+            fd_available: None,
+            fds_per_child: 128,
+            disk_available_mib: None,
+            disk_per_child_mib: 512,
+            fallback_children: 1,
+        },
+        Some(32_768),
+        Some(2_048),
+        Some(1_000_000),
+    );
+
+    assert_eq!(capacity.memory_bound, Some(32));
+    assert_eq!(capacity.fd_bound, Some(16));
+    assert_eq!(capacity.disk_bound, Some(1_953));
+    assert_eq!(capacity.resolved_children, 16);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn containment_slot_bound_tracks_injected_host_capacity_without_a_fixed_ceiling() {
