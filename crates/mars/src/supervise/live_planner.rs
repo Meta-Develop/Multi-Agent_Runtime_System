@@ -575,7 +575,7 @@ fn select_executable_researcher_for_adapter_runtime(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn plan_and_bind_with_runner<'a>(
     request: &impl LivePlannerLaunchRequest<'a>,
     model_selector: &ModelSelector<'_>,
