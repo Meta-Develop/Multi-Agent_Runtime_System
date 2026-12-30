@@ -483,16 +483,41 @@ pub(crate) fn finalize_legacy_retirement<S: SnapshotSpec>(
     let repository = crate::git_repository::discover(repo_path)?;
     let (state_root, _context) =
         crate::repository_state::open_shared_control_for(&repository, false)?;
-    let bytes = BoundedRegularReader::read_direct(&state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
     let authenticator = repository_authenticator_key_only(repo_path)?;
+    if authenticator.state_root().identity() != state_root.identity() {
+        bail!("legacy retirement state root changed before authentication");
+    }
+    finalize_legacy_retirement_with_authenticator::<S>(
+        &authenticator,
+        consumer,
+        file_name,
+        domain,
+        snapshot_identity,
+        snapshot_generation,
+        legacy_fence,
+    )
+}
+
+pub(crate) fn finalize_legacy_retirement_with_authenticator<S: SnapshotSpec>(
+    authenticator: &RepositoryAuthenticator,
+    consumer: &str,
+    file_name: &str,
+    domain: AuthenticationDomain,
+    snapshot_identity: &JournalIdentity,
+    snapshot_generation: u64,
+    legacy_fence: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    legacy_fence()?;
+    let state_root = authenticator.state_root();
+    let bytes = BoundedRegularReader::read_direct(state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
     authenticator.verify_repository_binding(&snapshot_identity.repository)?;
-    let prior = verify_retirement_tombstone(&authenticator, consumer, file_name, domain, &bytes)?;
+    let prior = verify_retirement_tombstone(authenticator, consumer, file_name, domain, &bytes)?;
     if prior.phase == LegacyRetirementPhase::Active {
         if prior.snapshot_identity.as_ref() == Some(snapshot_identity)
             && prior.snapshot_generation == Some(snapshot_generation)
         {
             cleanup_retirement_sidecar::<S>(
-                &authenticator,
+                authenticator,
                 consumer,
                 file_name,
                 domain,
@@ -513,9 +538,9 @@ pub(crate) fn finalize_legacy_retirement<S: SnapshotSpec>(
             bail!("authenticated snapshot identity changed without increasing its generation");
         }
     } else {
-        let consumer_root = open_consumer_retirement_root::<S>(&authenticator)?;
+        let consumer_root = open_consumer_retirement_root::<S>(authenticator)?;
         let intent = read_and_verify_retirement_intent(
-            &authenticator,
+            authenticator,
             &consumer_root,
             consumer,
             file_name,
@@ -534,14 +559,14 @@ pub(crate) fn finalize_legacy_retirement<S: SnapshotSpec>(
         ..prior
     };
     tombstone.mac = authenticator.sign(domain, &legacy_retirement_payload(&tombstone)?)?;
-    write_pretty_fenced(&state_root, file_name, &tombstone, || {
+    write_pretty_fenced(state_root, file_name, &tombstone, || {
         legacy_fence()?;
         authenticator.verify_epoch()
     })?;
     #[cfg(test)]
     run_legacy_retirement_fault(LegacyRetirementFaultPoint::ActiveTombstone)?;
     cleanup_retirement_sidecar::<S>(
-        &authenticator,
+        authenticator,
         consumer,
         file_name,
         domain,
@@ -768,6 +793,11 @@ fn cleanup_retirement_sidecar<S: SnapshotSpec>(
 ) -> Result<()> {
     legacy_fence()?;
     let root = open_consumer_retirement_root::<S>(authenticator)?;
+    if !root.direct_child_exists(RETIREMENT_SIDECAR_FILE)?
+        && !root.direct_child_exists(RETIREMENT_INTENT_FILE)?
+    {
+        return legacy_fence();
+    }
     let root_lock = BoundStateLock::acquire(&root, S::ROOT_LOCK_NAME)?;
     let intent_identity = if root.direct_child_exists(RETIREMENT_INTENT_FILE)? {
         let before = identity_for_path(root.direct_child(RETIREMENT_INTENT_FILE)?)?;

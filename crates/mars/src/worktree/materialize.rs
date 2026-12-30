@@ -487,8 +487,9 @@ fn populate_reflink_worktree_inner(
     rollback.created_metadata_dir = true;
 
     // Write linked worktree Git metadata matching libgit2's `repo.worktree()` layout.
-    // Write `HEAD` last so concurrent `repo.worktrees()` enumerators observe a
-    // complete metadata directory once `HEAD` becomes visible.
+    // Publish each metadata file atomically (temp + rename) and write `HEAD` last
+    // so concurrent `repo.worktrees()` enumerators never observe an empty or
+    // half-written `HEAD`, `gitdir`, or `commondir`.
     let canonical_staging = fs::canonicalize(staging_path).with_context(|| {
         format!(
             "failed to canonicalize staged worktree directory {}",
@@ -501,29 +502,21 @@ fn populate_reflink_worktree_inner(
             metadata_dir.display()
         )
     })?;
-    write_new_private_or_regular_file(&canonical_metadata.join("commondir"), b"../..\n", 0o644)?;
-    write_new_private_or_regular_file(
-        &canonical_metadata.join("locked"),
-        b"initializing\n",
-        0o644,
-    )?;
+    write_new_atomic_file_nofollow(&canonical_metadata, "commondir", b"../..\n", 0o644)?;
+    write_new_atomic_file_nofollow(&canonical_metadata, "locked", b"initializing\n", 0o644)?;
     let mut gitdir_bytes = canonical_staging
         .join(".git")
         .as_os_str()
         .as_bytes()
         .to_vec();
     gitdir_bytes.push(b'\n');
-    write_new_private_or_regular_file(&canonical_metadata.join("gitdir"), &gitdir_bytes, 0o644)?;
+    write_new_atomic_file_nofollow(&canonical_metadata, "gitdir", &gitdir_bytes, 0o644)?;
     let mut dot_git_bytes = b"gitdir: ".to_vec();
     dot_git_bytes.extend_from_slice(canonical_metadata.as_os_str().as_bytes());
     dot_git_bytes.push(b'\n');
-    write_new_private_or_regular_file(&canonical_staging.join(".git"), &dot_git_bytes, 0o644)?;
+    write_new_atomic_file_nofollow(&canonical_staging, ".git", &dot_git_bytes, 0o644)?;
     let head_bytes = format!("ref: refs/heads/{branch_name}\n");
-    write_new_private_or_regular_file(
-        &canonical_metadata.join("HEAD"),
-        head_bytes.as_bytes(),
-        0o644,
-    )?;
+    write_new_atomic_file_nofollow(&canonical_metadata, "HEAD", head_bytes.as_bytes(), 0o644)?;
 
     // Clone all tracked files from the immutable cached base tree via CoW/reflink.
     let mut created_dirs = BTreeSet::<PathBuf>::new();
@@ -1092,6 +1085,44 @@ fn create_relative_dir_chain_nofollow(base: &Path, relative: &Path) -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_new_atomic_file_nofollow(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<()> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let final_path = dir.join(file_name);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".mars-wt-meta.{}.{}.{seq}.tmp",
+        file_name.trim_start_matches('.'),
+        std::process::id()
+    );
+    let temp_path = dir.join(&temp_name);
+    if let Err(error) = write_new_file_with_sync(&temp_path, bytes, mode, false) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::hard_link(&temp_path, &final_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to atomically publish worktree metadata file {}",
+                final_path.display()
+            )
+        });
+    }
+    fs::remove_file(&temp_path).with_context(|| {
+        format!(
+            "failed to remove temporary worktree metadata file {}",
+            temp_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -2044,6 +2075,56 @@ mod tests {
         assert!(
             !tree_dir.exists(),
             "invalidate_cached_base_tree must delete cache once build lock is available"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_new_atomic_file_nofollow_refuses_overwrite_and_cleans_temp_file() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir = temp.path();
+
+        write_new_atomic_file_nofollow(dir, "HEAD", b"ref: refs/heads/original\n", 0o644)
+            .expect("initial atomic publish must succeed");
+        assert_eq!(
+            fs::read_to_string(dir.join("HEAD")).expect("read initial HEAD"),
+            "ref: refs/heads/original\n"
+        );
+        let entries_after_create: Vec<_> = fs::read_dir(dir)
+            .expect("read dir after create")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries_after_create,
+            vec![std::ffi::OsString::from("HEAD")],
+            "successful publish must not leave temporary files behind"
+        );
+
+        let err =
+            write_new_atomic_file_nofollow(dir, "HEAD", b"ref: refs/heads/overwrite\n", 0o644)
+                .expect_err("atomic publish must refuse to overwrite existing target");
+        let is_already_exists = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AlreadyExists)
+        });
+        assert!(
+            is_already_exists,
+            "expected AlreadyExists error from no-replace hard_link, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("HEAD")).expect("read preserved HEAD"),
+            "ref: refs/heads/original\n",
+            "existing target contents must be preserved"
+        );
+        let entries_after_conflict: Vec<_> = fs::read_dir(dir)
+            .expect("read dir after conflict")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries_after_conflict,
+            vec![std::ffi::OsString::from("HEAD")],
+            "failed publish must remove temporary file"
         );
     }
 }
