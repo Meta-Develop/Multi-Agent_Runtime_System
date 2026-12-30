@@ -551,7 +551,12 @@ impl AuthorityClient {
     pub(crate) fn login_start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
         let caller_managed = matches!(
             request.provider_id.as_str(),
-            "gemini-cli" | "codex-cli" | "claude-code" | "grok-cli" | "cursor" | "antigravity-cli"
+            "gemini-cli"
+                | "codex-cli"
+                | "grok-cli"
+                | "cursor"
+                | "antigravity-cli"
+                | "github-copilot"
         );
         let mut payload = json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -2153,7 +2158,7 @@ mod tests {
 
         #[test]
         fn remote_login_requests_owner_browser_and_preserves_bound_authorization() {
-            for provider in ["codex-cli", "cursor", "claude-code", "antigravity-cli"] {
+            for provider in ["codex-cli", "cursor", "antigravity-cli", "github-copilot"] {
                 let (_guard, root) = private_tempdir();
                 let socket = root.join("authority.sock");
                 let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -2164,16 +2169,18 @@ mod tests {
                         "https://cursor.com/loginDeepControl?challenge={}&uuid=01234567-89ab-4cde-8fab-0123456789ab&mode=login&redirectTarget=cli",
                         "A".repeat(43)
                     ),
-                    "claude-code" => {
-                        "https://claude.ai/oauth/authorize?state=test-sentinel".to_string()
-                    }
+                    "github-copilot" => "https://github.com/login/device".to_string(),
                     "antigravity-cli" => {
                         "https://accounts.google.com/o/oauth2/v2/auth?state=test-sentinel"
                             .to_string()
                     }
                     _ => "https://auth.openai.com/authorize?state=test-sentinel".to_string(),
                 };
-                let authorization = json!({"authorizationUrl":url});
+                let authorization = if provider == "github-copilot" {
+                    json!({"authorizationUrl": url, "userCode": "ABCD-1234"})
+                } else {
+                    json!({"authorizationUrl": url})
+                };
                 let expected_binding = binding.clone();
                 let expected_authorization = authorization.clone();
                 let server = thread::spawn(move || {
@@ -2218,6 +2225,48 @@ mod tests {
                     expected_authorization
                 );
                 assert!(!format!("{status:?}").contains("test-sentinel"));
+                server.join().unwrap();
+            }
+
+            // Claude Code uses Automatic mode (omits browserMode) so `claude auth login`
+            // opens its own loopback redirect URL directly without a manual code-paste screen.
+            {
+                let (_guard, root) = private_tempdir();
+                let socket = root.join("authority.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let client = AuthorityClient::connect(&socket).unwrap();
+                let binding = json!({"providerId":"claude-code","accountId":"work","accountIncarnation":"a".repeat(32)});
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_nonblocking(false).unwrap();
+                    let deadline = std::time::Instant::now() + REQUEST_IO_DEADLINE;
+                    apply_io_deadline(&stream, deadline).unwrap();
+                    let request = read_framed(&mut stream, MAX_REQUEST_BYTES, deadline).unwrap();
+                    crate::account_authority::decode_request(&request)
+                        .expect("strict protocol accepts automatic mode");
+                    let request: Value = serde_json::from_slice(&request).unwrap();
+                    assert!(request.get("browserMode").is_none());
+                    assert_eq!(request["providerId"], "claude-code");
+                    let result = json!({"handle":"test-handle", "binding":binding, "state":"waiting-for-user"});
+                    let response =
+                        AuthorityResponse::result(request["requestId"].as_str().unwrap(), result);
+                    write_framed(
+                        &mut stream,
+                        &serde_json::to_vec(&response).unwrap(),
+                        deadline,
+                    )
+                    .unwrap();
+                });
+                let status = client
+                    .login_start(LoginStartRequest {
+                        provider_id: "claude-code".into(),
+                        account_id: "work".into(),
+                        label: "Work".into(),
+                        auth_kind: AuthKind::OAuth,
+                        idempotency_key: "test-claude-auto".into(),
+                    })
+                    .unwrap();
+                assert!(status.authorization.is_none());
                 server.join().unwrap();
             }
         }

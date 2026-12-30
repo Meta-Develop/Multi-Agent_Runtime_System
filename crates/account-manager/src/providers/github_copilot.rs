@@ -52,10 +52,15 @@ use zeroize::Zeroizing;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, ActivationMechanism, LaunchSpec,
-    ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
+    ManagedAccountPlan, OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
 };
 use crate::account_authority::{AuthObservation, CategoryObservation};
 use crate::error::{Error, Result};
+use crate::login::{
+    valid_device_user_code, vendor_authorization_url, ActiveLoginAuthorization, LoginAuthorization,
+    LoginUrlHandoff,
+};
 use crate::model::{
     Account, AuthKind, InstallState, Maturity, ProviderCapability, ProviderDescriptor,
     QuotaSnapshot, QuotaSource, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
@@ -102,6 +107,13 @@ pub type QuotaRunner =
 pub type DeviceFlowRunner =
     Arc<dyn Fn() -> std::result::Result<Zeroizing<String>, String> + Send + Sync>;
 
+/// Injectable device-flow HTTP form-POST transport: `(url, fields) -> response body`.
+pub type DeviceFlowTransport =
+    Arc<dyn Fn(&str, &[(&str, &str)]) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
+
+/// Injectable credential-store factory for hermetic pending-OAuth tests.
+pub type CredentialStoreFactory = Arc<dyn Fn() -> Result<Box<dyn CredentialStore>> + Send + Sync>;
+
 #[derive(Default)]
 pub struct GithubCopilotAdapter {
     /// Injected home directory. `None` means the real user home, which is
@@ -116,7 +128,9 @@ pub struct GithubCopilotAdapter {
     /// Hermetic token standing in for the native process environment.
     token: Option<Vec<u8>>,
     device_flow: Option<DeviceFlowRunner>,
+    device_flow_transport: Option<DeviceFlowTransport>,
     quota_runner: Option<QuotaRunner>,
+    credential_store_factory: Option<CredentialStoreFactory>,
 }
 
 impl std::fmt::Debug for GithubCopilotAdapter {
@@ -172,12 +186,194 @@ impl GithubCopilotAdapter {
         self
     }
 
+    /// Hermetic stand-in for the device-flow HTTPS form-POST transport.
+    #[doc(hidden)]
+    pub fn with_device_flow_transport(mut self, transport: DeviceFlowTransport) -> Self {
+        self.device_flow_transport = Some(transport);
+        self
+    }
+
+    /// Inject the credential store factory used by async pending-OAuth login.
+    #[doc(hidden)]
+    pub fn with_credential_store_factory(mut self, factory: CredentialStoreFactory) -> Self {
+        self.credential_store_factory = Some(factory);
+        self
+    }
+
     /// Inject the usage transport. Without one, a hermetic adapter never
     /// touches the network.
     #[doc(hidden)]
     pub fn with_quota_runner(mut self, runner: QuotaRunner) -> Self {
         self.quota_runner = Some(runner);
         self
+    }
+
+    /// Clone adapter configuration for a background login task.
+    pub(crate) fn clone_for_login_task(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            data_dir: self.data_dir.clone(),
+            working_directory: self.working_directory.clone(),
+            program: self.program.clone(),
+            token: self.token.clone(),
+            device_flow: self.device_flow.clone(),
+            device_flow_transport: self.device_flow_transport.clone(),
+            quota_runner: self.quota_runner.clone(),
+            credential_store_factory: self.credential_store_factory.clone(),
+        }
+    }
+
+    fn open_credential_store(&self) -> Result<Box<dyn CredentialStore>> {
+        if let Some(factory) = &self.credential_store_factory {
+            return factory();
+        }
+        if self.home.is_some() {
+            return Err(Error::CredentialStoreUnavailable(
+                "credential store is unavailable in a hermetic context".to_string(),
+            ));
+        }
+        crate::storage::default_store()
+    }
+
+    fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(config_write(
+                "only an unselected pending GitHub Copilot account can begin OAuth login",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth {
+            return Err(config_write(
+                "GitHub Copilot OAuth login requires an OAuth pending account",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Prepare a pending GitHub Copilot OAuth login (credential-store backed; no vendor home dir).
+    pub(crate) fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_pending_oauth_account(account)?;
+        let store = self.open_credential_store()?;
+        let key = SecretRef::for_account(PROVIDER_ID, &account.id);
+        let plan = match store.get(&key)? {
+            Some(secret) if validate_token_bytes(secret.expose()).is_ok() => {
+                PendingOAuthHomePlan::RecoveredExistingMarker
+            }
+            _ => PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        };
+        Ok(PreparedPendingOAuthHome {
+            path: PathBuf::new(),
+            plan,
+        })
+    }
+
+    /// Verify that a valid OAuth token is stored for the pending account.
+    pub(crate) fn finish_pending_oauth_login(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        let store = self.open_credential_store()?;
+        let key = SecretRef::for_account(PROVIDER_ID, &account.id);
+        let secret = store.get(&key)?.ok_or_else(|| {
+            config_write("GitHub Copilot OAuth login finished without storing a token")
+        })?;
+        validate_token_bytes(secret.expose())
+    }
+
+    /// Whether credential material is already present in the store for this account.
+    pub(crate) fn has_oauth_material(&self, account: &StoredAccountMetadata) -> bool {
+        let Ok(store) = self.open_credential_store() else {
+            return false;
+        };
+        matches!(
+            store.get(&SecretRef::for_account(PROVIDER_ID, &account.id)),
+            Ok(Some(_))
+        )
+    }
+
+    /// Run cancellable GitHub OAuth device flow and persist the token in the credential store.
+    pub(crate) async fn run_pending_oauth_login(
+        &self,
+        account: &StoredAccountMetadata,
+        plan: PendingOAuthHomePlan,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+    ) -> std::result::Result<(), OAuthLoginRunError> {
+        if *cancel.borrow() {
+            return Err(OAuthLoginRunError::Cancelled);
+        }
+        if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
+            return Ok(());
+        }
+        let secret = if let Some(runner) = self
+            .device_flow
+            .clone()
+            .filter(|_| self.device_flow_transport.is_none())
+        {
+            let mut task = tokio::task::spawn_blocking(move || runner());
+            let token = tokio::select! {
+                biased;
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        return Err(OAuthLoginRunError::Cancelled);
+                    }
+                    match task.await {
+                        Ok(Ok(token)) => token,
+                        Ok(Err(message)) => return Err(OAuthLoginRunError::Failed(config_write(message))),
+                        Err(_) => return Err(OAuthLoginRunError::Failed(config_write("GitHub Copilot login task failed"))),
+                    }
+                }
+                result = &mut task => {
+                    match result {
+                        Ok(Ok(token)) => token,
+                        Ok(Err(message)) => return Err(OAuthLoginRunError::Failed(config_write(message))),
+                        Err(_) => return Err(OAuthLoginRunError::Failed(config_write("GitHub Copilot login task failed"))),
+                    }
+                }
+            };
+            validate_token_bytes(token.as_bytes()).map_err(OAuthLoginRunError::Failed)?;
+            Secret::new(token.as_bytes().to_vec())
+        } else {
+            if self.device_flow_transport.is_none() && self.home.is_some() {
+                return Err(OAuthLoginRunError::Failed(config_write(
+                    "OAuth device flow is unavailable in a hermetic context",
+                )));
+            }
+            let from_env = if self.home.is_none() {
+                std::env::var(CLIENT_ID_ENV).ok()
+            } else {
+                None
+            };
+            let client_id = from_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(DEFAULT_CLIENT_ID);
+            if client_id.len() > 128 || !client_id.chars().all(|c| c.is_ascii_graphic()) {
+                return Err(OAuthLoginRunError::Failed(config_write(format!(
+                    "{CLIENT_ID_ENV} is not a valid OAuth client id"
+                ))));
+            }
+            drive_device_flow_cancellable(
+                client_id,
+                self.device_flow_transport.clone(),
+                &mut cancel,
+                handoff.as_ref(),
+            )
+            .await?
+        };
+
+        if *cancel.borrow() {
+            return Err(OAuthLoginRunError::Cancelled);
+        }
+        let store = self
+            .open_credential_store()
+            .map_err(OAuthLoginRunError::Failed)?;
+        store
+            .put(&SecretRef::for_account(PROVIDER_ID, &account.id), &secret)
+            .map_err(OAuthLoginRunError::Failed)?;
+        Ok(())
     }
 
     fn resolved_home(&self) -> Option<PathBuf> {
@@ -621,6 +817,254 @@ async fn post_form(
         ));
     }
     read_bounded_body(response).await
+}
+
+async fn device_flow_post_cancellable(
+    url: &'static str,
+    fields: Vec<(String, Zeroizing<String>)>,
+    transport: Option<&DeviceFlowTransport>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> std::result::Result<Vec<u8>, OAuthLoginRunError> {
+    if *cancel.borrow() {
+        return Err(OAuthLoginRunError::Cancelled);
+    }
+    if url != DEVICE_CODE_URL && url != ACCESS_TOKEN_URL {
+        return Err(OAuthLoginRunError::Failed(config_write(
+            "refusing a device-flow request to an unpinned URL",
+        )));
+    }
+    if let Some(transport) = transport {
+        let transport = Arc::clone(transport);
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<(&str, &str)> = fields
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            transport(url, &borrowed)
+        });
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(OAuthLoginRunError::Cancelled);
+                }
+                match handle.await {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(message)) => Err(OAuthLoginRunError::Failed(config_write(message))),
+                    Err(_) => Err(OAuthLoginRunError::Failed(config_write(
+                        "the GitHub device-flow request failed",
+                    ))),
+                }
+            }
+            result = &mut handle => {
+                match result {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(message)) => Err(OAuthLoginRunError::Failed(config_write(message))),
+                    Err(_) => Err(OAuthLoginRunError::Failed(config_write(
+                        "the GitHub device-flow request failed",
+                    ))),
+                }
+            }
+        }
+    } else {
+        let mut req = std::pin::pin!(tokio::time::timeout(
+            DEVICE_REQUEST_TIMEOUT,
+            post_form(url.to_string(), fields),
+        ));
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(OAuthLoginRunError::Cancelled);
+                }
+                req.await
+                    .map_err(|_| OAuthLoginRunError::Failed(config_write(
+                        "the GitHub device-flow request timed out",
+                    )))?
+                    .map_err(|message| OAuthLoginRunError::Failed(config_write(message)))
+            }
+            result = &mut req => {
+                result
+                    .map_err(|_| OAuthLoginRunError::Failed(config_write(
+                        "the GitHub device-flow request timed out",
+                    )))?
+                    .map_err(|message| OAuthLoginRunError::Failed(config_write(message)))
+            }
+        }
+    }
+}
+
+async fn drive_device_flow_cancellable(
+    client_id: &str,
+    transport: Option<DeviceFlowTransport>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    handoff: Option<&LoginUrlHandoff>,
+) -> std::result::Result<Secret, OAuthLoginRunError> {
+    let start_bytes = device_flow_post_cancellable(
+        DEVICE_CODE_URL,
+        vec![
+            (
+                "client_id".to_string(),
+                Zeroizing::new(client_id.to_string()),
+            ),
+            (
+                "scope".to_string(),
+                Zeroizing::new(DEVICE_SCOPE.to_string()),
+            ),
+        ],
+        transport.as_ref(),
+        cancel,
+    )
+    .await?;
+    let start = device_object(&start_bytes)
+        .map_err(|message| OAuthLoginRunError::Failed(config_write(message)))?;
+    if let Some(code) = oauth_error_code(&start) {
+        return Err(OAuthLoginRunError::Failed(config_write(format!(
+            "GitHub refused the device authorization ({code})"
+        ))));
+    }
+    let device_code = Zeroizing::new(
+        start
+            .get("device_code")
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty() && code.len() <= 1024)
+            .ok_or_else(|| {
+                OAuthLoginRunError::Failed(config_write("GitHub returned no device code"))
+            })?
+            .to_string(),
+    );
+    let user_code = start
+        .get("user_code")
+        .and_then(Value::as_str)
+        .filter(|code| valid_device_user_code(code))
+        .ok_or_else(|| {
+            OAuthLoginRunError::Failed(config_write("GitHub returned no usable user code"))
+        })?;
+    let verification_uri = start
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .and_then(|uri| vendor_authorization_url(PROVIDER_ID, uri))
+        .ok_or_else(|| {
+            OAuthLoginRunError::Failed(config_write("GitHub returned no usable verification URI"))
+        })?;
+    let expires_in = start
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(900)
+        .clamp(60, 1800);
+    let mut interval = start
+        .get("interval")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 60);
+
+    let flow_duration = Duration::from_secs(expires_in).min(LOGIN_DEADLINE);
+    let deadline = Instant::now() + flow_duration;
+    let expires_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u64::try_from((now + flow_duration).as_millis()).ok());
+
+    if let Some(handoff) = handoff {
+        if !handoff.publish(ActiveLoginAuthorization {
+            public: LoginAuthorization {
+                authorization_url: verification_uri,
+                user_code: Some(user_code.to_string()),
+                expires_at_unix_ms,
+            },
+            valid_until: deadline,
+        }) {
+            return Err(OAuthLoginRunError::Cancelled);
+        }
+    }
+
+    loop {
+        if *cancel.borrow() {
+            return Err(OAuthLoginRunError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(OAuthLoginRunError::Failed(config_write(
+                "the GitHub device code expired before authorization",
+            )));
+        }
+        let sleep_duration =
+            Duration::from_secs(interval).min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(OAuthLoginRunError::Cancelled);
+                }
+            }
+            _ = tokio::time::sleep(sleep_duration) => {}
+        }
+        if *cancel.borrow() {
+            return Err(OAuthLoginRunError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(OAuthLoginRunError::Failed(config_write(
+                "the GitHub device code expired before authorization",
+            )));
+        }
+        let reply_bytes = device_flow_post_cancellable(
+            ACCESS_TOKEN_URL,
+            vec![
+                (
+                    "client_id".to_string(),
+                    Zeroizing::new(client_id.to_string()),
+                ),
+                ("device_code".to_string(), device_code.clone()),
+                (
+                    "grant_type".to_string(),
+                    Zeroizing::new(DEVICE_GRANT.to_string()),
+                ),
+            ],
+            transport.as_ref(),
+            cancel,
+        )
+        .await?;
+        let reply = device_object(&reply_bytes)
+            .map_err(|message| OAuthLoginRunError::Failed(config_write(message)))?;
+        if let Some(token) = reply
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        {
+            validate_token_bytes(token.as_bytes()).map_err(OAuthLoginRunError::Failed)?;
+            return Ok(Secret::new(token.as_bytes().to_vec()));
+        }
+        match oauth_error_code(&reply).as_deref() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => {
+                interval = reply
+                    .get("interval")
+                    .and_then(Value::as_u64)
+                    .map_or(interval + 5, |next| next.max(interval + 1))
+                    .min(60);
+            }
+            Some("expired_token") => {
+                return Err(OAuthLoginRunError::Failed(config_write(
+                    "the GitHub device code expired before authorization",
+                )));
+            }
+            Some("access_denied") => {
+                return Err(OAuthLoginRunError::Failed(config_write(
+                    "the GitHub device authorization was denied",
+                )));
+            }
+            Some(code) => {
+                return Err(OAuthLoginRunError::Failed(config_write(format!(
+                    "GitHub device authorization failed ({code})"
+                ))));
+            }
+            None => {
+                return Err(OAuthLoginRunError::Failed(config_write(
+                    "GitHub returned no token and no error",
+                )));
+            }
+        }
+    }
 }
 
 async fn read_bounded_body(

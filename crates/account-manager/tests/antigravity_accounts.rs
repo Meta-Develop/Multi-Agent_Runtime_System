@@ -248,10 +248,13 @@ fn accounts_are_added_listed_switched_and_launched_in_isolated_homes() {
         assert!(!spec.requires_credential());
         assert_eq!(
             spec.plain_environment(),
-            vec![(
-                "HOME".to_string(),
-                fixture.home(selected).as_os_str().to_os_string()
-            )]
+            vec![
+                (
+                    "HOME".to_string(),
+                    fixture.home(selected).as_os_str().to_os_string()
+                ),
+                ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(), "1".into()),
+            ]
         );
         assert!(spec.environment_removals().is_empty());
 
@@ -472,7 +475,7 @@ fn launched_child_receives_the_managed_home_and_keeps_the_rest_of_the_environmen
     write_script(
         &script,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$HOME\" \"${{PATH+path-kept}}\" \"$PWD\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"${{PATH+path-kept}}\" \"$PWD\" > '{}'\n",
             observation.display()
         ),
     );
@@ -493,9 +496,10 @@ fn launched_child_receives_the_managed_home_and_keeps_the_rest_of_the_environmen
     let observed = fs::read_to_string(observation).expect("observation");
     let lines = observed.lines().collect::<Vec<_>>();
     assert_eq!(lines[0], fixture.home("work").to_string_lossy());
-    assert_eq!(lines[1], "path-kept", "PATH must not be removed");
+    assert_eq!(lines[1], "1");
+    assert_eq!(lines[2], "path-kept", "PATH must not be removed");
     assert_eq!(
-        Path::new(lines[2]).canonicalize().expect("child cwd"),
+        Path::new(lines[3]).canonicalize().expect("child cwd"),
         fixture.workspace.canonicalize().expect("workspace")
     );
 }
@@ -547,7 +551,7 @@ impl UsageFixture {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$HOME\" \"$NO_COLOR\" \"$TERM\" \"$*\" > '{obs}'\n{extra}\ncat '{payload}'\n",
+                "#!/bin/sh\nprintf '%s|%s|%s|%s|%s' \"$HOME\" \"$NO_COLOR\" \"$TERM\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$*\" > '{obs}'\n{extra}\ncat '{payload}'\n",
                 obs = observation.display(),
                 payload = fixture_path(payload).display(),
             ),
@@ -597,7 +601,7 @@ fn usage_runs_in_each_accounts_home_and_maps_every_enabled_window() {
         let observed = usage.observed().expect("usage observation");
         assert_eq!(
             observed,
-            format!("{}|1|dumb|usage --json", usage.fixture.home(id).display()),
+            format!("{}|1|dumb|1|usage --json", usage.fixture.home(id).display()),
             "agy usage must run with the account's own HOME"
         );
 
@@ -907,7 +911,7 @@ fn observe_models_for_account_runs_in_isolated_home_and_supports_text_and_json()
     let script_path = fixture.root.join("fake-agy-models");
     let env_log = fixture.root.join("models-env.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s' \"$HOME\" \"$NO_COLOR\" \"$TERM\" \"$SSH_CONNECTION\" \"$*\" > '{}'\nif [ \"$1\" = \"models\" ]; then\n  printf 'Available models:\\n  * gemini-4-neon-high  (Frontier)\\n  - gemini-4-carbon-medium  (Balanced)\\n'\n  exit 0\nfi\ncat '{}'\n",
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$HOME\" \"$NO_COLOR\" \"$TERM\" \"$SSH_CONNECTION\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$*\" > '{}'\nif [ \"$1\" = \"models\" ]; then\n  printf 'Available models:\\n  * gemini-4-neon-high  (Frontier)\\n  - gemini-4-carbon-medium  (Balanced)\\n'\n  exit 0\nfi\ncat '{}'\n",
         env_log.display(),
         fixture_path("usage-multi-window.json").display()
     );
@@ -944,7 +948,7 @@ fn observe_models_for_account_runs_in_isolated_home_and_supports_text_and_json()
     );
     assert_eq!(
         fs::read_to_string(&env_log).expect("env log"),
-        format!("{}|1|dumb|1|models", fixture.home("work").display())
+        format!("{}|1|dumb|1|1|models", fixture.home("work").display())
     );
 
     // Combined CAM observation collects both Models and Quota for the exact account.

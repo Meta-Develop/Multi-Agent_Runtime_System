@@ -246,13 +246,14 @@ export interface LoginStatus {
   state: LoginState
   /** Present only for terminal failure; never contains secrets or raw vendor output. */
   failureReason?: string
-  /** Public owner action bound to this live login; never a code, token or verifier. */
+  /** Public owner action bound to this live login (URL and optional device user code); never a secret token or verifier. */
   authorization?: LoginAuthorization
 }
 
 export interface LoginAuthorization {
   authorizationUrl: string
-  expiresAtUnixMs?: number
+  userCode?: string | null
+  expiresAtUnixMs?: number | null
 }
 
 /** Exact frozen selection binding for `observe_account` (MARS account.observe). */

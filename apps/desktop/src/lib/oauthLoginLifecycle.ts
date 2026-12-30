@@ -37,7 +37,7 @@ export function hasLiveAuthorization(
     isActiveLoginState(status.state) &&
     authorization !== undefined &&
     authorization.authorizationUrl.trim() !== '' &&
-    (authorization.expiresAtUnixMs === undefined ||
+    (authorization.expiresAtUnixMs == null ||
       authorization.expiresAtUnixMs > now)
   )
 }

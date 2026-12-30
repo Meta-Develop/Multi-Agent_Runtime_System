@@ -79,6 +79,19 @@ describe('oauthLoginLifecycle', () => {
       ),
     ).toBe(false)
     expect(
+      hasLiveAuthorization(
+        status({
+          state: 'waiting-for-user',
+          authorization: {
+            authorizationUrl: 'https://github.com/login/device',
+            userCode: 'ABCD-1234',
+            expiresAtUnixMs: null,
+          },
+        }),
+        100,
+      ),
+    ).toBe(true)
+    expect(
       hasLiveAuthorization(status({ state: 'waiting-for-user' }), 100),
     ).toBe(false)
     for (const state of ['ready', 'cancelled', 'failed', 'unknown'] as const) {

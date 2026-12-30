@@ -53,6 +53,7 @@ export interface OAuthLoginSession {
   lastState: LoginState
   authorizationAvailable: boolean
   browserOpened: boolean
+  userCode: string | null
 }
 
 export interface PendingConfirmation {
@@ -207,7 +208,10 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           setOAuth(opened)
           setNotice({
             tone: 'progress',
-            message: `Opened ${current.displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`,
+            message: oauthBrowserOpenedMessage(
+              current.displayName,
+              current.userCode,
+            ),
           })
         })
         .catch(() => {
@@ -247,11 +251,18 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         return
       }
 
+      const nextUserCode =
+        !session.cancelRequested && isActiveLoginState(status.state)
+          ? (normalizeUserCode(status.authorization?.userCode) ??
+            session.userCode)
+          : null
+
       const nextSession: OAuthLoginSession = {
         ...session,
         lastState: status.state,
         authorizationAvailable:
           !session.cancelRequested && hasLiveAuthorization(status),
+        userCode: nextUserCode,
       }
       oauthRef.current = nextSession
       setOAuth(nextSession)
@@ -349,7 +360,10 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       ) {
         setNotice({
           tone: 'progress',
-          message: `Opened ${session.displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`,
+          message: oauthBrowserOpenedMessage(
+            session.displayName,
+            nextSession.userCode,
+          ),
         })
         return
       }
@@ -541,6 +555,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           lastState: status.state,
           authorizationAvailable: hasLiveAuthorization(status),
           browserOpened: false,
+          userCode: isActiveLoginState(status.state)
+            ? normalizeUserCode(status.authorization?.userCode)
+            : null,
         }
         oauthRef.current = session
         setOAuth(session)
@@ -651,6 +668,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       ...session,
       cancelRequested: true,
       authorizationAvailable: false,
+      userCode: null,
     }
     oauthRef.current = cancelling
     setOAuth(cancelling)
@@ -877,6 +895,34 @@ export function MutationNoticeContent({ className }: { className?: string }) {
     openOAuthAuthorization,
     openingAuthorization,
   } = useAccountMutation()
+  const [copiedCode, setCopiedCode] = useState<string | null>(null)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const activeUserCode =
+    oauth !== null &&
+    isActiveLoginState(oauth.lastState) &&
+    !oauth.cancelRequested
+      ? oauth.userCode
+      : null
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (copiedCode !== null && copiedCode !== activeUserCode) {
+      setCopiedCode(null)
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [activeUserCode, copiedCode])
+
   if (notice === null) {
     return null
   }
@@ -885,6 +931,30 @@ export function MutationNoticeContent({ className }: { className?: string }) {
     (isActiveLoginState(oauth.lastState) ||
       oauth.pollStopped ||
       oauth.lastState === 'unknown')
+  const copied = copiedCode !== null && copiedCode === activeUserCode
+
+  async function handleCopyUserCode(code: string) {
+    try {
+      if (
+        typeof navigator === 'undefined' ||
+        navigator.clipboard?.writeText === undefined
+      ) {
+        return
+      }
+      await navigator.clipboard.writeText(code)
+      setCopiedCode(code)
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopiedCode(null)
+      }, 2000)
+    } catch {
+      // Clipboard writes may be blocked in restricted webviews or tests.
+    }
+  }
+
   return (
     <div className={className}>
       <p
@@ -894,6 +964,31 @@ export function MutationNoticeContent({ className }: { className?: string }) {
       >
         {notice.message}
       </p>
+      {activeUserCode !== null && (
+        <div className="surface-well-item mt-2 flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+          <div>
+            <p className="text-xs font-medium text-ink">Verification code</p>
+            <p className="text-xs text-ink-muted">
+              Enter this code in your browser:
+            </p>
+            <p
+              data-testid="oauth-user-code"
+              className="mt-1 select-all font-mono text-lg font-semibold tracking-widest text-ink"
+            >
+              {activeUserCode}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              void handleCopyUserCode(activeUserCode)
+            }}
+          >
+            {copied ? 'Copied' : 'Copy code'}
+          </button>
+        </div>
+      )}
       {showOAuthActions && (
         <div className="mt-2 flex flex-wrap gap-2">
           {isActiveLoginState(oauth.lastState) &&
@@ -1053,6 +1148,24 @@ function retainsVendorHome(
     provider.id === 'antigravity-cli' ||
     (provider.id === 'vibe-cli' && authKind === 'oauth')
   )
+}
+
+function normalizeUserCode(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+function oauthBrowserOpenedMessage(
+  displayName: string,
+  userCode: string | null,
+): string {
+  if (userCode !== null) {
+    return `Opened ${displayName} sign-in in your browser. Enter the verification code below to finish signing in.`
+  }
+  return `Opened ${displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`
 }
 
 function commandErrorMessage(cause: unknown): string {

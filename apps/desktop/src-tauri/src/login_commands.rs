@@ -204,6 +204,7 @@ mod tests {
             },
             authorization: Some(LoginAuthorization {
                 authorization_url: url.to_string(),
+                user_code: None,
                 expires_at_unix_ms: None,
             }),
         };
@@ -241,10 +242,12 @@ mod tests {
             None,
             Some(LoginAuthorization {
                 authorization_url: url.to_string(),
+                user_code: None,
                 expires_at_unix_ms: Some(0),
             }),
             Some(LoginAuthorization {
                 authorization_url: "https://example.invalid/authorize".into(),
+                user_code: None,
                 expires_at_unix_ms: None,
             }),
         ] {
@@ -265,6 +268,7 @@ mod tests {
             "cursor",
             "antigravity-cli",
             "vibe-cli",
+            "github-copilot",
         ] {
             validate_ipc_login_start(provider, AuthKind::OAuth)
                 .expect("supported OAuth descriptor");
@@ -328,6 +332,7 @@ mod tests {
             authorization: Some(LoginAuthorization {
                 authorization_url:
                     "https://auth.openai.com/oauth/authorize?state=FAKE-public-fixture".to_string(),
+                user_code: None,
                 expires_at_unix_ms: Some(123),
             }),
         };
@@ -469,6 +474,7 @@ mod tests {
             status: status.clone(),
             authorization: LoginAuthorization {
                 authorization_url: url.clone(),
+                user_code: None,
                 expires_at_unix_ms: None,
             },
         });

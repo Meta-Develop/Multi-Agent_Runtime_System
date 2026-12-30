@@ -1990,6 +1990,123 @@ describe('Accounts page', () => {
     expect(callsOf('login_start')).toHaveLength(0)
   })
 
+  it('starts GitHub Copilot OAuth device flow, auto-opens browser, displays userCode with working Copy code button, and preserves it across polls', async () => {
+    const copilotBinding = loginBinding({
+      providerId: 'github-copilot',
+      accountId: 'work',
+    })
+    const open = vi.fn(async () => undefined)
+    const loginStart = vi.fn(async () =>
+      loginStatusFixture('waiting-for-user', {
+        binding: copilotBinding,
+        authorization: {
+          authorizationUrl: 'https://github.com/login/device',
+          userCode: 'ABCD-1234',
+        },
+      }),
+    )
+    let pollCalls = 0
+    const writeText = vi.fn(async () => undefined)
+    const originalClipboard = navigator.clipboard
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    stubInvoke({
+      providers: [launchProviderDescriptor('github-copilot', 'GitHub Copilot')],
+      listings: [listing('github-copilot')],
+      loginStart,
+      loginStatus: async () => {
+        pollCalls += 1
+        return loginStatusFixture('waiting-for-user', {
+          binding: copilotBinding,
+          authorization: {
+            authorizationUrl: 'https://github.com/login/device',
+          },
+        })
+      },
+      loginOpenAuthorization: open,
+    })
+
+    const nickname = await mountAccountsNicknameField()
+    vi.useFakeTimers()
+    try {
+      await submitOAuthSignIn(nickname, 'GitHub Copilot')
+      expect(loginStart).toHaveBeenCalledWith(
+        'github-copilot',
+        'work',
+        'oauth',
+        expect.any(String),
+      )
+      expect(callsOf('add_account')).toHaveLength(0)
+      expect(open).toHaveBeenCalledTimes(1)
+
+      const dialog = screen.getByRole('dialog', {
+        name: 'Add GitHub Copilot account',
+      })
+      expect(within(dialog).getByTestId('oauth-user-code')).toHaveTextContent(
+        'ABCD-1234',
+      )
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        /Opened GitHub Copilot sign-in in your browser\. Enter the verification code below to finish signing in\./i,
+      )
+
+      const copyButton = within(dialog).getByRole('button', {
+        name: 'Copy code',
+      })
+      fireEvent.click(copyButton)
+      await flushReactUpdates()
+      expect(writeText).toHaveBeenCalledWith('ABCD-1234')
+      expect(
+        within(dialog).getByRole('button', { name: 'Copied' }),
+      ).toBeVisible()
+
+      // Subsequent poll omitting userCode preserves the active verification code.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(pollCalls).toBe(1)
+      expect(within(dialog).getByTestId('oauth-user-code')).toHaveTextContent(
+        'ABCD-1234',
+      )
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        /Enter the verification code below to finish signing in\./i,
+      )
+
+      // Cancelling clears the verification code immediately.
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Cancel sign-in' }),
+      )
+      await flushReactUpdates()
+      expect(within(dialog).queryByTestId('oauth-user-code')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
+
+  it('still imports a GitHub token for GitHub Copilot through add_account', async () => {
+    const user = userEvent.setup()
+    const add = vi.fn(async () => undefined)
+    stubInvoke({
+      providers: [launchProviderDescriptor('github-copilot', 'GitHub Copilot')],
+      listings: [listing('github-copilot')],
+      add,
+    })
+    renderApp()
+
+    await user.click(await screen.findByRole('button', { name: 'Add account' }))
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Import GitHub token for GitHub Copilot',
+      }),
+    )
+    expect(add).toHaveBeenCalledWith('github-copilot', 'work', 'api-key')
+    expect(callsOf('login_start')).toHaveLength(0)
+  })
+
   it('shows live OAuth error inside the open Add modal and auto-closes modal on ready', async () => {
     let statusCalls = 0
     stubInvoke({

@@ -48,7 +48,7 @@ mod claude_switch;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -279,19 +279,23 @@ impl ClaudeCodeAdapter {
         if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
             return Ok(());
         }
-        if let Some(handoff) = handoff {
-            if self.login_runner.is_none() {
-                if self.home.is_some() {
-                    return Err(super::OAuthLoginRunError::Failed(self.config_write(
-                        "refusing a native authorization handoff against an injected home",
-                    )));
-                }
-                let mut command = Command::new("claude");
-                command
-                    .args(["auth", "login"])
-                    .env("CLAUDE_CONFIG_DIR", home)
-                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
-                    .current_dir(home);
+        if self.login_runner.is_none() {
+            if self.home.is_some() {
+                return Err(super::OAuthLoginRunError::Failed(self.config_write(
+                    if handoff.is_some() {
+                        "refusing a native authorization handoff against an injected home"
+                    } else {
+                        "refusing to spawn `claude auth login` against an injected home"
+                    },
+                )));
+            }
+            let mut command = Command::new("claude");
+            command
+                .args(["auth", "login"])
+                .env("CLAUDE_CONFIG_DIR", home)
+                .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
+                .current_dir(home);
+            if let Some(handoff) = handoff {
                 return crate::login::run_vendor_oauth_handoff(
                     command,
                     "claude-code",
@@ -300,6 +304,9 @@ impl ClaudeCodeAdapter {
                 )
                 .await;
             }
+            return self
+                .run_cancellable_claude_login(command, cancel, super::LOGIN_DEADLINE)
+                .await;
         }
         let adapter = self.clone_for_login_task();
         let home = home.to_path_buf();
@@ -310,6 +317,77 @@ impl ClaudeCodeAdapter {
             Err(_) => Err(super::OAuthLoginRunError::Failed(
                 self.config_write("Claude Code login task failed"),
             )),
+        }
+    }
+
+    async fn run_cancellable_claude_login(
+        &self,
+        mut command: Command,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        deadline_duration: Duration,
+    ) -> std::result::Result<(), super::OAuthLoginRunError> {
+        struct OwnedChild {
+            child: Child,
+            reaped: bool,
+        }
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if !self.reaped {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        if *cancel.borrow() {
+            return Err(super::OAuthLoginRunError::Cancelled);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().map_err(|error| {
+            super::OAuthLoginRunError::Failed(self.config_write(format!(
+                "could not start `claude auth login` ({})",
+                error.kind()
+            )))
+        })?;
+        let mut owned = OwnedChild {
+            child,
+            reaped: false,
+        };
+        let deadline = Instant::now() + deadline_duration;
+        loop {
+            if *cancel.borrow() {
+                return Err(super::OAuthLoginRunError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(super::OAuthLoginRunError::Failed(
+                    self.config_write("native login deadline expired"),
+                ));
+            }
+            if let Some(status) = owned.child.try_wait().map_err(|_| {
+                super::OAuthLoginRunError::Failed(
+                    self.config_write("native login state unavailable"),
+                )
+            })? {
+                owned.reaped = true;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(super::OAuthLoginRunError::Failed(
+                        self.config_write("native login exited unsuccessfully"),
+                    ))
+                };
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        return Err(super::OAuthLoginRunError::Cancelled);
+                    }
+                }
+            }
         }
     }
 
@@ -4785,5 +4863,32 @@ mod tests {
                 "{case} must fail closed"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_mode_login_kills_and_reaps_child_on_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapter = ClaudeCodeAdapter::with_home(dir.path());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let start = Instant::now();
+        let task = tokio::spawn(async move {
+            adapter
+                .run_cancellable_claude_login(command, cancel_rx, Duration::from_secs(30))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_tx.send(true).expect("send cancel");
+        let outcome = task.await.expect("join");
+        assert!(matches!(
+            outcome,
+            Err(crate::providers::OAuthLoginRunError::Cancelled)
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancel should terminate child promptly"
+        );
     }
 }

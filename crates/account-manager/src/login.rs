@@ -1,8 +1,7 @@
 //! Shared explicit login lifecycle for managed accounts (MARS integration §5).
 //!
-//! Gemini, Codex, Claude, Grok, and Cursor OAuth share the handle / idempotency /
-//! cancel path. GitHub Copilot stays allow-listed on `login.start` and
-//! `NotImplemented` at the production port. Legacy synchronous
+//! Gemini, Codex, Claude, Grok, Cursor, Antigravity, Vibe, and GitHub Copilot
+//! OAuth share the handle / idempotency / cancel path. Legacy synchronous
 //! `add_managed_account` remains unchanged.
 
 use std::collections::HashMap;
@@ -23,9 +22,9 @@ use crate::model::{AuthKind, StoredAccountMetadata};
 use crate::providers::{
     antigravity_cli::AntigravityCliAdapter, claude_code::ClaudeCodeAdapter,
     codex_cli::CodexCliAdapter, complete_managed_login_account, cursor::CursorAdapter,
-    gemini_cli::GeminiCliAdapter, grok_cli::GrokCliAdapter, vibe_cli::VibeCliAdapter,
-    OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
-    StoredAccountRegistry, LOGIN_DEADLINE,
+    gemini_cli::GeminiCliAdapter, github_copilot::GithubCopilotAdapter, grok_cli::GrokCliAdapter,
+    vibe_cli::VibeCliAdapter, OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
 };
 
 /// Adapter seams used by [`LoginService::start`]: identity, pending-home
@@ -38,14 +37,22 @@ pub(crate) trait PendingOAuthLogin: ProviderAdapter + Send + Sync + 'static {
     fn clone_for_login_task(&self) -> Self
     where
         Self: Sized;
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()>;
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        account: &StoredAccountMetadata,
+    ) -> Result<()>;
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send;
+    fn has_oauth_material(&self, home: &Path, account: &StoredAccountMetadata) -> bool {
+        oauth_material_present(&account.provider_id, home)
+    }
 }
 
 impl PendingOAuthLogin for GeminiCliAdapter {
@@ -60,13 +67,18 @@ impl PendingOAuthLogin for GeminiCliAdapter {
         GeminiCliAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         GeminiCliAdapter::finish_pending_oauth_login(self, home)
     }
 
     async fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -93,13 +105,18 @@ impl PendingOAuthLogin for CodexCliAdapter {
         CodexCliAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         CodexCliAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -120,13 +137,18 @@ impl PendingOAuthLogin for ClaudeCodeAdapter {
         ClaudeCodeAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         ClaudeCodeAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -147,13 +169,18 @@ impl PendingOAuthLogin for GrokCliAdapter {
         GrokCliAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         GrokCliAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -174,13 +201,18 @@ impl PendingOAuthLogin for CursorAdapter {
         CursorAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         CursorAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -201,13 +233,18 @@ impl PendingOAuthLogin for AntigravityCliAdapter {
         AntigravityCliAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         AntigravityCliAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
@@ -228,18 +265,59 @@ impl PendingOAuthLogin for VibeCliAdapter {
         VibeCliAdapter::clone_for_login_task(self)
     }
 
-    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
         VibeCliAdapter::finish_pending_oauth_login(self, home)
     }
 
     fn run_pending_oauth_login(
         &self,
         home: &Path,
+        _account: &StoredAccountMetadata,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
         VibeCliAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
+    }
+}
+
+impl PendingOAuthLogin for GithubCopilotAdapter {
+    fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        GithubCopilotAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn clone_for_login_task(&self) -> Self {
+        GithubCopilotAdapter::clone_for_login_task(self)
+    }
+
+    fn finish_pending_oauth_login(
+        &self,
+        _home: &Path,
+        account: &StoredAccountMetadata,
+    ) -> Result<()> {
+        GithubCopilotAdapter::finish_pending_oauth_login(self, account)
+    }
+
+    fn run_pending_oauth_login(
+        &self,
+        _home: &Path,
+        account: &StoredAccountMetadata,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        GithubCopilotAdapter::run_pending_oauth_login(self, account, plan, cancel, handoff)
+    }
+
+    fn has_oauth_material(&self, _home: &Path, account: &StoredAccountMetadata) -> bool {
+        GithubCopilotAdapter::has_oauth_material(self, account)
     }
 }
 
@@ -297,7 +375,17 @@ pub enum LoginBrowserMode {
 pub struct LoginAuthorization {
     pub authorization_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Validate a public OAuth device-flow user verification code (e.g. `ABCD-1234`).
+pub fn valid_device_user_code(code: &str) -> bool {
+    (4..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 pub(crate) struct ActiveLoginAuthorization {
@@ -343,6 +431,9 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     if provider == "claude-code" {
         return claude_authorization_url(line);
     }
+    if provider == "github-copilot" {
+        return github_copilot_authorization_url(line);
+    }
     let (host, path, callback_path) = match provider {
         "codex-cli" => ("auth.openai.com", "/oauth/authorize", "/auth/callback"),
         "grok-cli" => ("auth.x.ai", "/oauth2/authorize", "/callback"),
@@ -369,15 +460,31 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     {
         return None;
     }
-    if !validate_pkce_oauth_query(&url, callback_path) {
+    if !validate_pkce_oauth_query(&url, callback_path, false) {
         return None;
     }
     Some(url.to_string())
 }
 
-fn validate_pkce_oauth_query(url: &reqwest::Url, callback_path: &str) -> bool {
+fn validate_pkce_oauth_query(
+    url: &reqwest::Url,
+    callback_path: &str,
+    allow_code_true_flag: bool,
+) -> bool {
     let mut parameters = HashMap::new();
     for (key, value) in url.query_pairs() {
+        if key == "code" {
+            if !allow_code_true_flag || value != "true" {
+                return false;
+            }
+            if parameters
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+            {
+                return false;
+            }
+            continue;
+        }
         if !matches!(
             key.as_ref(),
             "response_type"
@@ -438,6 +545,26 @@ fn validate_pkce_oauth_query(url: &reqwest::Url, callback_path: &str) -> bool {
         && redirect.fragment().is_none()
 }
 
+fn github_copilot_authorization_url(line: &str) -> Option<String> {
+    let text = line.trim();
+    if text.len() > 8192 || text.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.path() != "/login/device"
+        || url.port().is_some_and(|port| port != 443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
 fn claude_authorization_url(line: &str) -> Option<String> {
     let text = line.trim();
     if text.len() > 8192 || text.bytes().any(|byte| byte.is_ascii_control()) {
@@ -445,8 +572,6 @@ fn claude_authorization_url(line: &str) -> Option<String> {
     }
     let url = reqwest::Url::parse(text).ok()?;
     if url.scheme() != "https"
-        || !matches!(url.host_str(), Some("claude.ai" | "console.anthropic.com"))
-        || url.path() != "/oauth/authorize"
         || url.port().is_some_and(|port| port != 443)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -454,8 +579,15 @@ fn claude_authorization_url(line: &str) -> Option<String> {
     {
         return None;
     }
+    let is_cai_loopback =
+        url.host_str() == Some("claude.com") && url.path() == "/cai/oauth/authorize";
+    let is_legacy_authorize = matches!(url.host_str(), Some("claude.ai" | "console.anthropic.com"))
+        && url.path() == "/oauth/authorize";
+    if !is_cai_loopback && !is_legacy_authorize {
+        return None;
+    }
     let query = url.query()?;
-    if !query.contains('=') && !query.contains('&') {
+    if is_legacy_authorize && !query.contains('=') && !query.contains('&') {
         if (16..=256).contains(&query.len())
             && query
                 .bytes()
@@ -465,7 +597,7 @@ fn claude_authorization_url(line: &str) -> Option<String> {
         }
         return None;
     }
-    if validate_pkce_oauth_query(&url, "/callback") {
+    if validate_pkce_oauth_query(&url, "/callback", is_cai_loopback) {
         Some(url.to_string())
     } else {
         None
@@ -533,6 +665,87 @@ fn cursor_authorization_url(line: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// On macOS, some vendor CLIs (notably `agy login`) ignore `BROWSER` and invoke
+/// `open <url>` via `PATH`. Prepending a private (`0o700`) directory containing
+/// only a symlink `open -> /usr/bin/true` suppresses duplicate browser tabs
+/// without any shell script, wrapper executable, or URL logger.
+#[cfg(target_os = "macos")]
+struct MacosOpenSuppressionGuard {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosOpenSuppressionGuard {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
+        let base = std::env::temp_dir();
+        let mut dir = None;
+        for _ in 0..16 {
+            let mut entropy = [0_u8; 16];
+            getrandom::getrandom(&mut entropy).map_err(|_| {
+                std::io::Error::other("entropy unavailable for browser suppression directory")
+            })?;
+            let candidate = base.join(format!("cam-noop-open-{}", URL_SAFE_NO_PAD.encode(entropy)));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let dir = dir.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "browser suppression directory collision limit exhausted",
+            )
+        })?;
+        let symlink_path = dir.join("open");
+        if let Err(error) = symlink("/usr/bin/true", &symlink_path) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error);
+        }
+        Ok(Self { dir })
+    }
+
+    fn prepend_to_command_path(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        let mut explicit_path = None;
+        for (key, value) in command.get_envs() {
+            if key == std::ffi::OsStr::new("PATH") {
+                explicit_path = Some(value.map(std::ffi::OsStr::to_os_string));
+            }
+        }
+        let existing_path = match explicit_path {
+            Some(value) => value,
+            None => std::env::var_os("PATH"),
+        };
+        let mut paths = vec![self.dir.clone()];
+        if let Some(existing) = existing_path {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(paths).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "browser suppression PATH could not be joined",
+            )
+        })?;
+        command.env("PATH", joined);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosOpenSuppressionGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("open"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// Native CLI owns login; only its validated public URL crosses the login port.
 /// Unix is the supported managed authority route. No raw output is logged,
 /// returned, or retained beyond bounded, zeroized in-memory line buffers.
@@ -590,6 +803,15 @@ pub(crate) async fn run_vendor_oauth_handoff(
             // A fixed no-op prevents vendor auto-opening; the GUI owner opens
             // the bound public action. No script, shell or URL logger is used.
             .env("BROWSER", "/bin/true");
+        #[cfg(target_os = "macos")]
+        let _macos_open_guard = {
+            let guard = MacosOpenSuppressionGuard::create()
+                .map_err(|_| failed("native login browser suppression unavailable"))?;
+            guard
+                .prepend_to_command_path(&mut command)
+                .map_err(|_| failed("native login browser suppression unavailable"))?;
+            guard
+        };
         let child = command
             .spawn()
             .map_err(|_| failed("native login could not start"))?;
@@ -671,6 +893,7 @@ pub(crate) async fn run_vendor_oauth_handoff(
                                     if !handoff.publish(ActiveLoginAuthorization {
                                         public: LoginAuthorization {
                                             authorization_url: url,
+                                            user_code: None,
                                             expires_at_unix_ms,
                                         },
                                         valid_until: deadline,
@@ -846,13 +1069,10 @@ impl LoginService {
                     | "grok-cli"
                     | "cursor"
                     | "antigravity-cli"
+                    | "github-copilot"
             )
         {
             return Err(Error::NotImplemented("caller-managed browser login"));
-        }
-        // github-copilot is allow-listed; PendingOAuthLogin is not implemented.
-        if request.provider_id == "github-copilot" {
-            return Err(Error::NotImplemented("login.start"));
         }
         if request.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(request.provider_id));
@@ -1251,22 +1471,17 @@ async fn run_pending_oauth_task<A: PendingOAuthLogin>(
     let handoff = (operation.browser_mode == LoginBrowserMode::CallerManaged)
         .then(|| operation.url_handoff());
     let oauth = adapter
-        .run_pending_oauth_login(&home, oauth_plan, cancel_rx, handoff)
+        .run_pending_oauth_login(&home, &account, oauth_plan, cancel_rx, handoff)
         .await;
     match oauth {
         Ok(()) => {
-            if let Err(error) = adapter.finish_pending_oauth_login(&home) {
+            if let Err(error) = adapter.finish_pending_oauth_login(&home, &account) {
                 drop(pending_lease);
                 operation.mark_failed(sanitize_login_error(&error, FAILURE_LOGIN_PROVISION));
                 return;
             }
             drop(pending_lease);
-            match commit_managed_login_after_oauth(
-                &registry,
-                &adapter as &dyn ProviderAdapter,
-                &home,
-                &account,
-            ) {
+            match commit_managed_login_after_oauth(&registry, &adapter, &home, &account) {
                 ManagedLoginCommitOutcome::Ready => operation.mark_ready(),
                 ManagedLoginCommitOutcome::OutcomeUnknown => {
                     operation.mark_commit_outcome_unknown();
@@ -1308,22 +1523,22 @@ enum ManagedLoginCommitOutcome {
 
 /// Fenced registry completion after OAuth material is present and the pending
 /// login lease has been released. Callers must not hold the lease across this.
-fn commit_managed_login_after_oauth(
+fn commit_managed_login_after_oauth<A: PendingOAuthLogin>(
     registry: &StoredAccountRegistry,
-    adapter: &dyn ProviderAdapter,
+    adapter: &A,
     home: &Path,
     account: &StoredAccountMetadata,
 ) -> ManagedLoginCommitOutcome {
     match complete_managed_login_account(
         registry,
-        adapter,
+        adapter as &dyn ProviderAdapter,
         &account.id,
         &account.account_incarnation,
         account.auth_kind,
         account.material,
     ) {
         Ok(()) => ManagedLoginCommitOutcome::Ready,
-        Err(Error::StaleAccount { .. }) if oauth_material_present(&account.provider_id, home) => {
+        Err(Error::StaleAccount { .. }) if adapter.has_oauth_material(home, account) => {
             ManagedLoginCommitOutcome::OutcomeUnknown
         }
         Err(Error::StaleAccount { account_id }) => {
@@ -1334,7 +1549,7 @@ fn commit_managed_login_after_oauth(
                 FAILURE_LOGIN_COMMIT,
             ))
         }
-        Err(_) if oauth_material_present(&account.provider_id, home) => {
+        Err(_) if adapter.has_oauth_material(home, account) => {
             ManagedLoginCommitOutcome::OutcomeUnknown
         }
         Err(error) => {

@@ -11,7 +11,7 @@ use crate::model::{AuthKind, StoredAccountState};
 use crate::paths;
 use crate::providers::{
     claude_code::ClaudeCodeAdapter, codex_cli::CodexCliAdapter, gemini_cli::GeminiCliAdapter,
-    grok_cli::GrokCliAdapter, ProviderAdapter, StoredAccountRegistry,
+    grok_cli::GrokCliAdapter, StoredAccountRegistry,
 };
 
 use super::LoginStatus;
@@ -527,15 +527,15 @@ fn validate_start_request_accepts_gemini_codex_claude_grok_cursor_and_github_cop
 }
 
 #[test]
-fn github_copilot_login_start_is_not_implemented() {
+fn github_copilot_start_with_gemini_adapter_is_unknown_provider() {
     let (_dir, adapter, registry) = oauth_adapter(write_oauth_files);
     let (_runtime, service) = service(&registry);
     let mut request = start_request("work", "key");
     request.provider_id = "github-copilot".to_string();
     let error = service.start(request, &adapter).expect_err("start");
     assert!(
-        matches!(error, crate::error::Error::NotImplemented("login.start")),
-        "github-copilot login.start must be NotImplemented, not {error:?}"
+        matches!(error, crate::error::Error::UnknownProvider(ref id) if id == "github-copilot"),
+        "github-copilot must not start Gemini OAuth, got {error:?}"
     );
 }
 
@@ -807,12 +807,7 @@ fn stale_incarnation_commit_with_material_is_outcome_unknown() {
     assert_ne!(second.account_incarnation, first.account_incarnation);
 
     assert!(matches!(
-        super::commit_managed_login_after_oauth(
-            &registry,
-            &adapter as &dyn ProviderAdapter,
-            &home,
-            &first,
-        ),
+        super::commit_managed_login_after_oauth(&registry, &adapter, &home, &first),
         super::ManagedLoginCommitOutcome::OutcomeUnknown
     ));
     assert_eq!(
@@ -849,6 +844,7 @@ fn caller_managed_url_is_bound_to_handle_incarnation_and_live_deadline() {
         public: LoginAuthorization {
             authorization_url: "https://accounts.google.com/o/oauth2/v2/auth?state=FAKE-handoff"
                 .into(),
+            user_code: None,
             expires_at_unix_ms: None,
         },
         valid_until: std::time::Instant::now() + Duration::from_secs(5),
@@ -924,6 +920,7 @@ fn caller_managed_url_is_removed_for_every_terminal_outcome_and_producer_drop() 
             public: LoginAuthorization {
                 authorization_url:
                     "https://accounts.google.com/o/oauth2/v2/auth?state=FAKE-terminal".into(),
+                user_code: None,
                 expires_at_unix_ms: None
             },
             valid_until: std::time::Instant::now() + Duration::from_secs(5),
@@ -1287,6 +1284,7 @@ async fn cursor_caller_managed_operation_binds_native_url_and_refuses_stale_or_l
     assert!(!late.publish(ActiveLoginAuthorization {
         public: LoginAuthorization {
             authorization_url: url,
+            user_code: None,
             expires_at_unix_ms: None
         },
         valid_until: std::time::Instant::now() + Duration::from_secs(5),
@@ -1434,6 +1432,17 @@ fn claude_code_authorization_url_accepts_opaque_and_pkce_and_rejects_hostile() {
         vendor_authorization_url("claude-code", &console_pkce),
         Some(console_pkce)
     );
+    let cai_pkce = format!(
+        "{}&code=true",
+        pkce_str.replace(
+            "https://claude.ai/oauth/authorize",
+            "https://claude.com/cai/oauth/authorize"
+        )
+    );
+    assert_eq!(
+        vendor_authorization_url("claude-code", &cai_pkce),
+        Some(cai_pkce.clone())
+    );
 
     for rejected in [
         opaque_claude.replace("https://", "http://"),
@@ -1449,6 +1458,12 @@ fn claude_code_authorization_url_accepts_opaque_and_pkce_and_rejects_hostile() {
         "https://claude.ai/oauth/authorize?bad$chars_1234567890".to_string(),
         "https://claude.ai/oauth/authorize".to_string(),
         format!("{pkce_str}&code=FAKE-auth-code"),
+        format!("{pkce_str}&code=true"),
+        cai_pkce.replace("code=true", "code=FAKE-auth-code"),
+        cai_pkce.replace(
+            "https://claude.com/cai/oauth/authorize",
+            "https://claude.com/oauth/authorize",
+        ),
         format!("{pkce_str}&access_token=FAKE-token"),
         pkce_str.replace("S256", "plain"),
         pkce_str.replace("%2Fcallback", "%2Fother"),
@@ -1547,6 +1562,135 @@ async fn claude_and_antigravity_handoff_capture_stdout_and_reap_on_cancel() {
             .expect("task");
         assert!(matches!(result, Err(OAuthLoginRunError::Cancelled)));
         assert_eq!(published_rx.recv().await, Some(None));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_vendor_oauth_handoff_prepends_private_noop_open_dir_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge={}&code_challenge_method=S256&prompt=consent&redirect_uri=http%3A%2F%2Flocalhost%3A53827%2Fauth%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=fixture-state",
+        "E".repeat(43)
+    );
+
+    // 1. Normal completion: child sees private 0o700 dir with `open -> /usr/bin/true`
+    //    prepended to its explicit PATH, `open` succeeds as a no-op, and the dir is
+    //    removed when the login task finishes.
+    {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let path_file = scratch.path().join("child-path.txt");
+        let release_file = scratch.path().join("release");
+        let (published_tx, mut published_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handoff = LoginUrlHandoff::new(move |authorization| {
+            published_tx
+                .send(authorization.map(|value| value.public.authorization_url))
+                .is_ok()
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.env("PATH", "/usr/bin:/bin").args([
+            "-c",
+            "printf '%s' \"$PATH\" > \"$1\"; printf '%s\\n' \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.02; done; open https://example.invalid",
+            "macos-open-complete-fixture",
+            path_file.to_str().expect("path file"),
+            &url,
+            release_file.to_str().expect("release file"),
+        ]);
+        let task = tokio::spawn(run_vendor_oauth_handoff(
+            command,
+            "antigravity-cli",
+            cancel_rx,
+            handoff,
+        ));
+        let published = tokio::time::timeout(Duration::from_secs(2), published_rx.recv())
+            .await
+            .expect("published url")
+            .expect("channel");
+        assert_eq!(published, Some(url.clone()));
+
+        let child_path = std::fs::read_to_string(&path_file).expect("child PATH");
+        let entries: Vec<_> = std::env::split_paths(&child_path).collect();
+        assert!(entries.len() >= 3, "unexpected PATH: {child_path}");
+        assert_eq!(entries[1], Path::new("/usr/bin"));
+        assert_eq!(entries[2], Path::new("/bin"));
+        let noop_dir = entries[0].clone();
+        let metadata = std::fs::symlink_metadata(&noop_dir).expect("noop dir metadata");
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        let open_link = noop_dir.join("open");
+        assert_eq!(
+            std::fs::read_link(&open_link).expect("open symlink"),
+            Path::new("/usr/bin/true")
+        );
+
+        std::fs::write(&release_file, b"go").expect("release child");
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("bounded finish")
+            .expect("task join");
+        assert!(result.is_ok(), "expected macOS vendor handoff to succeed");
+        assert!(
+            !noop_dir.exists(),
+            "noop open directory was not cleaned up on completion: {}",
+            noop_dir.display()
+        );
+    }
+
+    // 2. Cancellation: child is reaped and the temporary directory is cleaned up.
+    {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let path_file = scratch.path().join("child-path-cancel.txt");
+        let (published_tx, mut published_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handoff = LoginUrlHandoff::new(move |authorization| {
+            published_tx
+                .send(authorization.map(|value| value.public.authorization_url))
+                .is_ok()
+        });
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '%s' \"$PATH\" > \"$1\"; printf '%s\\n' \"$2\"; exec sleep 30",
+            "macos-open-cancel-fixture",
+            path_file.to_str().expect("path file"),
+            &url,
+        ]);
+        let task = tokio::spawn(run_vendor_oauth_handoff(
+            command,
+            "antigravity-cli",
+            cancel_rx,
+            handoff,
+        ));
+        let published = tokio::time::timeout(Duration::from_secs(2), published_rx.recv())
+            .await
+            .expect("published url")
+            .expect("channel");
+        assert_eq!(published, Some(url));
+
+        let child_path = std::fs::read_to_string(&path_file).expect("child PATH");
+        let noop_dir = std::env::split_paths(&child_path)
+            .next()
+            .expect("first PATH entry");
+        let metadata = std::fs::symlink_metadata(&noop_dir).expect("noop dir metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::read_link(noop_dir.join("open")).expect("open symlink"),
+            Path::new("/usr/bin/true")
+        );
+
+        cancel_tx.send(true).expect("cancel");
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("bounded cancel")
+            .expect("task join");
+        assert!(matches!(result, Err(OAuthLoginRunError::Cancelled)));
+        assert!(
+            !noop_dir.exists(),
+            "noop open directory was not cleaned up on cancel: {}",
+            noop_dir.display()
+        );
     }
 }
 
@@ -1708,4 +1852,247 @@ fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
             .state,
         StoredAccountState::Complete
     );
+}
+
+#[test]
+fn github_copilot_authorization_url_and_user_code_fail_closed() {
+    assert_eq!(
+        vendor_authorization_url("github-copilot", "  https://github.com/login/device  "),
+        Some("https://github.com/login/device".to_string())
+    );
+    assert_eq!(
+        vendor_authorization_url("github-copilot", "https://github.com:443/login/device"),
+        Some("https://github.com/login/device".to_string())
+    );
+    for rejected in [
+        "http://github.com/login/device",
+        "https://github.com/login/device/",
+        "https://github.com/login/device?user_code=ABCD-1234",
+        "https://github.com/login/device#fragment",
+        "https://github.com:444/login/device",
+        "https://user@github.com/login/device",
+        "https://evil.example/login/device",
+        "https://github.com.evil.example/login/device",
+        "https://github.com/login/oauth/authorize",
+        "https://github.com/login/device\x1b[0m",
+    ] {
+        assert!(
+            vendor_authorization_url("github-copilot", rejected).is_none(),
+            "should reject: {rejected}"
+        );
+    }
+    assert!(super::valid_device_user_code("ABCD-1234"));
+    assert!(super::valid_device_user_code("1234"));
+    assert!(!super::valid_device_user_code("ABC"));
+    assert!(!super::valid_device_user_code(&"A".repeat(65)));
+    assert!(!super::valid_device_user_code("ABCD 1234"));
+    assert!(!super::valid_device_user_code("ABCD_1234"));
+}
+
+#[test]
+fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
+    use crate::account_authority::{GeminiLoginPort, LoginPort};
+    use crate::providers::github_copilot::GithubCopilotAdapter;
+    use crate::storage::{CredentialStore, Secret, SecretRef};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct MemoryStore(Arc<Mutex<HashMap<SecretRef, Vec<u8>>>>);
+
+    impl CredentialStore for MemoryStore {
+        fn id(&self) -> &'static str {
+            "memory-test"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn put(&self, key: &SecretRef, secret: &Secret) -> crate::error::Result<()> {
+            self.0
+                .lock()
+                .expect("store lock")
+                .insert(key.clone(), secret.expose().to_vec());
+            Ok(())
+        }
+        fn get(&self, key: &SecretRef) -> crate::error::Result<Option<Secret>> {
+            Ok(self
+                .0
+                .lock()
+                .expect("store lock")
+                .get(key)
+                .map(|bytes| Secret::new(bytes.clone())))
+        }
+        fn delete(&self, key: &SecretRef) -> crate::error::Result<()> {
+            self.0.lock().expect("store lock").remove(key);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let store = MemoryStore::default();
+    let store_factory_store = store.clone();
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let transport_calls = Arc::clone(&call_count);
+    let copilot = GithubCopilotAdapter::with_home(dir.path().join("home"))
+        .with_data_dir(&data)
+        .with_credential_store_factory(Arc::new(move || {
+            Ok(Box::new(store_factory_store.clone()) as Box<dyn CredentialStore>)
+        }))
+        .with_device_flow_transport(Arc::new(move |url, _fields| {
+            let n = transport_calls.fetch_add(1, Ordering::SeqCst);
+            if url.ends_with("/login/device/code") {
+                Ok(br#"{"device_code":"FAKE-dev-code","user_code":"WXYZ-9876","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#.to_vec())
+            } else if n <= 1 {
+                Ok(br#"{"access_token":"FAKE-copilot-oauth-token","token_type":"bearer"}"#.to_vec())
+            } else {
+                Ok(br#"{"error":"authorization_pending"}"#.to_vec())
+            }
+        }));
+
+    let service = LoginService::new(
+        StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
+        runtime.handle().clone(),
+    );
+    let port = GeminiLoginPort::new(
+        service,
+        GeminiCliAdapter::default(),
+        ClaudeCodeAdapter::default(),
+    )
+    .with_copilot_adapter(copilot);
+
+    let started = port
+        .start_with_browser_mode(
+            LoginStartRequest {
+                provider_id: "github-copilot".into(),
+                account_id: "copilot-work".into(),
+                label: "Copilot Work".into(),
+                auth_kind: AuthKind::OAuth,
+                idempotency_key: "copilot-ready-key".into(),
+            },
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("copilot start");
+
+    let mut observed_auth = None;
+    let mut ready = false;
+    for _ in 0..300 {
+        if observed_auth.is_none() {
+            if let Some(auth) = port
+                .authorization(&started.handle, &started.binding)
+                .expect("authorization")
+            {
+                observed_auth = Some(auth);
+            }
+        }
+        let status = port
+            .status(&started.handle, &started.binding)
+            .expect("status");
+        if status.state == LoginState::Ready {
+            ready = true;
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+    }
+    assert!(ready, "github-copilot login did not reach Ready");
+    let auth = observed_auth.expect("expected device authorization to be published");
+    assert_eq!(auth.authorization_url, "https://github.com/login/device");
+    assert_eq!(auth.user_code.as_deref(), Some("WXYZ-9876"));
+    assert!(auth.expires_at_unix_ms.is_some());
+    assert!(port
+        .authorization(&started.handle, &started.binding)
+        .expect("cleared after ready")
+        .is_none());
+    assert_eq!(
+        registry
+            .account("github-copilot", "copilot-work")
+            .expect("row")
+            .state,
+        StoredAccountState::Complete
+    );
+    let saved = store
+        .get(&SecretRef::for_account("github-copilot", "copilot-work"))
+        .expect("store get")
+        .expect("token stored");
+    assert_eq!(saved.expose(), b"FAKE-copilot-oauth-token");
+
+    // Verify cancellation stops polling promptly without storing a token.
+    let cancel_store = MemoryStore::default();
+    let cancel_store_clone = cancel_store.clone();
+    let cancel_copilot = GithubCopilotAdapter::with_home(dir.path().join("home-cancel"))
+        .with_data_dir(&data)
+        .with_credential_store_factory(Arc::new(move || {
+            Ok(Box::new(cancel_store_clone.clone()) as Box<dyn CredentialStore>)
+        }))
+        .with_device_flow_transport(Arc::new(move |url, _fields| {
+            if url.ends_with("/login/device/code") {
+                Ok(br#"{"device_code":"FAKE-dev-cancel","user_code":"CANC-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":30}"#.to_vec())
+            } else {
+                Ok(br#"{"error":"authorization_pending"}"#.to_vec())
+            }
+        }));
+    let cancel_service = LoginService::new(
+        StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
+        runtime.handle().clone(),
+    );
+    let cancel_port = GeminiLoginPort::new(
+        cancel_service,
+        GeminiCliAdapter::default(),
+        ClaudeCodeAdapter::default(),
+    )
+    .with_copilot_adapter(cancel_copilot);
+    let started_cancel = cancel_port
+        .start_with_browser_mode(
+            LoginStartRequest {
+                provider_id: "github-copilot".into(),
+                account_id: "copilot-cancel".into(),
+                label: "Copilot Cancel".into(),
+                auth_kind: AuthKind::OAuth,
+                idempotency_key: "copilot-cancel-key".into(),
+            },
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("copilot cancel start");
+    let mut published = false;
+    for _ in 0..100 {
+        if let Some(auth) = cancel_port
+            .authorization(&started_cancel.handle, &started_cancel.binding)
+            .expect("auth")
+        {
+            assert_eq!(auth.user_code.as_deref(), Some("CANC-1234"));
+            published = true;
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    }
+    assert!(published, "device code should be published before cancel");
+    let cancel_start = std::time::Instant::now();
+    cancel_port
+        .cancel(&started_cancel.handle, &started_cancel.binding)
+        .expect("cancel");
+    let mut cancelled = false;
+    for _ in 0..100 {
+        if cancel_port
+            .status(&started_cancel.handle, &started_cancel.binding)
+            .expect("status")
+            .state
+            == LoginState::Cancelled
+        {
+            cancelled = true;
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    }
+    assert!(cancelled, "cancel must transition to Cancelled promptly");
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(2),
+        "cancellation must not block on the 30s poll interval"
+    );
+    assert!(cancel_store
+        .get(&SecretRef::for_account("github-copilot", "copilot-cancel"))
+        .expect("store get")
+        .is_none());
 }
