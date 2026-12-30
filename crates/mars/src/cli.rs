@@ -3088,14 +3088,13 @@ fn run_supervise_command(
                     supervise::SupervisorRuntime::Codex
                 }
                 None if goal_spec.is_some() && !resume_existing => {
-                    let (plan, mut document) =
-                        supervise::supervisor_plan_and_document_from_goal_spec(
-                            &resolved_repo,
-                            "",
-                            goal_spec
-                                .as_deref()
-                                .context("normal intake goal disappeared")?,
-                        )?;
+                    let (plan, document) = supervise::supervisor_plan_and_document_from_goal_spec(
+                        &resolved_repo,
+                        "",
+                        goal_spec
+                            .as_deref()
+                            .context("normal intake goal disappeared")?,
+                    )?;
                     inspect_storage(supervise::supervisor_plan_has_writable_roles(&plan))?;
                     let frozen: crate::selection::routing_policy::FrozenRoutingPolicy =
                         serde_json::from_value(
@@ -3107,7 +3106,7 @@ fn run_supervise_command(
                         .context("normal intake routing policy receipt is invalid")?;
                     let task_routing_assessment =
                         supervise::task_routing_assessment_from_plan_document(&plan, &document)?;
-                    let (runtime, selected, decision) = supervise::select_normal_intake(
+                    let selection = supervise::select_normal_intake(
                         &resolved_repo,
                         &resolved_run_id,
                         &plan,
@@ -3125,23 +3124,8 @@ fn run_supervise_command(
                                 .then_some(additional_runtime_bins.as_slice()),
                         },
                     )?;
-                    let decision_sha256 =
-                        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&decision)?);
-                    let object = document
-                        .as_object_mut()
-                        .context("normal intake plan is not an object")?;
-                    object.insert(
-                        "normal_intake_selection".to_string(),
-                        serde_json::to_value(selected)?,
-                    );
-                    object.insert(
-                        "normal_intake_decision".to_string(),
-                        serde_json::to_value(decision)?,
-                    );
-                    object.insert(
-                        "normal_intake_decision_sha256".to_string(),
-                        serde_json::Value::String(decision_sha256),
-                    );
+                    let (runtime, document) =
+                        apply_normal_intake_selection_to_document(selection, &frozen, document)?;
                     normal_document = Some(document);
                     runtime
                 }
@@ -4811,6 +4795,76 @@ impl AskConsultArgs {
     }
 }
 
+/// Apply an automatic normal-intake selection to the lowered plan document.
+/// Account-bound intake records its signed account binding and selection
+/// provenance directly on the document. Ambient local-auth intake validates
+/// its selected decision and frozen policy receipt, then preserves the exact
+/// frozen document so downstream `run_supervisor_normal_document_cascade` and
+/// `selection_bridge` re-run quota-aware per-role selection on the winning
+/// ambient runtime without re-lowering the goal or leaking `--runtime-bin`.
+fn apply_normal_intake_selection_to_document(
+    selection: supervise::NormalIntakeSelection,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    mut document: supervise::SupervisorPlanDocument,
+) -> Result<(
+    supervise::SupervisorRuntime,
+    supervise::SupervisorPlanDocument,
+)> {
+    match selection {
+        supervise::NormalIntakeSelection::AccountBound {
+            runtime,
+            selected,
+            decision,
+        } => {
+            let decision_sha256 =
+                crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&decision)?);
+            let object = document
+                .as_object_mut()
+                .context("normal intake plan is not an object")?;
+            object.insert(
+                "normal_intake_selection".to_string(),
+                serde_json::to_value(selected)?,
+            );
+            object.insert(
+                "normal_intake_decision".to_string(),
+                serde_json::to_value(decision)?,
+            );
+            object.insert(
+                "normal_intake_decision_sha256".to_string(),
+                serde_json::Value::String(decision_sha256),
+            );
+            Ok((runtime, document))
+        }
+        supervise::NormalIntakeSelection::AmbientLocalAuth { runtime, decision } => {
+            if decision.schema_version != 4
+                || decision.status != crate::selection::DecisionStatus::Selected
+            {
+                bail!("ambient normal intake decision must be a supported selected decision");
+            }
+            let choice = decision
+                .choice
+                .as_ref()
+                .context("ambient normal intake decision has no selected choice")?;
+            if choice.candidate.runtime != runtime.as_str()
+                || choice.candidate.model.trim().is_empty()
+            {
+                bail!(
+                    "ambient normal intake decision candidate differs from selected runtime '{}'",
+                    runtime.as_str()
+                );
+            }
+            let receipt = decision
+                .routing_policy
+                .as_ref()
+                .context("ambient normal intake decision requires its routing policy receipt")?;
+            if &receipt.frozen != frozen {
+                bail!("ambient normal intake decision routing policy differs from frozen policy");
+            }
+            Ok((runtime, document))
+        }
+    }
+}
+
 /// Scope `--runtime-bin` consistently with automatic normal intake: when
 /// `--runtime` was omitted and normal intake selected a non-Codex runtime,
 /// `--runtime-bin` was passed solely as the Codex candidate path and must not
@@ -5238,9 +5292,31 @@ fn is_usable_antigravity_oauth_creds_file_at(path: &Path, now_unix_seconds: i64)
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_usable_antigravity_unified_token_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > 65_536 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn antigravity_local_auth_present_at(home: &Path, now_unix_seconds: i64) -> bool {
     let gemini_dir = home.join(".gemini");
-    is_usable_antigravity_oauth_creds_file_at(
+    is_usable_antigravity_unified_token_file(
+        &gemini_dir
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+    ) || is_usable_antigravity_oauth_creds_file_at(
         &gemini_dir.join("oauth_creds.json"),
         now_unix_seconds,
     ) || is_usable_antigravity_oauth_creds_file_at(
@@ -5260,7 +5336,7 @@ fn antigravity_local_auth_present(home: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntime) -> bool {
+pub(crate) fn has_ambient_local_auth_for_runtime(runtime: supervise::SupervisorRuntime) -> bool {
     use supervise::SupervisorRuntime;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match runtime {
@@ -5268,10 +5344,27 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
             home.as_deref().is_some_and(antigravity_local_auth_present)
         }
         SupervisorRuntime::Vibe => crate::external_agent::vibe::has_usable_credential(),
-        SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
         SupervisorRuntime::DeepSeek => {
             std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
         }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntime) -> bool {
+    use supervise::SupervisorRuntime;
+    match runtime {
+        SupervisorRuntime::Antigravity => {
+            has_selected_cam_account(run_id, "antigravity-cli")
+                || has_ambient_local_auth_for_runtime(runtime)
+        }
+        SupervisorRuntime::Vibe => {
+            has_selected_cam_account(run_id, "vibe-cli")
+                || has_ambient_local_auth_for_runtime(runtime)
+        }
+        SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
+        SupervisorRuntime::DeepSeek => has_ambient_local_auth_for_runtime(runtime),
         // Secondary Codex cannot launch under an adapter primary because
         // `runtime_model_catalog_for_launch` requires an independently acquired
         // `RuntimeModelCatalog::Codex`; do not advertise Codex as a secondary
@@ -5321,7 +5414,10 @@ fn resolve_primary_runtime_executable(
                     runtime, &path, repo,
                 )
             }
-            SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
+            SupervisorRuntime::Cursor
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::Vibe => {
                 if supplied.is_absolute() {
                     crate::external_agent::qualify_runtime_executable_for_selection(
                         runtime, supplied, repo,
@@ -5345,14 +5441,6 @@ fn resolve_primary_runtime_executable(
                     repo,
                 )
             }
-            SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
-                resolve_executable_in_standard_paths(supplied).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no qualified '{}' executable found in standard search paths",
-                        runtime.as_str()
-                    )
-                })
-            }
             SupervisorRuntime::Fake => bail!("fake runtime has no external executable"),
         };
     }
@@ -5363,9 +5451,9 @@ fn resolve_primary_runtime_executable(
         SupervisorRuntime::Grok
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::Cursor
-        | SupervisorRuntime::GeminiCli => {
-            qualify_ambient_cam_runtime_executable(repo, runtime, None)
-        }
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => qualify_ambient_cam_runtime_executable(repo, runtime, None),
         _ => resolve_secondary_runtime_executable(repo, runtime).ok_or_else(|| {
             anyhow::anyhow!(
                 "no qualified '{}' executable found in configured or standard search paths",
@@ -5398,6 +5486,15 @@ where
     for dir in search_dirs {
         let candidate = dir.join(program);
         let Some(canonical) = qualified_external_executable(&candidate) else {
+            if first_error.is_none() && std::fs::symlink_metadata(&candidate).is_ok() {
+                first_error = Some(match qualify(&candidate) {
+                    Err(error) => error,
+                    Ok(_) => anyhow::anyhow!(
+                        "executable candidate '{}' failed external program qualification",
+                        candidate.display()
+                    ),
+                });
+            }
             continue;
         };
         match qualify(&canonical) {
@@ -5469,14 +5566,17 @@ where
     Err(first_error)
 }
 
-/// Resolve and qualify Cursor / Gemini CLI adapter executables identically
-/// across intake and automatic secondary binding. Explicit env overrides are
-/// passed un-canonicalized straight to adapter qualification so each adapter's
-/// own explicit-path rules apply unchanged (for example, `MARS_CURSOR_BIN`
-/// fails closed on explicit symlinks via `resolve_external_program`, while
-/// `MARS_GEMINI_BIN` delegates to Gemini's exact canonical Nix pin check without
-/// ambient directory fallback); only when no override is configured are ambient
-/// standard directories searched.
+/// Resolve and qualify Cursor / Gemini CLI / Antigravity / Vibe adapter
+/// executables identically across intake and automatic secondary binding.
+/// Explicit env overrides are passed un-canonicalized straight to adapter
+/// qualification so each adapter's own explicit-path rules apply unchanged (for
+/// example, `MARS_CURSOR_BIN`, `MARS_ANTIGRAVITY_BIN`, and `MARS_VIBE_BIN` fail
+/// closed on explicit symlinks via `resolve_external_program`, while
+/// `MARS_GEMINI_BIN` delegates to Gemini's exact canonical Nix pin check
+/// without ambient directory fallback); only when no override is configured are
+/// ambient standard directories searched. When no candidate exists in any
+/// search directory, return `io::ErrorKind::NotFound` so normal intake reports
+/// `missing_executable` rather than `unsafe_selection`.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn resolve_explicit_or_ambient_adapter_program<Q>(
     explicit_override: Option<&Path>,
@@ -5492,7 +5592,13 @@ where
     }
     match qualify_in_search_dirs(default_binary, search_dirs, &qualify)? {
         Some(qualified) => Ok(qualified),
-        None => qualify(Path::new(default_binary)),
+        None => Err(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no executable '{}' found in PATH or standard runtime directories",
+                default_binary
+            ),
+        ))),
     }
 }
 
@@ -5536,10 +5642,14 @@ pub(crate) fn qualify_ambient_cam_runtime_executable(
                 qualify,
             )
         }
-        SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
+        SupervisorRuntime::Cursor
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => {
             // Validate adapter environment overrides without letting
             // `RuntimeAdapterConfig::defaults_for`'s bare default binary name
-            // (`cursor-agent` / `gemini`) impersonate an explicit override.
+            // (`cursor-agent` / `gemini` / `agy` / `vibe`) impersonate an
+            // explicit override.
             let _ = crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
             let explicit_override =
                 explicit_adapter_bin_override_from_lookup(runtime, |name| std::env::var_os(name));
@@ -5568,7 +5678,9 @@ fn resolve_secondary_runtime_executable(
         | SupervisorRuntime::Grok
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::Cursor
-        | SupervisorRuntime::GeminiCli => {
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => {
             qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
         }
         SupervisorRuntime::DeepSeek => {
@@ -5577,17 +5689,6 @@ fn resolve_secondary_runtime_executable(
             )
             .ok()
             .and_then(|path| qualified_external_executable(&path))
-        }
-        SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
-            let configured =
-                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)
-                    .ok()
-                    .and_then(|cfg| cfg.binary)
-                    .filter(|path| !path.as_os_str().is_empty());
-            match configured {
-                Some(explicit) => resolve_executable_in_standard_paths(&explicit),
-                None => resolve_executable_in_standard_paths(Path::new(runtime.default_binary())),
-            }
         }
         SupervisorRuntime::Fake => None,
     }
@@ -5598,6 +5699,7 @@ pub(crate) fn discover_installed_non_cam_secondary_runtimes(
     repo: &Path,
     run_id: &str,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    let _ = run_id;
     if crate::macos_vm_cam::active_relay().is_some() {
         return Vec::new();
     }
@@ -5609,7 +5711,7 @@ pub(crate) fn discover_installed_non_cam_secondary_runtimes(
     ];
     let mut discovered = Vec::new();
     for &runtime in NON_CAM_CANDIDATES {
-        if !has_local_auth_for_runtime(run_id, runtime) {
+        if !has_ambient_local_auth_for_runtime(runtime) {
             continue;
         }
         if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
@@ -11673,6 +11775,90 @@ mod cli_integration_tests {
             )?,
             canonical_gemini
         );
+
+        // Antigravity (`agy`) and Vibe (`vibe`) follow the exact same fail-closed
+        // explicit-or-ambient CAM qualification rules:
+        // - Standard search directories qualify safe executables (even past an
+        //   earlier unreadable `0111` or group-writable `0777` candidate).
+        // - Explicit `MARS_ANTIGRAVITY_BIN` / `MARS_VIBE_BIN` symlinks fail closed.
+        // - Missing binaries with no override return `io::ErrorKind::NotFound`
+        //   (classified as `missing_executable`, not `unsafe_selection`).
+        // - An unsafe-only candidate on disk fails closed (NOT `NotFound`).
+        for (runtime, env_name, bin_name) in [
+            (
+                supervise::SupervisorRuntime::Antigravity,
+                "MARS_ANTIGRAVITY_BIN",
+                "agy",
+            ),
+            (supervise::SupervisorRuntime::Vibe, "MARS_VIBE_BIN", "vibe"),
+        ] {
+            let empty_dirs = vec![home.join("empty-search-dir")];
+            let missing_err = resolve_explicit_or_ambient_adapter_program(
+                explicit_adapter_bin_override_from_lookup(runtime, |_| None).as_deref(),
+                bin_name,
+                &empty_dirs,
+                qualify_readable_non_symlink,
+            )
+            .expect_err("absent adapter binary must return NotFound");
+            assert!(
+                missing_err.chain().any(|cause| cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)),
+                "absent {bin_name} must classify as missing_executable (NotFound), got: {missing_err:#}"
+            );
+
+            let unsafe_only_dir = home.join(format!("unsafe-only-{bin_name}"));
+            std::fs::create_dir_all(&unsafe_only_dir)?;
+            let unsafe_bin = unsafe_only_dir.join(bin_name);
+            std::fs::write(&unsafe_bin, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&unsafe_bin, std::fs::Permissions::from_mode(0o777))?;
+            let unsafe_err = resolve_explicit_or_ambient_adapter_program(
+                None,
+                bin_name,
+                &[unsafe_only_dir],
+                qualify_readable_non_symlink,
+            )
+            .expect_err("group/world-writable-only binary must fail closed");
+            assert!(
+                !unsafe_err.chain().any(|cause| cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)),
+                "unsafe-only {bin_name} must classify as unsafe_selection, got: {unsafe_err:#}"
+            );
+
+            let safe_bin = local_bin.join(bin_name);
+            std::fs::write(&safe_bin, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&safe_bin, std::fs::Permissions::from_mode(0o755))?;
+            let canonical_bin = std::fs::canonicalize(&safe_bin)?;
+            let bad_earlier = path_dir.join(bin_name);
+            std::fs::write(&bad_earlier, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&bad_earlier, std::fs::Permissions::from_mode(0o111))?;
+
+            assert_eq!(
+                resolve_explicit_or_ambient_adapter_program(
+                    explicit_adapter_bin_override_from_lookup(runtime, |_| None).as_deref(),
+                    bin_name,
+                    &search_dirs,
+                    qualify_readable_non_symlink,
+                )?,
+                canonical_bin
+            );
+
+            let symlink = home.join(format!("{bin_name}-symlink"));
+            std::os::unix::fs::symlink(&canonical_bin, &symlink)?;
+            let explicit_symlink = explicit_adapter_bin_override_from_lookup(runtime, |name| {
+                (name == env_name).then(|| symlink.as_os_str().to_os_string())
+            });
+            assert_eq!(explicit_symlink.as_deref(), Some(symlink.as_path()));
+            let symlink_err = resolve_explicit_or_ambient_adapter_program(
+                explicit_symlink.as_deref(),
+                bin_name,
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )
+            .expect_err("explicit symlink override must fail closed");
+            assert!(symlink_err.to_string().contains("may not be a symlink"));
+        }
         Ok(())
     }
 
@@ -12350,6 +12536,42 @@ mod cli_integration_tests {
             br#"{"access_token":"expired","expiry_date":1000,"refresh_token":"present"}"#,
         )?;
         assert!(antigravity_local_auth_present_at(with_oauth.path(), now));
+
+        // Real `agy login` writes `$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified`.
+        // Accept non-empty owner-only regular files; reject empty, group-readable, and symlinks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let with_unified = tempfile::tempdir()?;
+            let cli_dir = with_unified.path().join(".gemini/antigravity-cli");
+            std::fs::create_dir_all(&cli_dir)?;
+            let token_path = cli_dir.join("antigravity-oauth-token-unified");
+
+            std::fs::write(&token_path, b"")?;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+            assert!(!antigravity_local_auth_present_at(with_unified.path(), now));
+
+            std::fs::write(&token_path, b"opaque-oauth-token-bytes")?;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))?;
+            assert!(
+                !antigravity_local_auth_present_at(with_unified.path(), now),
+                "group/world-readable unified token must fail closed"
+            );
+
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+            assert!(antigravity_local_auth_present_at(with_unified.path(), now));
+
+            let outside = with_unified.path().join("outside-token");
+            std::fs::write(&outside, b"opaque-oauth-token-bytes")?;
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::remove_file(&token_path)?;
+            std::os::unix::fs::symlink(&outside, &token_path)?;
+            assert!(
+                !antigravity_local_auth_present_at(with_unified.path(), now),
+                "symlinked unified token must fail closed"
+            );
+        }
         Ok(())
     }
 
@@ -12465,6 +12687,122 @@ mod cli_integration_tests {
             },
             other => panic!("expected Supervise, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_normal_intake_selection_preserves_frozen_document_and_validates_decision(
+    ) -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        let frozen = crate::selection::routing_policy::load_routing_policy(repo.path())?;
+        let plan_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "task": "Create marker.txt with one line: ready",
+            "assignments": [{
+                "id": "first-task",
+                "phase": "execution",
+                "role": "worker",
+                "role_category": "non_delegating_terminal_worker",
+                "assigned_paths": ["marker.txt"]
+            }],
+            "resolved_routing_policy": frozen,
+        }))?;
+        let fresh_doc = || {
+            supervise::SupervisorPlanDocument::from_authored_autopilot_bytes(
+                repo.path(),
+                &plan_bytes,
+            )
+        };
+        let document = fresh_doc()?;
+        let original_policy = document.get("resolved_routing_policy").cloned();
+        let original_task = document.get("task").cloned();
+
+        let input = crate::selection::selection_test_base_input();
+        let receipt = crate::selection::routing_policy::RoutingPolicyReceipt {
+            frozen: frozen.clone(),
+            role: "worker".to_string(),
+            features: crate::selection::routing_policy::TaskRoutingFeatures {
+                complexity: 2,
+                risk: 1,
+                horizon: 1,
+                context_tokens: 1_000,
+                scope_paths: 1,
+                scope_modules: 1,
+                dependency_edges: 0,
+                independent_groups: 1,
+                evidence: Vec::new(),
+            },
+        };
+        let mut base_decision =
+            crate::selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        base_decision.choice.as_mut().unwrap().candidate.runtime = "antigravity".to_string();
+        base_decision.choice.as_mut().unwrap().candidate.model = "gemini-4-neon-high".to_string();
+
+        let (runtime, preserved) = apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(base_decision.clone()),
+            },
+            &frozen,
+            document,
+        )?;
+        assert_eq!(runtime, supervise::SupervisorRuntime::Antigravity);
+        assert_eq!(
+            preserved.get("resolved_routing_policy"),
+            original_policy.as_ref()
+        );
+        assert_eq!(preserved.get("task"), original_task.as_ref());
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                runtime,
+                true,
+                Some(Path::new("/opt/bin/codex")),
+            ),
+            None
+        );
+
+        // Mismatched candidate runtime fails closed.
+        let mut wrong_runtime = base_decision.clone();
+        wrong_runtime.choice.as_mut().unwrap().candidate.runtime = "vibe".to_string();
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(wrong_runtime),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
+        // Non-selected decision status fails closed.
+        let mut failed_status = base_decision.clone();
+        failed_status.status = crate::selection::DecisionStatus::FailClosed;
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(failed_status),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
+        // Mismatched frozen routing policy receipt fails closed.
+        let mut wrong_policy = base_decision;
+        wrong_policy.routing_policy.as_mut().unwrap().frozen.sha256 =
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+        assert!(apply_normal_intake_selection_to_document(
+            supervise::NormalIntakeSelection::AmbientLocalAuth {
+                runtime: supervise::SupervisorRuntime::Antigravity,
+                decision: Box::new(wrong_policy),
+            },
+            &frozen,
+            fresh_doc()?,
+        )
+        .is_err());
+
         Ok(())
     }
 }

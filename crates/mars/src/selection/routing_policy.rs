@@ -789,7 +789,7 @@ pub struct AccountBinding {
     pub selection_revision: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl From<&coding_agent_manager_lib::account_authority::SelectedAccountBinding> for AccountBinding {
     fn from(binding: &coding_agent_manager_lib::account_authority::SelectedAccountBinding) -> Self {
         Self {
@@ -816,10 +816,25 @@ pub struct SelectedLaunchRequest {
     pub access_uncertainty: Vec<String>,
 }
 
+/// Canonical CAM provider ID -> MARS runtime protocol string mapping.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn runtime_protocol_for_account_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "codex-cli" => Some("codex"),
+        "grok-cli" => Some("grok"),
+        "cursor" => Some("cursor"),
+        "claude-code" => Some("claude-code"),
+        "gemini-cli" => Some("gemini-cli"),
+        "antigravity-cli" => Some("antigravity"),
+        "vibe-cli" => Some("vibe"),
+        _ => None,
+    }
+}
+
 /// A named candidate belongs to its own account; it can never be paired with
 /// another account's observation. An unnamed (legacy single-account) candidate
 /// carries no account and is bound by the observation alone.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn ensure_candidate_account_matches_observation(
     candidate: &CandidateKey,
     observed_account: &str,
@@ -848,7 +863,7 @@ impl SelectedLaunchRequest {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn from_observation(
         candidate: CandidateKey,
         observation: &coding_agent_manager_lib::account_authority::AccountObserveResult,
@@ -866,14 +881,8 @@ impl SelectedLaunchRequest {
             bail!("selected launch routing policy digest mismatch");
         }
         evaluate_task_grain(&features, &policy.policy.tree)?;
-        let runtime = match observation.binding.provider_id.as_str() {
-            "codex-cli" => "codex",
-            "grok-cli" => "grok",
-            "cursor" => "cursor",
-            "claude-code" => "claude-code",
-            "gemini-cli" => "gemini-cli",
-            _ => bail!("selected account has no supported runtime protocol mapping"),
-        };
+        let runtime = runtime_protocol_for_account_provider(&observation.binding.provider_id)
+            .context("selected account has no supported runtime protocol mapping")?;
         if candidate.runtime != runtime {
             bail!("selected runtime differs from the observed account protocol");
         }
@@ -1396,6 +1405,156 @@ mod tests {
         std::fs::write(repo.path().join(ROUTING_POLICY_FILE), bounded(2))?;
         let frozen = load_routing_policy(repo.path())?;
         assert_eq!(frozen.policy.tree.max_workers_per_coordinator, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_protocol_for_account_provider_maps_all_supported_cam_providers() {
+        for (provider_id, expected_runtime) in [
+            ("codex-cli", "codex"),
+            ("grok-cli", "grok"),
+            ("cursor", "cursor"),
+            ("claude-code", "claude-code"),
+            ("gemini-cli", "gemini-cli"),
+            ("antigravity-cli", "antigravity"),
+            ("vibe-cli", "vibe"),
+        ] {
+            assert_eq!(
+                runtime_protocol_for_account_provider(provider_id),
+                Some(expected_runtime),
+                "provider `{provider_id}` must map to runtime `{expected_runtime}`"
+            );
+        }
+        for unsupported in ["", "unknown-provider", "antigravity", "vibe", "codex"] {
+            assert_eq!(
+                runtime_protocol_for_account_provider(unsupported),
+                None,
+                "non-CAM provider `{unsupported}` must be refused"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn selected_launch_request_from_observation_supports_all_cam_providers() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            AccountObserveResult, CategoryObservation, ModelAccessBasis, ModelAccessOutcome,
+            ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+            SelectedAccountBinding,
+        };
+
+        let policy: LoadedRoutingPolicy = serde_json::from_str(DEFAULT_POLICY)?;
+        let frozen = freeze_test_policy(policy)?;
+        let features = TaskRoutingFeatures {
+            scope_paths: 1,
+            scope_modules: 1,
+            complexity: 0,
+            risk: 0,
+            horizon: 0,
+            context_tokens: 0,
+            dependency_edges: 0,
+            independent_groups: 1,
+            evidence: vec![],
+        };
+
+        let make_observation = |provider_id: &str, account_id: &str, model_id: &str| {
+            let binding = SelectedAccountBinding {
+                provider_id: provider_id.to_string(),
+                account_id: account_id.to_string(),
+                account_incarnation: format!("{account_id}-incarnation-1"),
+                selection_revision: 1,
+            };
+            AccountObserveResult {
+                observed_at: "2026-12-30T00:00:00Z".to_string(),
+                auth: None,
+                models: Some(CategoryObservation::observed(ModelsObservation {
+                    models: vec![ObservedModel {
+                        model_id: model_id.to_string(),
+                        supported_efforts: Some(vec!["high".to_string()]),
+                        default_effort: Some("high".to_string()),
+                        access: ModelAccessOutcome::Available,
+                    }],
+                    provenance: Some(ModelCatalogProvenance {
+                        source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
+                        fetched_at: Some("2026-12-30T00:00:00Z".to_string()),
+                        client_version: None,
+                        stale: false,
+                        principal_binding: Some(binding.clone()),
+                        access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
+                    }),
+                })),
+                quota: None,
+                binding,
+            }
+        };
+
+        for (provider_id, runtime, model_id) in [
+            ("codex-cli", "codex", "gpt-6.3-astra"),
+            ("grok-cli", "grok", "grok-4.7-build-fast"),
+            ("cursor", "cursor", "composer-2"),
+            ("claude-code", "claude-code", "claude-opus-5-6"),
+            ("gemini-cli", "gemini-cli", "gemini-4-neon-high"),
+            ("antigravity-cli", "antigravity", "gemini-4-neon-high"),
+            ("vibe-cli", "vibe", "devstral-2"),
+        ] {
+            let account_id = format!("{runtime}-primary");
+            let observation = make_observation(provider_id, &account_id, model_id);
+            let candidate = CandidateKey {
+                account_id: Some(account_id.clone()),
+                runtime: runtime.to_string(),
+                model: model_id.to_string(),
+                effort: crate::selection::ReasoningEffort::High,
+            };
+            let selected = SelectedLaunchRequest::from_observation(
+                candidate.clone(),
+                &observation,
+                &frozen,
+                features.clone(),
+                None,
+            )?;
+            assert_eq!(selected.candidate(), &candidate);
+            assert_eq!(selected.account_binding().provider_id, provider_id);
+            assert_eq!(selected.account_binding().account_id, account_id);
+
+            let mismatched = CandidateKey {
+                runtime: if runtime == "codex" {
+                    "antigravity".to_string()
+                } else {
+                    "codex".to_string()
+                },
+                ..candidate
+            };
+            let mismatch_err = SelectedLaunchRequest::from_observation(
+                mismatched,
+                &observation,
+                &frozen,
+                features.clone(),
+                None,
+            )
+            .expect_err("mismatched runtime protocol must fail closed");
+            assert!(mismatch_err
+                .to_string()
+                .contains("differs from the observed account protocol"));
+        }
+
+        let unsupported_obs = make_observation("unsupported-cli", "acct-1", "model-1");
+        let unsupported_err = SelectedLaunchRequest::from_observation(
+            CandidateKey {
+                account_id: Some("acct-1".to_string()),
+                runtime: "unsupported".to_string(),
+                model: "model-1".to_string(),
+                effort: crate::selection::ReasoningEffort::High,
+            },
+            &unsupported_obs,
+            &frozen,
+            features,
+            None,
+        )
+        .expect_err("unsupported provider must fail closed");
+        assert!(unsupported_err
+            .to_string()
+            .contains("selected account has no supported runtime protocol mapping"));
+
         Ok(())
     }
 }

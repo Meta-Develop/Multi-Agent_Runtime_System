@@ -2189,7 +2189,7 @@ pub(crate) fn qualify_runtime_executable_for_selection(
                     );
                 }
             }
-            RuntimeId::Grok => {}
+            RuntimeId::Grok | RuntimeId::Antigravity | RuntimeId::Vibe => {}
             RuntimeId::ClaudeCode => {
                 let (path, digest) = resolve_claude_native_program_identity(program, cwd)?;
                 if !claude::admitted_native_executable(&path, &digest) {
