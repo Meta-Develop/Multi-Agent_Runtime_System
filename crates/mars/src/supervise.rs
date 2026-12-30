@@ -5219,6 +5219,20 @@ impl<'a> SupervisorWorktreeCreation<'a> {
         }
     }
 
+    fn repository_cleanliness(self) -> Option<&'a RepositoryCleanlinessCapability> {
+        match self {
+            Self::Bound(cleanliness)
+            | Self::BoundSourceHead(cleanliness, _)
+            | Self::ContractWave(cleanliness, _) => Some(cleanliness),
+            Self::Snapshot(_, _)
+            | Self::ExistingOnly
+            | Self::PrimaryWorktree
+            | Self::NonpublishableSimulation => None,
+            #[cfg(test)]
+            Self::TestOnly | Self::VerifiedTestOnly => None,
+        }
+    }
+
     fn primary_base_snapshot(self) -> Option<&'a crate::worktree::PrimaryBaseSnapshotRecord> {
         match self {
             Self::Snapshot(record, _) => Some(record),

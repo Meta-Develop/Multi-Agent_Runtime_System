@@ -407,6 +407,36 @@ pub struct PendingWorktreeOperation {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedWorktreeConflictKind {
+    ExistingRegistryBinding,
+    InProgressRegistryOperation,
+    AbandonedRegistryOperation,
+}
+
+impl ManagedWorktreeConflictKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExistingRegistryBinding => "existing registry binding",
+            Self::InProgressRegistryOperation => "in-progress registry operation",
+            Self::AbandonedRegistryOperation => "abandoned registry operation",
+        }
+    }
+}
+
+impl std::fmt::Display for ManagedWorktreeConflictKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ManagedWorktreeConflict {
+    pub name: String,
+    pub kind: ManagedWorktreeConflictKind,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorktreeRetentionPolicy {
     pub max_age: Option<Duration>,
@@ -4542,6 +4572,132 @@ impl WorktreeManager {
             .collect::<Vec<_>>();
         operations.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(operations)
+    }
+
+    /// Inspects authenticated managed worktree registry records and pending
+    /// durable operations for candidate agent identifiers without mutating
+    /// repository/registry state, recovering pending operations, or deleting
+    /// any worktree. Waits up to `MANAGED_WORKTREE_REGISTRY_LOCK_TIMEOUT` when
+    /// another concurrent run transiently holds the registry lock.
+    pub fn inspect_managed_worktree_conflicts<I, S>(
+        &self,
+        candidate_agent_ids: I,
+    ) -> Result<Vec<ManagedWorktreeConflict>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Ok(self
+            .inspect_managed_worktree_conflicts_inner(candidate_agent_ids, false)?
+            .into_iter()
+            .map(|(conflict, _)| conflict)
+            .collect())
+    }
+
+    /// Read-only conflict inspection that also resolves verified, unleased
+    /// `WorktreeRecord` bindings for `ExistingRegistryBinding` conflicts so
+    /// callers can distinguish legitimately reusable clean/current worktrees
+    /// without mutating registry state.
+    pub(crate) fn inspect_managed_worktree_conflict_records<I, S>(
+        &self,
+        candidate_agent_ids: I,
+    ) -> Result<Vec<(ManagedWorktreeConflict, Option<WorktreeRecord>)>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.inspect_managed_worktree_conflicts_inner(candidate_agent_ids, true)
+    }
+
+    fn inspect_managed_worktree_conflicts_inner<I, S>(
+        &self,
+        candidate_agent_ids: I,
+        resolve_reusable_records: bool,
+    ) -> Result<Vec<(ManagedWorktreeConflict, Option<WorktreeRecord>)>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized_candidates = BTreeSet::new();
+        for candidate in candidate_agent_ids {
+            normalized_candidates.insert(normalize_agent_id(candidate.as_ref())?);
+        }
+        let repo = self.open_repository()?;
+        if normalized_candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(Vec::new());
+        };
+        let Some((registry, incarnations)) = registry_store
+            .load_existing_read_only_with_incarnations_with_timeout(
+                MANAGED_WORKTREE_REGISTRY_LOCK_TIMEOUT,
+            )?
+        else {
+            return Ok(Vec::new());
+        };
+        registry_store.state_root.verify()?;
+        if let Some(context) = &registry_store.context {
+            context.revalidate()?;
+        }
+        let mut conflicts = Vec::new();
+        for name in normalized_candidates {
+            if let Some(operation) = registry.operations.get(&name) {
+                let kind = if registry_store
+                    .operation_lease_is_busy_from_incarnations(&incarnations, operation)?
+                {
+                    ManagedWorktreeConflictKind::InProgressRegistryOperation
+                } else {
+                    ManagedWorktreeConflictKind::AbandonedRegistryOperation
+                };
+                conflicts.push((ManagedWorktreeConflict { name, kind }, None));
+            } else if let Some(binding) = registry.records.get(&name) {
+                let reusable_record = if resolve_reusable_records {
+                    let active_lease = registry_store
+                        .worktree_has_active_execution_lease_from_incarnations(&incarnations, &name)
+                        .unwrap_or(true);
+                    if active_lease {
+                        None
+                    } else {
+                        verified_worktree_record(&repo, &registry_store.repository, binding).ok()
+                    }
+                } else {
+                    None
+                };
+                conflicts.push((
+                    ManagedWorktreeConflict {
+                        name,
+                        kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+                    },
+                    reusable_record,
+                ));
+            }
+        }
+        Ok(conflicts)
+    }
+
+    /// Recovers abandoned pending durable operations using the caller's
+    /// verified repository cleanliness capability under the managed worktree
+    /// registry lock, delegating verbatim to the existing recovery path.
+    pub(crate) fn recover_pending_operations_with_repository_cleanliness(
+        &self,
+        cleanliness: &RepositoryCleanlinessCapability,
+    ) -> Result<()> {
+        let repo = self.open_repository()?;
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(());
+        };
+        cleanliness.require_clean_for_repository(&registry_store.repository)?;
+        let registry_lock = registry_store.lock()?;
+        let mut registry = registry_store.load(&registry_lock)?;
+        recover_pending_operations_with_creation_cleanliness_and_claims(
+            &repo,
+            &registry_store,
+            &registry_lock,
+            &mut registry,
+            CreationCleanliness::Bound(cleanliness),
+            None,
+        )
     }
 
     pub fn gc(&self, options: WorktreeGcOptions) -> Result<WorktreeGcReport> {

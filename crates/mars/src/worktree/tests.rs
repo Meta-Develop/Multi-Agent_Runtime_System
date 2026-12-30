@@ -7878,6 +7878,342 @@ fn confined_linked_commits_keep_guard_protocol_readable_in_both_state_modes() ->
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_managed_worktree_conflicts_detects_bindings_sorts_deduplicates_and_preserves_dirty_files(
+) {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+
+    let manager = WorktreeManager::new(&repo_path);
+    // Fresh repository with no managed registry reports no conflicts and creates no state.
+    assert!(manager
+        .inspect_managed_worktree_conflicts(["alpha", "zeta"])
+        .expect("inspect fresh repo")
+        .is_empty());
+    assert!(!repo.path().join("mars").exists());
+    assert!(!repo.path().join("maco").exists());
+
+    let alpha = manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "alpha".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("create alpha");
+    let zeta = manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "zeta".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("create zeta");
+
+    let alpha_tracked = alpha.path.join("README.md");
+    let alpha_untracked = alpha.path.join("dirty-notes.txt");
+    fs::write(&alpha_tracked, "modified alpha readme\n").expect("dirty alpha tracked");
+    fs::write(&alpha_untracked, "untracked alpha notes\n").expect("dirty alpha untracked");
+
+    let conflicts = manager
+        .inspect_managed_worktree_conflicts([
+            "zeta",
+            "unregistered-1",
+            "alpha",
+            "zeta",
+            "unregistered-2",
+            "alpha",
+        ])
+        .expect("inspect existing bindings");
+    assert_eq!(
+        conflicts,
+        vec![
+            ManagedWorktreeConflict {
+                name: "alpha".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+            ManagedWorktreeConflict {
+                name: "zeta".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+        ]
+    );
+
+    // Unregistered candidates alone return no conflicts.
+    assert!(manager
+        .inspect_managed_worktree_conflicts(["fresh-a", "fresh-b"])
+        .expect("inspect unregistered candidates")
+        .is_empty());
+
+    // Dirty tracked/untracked files and existing worktrees remain completely untouched.
+    assert!(alpha.path.is_dir());
+    assert!(zeta.path.is_dir());
+    assert_eq!(
+        fs::read_to_string(&alpha_tracked).expect("read alpha tracked"),
+        "modified alpha readme\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&alpha_untracked).expect("read alpha untracked"),
+        "untracked alpha notes\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_managed_worktree_conflicts_waits_for_transient_registry_lock_and_succeeds() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+
+    let manager = WorktreeManager::new(&repo_path);
+    let _existing = manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "existing-lane".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root),
+        })
+        .expect("create existing lane");
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder_repo_path = repo_path.clone();
+    let holder = std::thread::spawn(move || {
+        let holder_repo = crate::git_repository::open(&holder_repo_path).expect("open holder repo");
+        let store = ManagedWorktreeRegistryStore::open(&holder_repo).expect("open registry store");
+        let _lock = store.lock().expect("acquire registry lock");
+        locked_tx.send(()).expect("signal lock acquired");
+        std::thread::sleep(Duration::from_millis(120));
+    });
+
+    locked_rx.recv().expect("wait for holder lock");
+
+    // Distinct IDs wait for the transient registry lock and succeed with zero conflicts
+    // instead of spuriously failing with "managed worktree registry is active elsewhere".
+    let distinct = manager
+        .inspect_managed_worktree_conflicts(["fresh-a", "fresh-b"])
+        .expect("bounded-wait read-only inspection must wait for transient lock and succeed");
+    assert!(distinct.is_empty(), "unexpected conflicts: {distinct:?}");
+    holder.join().expect("join lock holder");
+
+    // Confirm another transient lock holder also resolves colliding bindings once released.
+    let (locked_tx2, locked_rx2) = std::sync::mpsc::channel();
+    let holder_repo_path2 = repo_path.clone();
+    let holder2 = std::thread::spawn(move || {
+        let holder_repo =
+            crate::git_repository::open(&holder_repo_path2).expect("open second holder repo");
+        let store =
+            ManagedWorktreeRegistryStore::open(&holder_repo).expect("open second registry store");
+        let _lock = store.lock().expect("acquire second registry lock");
+        locked_tx2.send(()).expect("signal second lock acquired");
+        std::thread::sleep(Duration::from_millis(120));
+    });
+
+    locked_rx2.recv().expect("wait for second holder lock");
+    let conflicts = manager
+        .inspect_managed_worktree_conflicts(["fresh-c", "existing-lane"])
+        .expect("bounded-wait inspection must observe existing binding after lock release");
+    assert_eq!(
+        conflicts,
+        vec![ManagedWorktreeConflict {
+            name: "existing-lane".to_string(),
+            kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+        }]
+    );
+    holder2.join().expect("join second lock holder");
+
+    // Verify the read-only helper enforces its bounded timeout when the lock stays held.
+    let (locked_tx3, locked_rx3) = std::sync::mpsc::channel();
+    let (release_tx3, release_rx3) = std::sync::mpsc::channel();
+    let holder_repo_path3 = repo_path.clone();
+    let holder3 = std::thread::spawn(move || {
+        let holder_repo =
+            crate::git_repository::open(&holder_repo_path3).expect("open third holder repo");
+        let store =
+            ManagedWorktreeRegistryStore::open(&holder_repo).expect("open third registry store");
+        let _lock = store.lock().expect("acquire third registry lock");
+        locked_tx3.send(()).expect("signal third lock acquired");
+        release_rx3.recv().expect("wait for release signal");
+    });
+
+    locked_rx3.recv().expect("wait for third holder lock");
+    let store = ManagedWorktreeRegistryStore::open_existing(&repo)
+        .expect("open existing store")
+        .expect("existing registry store");
+    let timeout_error = store
+        .load_existing_read_only_with_incarnations_with_timeout(Duration::from_millis(40))
+        .expect_err("short bounded timeout must fail when registry lock stays held");
+    assert!(
+        format!("{timeout_error:#}")
+            .contains("timed out waiting for managed worktree registry lock"),
+        "unexpected timeout error: {timeout_error:#}"
+    );
+    release_tx3.send(()).expect("signal release");
+    holder3.join().expect("join third lock holder");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_managed_worktree_conflicts_distinguishes_live_and_abandoned_pending_operations() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+
+    let manager = WorktreeManager::new(&repo_path);
+
+    // 1. Live/busy pending create operation (lease actively held during checkout gap)
+    //    must be classified as InProgressRegistryOperation.
+    let live_create_observed = Arc::new(Mutex::new(None::<Vec<ManagedWorktreeConflict>>));
+    set_create_checkout_gap_hook({
+        let repo_path = repo_path.clone();
+        let live_create_observed = Arc::clone(&live_create_observed);
+        move || {
+            let conflicts = WorktreeManager::new(&repo_path)
+                .inspect_managed_worktree_conflicts(["live-create"])
+                .expect("inspect live create operation");
+            *live_create_observed
+                .lock()
+                .expect("lock live create observation") = Some(conflicts);
+        }
+    });
+    manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "live-create".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("complete live-create");
+    assert_eq!(
+        live_create_observed
+            .lock()
+            .expect("lock live create result")
+            .clone()
+            .expect("live create hook must run"),
+        vec![ManagedWorktreeConflict {
+            name: "live-create".to_string(),
+            kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+        }]
+    );
+
+    // 2. Abandoned pending create operation (killed/unwound before checkout, lease released)
+    //    must be classified as AbandonedRegistryOperation without mutating registry state.
+    let repo_path_crash = repo_path.clone();
+    let worktree_root_crash = worktree_root.clone();
+    let create_crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        set_create_checkout_gap_hook(|| {
+            panic!("simulated killed create before checkout");
+        });
+        let _ = WorktreeManager::new(&repo_path_crash).create_for_test(WorktreeCreateOptions {
+            agent_id: "abandoned-create".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root_crash),
+        });
+    }));
+    assert!(
+        create_crashed.is_err(),
+        "simulated create crash must unwind"
+    );
+
+    assert_eq!(
+        manager
+            .inspect_managed_worktree_conflicts(["abandoned-create", "live-create"])
+            .expect("inspect abandoned create alongside existing binding"),
+        vec![
+            ManagedWorktreeConflict {
+                name: "abandoned-create".to_string(),
+                kind: ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+            },
+            ManagedWorktreeConflict {
+                name: "live-create".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+        ]
+    );
+    // Inspection must stay strictly read-only and leave the abandoned operation durable.
+    let pending_after_inspect = manager.pending_operations().expect("pending after inspect");
+    assert_eq!(pending_after_inspect.len(), 1);
+    assert_eq!(pending_after_inspect[0].name, "abandoned-create");
+    assert_eq!(pending_after_inspect[0].kind, "create");
+
+    // 3. Live/busy pending remove operation (lease held during off-lock deletion)
+    //    must be classified as InProgressRegistryOperation, whereas an abandoned
+    //    pending remove operation (lease released) is AbandonedRegistryOperation.
+    let live_remove_observed = Arc::new(Mutex::new(None::<Vec<ManagedWorktreeConflict>>));
+    set_remove_off_lock_gap_hook({
+        let repo_path = repo_path.clone();
+        let live_remove_observed = Arc::clone(&live_remove_observed);
+        move || {
+            let conflicts = WorktreeManager::new(&repo_path)
+                .inspect_managed_worktree_conflicts(["live-create"])
+                .expect("inspect live remove operation");
+            *live_remove_observed
+                .lock()
+                .expect("lock live remove observation") = Some(conflicts);
+        }
+    });
+    manager
+        .remove("live-create", true, true)
+        .expect("complete live-create removal");
+    assert_eq!(
+        live_remove_observed
+            .lock()
+            .expect("lock live remove result")
+            .clone()
+            .expect("live remove hook must run"),
+        vec![ManagedWorktreeConflict {
+            name: "live-create".to_string(),
+            kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+        }]
+    );
+
+    manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "abandoned-remove".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root),
+        })
+        .expect("create abandoned-remove");
+    let repo_path_remove_crash = repo_path.clone();
+    let remove_crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        set_remove_off_lock_gap_hook(|| {
+            panic!("simulated killed remove during off-lock deletion");
+        });
+        let _ =
+            WorktreeManager::new(&repo_path_remove_crash).remove("abandoned-remove", true, true);
+    }));
+    assert!(
+        remove_crashed.is_err(),
+        "simulated remove crash must unwind"
+    );
+
+    assert_eq!(
+        manager
+            .inspect_managed_worktree_conflicts(["abandoned-remove"])
+            .expect("inspect abandoned remove operation"),
+        vec![ManagedWorktreeConflict {
+            name: "abandoned-remove".to_string(),
+            kind: ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+        }]
+    );
+    let pending_remove = manager.pending_operations().expect("pending remove");
+    assert_eq!(pending_remove.len(), 1);
+    assert_eq!(pending_remove[0].name, "abandoned-remove");
+    assert_eq!(pending_remove[0].kind, "remove");
+}
+
 include!("tests_part2.rs");
 include!("tests_part3.rs");
 

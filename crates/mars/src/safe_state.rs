@@ -4036,6 +4036,17 @@ impl KernelStateLock {
         root: &SafeRoot,
         file_name: impl AsRef<OsStr>,
     ) -> Result<Self> {
+        Self::acquire_existing_direct_with_timeout(root, file_name, LOCK_ACQUIRE_TIMEOUT)
+    }
+
+    /// Acquires an already-existing stable lock with a bounded wait timeout
+    /// without creating a pathname. Read-only inspection paths use this to
+    /// remain strictly non-mutating while tolerating transient lock contention.
+    pub(crate) fn acquire_existing_direct_with_timeout(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let file_name = file_name.as_ref();
         validate_single_component(file_name)?;
         root.verify()?;
@@ -4053,7 +4064,7 @@ impl KernelStateLock {
         )?;
         let telemetry_class = KernelLockTelemetryClass::classify(file_name);
         let wait_started = Instant::now();
-        let contended = match lock_file(&file, &path, LOCK_ACQUIRE_TIMEOUT) {
+        let contended = match lock_file(&file, &path, timeout) {
             Ok(contended) => contended,
             Err(error) => {
                 if error.to_string().contains("timed out") {

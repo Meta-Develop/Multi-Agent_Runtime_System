@@ -820,6 +820,42 @@ impl ManagedWorktreeRegistryStore {
         Ok(bound)
     }
 
+    fn lock_existing_with_timeout(&self, timeout: Duration) -> Result<ManagedWorktreeRegistryLock> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .context("managed worktree registry lock timeout overflowed")?;
+        self.state_root.verify()?;
+        let lock_path = self.state_root.direct_child("managed_worktrees.lock")?;
+        let admission = managed_registry_admission_queue(&self.state_root)?;
+        let permit = admission.acquire(deadline, &lock_path)?;
+        let Some(remaining) = managed_registry_lock_remaining(deadline) else {
+            bail!(
+                "timed out waiting for managed worktree registry lock {}",
+                lock_path.display()
+            );
+        };
+        let lock = KernelStateLock::acquire_existing_direct_with_timeout(
+            &self.state_root,
+            "managed_worktrees.lock",
+            remaining,
+        )?;
+        if managed_registry_lock_remaining(deadline).is_none() {
+            drop(lock);
+            bail!(
+                "timed out waiting for managed worktree registry lock {}",
+                lock_path.display()
+            );
+        }
+        let root_identity = self.state_root.identity().clone();
+        let bound = ManagedWorktreeRegistryLock::new(
+            BoundStateLock::from_lock(&self.state_root, lock)?,
+            root_identity,
+            permit,
+        );
+        self.verify_lock(&bound)?;
+        Ok(bound)
+    }
+
     fn load_existing_read_only(&self) -> Result<Option<ManagedWorktreeRegistry>> {
         Ok(self
             .load_existing_read_only_with_incarnations()?
@@ -828,6 +864,30 @@ impl ManagedWorktreeRegistryStore {
 
     fn load_existing_read_only_with_incarnations(
         &self,
+    ) -> Result<
+        Option<(
+            ManagedWorktreeRegistry,
+            BTreeMap<String, ManagedIncarnation>,
+        )>,
+    > {
+        self.load_existing_read_only_with_incarnations_and_timeout(None)
+    }
+
+    fn load_existing_read_only_with_incarnations_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<
+        Option<(
+            ManagedWorktreeRegistry,
+            BTreeMap<String, ManagedIncarnation>,
+        )>,
+    > {
+        self.load_existing_read_only_with_incarnations_and_timeout(Some(timeout))
+    }
+
+    fn load_existing_read_only_with_incarnations_and_timeout(
+        &self,
+        lock_timeout: Option<Duration>,
     ) -> Result<
         Option<(
             ManagedWorktreeRegistry,
@@ -852,7 +912,10 @@ impl ManagedWorktreeRegistryStore {
             }
             return Ok(None);
         }
-        let lock = self.lock_existing()?;
+        let lock = match lock_timeout {
+            Some(timeout) => self.lock_existing_with_timeout(timeout)?,
+            None => self.lock_existing()?,
+        };
         let authenticator = self.open_authenticator()?;
         let auth_binding = authenticator.binding().clone();
         let snapshot = AuthenticatedSnapshotStore::<
@@ -878,14 +941,11 @@ impl ManagedWorktreeRegistryStore {
         )
     }
 
-    fn worktree_has_active_execution_lease_from_incarnations(
+    fn incarnation_lease_is_busy(
         &self,
-        incarnations: &BTreeMap<String, ManagedIncarnation>,
         name: &str,
+        incarnation: &ManagedIncarnation,
     ) -> Result<bool> {
-        let Some(incarnation) = incarnations.get(name) else {
-            return Ok(false);
-        };
         let lease_name = managed_worktree_lease_name(name, incarnation)?;
         if ManagedProcessLease::is_active(&lease_name) {
             return Ok(true);
@@ -894,7 +954,45 @@ impl ManagedWorktreeRegistryStore {
         {
             ExistingExclusiveLock::Missing => Ok(false),
             ExistingExclusiveLock::Busy => Ok(true),
-            ExistingExclusiveLock::Acquired(_lock) => Ok(false),
+            ExistingExclusiveLock::Acquired(probe_lock) => {
+                drop(probe_lock);
+                Ok(false)
+            }
+        }
+    }
+
+    fn worktree_has_active_execution_lease_from_incarnations(
+        &self,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        name: &str,
+    ) -> Result<bool> {
+        let Some(incarnation) = incarnations
+            .get(name)
+            .filter(|incarnation| incarnation.active)
+        else {
+            return Ok(false);
+        };
+        self.incarnation_lease_is_busy(name, incarnation)
+    }
+
+    fn operation_lease_is_busy_from_incarnations(
+        &self,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        operation: &ManagedWorktreeOperation,
+    ) -> Result<bool> {
+        let Some(incarnation) = incarnations
+            .get(&operation.name)
+            .filter(|incarnation| incarnation.active)
+        else {
+            bail!(
+                "managed worktree operation '{}' has no active signed incarnation",
+                operation.name
+            );
+        };
+        match operation.kind {
+            ManagedWorktreeOperationKind::Create | ManagedWorktreeOperationKind::Remove => {
+                self.incarnation_lease_is_busy(&operation.name, incarnation)
+            }
         }
     }
 
@@ -1653,7 +1751,7 @@ thread_local! {
 }
 
 #[cfg(all(test, unix))]
-fn set_create_checkout_gap_hook(hook: impl FnOnce() + 'static) {
+pub(crate) fn set_create_checkout_gap_hook(hook: impl FnOnce() + 'static) {
     CREATE_CHECKOUT_GAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
@@ -1789,6 +1887,14 @@ fn set_create_cleanliness_gap_hook(
     hook: impl FnOnce() + 'static,
 ) {
     CREATE_CLEANLINESS_GAP_HOOK.with(|slot| *slot.borrow_mut() = Some((phase, Box::new(hook))));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_create_staged_gap_hook(hook: impl FnOnce() + 'static) {
+    set_create_cleanliness_gap_hook(
+        CreateCleanlinessGapPhase::Operation(ManagedWorktreeOperationPhase::CreateStaged),
+        hook,
+    );
 }
 
 #[cfg(test)]
