@@ -329,15 +329,29 @@
                         Ok(())
                     }));
                 }
-                for handle in handles {
-                    handle
-                        .join()
-                        .expect("lifecycle stress worker panicked")
-                        .unwrap_or_else(|error| {
-                            panic!(
-                                "managed worktree lifecycle failed at concurrency {workers}: {error:#}"
-                            )
-                        });
+                let mut failures = Vec::new();
+                for (index, handle) in handles.into_iter().enumerate() {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            failures.push(format!("worker {index}: {error:#}"));
+                        }
+                        Err(payload) => {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("<non-string panic>");
+                            failures.push(format!("worker {index} panicked: {detail}"));
+                        }
+                    }
+                }
+                if !failures.is_empty() {
+                    panic!(
+                        "managed worktree lifecycle failed at concurrency {workers} ({} worker failure(s)):\n{}",
+                        failures.len(),
+                        failures.join("\n")
+                    );
                 }
             });
 
@@ -1481,4 +1495,107 @@
         store
             .save(&lock, &mut registry)
             .expect_err("tampered journal head must fail closed despite cached verified tail");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sequential_registry_load_reuses_shared_verified_tail_and_fails_closed_on_older_record_tamper(
+    ) {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let store = ManagedWorktreeRegistryStore::open(&repo).expect("open store");
+        let queue =
+            managed_registry_admission_queue(&store.state_root).expect("admission queue");
+        assert!(
+            queue.cached_verified_tail().is_none(),
+            "fresh admission queue must not start with a cached tail"
+        );
+
+        // First lock hold: initialize + 2 saves -> 3 records on disk.
+        {
+            let lock = store.lock().expect("lock 1");
+            let mut registry = store.load(&lock).expect("initial load");
+            store.save(&lock, &mut registry).expect("save 1");
+            store.save(&lock, &mut registry).expect("save 2");
+        }
+
+        let cached_tail = queue
+            .cached_verified_tail()
+            .expect("admission queue must retain verified tail across sequential locks");
+        assert_eq!(cached_tail.record_count(), 3);
+
+        // Verify the cached tail actually takes the fast path when untouched.
+        {
+            let lock = store.lock().expect("lock 2");
+            let authenticator = store.open_authenticator().expect("open authenticator");
+            let fast_store = AuthenticatedSnapshotStore::<
+                ManagedSnapshotSpec,
+                AuthenticatedManagedState,
+            >::try_open_verified_tail(
+                authenticator, MANAGED_LOGICAL_ID, &cached_tail
+            )
+            .expect("fast-path probe result");
+            assert!(
+                fast_store.is_some(),
+                "try_open_verified_tail must succeed on untouched journal with matching stat digest"
+            );
+            drop(fast_store);
+
+            let _loaded = store.load(&lock).expect("sequential load using shared tail");
+            assert_eq!(
+                queue
+                    .cached_verified_tail()
+                    .expect("shared tail preserved after sequential load")
+                    .records_stat_digest(),
+                cached_tail.records_stat_digest()
+            );
+        }
+
+        // Tamper with older record #1 in place with the EXACT SAME BYTE LENGTH
+        // while leaving .head.json, records 2..3, and the locator untouched.
+        std::thread::sleep(Duration::from_millis(25));
+        let snapshot_root = store.state_root.path().join(ManagedSnapshotSpec::ROOT_NAME);
+        let mut first_record_path = None;
+        for entry in fs::read_dir(&snapshot_root).expect("read snapshot root") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                let candidate = entry.path().join("00000000000000000001.json");
+                if candidate.is_file() {
+                    first_record_path = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let first_record_path = first_record_path.expect("locate older record 00000000000000000001.json");
+        let original = fs::read(&first_record_path).expect("read older record 1");
+        let mut tampered = original.clone();
+        let needle = b"\"phase\":\"snapshot\"";
+        let pos = tampered
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("locate phase field in record 1");
+        tampered[pos..pos + needle.len()].copy_from_slice(b"\"phase\":\"tampered\"");
+        assert_eq!(
+            tampered.len(),
+            original.len(),
+            "in-place tamper must preserve exact byte length"
+        );
+        fs::write(&first_record_path, &tampered).expect("write same-length tampered record 1");
+
+        // Subsequent sequential load MUST detect the stat digest mismatch,
+        // fall back to full 1..N verification, fail closed, and clear the cache.
+        {
+            let lock = store.lock().expect("lock 3");
+            store
+                .load(&lock)
+                .expect_err("same-length tamper of older record must fail closed on sequential load");
+        }
+        assert!(
+            queue.cached_verified_tail().is_none(),
+            "failed load must clear the shared admission tail cache"
+        );
     }

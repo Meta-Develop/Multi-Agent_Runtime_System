@@ -13,8 +13,8 @@
 use crate::safe_state::identity_for_path;
 use crate::{
     artifacts::state_auth::{
-        random_identifier, validate_repository_binding, AuthenticationDomain, AuthenticationTag,
-        BoundStateLock, RepositoryAuthBinding, RepositoryAuthenticator,
+        random_identifier, sha256_bytes, validate_repository_binding, AuthenticationDomain,
+        AuthenticationTag, BoundStateLock, RepositoryAuthBinding, RepositoryAuthenticator,
     },
     safe_state::{BoundedRegularReader, FileIdentity, SafeRoot},
 };
@@ -45,6 +45,7 @@ const RECORD_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0orchestration-checkpoint-record\0v3\0");
 const HEAD_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0orchestration-checkpoint-head\0v3\0");
+const RECORDS_STAT_DIGEST_DOMAIN: &[u8] = b"MACO\0state-journal-records-stat-digest\0v1\0";
 const MAX_JOURNAL_RECORDS: usize = 4096;
 /// Record bound of journals that do not embed a supervisor final report.
 pub(crate) const STANDARD_JOURNAL_RECORD_BYTES: u64 = 4 * 1024 * 1024;
@@ -197,6 +198,7 @@ pub(crate) struct AuthenticatedStateJournal<S: JournalSpec> {
     last_record_mac: Option<AuthenticationTag>,
     records_loaded: bool,
     record_bytes: u64,
+    records_stat_digest: [u8; 32],
     head_dirty: bool,
     spec: PhantomData<S>,
 }
@@ -298,6 +300,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             last_record_mac: None,
             records_loaded: true,
             record_bytes: 0,
+            records_stat_digest: initial_records_stat_digest(),
             head_dirty: false,
             spec: PhantomData,
         };
@@ -393,16 +396,17 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
                 last_record_mac: None,
                 records_loaded: true,
                 record_bytes: 0,
+                records_stat_digest: initial_records_stat_digest(),
                 head_dirty: false,
                 spec: PhantomData,
             }
         } else {
-            let (first_name, _) = inventory
+            let first = inventory
                 .records
                 .get(&1)
                 .context("authenticated journal has records but no first record")?;
             let bytes =
-                BoundedRegularReader::read_direct(&run_root, first_name, S::MAX_RECORD_BYTES)?;
+                BoundedRegularReader::read_direct(&run_root, &first.name, S::MAX_RECORD_BYTES)?;
             let locator: JournalRecord = serde_json::from_slice(&bytes)
                 .with_context(|| format!("{} first record locator is malformed", S::NAMESPACE))?;
             validate_identity::<S>(&locator.identity)?;
@@ -428,6 +432,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
                 last_record_mac: None,
                 records_loaded: true,
                 record_bytes: 0,
+                records_stat_digest: initial_records_stat_digest(),
                 head_dirty: false,
                 spec: PhantomData,
             }
@@ -483,6 +488,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             last_record_mac: None,
             records_loaded: true,
             record_bytes: 0,
+            records_stat_digest: initial_records_stat_digest(),
             head_dirty: false,
             spec: PhantomData,
         };
@@ -535,12 +541,16 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             last_record_mac: None,
             records_loaded: false,
             record_bytes: 0,
+            records_stat_digest: initial_records_stat_digest(),
             head_dirty: false,
             spec: PhantomData,
         };
         let (inventory, head_needs_recovery) =
             journal.load_snapshot_for_recovery(&mut on_record)?;
-        journal.recover_temporary_files(&inventory)?;
+        if journal.recover_temporary_files(&inventory)? {
+            journal.records_stat_digest =
+                inventory_run_directory::<S>(&journal.run_root)?.records_stat_digest;
+        }
         if head_needs_recovery {
             journal.write_head()?;
         }
@@ -549,74 +559,92 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         Ok(journal)
     }
 
-    /// Reopens an already-verified snapshot journal in O(1) for append when
-    /// the caller holds the outer serialization lock continuously since the
-    /// last full 1..N verification. Verifies the journal directory inventory
-    /// (exact contiguous record count, no crash residue, private regular files)
-    /// and authenticates `.head.json` against the expected sequence, terminal
-    /// MAC, and byte total. Returns `Ok(None)` if anything changed on disk so
-    /// the caller falls back to full 1..N verification.
+    /// Reopens an already-verified snapshot journal in O(1) for append or read
+    /// when the caller holds the outer serialization lock. Verifies the journal
+    /// directory inventory (exact contiguous record count, no crash residue,
+    /// private regular files, and per-record stat metadata digest) and
+    /// authenticates `.head.json` against the expected sequence, terminal MAC,
+    /// and byte total. Returns `Ok(None)` if anything changed on disk so the
+    /// caller falls back to full 1..N verification.
     pub(crate) fn open_verified_tail_for_snapshot(
         authenticator: RepositoryAuthenticator,
         expected: &JournalIdentity,
         expected_record_count: usize,
         expected_last_mac: &AuthenticationTag,
         expected_record_bytes: u64,
+        expected_records_stat_digest: &[u8; 32],
     ) -> Result<Option<Self>> {
-        if expected_record_count == 0 || expected_record_count > S::MAX_RECORDS {
-            return Ok(None);
-        }
-        validate_spec::<S>()?;
-        validate_identity::<S>(expected)?;
-        authenticator.verify_epoch()?;
-        authenticator.verify_repository_binding(&expected.repository)?;
-        let journal_root = open_existing_journal_root::<S>(&authenticator)?;
-        let reserved = journal_root
-            .bind_existing_direct_child_directory(&expected.run_id)
-            .context("authenticated checkpoint run directory is missing or unsafe")?;
-        let run_root = SafeRoot::open_existing(reserved.path())?;
-        if run_root.identity() != &expected.run_directory_identity {
-            return Ok(None);
-        }
-        let run_lock = BoundStateLock::try_acquire_exclusive(&run_root, S::INSTANCE_LOCK_NAME)
-            .with_context(|| format!("{} instance is active elsewhere", S::NAMESPACE))?;
-        let journal = Self {
-            authenticator,
-            journal_root,
-            run_root,
-            run_lock,
-            identity: expected.clone(),
-            records: Vec::new(),
-            record_macs: Vec::new(),
-            record_count: expected_record_count,
-            last_record_mac: Some(expected_last_mac.clone()),
-            records_loaded: false,
-            record_bytes: expected_record_bytes,
-            head_dirty: false,
-            spec: PhantomData,
-        };
-        journal.verify_boundaries()?;
-        let inventory = inventory_run_directory::<S>(&journal.run_root)?;
-        if !inventory.head_exists
-            || !inventory.record_temps.is_empty()
-            || !inventory.head_temps.is_empty()
-            || inventory.records.len() != expected_record_count
+        #[cfg(not(unix))]
         {
+            let _ = (
+                authenticator,
+                expected,
+                expected_record_count,
+                expected_last_mac,
+                expected_record_bytes,
+                expected_records_stat_digest,
+            );
             return Ok(None);
         }
-        for (idx, (sequence, (_, nlink))) in inventory.records.iter().enumerate() {
-            let expected_seq = u64::try_from(idx)
-                .ok()
-                .and_then(|value| value.checked_add(1));
-            if Some(*sequence) != expected_seq || *nlink != 1 {
+        #[cfg(unix)]
+        {
+            if expected_record_count == 0 || expected_record_count > S::MAX_RECORDS {
                 return Ok(None);
             }
+            validate_spec::<S>()?;
+            validate_identity::<S>(expected)?;
+            authenticator.verify_epoch()?;
+            authenticator.verify_repository_binding(&expected.repository)?;
+            let journal_root = open_existing_journal_root::<S>(&authenticator)?;
+            let reserved = journal_root
+                .bind_existing_direct_child_directory(&expected.run_id)
+                .context("authenticated checkpoint run directory is missing or unsafe")?;
+            let run_root = SafeRoot::open_existing(reserved.path())?;
+            if run_root.identity() != &expected.run_directory_identity {
+                return Ok(None);
+            }
+            let run_lock = BoundStateLock::try_acquire_exclusive(&run_root, S::INSTANCE_LOCK_NAME)
+                .with_context(|| format!("{} instance is active elsewhere", S::NAMESPACE))?;
+            let journal = Self {
+                authenticator,
+                journal_root,
+                run_root,
+                run_lock,
+                identity: expected.clone(),
+                records: Vec::new(),
+                record_macs: Vec::new(),
+                record_count: expected_record_count,
+                last_record_mac: Some(expected_last_mac.clone()),
+                records_loaded: false,
+                record_bytes: expected_record_bytes,
+                records_stat_digest: *expected_records_stat_digest,
+                head_dirty: false,
+                spec: PhantomData,
+            };
+            journal.verify_boundaries()?;
+            let inventory = inventory_run_directory::<S>(&journal.run_root)?;
+            if !inventory.head_exists
+                || !inventory.record_temps.is_empty()
+                || !inventory.head_temps.is_empty()
+                || inventory.records.len() != expected_record_count
+                || inventory.records_stat_digest != *expected_records_stat_digest
+            {
+                return Ok(None);
+            }
+            for (idx, (sequence, record)) in inventory.records.iter().enumerate() {
+                let expected_seq = u64::try_from(idx)
+                    .ok()
+                    .and_then(|value| value.checked_add(1));
+                if Some(*sequence) != expected_seq || record.nlink != 1 {
+                    return Ok(None);
+                }
+            }
+            if journal.verify_head_exact(true).is_err() {
+                return Ok(None);
+            }
+            journal.verify_boundaries()?;
+            Ok(Some(journal))
         }
-        if journal.verify_head_exact(true).is_err() {
-            return Ok(None);
-        }
-        journal.verify_boundaries()?;
-        Ok(Some(journal))
     }
 
     /// Opens an existing authenticated journal without creating locks,
@@ -652,6 +680,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             last_record_mac: None,
             records_loaded: true,
             record_bytes: 0,
+            records_stat_digest: initial_records_stat_digest(),
             head_dirty: false,
             spec: PhantomData,
         };
@@ -694,6 +723,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             last_record_mac: None,
             records_loaded: false,
             record_bytes: 0,
+            records_stat_digest: initial_records_stat_digest(),
             head_dirty: false,
             spec: PhantomData,
         };
@@ -949,6 +979,10 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         self.record_bytes
     }
 
+    pub(crate) fn records_stat_digest(&self) -> [u8; 32] {
+        self.records_stat_digest
+    }
+
     pub(crate) fn last_record_mac(&self) -> Option<&AuthenticationTag> {
         self.last_record_mac.as_ref()
     }
@@ -1027,14 +1061,20 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let (record, encoded) = self.encode_next_record(phase, subject, payload)?;
         validate_record_size::<S>(encoded.len(), self.record_bytes)?;
         let name = record_file_name(record.sequence);
-        durable_publish_no_replace::<S>(&self.run_root, &name, record.sequence, &encoded, || {
-            self.verify_boundaries()
-        })?;
+        let stat = durable_publish_no_replace::<S>(
+            &self.run_root,
+            &name,
+            record.sequence,
+            &encoded,
+            || self.verify_boundaries(),
+        )?;
         let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
         self.record_bytes = self
             .record_bytes
             .checked_add(encoded_len)
             .context("journal byte total overflowed")?;
+        self.records_stat_digest =
+            extend_records_stat_digest(self.records_stat_digest, record.sequence, stat);
         let mac = record.mac.clone();
         if self.record_macs.len() == self.record_count {
             self.record_macs.push(mac.clone());
@@ -1105,7 +1145,10 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let (inventory, head_needs_recovery) = self.load_for_recovery()?;
         // Authenticate the head and its crash window before cleanup, but keep
         // cleanup durable before publishing the recovered head.
-        self.recover_temporary_files(&inventory)?;
+        if self.recover_temporary_files(&inventory)? {
+            self.records_stat_digest =
+                inventory_run_directory::<S>(&self.run_root)?.records_stat_digest;
+        }
         if head_needs_recovery {
             self.write_head()?;
         }
@@ -1120,7 +1163,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut record_macs = Vec::with_capacity(inventory.records.len());
         let mut total = 0_u64;
         let mut previous = AuthenticationTag::zero();
-        for (expected_index, (sequence, (name, nlink))) in inventory.records.iter().enumerate() {
+        for (expected_index, (sequence, entry)) in inventory.records.iter().enumerate() {
             let expected_sequence = u64::try_from(expected_index)
                 .context("checkpoint sequence overflowed")?
                 .checked_add(1)
@@ -1128,7 +1171,8 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if *sequence != expected_sequence {
                 bail!("checkpoint journal has a missing, reordered, or duplicate sequence");
             }
-            let bytes = self.read_record_for_recovery(&inventory, *sequence, name, *nlink)?;
+            let bytes =
+                self.read_record_for_recovery(&inventory, *sequence, &entry.name, entry.nlink)?;
             total = total
                 .checked_add(u64::try_from(bytes.len()).context("record length overflowed")?)
                 .context("journal byte total overflowed")?;
@@ -1156,6 +1200,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         self.record_macs = record_macs;
         self.records_loaded = true;
         self.record_bytes = total;
+        self.records_stat_digest = inventory.records_stat_digest;
         let head_needs_recovery = self.validate_recoverable_head(inventory.head_exists)?;
         Ok((inventory, head_needs_recovery))
     }
@@ -1216,7 +1261,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut mac_scratch = Vec::new();
         let mut total = 0_u64;
         let mut previous = AuthenticationTag::zero();
-        for (expected_index, (sequence, (name, nlink))) in inventory.records.iter().enumerate() {
+        for (expected_index, (sequence, entry)) in inventory.records.iter().enumerate() {
             let expected_sequence = u64::try_from(expected_index)
                 .context("checkpoint sequence overflowed")?
                 .checked_add(1)
@@ -1224,7 +1269,8 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if *sequence != expected_sequence {
                 bail!("checkpoint journal has a missing, reordered, or duplicate sequence");
             }
-            let bytes = self.read_record_for_recovery(&inventory, *sequence, name, *nlink)?;
+            let bytes =
+                self.read_record_for_recovery(&inventory, *sequence, &entry.name, entry.nlink)?;
             total = total
                 .checked_add(u64::try_from(bytes.len()).context("record length overflowed")?)
                 .context("journal byte total overflowed")?;
@@ -1251,6 +1297,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         self.record_macs = record_macs;
         self.records_loaded = false;
         self.record_bytes = total;
+        self.records_stat_digest = inventory.records_stat_digest;
         let head_needs_recovery = self.validate_recoverable_head(inventory.head_exists)?;
         Ok((inventory, head_needs_recovery))
     }
@@ -1273,7 +1320,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut mac_scratch = Vec::new();
         let mut total = 0_u64;
         let mut previous = AuthenticationTag::zero();
-        for (expected_index, (sequence, (name, _nlink))) in inventory.records.iter().enumerate() {
+        for (expected_index, (sequence, entry)) in inventory.records.iter().enumerate() {
             let expected_sequence = u64::try_from(expected_index)
                 .context("checkpoint sequence overflowed")?
                 .checked_add(1)
@@ -1281,7 +1328,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if *sequence != expected_sequence {
                 bail!("checkpoint journal has a missing, reordered, or duplicate sequence");
             }
-            let bytes = read_record_direct_pinned::<S>(&self.run_root, name)?;
+            let bytes = read_record_direct_pinned::<S>(&self.run_root, &entry.name)?;
             total = total
                 .checked_add(u64::try_from(bytes.len()).context("record length overflowed")?)
                 .context("journal byte total overflowed")?;
@@ -1308,6 +1355,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         self.record_macs = record_macs;
         self.records_loaded = false;
         self.record_bytes = total;
+        self.records_stat_digest = inventory.records_stat_digest;
         self.verify_head_exact(inventory.head_exists)
     }
 
@@ -1355,7 +1403,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut record_macs = Vec::with_capacity(inventory.records.len());
         let mut total = 0_u64;
         let mut previous = AuthenticationTag::zero();
-        for (expected_index, (sequence, (name, _nlink))) in inventory.records.iter().enumerate() {
+        for (expected_index, (sequence, entry)) in inventory.records.iter().enumerate() {
             let expected_sequence = u64::try_from(expected_index)
                 .context("checkpoint sequence overflowed")?
                 .checked_add(1)
@@ -1363,7 +1411,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if *sequence != expected_sequence {
                 bail!("checkpoint journal has a missing, reordered, or duplicate sequence");
             }
-            let bytes = read_record_direct_pinned::<S>(&self.run_root, name)?;
+            let bytes = read_record_direct_pinned::<S>(&self.run_root, &entry.name)?;
             total = total
                 .checked_add(u64::try_from(bytes.len()).context("record length overflowed")?)
                 .context("journal byte total overflowed")?;
@@ -1391,6 +1439,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         self.record_macs = record_macs;
         self.records_loaded = true;
         self.record_bytes = total;
+        self.records_stat_digest = inventory.records_stat_digest;
         self.verify_head_exact(inventory.head_exists)
     }
 
@@ -1423,7 +1472,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         Ok(())
     }
 
-    fn recover_temporary_files(&self, inventory: &RunInventory) -> Result<()> {
+    fn recover_temporary_files(&self, inventory: &RunInventory) -> Result<bool> {
         if inventory.head_temps.len() > 1 || inventory.record_temps.len() > 1 {
             bail!("checkpoint journal has ambiguous crash residue");
         }
@@ -1447,7 +1496,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         if modified {
             sync_parent_directory(self.run_root.path())?;
         }
-        Ok(())
+        Ok(modified)
     }
 
     fn validate_recoverable_head(&self, head_exists: bool) -> Result<bool> {
@@ -1557,11 +1606,62 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordStatMeta {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordStatMeta;
+
+fn initial_records_stat_digest() -> [u8; 32] {
+    sha256_bytes(RECORDS_STAT_DIGEST_DOMAIN)
+}
+
+#[cfg(unix)]
+fn extend_records_stat_digest(previous: [u8; 32], sequence: u64, stat: RecordStatMeta) -> [u8; 32] {
+    let mut buf = [0u8; 32 + 8 * 8];
+    buf[0..32].copy_from_slice(&previous);
+    buf[32..40].copy_from_slice(&sequence.to_le_bytes());
+    buf[40..48].copy_from_slice(&stat.dev.to_le_bytes());
+    buf[48..56].copy_from_slice(&stat.ino.to_le_bytes());
+    buf[56..64].copy_from_slice(&stat.size.to_le_bytes());
+    buf[64..72].copy_from_slice(&stat.ctime_sec.to_le_bytes());
+    buf[72..80].copy_from_slice(&stat.ctime_nsec.to_le_bytes());
+    buf[80..88].copy_from_slice(&stat.mtime_sec.to_le_bytes());
+    buf[88..96].copy_from_slice(&stat.mtime_nsec.to_le_bytes());
+    sha256_bytes(&buf)
+}
+
+#[cfg(not(unix))]
+fn extend_records_stat_digest(
+    previous: [u8; 32],
+    _sequence: u64,
+    _stat: RecordStatMeta,
+) -> [u8; 32] {
+    previous
+}
+
+struct RunInventoryRecord {
+    name: OsString,
+    nlink: u64,
+    stat: RecordStatMeta,
+}
+
 struct RunInventory {
-    records: BTreeMap<u64, (OsString, u64)>,
+    records: BTreeMap<u64, RunInventoryRecord>,
     record_temps: Vec<(u64, OsString)>,
     head_temps: Vec<OsString>,
     head_exists: bool,
+    records_stat_digest: [u8; 32],
 }
 
 fn open_or_create_journal_root<S: JournalSpec>(
@@ -1597,6 +1697,7 @@ fn inventory_run_directory<S: JournalSpec>(root: &SafeRoot) -> Result<RunInvento
         record_temps: Vec::new(),
         head_temps: Vec::new(),
         head_exists: false,
+        records_stat_digest: initial_records_stat_digest(),
     };
     let mut entries = 0_usize;
     for entry in fs::read_dir(root.path()).context("failed to enumerate checkpoint journal")? {
@@ -1634,12 +1735,22 @@ fn inventory_run_directory<S: JournalSpec>(root: &SafeRoot) -> Result<RunInvento
         }
         let sequence = parse_record_file_name(text)
             .with_context(|| format!("unknown checkpoint journal entry '{text}'"))?;
-        let (_, nlink) = validate_private_state_file::<S>(&entry.path(), true)?;
-        if inventory.records.insert(sequence, (name, nlink)).is_some() {
+        let (_, nlink, stat) = validate_private_state_file::<S>(&entry.path(), true)?;
+        if inventory
+            .records
+            .insert(sequence, RunInventoryRecord { name, nlink, stat })
+            .is_some()
+        {
             bail!("checkpoint journal has a duplicate sequence");
         }
     }
     validate_published_record_linkage(root, &inventory)?;
+    let mut records_stat_digest = initial_records_stat_digest();
+    for (&sequence, record) in &inventory.records {
+        records_stat_digest =
+            extend_records_stat_digest(records_stat_digest, sequence, record.stat);
+    }
+    inventory.records_stat_digest = records_stat_digest;
     root.verify()?;
     Ok(inventory)
 }
@@ -1647,8 +1758,8 @@ fn inventory_run_directory<S: JournalSpec>(root: &SafeRoot) -> Result<RunInvento
 #[cfg(unix)]
 fn validate_published_record_linkage(root: &SafeRoot, inventory: &RunInventory) -> Result<()> {
     let last_sequence = inventory.records.keys().next_back().copied();
-    for (sequence, (name, nlink)) in &inventory.records {
-        match *nlink {
+    for (sequence, entry) in &inventory.records {
+        match entry.nlink {
             1 => {}
             2 => {
                 if Some(*sequence) != last_sequence {
@@ -1662,7 +1773,7 @@ fn validate_published_record_linkage(root: &SafeRoot, inventory: &RunInventory) 
                 if matching.len() != 1 {
                     bail!("published checkpoint record has an unbound extra hard link");
                 }
-                let final_path = root.direct_child(name)?;
+                let final_path = root.direct_child(&entry.name)?;
                 let metadata = fs::symlink_metadata(&final_path)?;
                 let temp_path = root.direct_child(&matching[0].1)?;
                 let temp_metadata = fs::symlink_metadata(&temp_path)?;
@@ -1962,7 +2073,7 @@ fn durable_publish_no_replace<S: JournalSpec>(
     sequence: u64,
     contents: &[u8],
     mut fence: impl FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<RecordStatMeta> {
     root.verify()?;
     root.ensure_direct_child_absent(final_name)?;
     let nonce = random_identifier()?;
@@ -1982,7 +2093,6 @@ fn durable_publish_no_replace<S: JournalSpec>(
     publish_no_replace(&temp_path, &final_path)?;
     sync_parent_directory(root.path())?;
     #[cfg(unix)]
-    #[cfg(unix)]
     let cleaned_temp = cleanup_published_temp_if_linked(&temp_path, &final_path, publication)?;
     #[cfg(not(unix))]
     cleanup_published_temp_if_linked(&temp_path, &final_path)?;
@@ -1993,8 +2103,8 @@ fn durable_publish_no_replace<S: JournalSpec>(
     #[cfg(not(unix))]
     sync_parent_directory(root.path())?;
     fence()?;
-    validate_private_state_file::<S>(&final_path, false)?;
-    Ok(())
+    let (_, _, stat) = validate_private_state_file::<S>(&final_path, false)?;
+    Ok(stat)
 }
 
 fn durable_replace<S: JournalSpec>(
@@ -2263,8 +2373,8 @@ fn cleanup_published_temp_if_linked(temp: &Path, _final_path: &Path) -> Result<(
 
 fn remove_bound_temp<S: JournalSpec>(root: &SafeRoot, name: &std::ffi::OsStr) -> Result<()> {
     let path = root.direct_child(name)?;
-    let (before, _) = validate_private_state_file::<S>(&path, false)?;
-    let (after, _) = validate_private_state_file::<S>(&path, false)?;
+    let (before, _, _) = validate_private_state_file::<S>(&path, false)?;
+    let (after, _, _) = validate_private_state_file::<S>(&path, false)?;
     if before != after {
         bail!("checkpoint temp identity changed before recovery cleanup");
     }
@@ -2304,7 +2414,7 @@ fn remove_published_hardlink_residue<S: JournalSpec>(
 fn validate_private_state_file<S: JournalSpec>(
     path: &Path,
     allow_two_links: bool,
-) -> Result<(FileIdentity, u64)> {
+) -> Result<(FileIdentity, u64, RecordStatMeta)> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect checkpoint state {}", path.display()))?;
     let nlink = metadata.nlink();
@@ -2318,12 +2428,23 @@ fn validate_private_state_file<S: JournalSpec>(
     {
         bail!("checkpoint state file is not a bounded private regular file");
     }
+    let dev = metadata.dev();
+    let ino = metadata.ino();
     Ok((
         FileIdentity {
-            device: metadata.dev(),
-            file: metadata.ino(),
+            device: dev,
+            file: ino,
         },
         nlink,
+        RecordStatMeta {
+            dev,
+            ino,
+            size: metadata.len(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+        },
     ))
 }
 
@@ -2331,7 +2452,7 @@ fn validate_private_state_file<S: JournalSpec>(
 fn validate_private_state_file<S: JournalSpec>(
     path: &Path,
     _allow_two_links: bool,
-) -> Result<(FileIdentity, u64)> {
+) -> Result<(FileIdentity, u64, RecordStatMeta)> {
     bail!(
         "checkpoint state ACL validation is unsupported on this platform: {}",
         path.display()
@@ -2942,6 +3063,160 @@ mod tests {
         assert!(
             serde_json::from_slice::<RawJournalRecord<'_>>(&tampered).is_err(),
             "RawJournalRecord must reject unknown fields"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn records_stat_digest_matches_incremental_append_and_detects_same_length_in_place_tamper() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = SafeRoot::open_existing(temp.path()).expect("open record directory");
+
+        let mut incremental = initial_records_stat_digest();
+        for (seq, payload) in [
+            (1_u64, b"record-one-payload-alpha\n".as_slice()),
+            (2_u64, b"record-two-payload-bravo\n".as_slice()),
+            (3_u64, b"record-three-payload-charlie\n".as_slice()),
+        ] {
+            let name = record_file_name(seq);
+            let stat = durable_publish_no_replace::<CheckpointJournalSpec>(
+                &root,
+                &name,
+                seq,
+                payload,
+                || Ok(()),
+            )
+            .expect("publish record");
+            incremental = extend_records_stat_digest(incremental, seq, stat);
+        }
+
+        let inventory =
+            inventory_run_directory::<CheckpointJournalSpec>(&root).expect("inventory records");
+        assert_eq!(inventory.records.len(), 3);
+        assert_eq!(
+            inventory.records_stat_digest, incremental,
+            "inventory_run_directory stat digest must match incremental durable_publish_no_replace chain"
+        );
+
+        // In-place same-byte-length tamper of older record #1 must change records_stat_digest.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let first_path = temp.path().join(record_file_name(1));
+        let tampered = b"record-one-payload-omega\n";
+        assert_eq!(tampered.len(), b"record-one-payload-alpha\n".len());
+        fs::write(&first_path, tampered).expect("in-place tamper record 1");
+
+        let after_tamper = inventory_run_directory::<CheckpointJournalSpec>(&root)
+            .expect("inventory after tamper");
+        assert_ne!(
+            after_tamper.records_stat_digest, incremental,
+            "same-length in-place edit of older record must change records_stat_digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_verified_tail_for_snapshot_fast_path_and_same_length_older_record_tamper() {
+        let (_temp, repo_path, auth) = auth_repo();
+        let mut journal = StateJournal::create(auth, "verified-tail-run").expect("create journal");
+        journal
+            .append_snapshot("planned", None, &serde_json::json!({"step": "alpha-1"}))
+            .expect("append 1");
+        journal
+            .append_snapshot("planned", None, &serde_json::json!({"step": "beta-2"}))
+            .expect("append 2");
+        let identity = journal.identity().clone();
+        let count = journal.record_count();
+        let last_mac = journal.last_record_mac().expect("last mac").clone();
+        let bytes = journal.record_bytes();
+        let stat_digest = journal.records_stat_digest();
+        let run_dir = journal.run_root.path().to_path_buf();
+        drop(journal);
+
+        // Fast path succeeds when on-disk inventory, stat digest, and head match.
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let reopened_auth =
+            RepositoryAuthenticator::open_existing(repo.commondir()).expect("reopen auth");
+        let mut reopened = StateJournal::open_verified_tail_for_snapshot(
+            reopened_auth,
+            &identity,
+            count,
+            &last_mac,
+            bytes,
+            &stat_digest,
+        )
+        .expect("verified tail reopen result")
+        .expect("verified tail fast path must succeed when journal is untouched");
+        assert_eq!(reopened.record_count(), 2);
+        assert_eq!(reopened.records_stat_digest(), stat_digest);
+
+        // Appending on a tail-reopened journal must keep records_stat_digest synchronized.
+        let third_mac = reopened
+            .append_snapshot("planned", None, &serde_json::json!({"step": "gamma-3"}))
+            .expect("append 3");
+        let count3 = reopened.record_count();
+        let bytes3 = reopened.record_bytes();
+        let stat_digest3 = reopened.records_stat_digest();
+        assert_ne!(stat_digest3, stat_digest);
+        drop(reopened);
+
+        let reopened_auth2 =
+            RepositoryAuthenticator::open_existing(repo.commondir()).expect("reopen auth 2");
+        let reopened2 = StateJournal::open_verified_tail_for_snapshot(
+            reopened_auth2,
+            &identity,
+            count3,
+            &third_mac,
+            bytes3,
+            &stat_digest3,
+        )
+        .expect("verified tail reopen after append")
+        .expect("verified tail fast path must succeed after append_snapshot");
+        assert_eq!(reopened2.record_count(), 3);
+        drop(reopened2);
+
+        // Tamper with older record #1 in place with the EXACT SAME BYTE LENGTH
+        // while leaving .head.json and records 2..3 untouched.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let first_record_path = run_dir.join(record_file_name(1));
+        let original = fs::read(&first_record_path).expect("read record 1");
+        let mut tampered = original.clone();
+        let needle = b"alpha-1";
+        let pos = tampered
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("locate payload token in record 1");
+        tampered[pos..pos + needle.len()].copy_from_slice(b"omega-9");
+        assert_eq!(
+            tampered.len(),
+            original.len(),
+            "in-place tamper must preserve exact byte length"
+        );
+        fs::write(&first_record_path, &tampered).expect("write same-length tampered record 1");
+
+        // Fast path MUST reject the cached tail (returns Ok(None)) because
+        // records_stat_digest changed.
+        let reopened_auth3 =
+            RepositoryAuthenticator::open_existing(repo.commondir()).expect("reopen auth 3");
+        let fast = StateJournal::open_verified_tail_for_snapshot(
+            reopened_auth3,
+            &identity,
+            count3,
+            &third_mac,
+            bytes3,
+            &stat_digest3,
+        )
+        .expect("verified tail probe must return Ok(None), not panic");
+        assert!(
+            fast.is_none(),
+            "same-length in-place tamper of older record must invalidate verified tail"
+        );
+
+        // Fallback full 1..N verification MUST fail closed on MAC mismatch.
+        let reopened_auth4 =
+            RepositoryAuthenticator::open_existing(repo.commondir()).expect("reopen auth 4");
+        assert!(
+            StateJournal::open_for_snapshot(reopened_auth4, &identity, |_| Ok(())).is_err(),
+            "fallback full verification must fail closed on tampered older record"
         );
     }
 }
