@@ -11,15 +11,23 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use coding_agent_manager_lib::account_authority::{
+    ModelAccessOutcome, ModelCatalogSourceKind, ObservationOutcome, ObserveCategory,
+};
 use coding_agent_manager_lib::model::{
     Account, AuthKind, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
 #[cfg(unix)]
 use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
 use coding_agent_manager_lib::paths::stored_accounts_path;
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::antigravity_cli::parse_antigravity_models_observation;
 use coding_agent_manager_lib::providers::antigravity_cli::{
     parse_antigravity_usage_snapshots, AntigravityCliAdapter,
 };
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
 #[cfg(unix)]
 use coding_agent_manager_lib::providers::spawn_launch;
 use coding_agent_manager_lib::providers::{
@@ -890,4 +898,88 @@ fn no_token_material_reaches_snapshots_accounts_debug_or_errors() {
     for surface in rendered {
         assert!(!surface.contains("FAKE-"), "secret surfaced: {surface}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_models_for_account_runs_in_isolated_home_and_supports_text_and_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let script_path = fixture.root.join("fake-agy-models");
+    let env_log = fixture.root.join("models-env.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s|%s|%s|%s|%s' \"$HOME\" \"$NO_COLOR\" \"$TERM\" \"$SSH_CONNECTION\" \"$*\" > '{}'\nif [ \"$1\" = \"models\" ]; then\n  printf 'Available models:\\n  * gemini-4-neon-high  (Frontier)\\n  - gemini-4-carbon-medium  (Balanced)\\n'\n  exit 0\nfi\ncat '{}'\n",
+        env_log.display(),
+        fixture_path("usage-multi-window.json").display()
+    );
+    fs::write(&script_path, script).expect("write fake agy");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod fake agy");
+
+    let adapter = fixture.adapter().with_program(&script_path);
+    fixture.add(&adapter, "work");
+    let account = fixture.account("work");
+
+    let observed_models = adapter
+        .observe_models_for_account(&account)
+        .expect("observe models");
+    assert_eq!(observed_models.outcome, ObservationOutcome::Observed);
+    let content = observed_models.content.expect("models content");
+    assert_eq!(content.models.len(), 2);
+    assert_eq!(content.models[0].model_id, "gemini-4-carbon-medium");
+    assert_eq!(
+        content.models[0].supported_efforts.as_deref(),
+        Some(&["medium".to_string()][..])
+    );
+    assert_eq!(content.models[1].model_id, "gemini-4-neon-high");
+    assert_eq!(
+        content.models[1].supported_efforts.as_deref(),
+        Some(&["high".to_string()][..])
+    );
+    assert!(content
+        .models
+        .iter()
+        .all(|m| m.access == ModelAccessOutcome::UnknownAccess));
+    assert_eq!(
+        content.provenance.as_ref().map(|p| p.source_kind),
+        Some(ModelCatalogSourceKind::AuthenticatedCatalog)
+    );
+    assert_eq!(
+        fs::read_to_string(&env_log).expect("env log"),
+        format!("{}|1|dumb|1|models", fixture.home("work").display())
+    );
+
+    // Combined CAM observation collects both Models and Quota for the exact account.
+    let registry = StoredAccountRegistry::new(stored_accounts_path(&fixture.data_dir));
+    let combined = observe_account_with_deadline(
+        &registry,
+        &adapter,
+        &account.id,
+        &account.account_incarnation,
+        &[ObserveCategory::Models, ObserveCategory::Quota],
+        None,
+        None,
+    )
+    .expect("combined observation");
+    assert_eq!(
+        combined.models.as_ref().map(|c| &c.outcome),
+        Some(&ObservationOutcome::Observed)
+    );
+    assert_eq!(
+        combined.quota.as_ref().map(|c| &c.outcome),
+        Some(&ObservationOutcome::Observed)
+    );
+
+    // JSON `agy models` output with explicit thinking_levels is parsed cleanly.
+    let json_obs = parse_antigravity_models_observation(
+        br#"{"models":[{"id":"gemini-4-neon-high","thinking_levels":["low","high","xhigh"]}]}"#,
+        CAPTURED,
+    )
+    .expect("json models");
+    assert_eq!(
+        json_obs.models[0].supported_efforts.as_deref(),
+        Some(&["low".to_string(), "high".to_string(), "xhigh".to_string()][..])
+    );
+    assert!(parse_antigravity_models_observation(b"", CAPTURED).is_none());
+    assert!(parse_antigravity_models_observation(b"Not authenticated", CAPTURED).is_none());
 }

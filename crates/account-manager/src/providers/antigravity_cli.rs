@@ -38,7 +38,10 @@ use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
     LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
 };
-use crate::account_authority::{AuthObservation, CategoryObservation};
+use crate::account_authority::{
+    validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
+    ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+};
 use crate::error::{Error, Result};
 use crate::model::{
     Account, AuthKind, InstallState, Maturity, ProviderCapability, ProviderDescriptor,
@@ -53,7 +56,10 @@ const AMBIENT_ACCOUNT_ID: &str = "antigravity-cli-on-disk";
 const TOKEN_FILE: &str = "antigravity-oauth-token-unified";
 const SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
 const MAX_USAGE_BYTES: usize = 256 * 1024;
+const MAX_MODELS_BYTES: usize = 512 * 1024;
+const MAX_MODELS_COUNT: usize = 512;
 const USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
 type LoginRunner = fn(&Path) -> io::Result<i32>;
 
@@ -467,13 +473,18 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Run `agy usage --json` for an isolated `home`. `None` on any failure.
-fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<Vec<u8>> {
+/// Run a bounded read-only `agy` command for an isolated `home`. `None` on any failure.
+fn run_agy_command(
+    program: &Path,
+    home: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut command = Command::new(program);
     command
-        .arg("usage")
-        .arg("--json")
+        .args(args)
         .current_dir(home)
         .env("HOME", home)
         // Ambient XDG overrides must not redirect the isolated-HOME probe.
@@ -482,6 +493,9 @@ fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<V
         .env_remove("XDG_STATE_HOME")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
+        // Treat headless probes as SSH sessions so `agy` reads the isolated
+        // file-backed OAuth token store instead of probing a desktop keyring.
+        .env("SSH_CONNECTION", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -492,12 +506,12 @@ fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<V
     };
     let (sender, receiver) = mpsc::channel();
     let reader = std::thread::Builder::new()
-        .name("agy-usage-reader".into())
+        .name("agy-probe-reader".into())
         .spawn(move || {
             let mut buffer = Vec::new();
             let read = stdout
                 .by_ref()
-                .take(MAX_USAGE_BYTES as u64 + 1)
+                .take(max_bytes as u64 + 1)
                 .read_to_end(&mut buffer);
             let _ = sender.send(read.ok().map(|_| buffer));
         });
@@ -506,7 +520,7 @@ fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<V
         return None;
     }
     let output = match receiver.recv_timeout(timeout) {
-        Ok(Some(output)) if output.len() <= MAX_USAGE_BYTES => output,
+        Ok(Some(output)) if output.len() <= max_bytes => output,
         _ => {
             reap(&mut child);
             return None;
@@ -522,6 +536,193 @@ fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<V
             }
         }
     }
+}
+
+/// Run `agy usage --json` for an isolated `home`. `None` on any failure.
+fn run_usage_command(program: &Path, home: &Path, timeout: Duration) -> Option<Vec<u8>> {
+    run_agy_command(
+        program,
+        home,
+        &["usage", "--json"],
+        MAX_USAGE_BYTES,
+        timeout,
+    )
+}
+
+/// Run `agy models` for an isolated `home`. `None` on any failure.
+fn run_models_command(program: &Path, home: &Path, timeout: Duration) -> Option<Vec<u8>> {
+    run_agy_command(program, home, &["models"], MAX_MODELS_BYTES, timeout)
+}
+
+fn is_known_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+fn validate_model_slug(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'/' | b':')
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn inferred_effort_from_model_slug(model_id: &str) -> Option<&'static str> {
+    let lower = model_id.to_ascii_lowercase();
+    for effort in [
+        "xhigh", "minimal", "medium", "ultra", "high", "none", "low", "max",
+    ] {
+        if lower.ends_with(&format!("-{effort}")) {
+            return Some(effort);
+        }
+    }
+    None
+}
+
+/// Parse bounded `agy models` output (JSON or plain text/tabular list) into a
+/// validated [`ModelsObservation`]. Returns `None` on empty, oversized,
+/// duplicate, or unparseable output so models are never fabricated.
+pub fn parse_antigravity_models_observation(
+    bytes: &[u8],
+    fetched_at: &str,
+) -> Option<ModelsObservation> {
+    if bytes.is_empty() || bytes.len() > MAX_MODELS_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let cleaned = strip_ansi_sequences(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut models = Vec::new();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let value: Value = serde_json::from_str(trimmed).ok()?;
+        let array = value
+            .as_array()
+            .or_else(|| value.get("models").and_then(Value::as_array))?;
+        for item in array {
+            let (raw_id, explicit_efforts) = match item {
+                Value::String(slug) => (slug.as_str(), Vec::new()),
+                Value::Object(obj) => {
+                    let slug = obj
+                        .get("id")
+                        .or_else(|| obj.get("slug"))
+                        .or_else(|| obj.get("model"))
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)?;
+                    let mut efforts = Vec::new();
+                    if let Some(raw_efforts) = obj
+                        .get("supported_efforts")
+                        .or_else(|| obj.get("thinking_levels"))
+                        .or_else(|| obj.get("efforts"))
+                        .and_then(Value::as_array)
+                    {
+                        for raw in raw_efforts {
+                            if let Some(level) = raw.as_str() {
+                                let normalized = level.trim().to_ascii_lowercase();
+                                if is_known_effort(&normalized) && !efforts.contains(&normalized) {
+                                    efforts.push(normalized);
+                                }
+                            }
+                        }
+                    }
+                    (slug, efforts)
+                }
+                _ => return None,
+            };
+            let id = validate_model_slug(raw_id)?.to_string();
+            if !seen_ids.insert(id.clone()) {
+                return None;
+            }
+            let (supported_efforts, default_effort) = if !explicit_efforts.is_empty() {
+                (Some(explicit_efforts), None)
+            } else if let Some(effort) = inferred_effort_from_model_slug(&id) {
+                (Some(vec![effort.to_string()]), Some(effort.to_string()))
+            } else {
+                (None, None)
+            };
+            models.push(ObservedModel {
+                model_id: id,
+                supported_efforts,
+                default_effort,
+                access: ModelAccessOutcome::UnknownAccess,
+            });
+        }
+    } else {
+        for raw_line in cleaned.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with("Available")
+                || line.starts_with("MODEL")
+                || line.starts_with("Model")
+                || line.starts_with("---")
+                || line.starts_with("===")
+            {
+                continue;
+            }
+            let stripped = line
+                .strip_prefix('*')
+                .or_else(|| line.strip_prefix('-'))
+                .unwrap_or(line)
+                .trim_start();
+            let token = stripped
+                .split(|ch: char| ch.is_whitespace() || ch == '\t' || ch == '|')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if !token.contains('-') {
+                continue;
+            }
+            let Some(id) = validate_model_slug(token) else {
+                continue;
+            };
+            let id = id.to_string();
+            if !seen_ids.insert(id.clone()) {
+                return None;
+            }
+            let (supported_efforts, default_effort) =
+                if let Some(effort) = inferred_effort_from_model_slug(&id) {
+                    (Some(vec![effort.to_string()]), Some(effort.to_string()))
+                } else {
+                    (None, None)
+                };
+            models.push(ObservedModel {
+                model_id: id,
+                supported_efforts,
+                default_effort,
+                access: ModelAccessOutcome::UnknownAccess,
+            });
+        }
+    }
+    if models.is_empty() || models.len() > MAX_MODELS_COUNT {
+        return None;
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let observed = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
+            fetched_at: rfc3339_if_valid(Some(fetched_at.to_string())),
+            client_version: None,
+            stale: false,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observed).ok()?;
+    Some(observed)
 }
 
 struct UsageBucket {
@@ -1027,6 +1228,38 @@ impl ProviderAdapter for AntigravityCliAdapter {
         deadline: Option<Instant>,
     ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
         Ok((self.usage_snapshots(account, deadline)?, None))
+    }
+
+    fn observe_models_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<CategoryObservation<ModelsObservation>> {
+        validate_managed_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
+            return Err(config_write(
+                "model metadata requires a complete managed Antigravity account",
+            ));
+        }
+        let home = self.managed_home(account)?;
+        let Ok(_operation) = HomeOperationGuard::acquire(&home) else {
+            return Ok(CategoryObservation::unknown());
+        };
+        if gate_managed_home(&home, true).is_err() {
+            return Ok(CategoryObservation::unknown());
+        }
+        let timeout = self.usage_timeout.unwrap_or(MODELS_TIMEOUT);
+        let Some(bytes) = run_models_command(&self.program(), &home, timeout) else {
+            return Ok(CategoryObservation::unknown());
+        };
+        let Ok(fetched_at) = OffsetDateTime::now_utc().format(&Rfc3339) else {
+            return Ok(CategoryObservation::unknown());
+        };
+        Ok(
+            match parse_antigravity_models_observation(&bytes, &fetched_at) {
+                Some(models) => CategoryObservation::observed(models),
+                None => CategoryObservation::unknown(),
+            },
+        )
     }
 
     fn observe_auth_for_account(

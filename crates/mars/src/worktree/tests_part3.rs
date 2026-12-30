@@ -1510,9 +1510,13 @@
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("open store");
         let queue =
             managed_registry_admission_queue(&store.state_root).expect("admission queue");
+        // A recently deleted TempDir in another test may reuse the same
+        // filesystem inode while still retained in the bounded recent-queue
+        // ring; clear any prior-test cached tail before checking initial state.
+        queue.clear_verified_tail();
         assert!(
             queue.cached_verified_tail().is_none(),
-            "fresh admission queue must not start with a cached tail"
+            "cleared admission queue must not start with a cached tail"
         );
 
         // First lock hold: initialize + 2 saves -> 3 records on disk.

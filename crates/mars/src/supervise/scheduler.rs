@@ -11540,6 +11540,158 @@ pub(super) fn normal_intake_account_observations(
     Ok((observations, reasons))
 }
 
+/// Outcome of automatic normal intake (`mars run` without `--runtime`).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum NormalIntakeSelection {
+    /// Selected a CAM-managed account with its frozen binding and provenance.
+    AccountBound {
+        runtime: SupervisorRuntime,
+        selected: Box<crate::selection::routing_policy::SelectedLaunchRequest>,
+        decision: Box<crate::selection::SelectionProvenance>,
+    },
+    /// Selected an ambient local-auth `Antigravity` or `Vibe` runtime when no
+    /// CAM account was selectable and that provider has zero registered CAM
+    /// accounts or pinned policies.
+    AmbientLocalAuth {
+        runtime: SupervisorRuntime,
+        decision: Box<crate::selection::SelectionProvenance>,
+    },
+}
+
+/// Whether a local CAM data directory leaves `provider_id` completely unmanaged
+/// (zero stored accounts in any state and not `Pinned`), permitting ambient
+/// on-disk auth fallback only when CAM intake has no selectable primary.
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn cam_provider_allows_ambient_local_auth_in_data_dir(
+    data_dir: &Path,
+    provider_id: &str,
+) -> Result<bool> {
+    use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
+    use coding_agent_manager_lib::account_selection::{AccountSelectionMode, SelectionPolicyStore};
+    use coding_agent_manager_lib::paths::stored_accounts_path;
+
+    let policy = SelectionPolicyStore::load(data_dir)
+        .context("failed to read account selection policy")?
+        .policy_for(provider_id);
+    if policy.mode == AccountSelectionMode::Pinned {
+        return Ok(false);
+    }
+    let metadata_path = stored_accounts_path(data_dir);
+    if matches!(
+        fs::symlink_metadata(&metadata_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(true);
+    }
+    let registry = StoredAccountRegistry::new(metadata_path);
+    let accounts = registry
+        .provider_accounts_snapshot(provider_id)
+        .map_err(|error| anyhow!("failed to inspect `{provider_id}` CAM accounts: {error}"))?;
+    Ok(accounts.is_empty())
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+fn cam_provider_allows_ambient_local_auth_in_optional_data_dir(
+    data_dir: Option<&Path>,
+    provider_id: &str,
+) -> Result<bool> {
+    let Some(data_dir) = data_dir else {
+        return Ok(false);
+    };
+    cam_provider_allows_ambient_local_auth_in_data_dir(data_dir, provider_id)
+}
+
+#[cfg(target_os = "linux")]
+fn cam_provider_allows_ambient_local_auth(run_id: &str, provider_id: &str) -> Result<bool> {
+    #[cfg(test)]
+    if CAM_OBSERVE_TEST_OVERRIDE.with(|cell| cell.borrow().is_some()) {
+        return Ok(false);
+    }
+    if let Some(socket) =
+        crate::account_authority::cam_socket_for_run_selection(run_id, provider_id)?
+    {
+        let complete =
+            crate::account_authority::socket_client::list_complete_accounts_via_authority_socket(
+                &socket,
+                provider_id,
+            );
+        if !matches!(complete, Ok((_, accounts)) if accounts.is_empty()) {
+            return Ok(false);
+        }
+    }
+    let data_dir = project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    cam_provider_allows_ambient_local_auth_in_optional_data_dir(data_dir.as_deref(), provider_id)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn try_select_ambient_normal_intake(
+    repo: &Path,
+    run_id: &RunId,
+    plan: &SupervisorPlan,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    admission: &SupervisorAdmissionPolicyInput,
+    objective: &ResolvedObjectiveProfile,
+    history: &FrozenOutcomeHistory,
+    assessment: &TaskRoutingAssessment,
+    quota_context: Option<&LiveQuotaSelectionContext>,
+    codex_bin: Option<&Path>,
+    explicit_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<Option<NormalIntakeSelection>> {
+    if vm_cam_catalog_for_selection()?.is_some() {
+        return Ok(None);
+    }
+    const AMBIENT_CANDIDATES: &[(SupervisorRuntime, &str)] = &[
+        (SupervisorRuntime::Antigravity, "antigravity-cli"),
+        (SupervisorRuntime::Vibe, "vibe-cli"),
+    ];
+    let mut candidates = Vec::new();
+    for &(runtime, provider_id) in AMBIENT_CANDIDATES {
+        if !super::runtime_executables::runtime_allowed(runtime) {
+            continue;
+        }
+        if !cam_provider_allows_ambient_local_auth(run_id.as_str(), provider_id)? {
+            continue;
+        }
+        if !crate::cli::has_ambient_local_auth_for_runtime(runtime) {
+            continue;
+        }
+        let Ok(program) =
+            qualify_normal_intake_runtime_with_explicit(repo, runtime, codex_bin, explicit_bins)
+        else {
+            continue;
+        };
+        let advertised = super::selection_bridge::discover_ambient_intake_advertised_catalog(
+            repo, runtime, &program,
+        )?;
+        candidates.push((runtime, advertised));
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Some((runtime, decision)) =
+        super::selection_bridge::select_ambient_normal_intake_candidate(
+            plan,
+            frozen,
+            &candidates,
+            admission,
+            objective,
+            Some(history),
+            Some(assessment),
+            quota_context,
+        )?
+    else {
+        return Ok(None);
+    };
+    qualify_normal_intake_runtime_with_explicit(repo, runtime, codex_bin, explicit_bins)
+        .context("ambient normal intake executable qualification changed before dispatch")?;
+    Ok(Some(NormalIntakeSelection::AmbientLocalAuth {
+        runtime,
+        decision: Box::new(decision),
+    }))
+}
+
 pub(crate) fn select_normal_intake(
     repo: &Path,
     run_id: &RunId,
@@ -11548,11 +11700,7 @@ pub(crate) fn select_normal_intake(
     assessment: Option<&TaskRoutingAssessment>,
     document: &serde_json::Value,
     config: NormalIntakeConfig<'_>,
-) -> Result<(
-    SupervisorRuntime,
-    crate::selection::routing_policy::SelectedLaunchRequest,
-    crate::selection::SelectionProvenance,
-)> {
+) -> Result<NormalIntakeSelection> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (repo, run_id, plan, frozen, assessment, document, config);
@@ -11638,15 +11786,40 @@ pub(crate) fn select_normal_intake(
             quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
+        let history = load_frozen_outcome_history(repo, run_id)?;
         let (observations, runtime_reasons, observed_sources) =
-            discover_normal_intake_observations_with_sources(
+            match discover_normal_intake_observations_with_sources(
                 repo,
                 Some(run_id.as_str()),
                 Some(config.codex_bin),
                 false,
                 explicit_bins,
-            )?;
-        let history = load_frozen_outcome_history(repo, run_id)?;
+            ) {
+                Ok(discovered) => discovered,
+                Err(error) => {
+                    if error
+                        .to_string()
+                        .contains("no launchable runtime with a selected account")
+                    {
+                        if let Some(ambient) = try_select_ambient_normal_intake(
+                            repo,
+                            run_id,
+                            plan,
+                            frozen,
+                            &admission,
+                            &objective,
+                            &history,
+                            assessment,
+                            quota_context.as_ref(),
+                            Some(config.codex_bin),
+                            explicit_bins,
+                        )? {
+                            return Ok(ambient);
+                        }
+                    }
+                    return Err(error);
+                }
+            };
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment_and_context(
                 plan,
@@ -11661,15 +11834,30 @@ pub(crate) fn select_normal_intake(
                 &secondary_executables,
                 explicit_secondary_allowlist,
             ).with_context(|| format!("normal intake selection refused before dispatch; runtime_reasons={runtime_reasons}"))?;
-        let selected = selected.with_context(|| {
-            format!(
+        let Some(selected) = selected else {
+            if let Some(ambient) = try_select_ambient_normal_intake(
+                repo,
+                run_id,
+                plan,
+                frozen,
+                &admission,
+                &objective,
+                &history,
+                assessment,
+                quota_context.as_ref(),
+                Some(config.codex_bin),
+                explicit_bins,
+            )? {
+                return Ok(ambient);
+            }
+            bail!(
                 "normal account-bound intake refused before dispatch: {}{}; runtime_reasons={runtime_reasons}",
                 decision.decision_reason,
                 crate::selection::runtime_model_policy::missing_model_guidance(
                     &decision.normalized_input
                 )
-            )
-        })?;
+            );
+        };
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
         qualify_normal_intake_runtime_with_explicit(
             repo,
@@ -11693,7 +11881,11 @@ pub(crate) fn select_normal_intake(
         )?
         .binding;
         selected.validate_binding(&(&live).into())?;
-        Ok((runtime, selected, decision))
+        Ok(NormalIntakeSelection::AccountBound {
+            runtime,
+            selected: Box::new(selected),
+            decision: Box::new(decision),
+        })
     }
 }
 
@@ -32109,6 +32301,57 @@ mod run_scoped_replan_scheduler_tests {
             runtime_breaking_core_patch_artifact_path("core-breaking-change-1"),
             runtime_breaking_core_patch_artifact_path("core-breaking-change-2"),
         );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ambient_fallback_is_refused_whenever_cam_account_is_registered_or_pinned() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
+        use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
+        use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+        use coding_agent_manager_lib::paths::stored_accounts_path;
+
+        let data_dir = tempfile::tempdir()?;
+        assert!(
+            !cam_provider_allows_ambient_local_auth_in_optional_data_dir(None, "antigravity-cli")?
+        );
+        assert!(!cam_provider_allows_ambient_local_auth_in_optional_data_dir(None, "vibe-cli")?);
+        assert!(cam_provider_allows_ambient_local_auth_in_optional_data_dir(
+            Some(data_dir.path()),
+            "antigravity-cli"
+        )?);
+
+        // Pinning a provider forbids ambient local-auth fallback even with zero accounts.
+        let mut policies = SelectionPolicyStore::load(data_dir.path())?;
+        policies.set_pinned("antigravity-cli", "work")?;
+        assert!(!cam_provider_allows_ambient_local_auth_in_data_dir(
+            data_dir.path(),
+            "antigravity-cli"
+        )?);
+        assert!(cam_provider_allows_ambient_local_auth_in_data_dir(
+            data_dir.path(),
+            "vibe-cli"
+        )?);
+
+        // Registering any CAM account (even before completion) forbids ambient fallback.
+        policies.set_auto("antigravity-cli")?;
+        let registry = StoredAccountRegistry::new(stored_accounts_path(data_dir.path()));
+        registry.begin_add(
+            "antigravity-cli",
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )?;
+        assert!(!cam_provider_allows_ambient_local_auth_in_data_dir(
+            data_dir.path(),
+            "antigravity-cli"
+        )?);
+        assert!(cam_provider_allows_ambient_local_auth_in_data_dir(
+            data_dir.path(),
+            "vibe-cli"
+        )?);
         Ok(())
     }
 }

@@ -624,6 +624,17 @@ fn selected_merge_account_matches(
                     binding.selection_revision,
                 )
             }),
+        ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => command
+            .managed_home_run_account_binding
+            .as_ref()
+            .is_some_and(|binding| {
+                matches(
+                    &binding.provider_id,
+                    &binding.account_id,
+                    &binding.account_incarnation,
+                    binding.selection_revision,
+                )
+            }),
         _ => false,
     }
 }
@@ -690,6 +701,18 @@ fn selected_merge_live_account_matches(command: &ExternalAgentCommand) -> bool {
         ExternalAgentInvocation::GeminiCli => {
             crate::account_authority::gemini_run_account_binding(&identity.run_id)
                 == command.gemini_run_account_binding
+        }
+        ExternalAgentInvocation::Vibe => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::VIBE_CLI_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
+        }
+        ExternalAgentInvocation::Antigravity => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
         }
         _ => false,
     }
@@ -5522,6 +5545,8 @@ impl ExternalAgentCommand {
             ExternalAgentInvocation::Cursor => RuntimeId::Cursor,
             ExternalAgentInvocation::ClaudeCode => RuntimeId::ClaudeCode,
             ExternalAgentInvocation::GeminiCli => RuntimeId::GeminiCli,
+            ExternalAgentInvocation::Vibe => RuntimeId::Vibe,
+            ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
             _ => bail!("selected merge invocation is not a supervisor runtime"),
         };
         if runtime.as_str() != candidate.runtime
