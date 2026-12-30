@@ -1555,9 +1555,9 @@
             );
         }
 
-        // Tamper with older record #1 in place with the EXACT SAME BYTE LENGTH
-        // while leaving .head.json, records 2..3, and the locator untouched.
-        std::thread::sleep(Duration::from_millis(25));
+        // IMMEDIATELY (no sleep!) tamper with older record #1 in place with the
+        // EXACT SAME BYTE LENGTH while leaving .head.json, records 2..3, and
+        // the locator untouched.
         let snapshot_root = store.state_root.path().join(ManagedSnapshotSpec::ROOT_NAME);
         let mut first_record_path = None;
         for entry in fs::read_dir(&snapshot_root).expect("read snapshot root") {
@@ -1597,5 +1597,124 @@
         assert!(
             queue.cached_verified_tail().is_none(),
             "failed load must clear the shared admission tail cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_verified_tail_clears_on_poison_verify_lock_and_open_authenticated_state_errors() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_a_path = temp.path().join("repo-a");
+        let repo_b_path = temp.path().join("repo-b");
+        WorktreeManager::init_repository(&repo_a_path, "main").expect("init repo a");
+        WorktreeManager::init_repository(&repo_b_path, "main").expect("init repo b");
+        let repo_a = crate::git_repository::open(&repo_a_path).expect("open repo a");
+        let repo_b = crate::git_repository::open(&repo_b_path).expect("open repo b");
+
+        let store_a = ManagedWorktreeRegistryStore::open(&repo_a).expect("open store a");
+        let store_b = ManagedWorktreeRegistryStore::open(&repo_b).expect("open store b");
+        let queue_a =
+            managed_registry_admission_queue(&store_a.state_root).expect("admission queue a");
+        let queue_b =
+            managed_registry_admission_queue(&store_b.state_root).expect("admission queue b");
+
+        let registry_a = store_a.empty_registry();
+        let tail_a = VerifiedSnapshotTail::synthetic_for_cache_invalidation_test(
+            AuthenticatedManagedState {
+                version: 1,
+                snapshot_revision: 1,
+                repository: crate::artifacts::state_auth::RepositoryAuthBinding {
+                    version: 1,
+                    repository_id: "0".repeat(64),
+                    common_dir_path_sha256: "0".repeat(64),
+                    common_dir_identity: FileIdentity { device: 1, file: 1 },
+                    key_identity: FileIdentity { device: 1, file: 2 },
+                },
+                registry: registry_a.clone(),
+                incarnations: BTreeMap::new(),
+                retired_leases: BTreeMap::new(),
+            },
+        );
+
+        // 1. Failing initial verify_lock in load_with_incarnations must clear
+        //    BOTH verified_cache and shared_verified_tail.
+        let lock_a = store_a.lock().expect("lock a");
+        lock_a.set_verified_cache_with_tail(&registry_a, &BTreeMap::new(), Some(tail_a.clone()));
+        lock_a.set_shared_verified_tail(tail_a.clone());
+        assert_eq!(lock_a.cached_registry_matches(&registry_a), Some(true));
+        assert!(queue_a.cached_verified_tail().is_some());
+        store_b
+            .load_with_incarnations(&lock_a)
+            .expect_err("mismatched lock must fail verify_lock in load_with_incarnations");
+        assert!(
+            lock_a.cached_registry_matches(&registry_a).is_none(),
+            "load_with_incarnations verify_lock failure must clear verified_cache"
+        );
+        assert!(
+            queue_a.cached_verified_tail().is_none(),
+            "load_with_incarnations verify_lock failure must clear shared_verified_tail"
+        );
+
+        // 2. Failing initial verify_lock in open_authenticated_state must clear
+        //    BOTH verified_cache and shared_verified_tail.
+        lock_a.set_verified_cache_with_tail(&registry_a, &BTreeMap::new(), Some(tail_a.clone()));
+        lock_a.set_shared_verified_tail(tail_a.clone());
+        assert!(queue_a.cached_verified_tail().is_some());
+        assert_eq!(lock_a.cached_registry_matches(&registry_a), Some(true));
+        assert!(
+            store_b.open_authenticated_state(&lock_a).is_err(),
+            "mismatched lock must fail verify_lock in open_authenticated_state"
+        );
+        assert!(
+            lock_a.cached_registry_matches(&registry_a).is_none(),
+            "open_authenticated_state verify_lock failure must clear verified_cache"
+        );
+        assert!(
+            queue_a.cached_verified_tail().is_none(),
+            "open_authenticated_state verify_lock failure must clear shared_verified_tail"
+        );
+        drop(lock_a);
+
+        // 3. Failing inside open_authenticated_state (e.g. open_authenticator /
+        //    open_instance on an uninitialized store) must also clear BOTH caches.
+        let lock_b = store_b.lock().expect("lock b");
+        let empty_b = store_b.empty_registry();
+        lock_b.set_verified_cache_with_tail(&empty_b, &BTreeMap::new(), Some(tail_a.clone()));
+        lock_b.set_shared_verified_tail(tail_a.clone());
+        assert!(
+            store_b.open_authenticated_state(&lock_b).is_err(),
+            "uninitialized store must fail open_authenticated_state"
+        );
+        assert!(
+            lock_b.cached_registry_matches(&empty_b).is_none(),
+            "open_authenticated_state inner error must clear verified_cache"
+        );
+        assert!(
+            queue_b.cached_verified_tail().is_none(),
+            "open_authenticated_state inner error must clear shared_verified_tail"
+        );
+        drop(lock_b);
+
+        // 4. Poisoned verified_tail mutex must clear the cached tail and return
+        //    None (fail-closed).
+        queue_a.set_verified_tail(tail_a);
+        assert!(queue_a.cached_verified_tail().is_some());
+        let poison_queue = Arc::clone(&queue_a);
+        let join = std::thread::spawn(move || {
+            let _guard = poison_queue
+                .verified_tail
+                .lock()
+                .expect("lock verified_tail for poison test");
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(join.is_err(), "poisoning thread must panic");
+        assert!(
+            queue_a.cached_verified_tail().is_none(),
+            "poisoned verified_tail mutex must fail closed with None"
+        );
+        assert!(
+            queue_a.cached_verified_tail().is_none(),
+            "poisoned verified_tail mutex must clear stored tail on recovery"
         );
     }

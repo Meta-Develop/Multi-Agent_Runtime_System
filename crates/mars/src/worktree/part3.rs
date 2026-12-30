@@ -515,15 +515,16 @@ impl ManagedRegistryAdmission {
     }
 
     fn cached_verified_tail(&self) -> Option<VerifiedSnapshotTail<AuthenticatedManagedState>> {
-        let guard = match self.verified_tail.lock() {
-            Ok(guard) => guard,
+        match self.verified_tail.lock() {
+            Ok(guard) => guard.clone(),
             Err(poisoned) => {
-                let guard = poisoned.into_inner();
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                drop(guard);
                 self.verified_tail.clear_poison();
-                guard
+                None
             }
-        };
-        guard.clone()
+        }
     }
 
     fn set_verified_tail(&self, tail: VerifiedSnapshotTail<AuthenticatedManagedState>) {
@@ -1101,7 +1102,11 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<(ManagedWorktreeRegistry, BTreeMap<String, ManagedIncarnation>)> {
-        self.verify_lock(lock)?;
+        if let Err(error) = self.verify_lock(lock) {
+            lock.clear_verified_cache();
+            lock.clear_shared_verified_tail();
+            return Err(error);
+        }
         let result = self.ensure_authenticated_state(lock).map(|store| {
             let tail = store.verified_tail();
             let value = &store.current().value;
@@ -1366,18 +1371,37 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
-        self.verify_lock(lock)?;
-        let authenticator = self.open_authenticator()?;
-        let store = AuthenticatedSnapshotStore::open_instance(authenticator, MANAGED_LOGICAL_ID)?;
-        let store = self.scavenge_retired_leases(store, lock)?;
-        self.validate_authenticated_state(&store)?;
-        self.finalize_legacy_retirement(&store, lock)?;
-        self.verify_lock(lock)?;
-        let tail = store.verified_tail();
-        let current = &store.current().value;
-        lock.set_verified_cache_with_tail(&current.registry, &current.incarnations, Some(tail.clone()));
-        lock.set_shared_verified_tail(tail);
-        Ok(store)
+        let result = (|| -> Result<
+            AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>,
+        > {
+            self.verify_lock(lock)?;
+            let authenticator = self.open_authenticator()?;
+            let store =
+                AuthenticatedSnapshotStore::open_instance(authenticator, MANAGED_LOGICAL_ID)?;
+            let store = self.scavenge_retired_leases(store, lock)?;
+            self.validate_authenticated_state(&store)?;
+            self.finalize_legacy_retirement(&store, lock)?;
+            self.verify_lock(lock)?;
+            Ok(store)
+        })();
+        match result {
+            Ok(store) => {
+                let tail = store.verified_tail();
+                let current = &store.current().value;
+                lock.set_verified_cache_with_tail(
+                    &current.registry,
+                    &current.incarnations,
+                    Some(tail.clone()),
+                );
+                lock.set_shared_verified_tail(tail);
+                Ok(store)
+            }
+            Err(error) => {
+                lock.clear_verified_cache();
+                lock.clear_shared_verified_tail();
+                Err(error)
+            }
+        }
     }
 
     fn validate_authenticated_state(
