@@ -3125,9 +3125,7 @@ fn run_supervise_command(
                         &document,
                         supervise::NormalIntakeConfig {
                             admission_overrides,
-                            max_concurrent_children: args
-                                .max_concurrent_children
-                                .resolve(crate::process_runner::HostProcessCapacity::measured()),
+                            concurrency_policy: args.max_concurrent_children,
                             objective_profile: args.objective_profile.as_deref(),
                             codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
                             explicit_additional_runtime_bins: (!additional_runtime_bins.is_empty())

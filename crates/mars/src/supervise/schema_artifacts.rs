@@ -2093,7 +2093,13 @@ fn admission_policy_input_schema_value() -> serde_json::Value {
     });
     let source = json!({
         "type": "string",
-        "enum": ["configured", "operator_quota_config", "conservative_default", "measured"]
+        "enum": [
+            "configured",
+            "operator_quota_config",
+            "conservative_default",
+            "measured",
+            "unbounded"
+        ]
     });
     json!({
         "type": "object",
@@ -2107,7 +2113,7 @@ fn admission_policy_input_schema_value() -> serde_json::Value {
             "plan": admission_config.clone(),
             "cli": admission_config.clone(),
             "effective": admission_config,
-            "provider_inflight_bound": {"type": "integer", "minimum": 1},
+            "provider_inflight_bound": optional_positive.clone(),
             "provider_inflight_source": source.clone(),
             "quota_inflight_bound": optional_positive.clone(),
             "quota_inflight_source": source.clone(),
@@ -7282,6 +7288,130 @@ mod write_schema_tests {
             record.path == relative
                 && record.disposition == ArtifactFileDisposition::PrivateEvidence
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn admission_and_routing_policy_schemas_accept_unbounded_defaults_and_explicit_caps(
+    ) -> Result<()> {
+        let compile =
+            |id: &str, schema: serde_json::Value| -> Result<(boon::Schemas, boon::SchemaIndex)> {
+                let mut compiler = boon::Compiler::new();
+                compiler.set_default_draft(boon::Draft::V2020_12);
+                let mut schemas = boon::Schemas::new();
+                compiler
+                    .add_resource(id, schema)
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                let index = compiler
+                    .compile(id, &mut schemas)
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                Ok((schemas, index))
+            };
+
+        let (admission_schemas, admission_index) = compile(
+            "https://example.invalid/admission-policy-input",
+            admission_policy_input_schema_value(),
+        )?;
+        let temp = tempfile::tempdir()?;
+        let generous = SupervisorAdmissionConfig {
+            host_memory_available_mib: Some(32_768),
+            host_fd_available: Some(4_096),
+            host_disk_available_mib: Some(65_536),
+            ..SupervisorAdmissionConfig::default()
+        };
+        let unbounded = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
+            temp.path(),
+            SupervisorConcurrencyPolicy::Auto,
+            generous,
+            SupervisorAdmissionConfig::default(),
+            None,
+        )?;
+        let unbounded_json = serde_json::to_value(&unbounded)?;
+        assert_eq!(unbounded_json["provider_inflight_bound"], json!(null));
+        assert_eq!(
+            unbounded_json["provider_inflight_source"],
+            json!("unbounded")
+        );
+        assert!(admission_schemas
+            .validate(&unbounded_json, admission_index)
+            .is_ok());
+
+        let configured = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
+            temp.path(),
+            SupervisorConcurrencyPolicy::Auto,
+            generous,
+            SupervisorAdmissionConfig {
+                provider_inflight_limit: Some(6),
+                ..SupervisorAdmissionConfig::default()
+            },
+            None,
+        )?;
+        let configured_json = serde_json::to_value(&configured)?;
+        assert_eq!(configured_json["provider_inflight_bound"], json!(6));
+        assert_eq!(
+            configured_json["provider_inflight_source"],
+            json!("configured")
+        );
+        assert!(admission_schemas
+            .validate(&configured_json, admission_index)
+            .is_ok());
+
+        let mut invalid_zero = configured_json.clone();
+        invalid_zero["provider_inflight_bound"] = json!(0);
+        assert!(admission_schemas
+            .validate(&invalid_zero, admission_index)
+            .is_err());
+
+        let mut invalid_source = configured_json;
+        invalid_source["provider_inflight_source"] = json!("arbitrary_cap");
+        assert!(admission_schemas
+            .validate(&invalid_source, admission_index)
+            .is_err());
+
+        // Verify the report schema accepts bundled routing policy receipts without max_workers/max_depth
+        // as well as explicit positive caps.
+        let report_schema = supervisor_final_report_schema_value();
+        let receipt_schema = report_schema["properties"]["role_economics_profile"]["properties"]
+            ["execution"]["properties"]["selection_decisions"]["items"]["properties"]["provenance"]
+            ["properties"]["routing_policy"]
+            .clone();
+        let (receipt_schemas, receipt_index) = compile(
+            "https://example.invalid/routing-policy-receipt",
+            receipt_schema,
+        )?;
+        let bundled = crate::selection::routing_policy::load_routing_policy(temp.path())?;
+        let bundled_receipt = json!({
+            "frozen": bundled,
+            "role": "worker",
+            "features": {
+                "scope_paths": 1,
+                "scope_modules": 1,
+                "complexity": 500,
+                "risk": 500,
+                "horizon": 500,
+                "context_tokens": 512,
+                "dependency_edges": 0,
+                "independent_groups": 1,
+                "evidence": ["bundled default policy"]
+            }
+        });
+        assert!(receipt_schemas
+            .validate(&bundled_receipt, receipt_index)
+            .is_ok());
+
+        let mut explicit_receipt = bundled_receipt.clone();
+        explicit_receipt["frozen"]["policy"]["tree"]["max_workers"] = json!(2);
+        explicit_receipt["frozen"]["policy"]["tree"]["max_depth"] = json!(3);
+        explicit_receipt["frozen"]["policy"]["tree"]["max_workers_per_coordinator"] = json!(2);
+        assert!(receipt_schemas
+            .validate(&explicit_receipt, receipt_index)
+            .is_ok());
+
+        let mut invalid_receipt = bundled_receipt;
+        invalid_receipt["frozen"]["policy"]["tree"]["max_workers"] = json!(0);
+        assert!(receipt_schemas
+            .validate(&invalid_receipt, receipt_index)
+            .is_err());
         Ok(())
     }
 }

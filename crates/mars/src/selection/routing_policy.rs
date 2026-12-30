@@ -12,6 +12,10 @@ const DEFAULT_POLICY: &str = include_str!("data/routing-policy.json");
 const LEGACY_ROUTING_POLICY_FILE: &str = "maco-routing-policy.json";
 pub const ROUTING_POLICY_FILE: &str = "mars-routing-policy.json";
 const MAX_POLICY_BYTES: u64 = 256 * 1024;
+/// Structural protocol/estimation backstop for worker count when `tree.max_workers` is omitted.
+pub const DEFAULT_PROTOCOL_MAX_WORKERS: usize = 256;
+/// Structural recursion backstop for tree depth when `tree.max_depth` is omitted (aligned with `MAX_SUPERVISOR_DEPTH`).
+pub const DEFAULT_PROTOCOL_MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,17 +47,32 @@ pub struct TreeRoutingPolicy {
     pub coordinated_context_tokens_min: u64,
     pub coordinated_scope_paths_min: usize,
     pub min_independent_groups: usize,
-    pub max_workers: usize,
-    pub max_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
     /// Optional bound on authored Workers per Execution coordinator. Defaults
-    /// to the total Worker limit.
+    /// to the effective total Worker limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_workers_per_coordinator: Option<usize>,
 }
 
 impl TreeRoutingPolicy {
+    pub fn effective_max_workers(&self) -> usize {
+        self.max_workers.unwrap_or(DEFAULT_PROTOCOL_MAX_WORKERS)
+    }
+
+    pub fn effective_max_depth(&self) -> usize {
+        self.max_depth.unwrap_or(DEFAULT_PROTOCOL_MAX_DEPTH)
+    }
+
+    pub fn effective_max_workers_per_coordinator(&self) -> usize {
+        self.max_workers_per_coordinator
+            .unwrap_or_else(|| self.effective_max_workers())
+    }
+
     pub(crate) fn authored_workers_per_coordinator(&self) -> usize {
-        self.max_workers_per_coordinator.unwrap_or(self.max_workers)
+        self.effective_max_workers_per_coordinator()
     }
 }
 
@@ -693,12 +712,15 @@ fn validate_tree(tree: &TreeRoutingPolicy) -> Result<()> {
     ]
     .into_iter()
     .any(|value| value > 10_000)
-        || tree.max_workers == 0
-        || tree.max_depth == 0
+        || tree.max_workers == Some(0)
+        || tree.max_depth == Some(0)
+        || tree
+            .max_depth
+            .is_some_and(|depth| depth > DEFAULT_PROTOCOL_MAX_DEPTH)
         || tree.min_independent_groups == 0
         || tree
             .max_workers_per_coordinator
-            .is_some_and(|bound| bound < 2 || bound > tree.max_workers)
+            .is_some_and(|bound| bound < 2 || bound > tree.effective_max_workers())
     {
         bail!("routing tree policy has invalid thresholds or limits");
     }
@@ -726,7 +748,7 @@ pub fn evaluate_task_grain(
     Ok(
         if coordinated
             && features.independent_groups >= tree.min_independent_groups
-            && tree.max_workers > 1
+            && tree.effective_max_workers() > 1
         {
             TaskGrain::CoordinatedWorkers
         } else {
@@ -1398,13 +1420,75 @@ mod tests {
             value.to_string()
         };
         let repo = tempfile::tempdir()?;
-        for refused in [1, policy.tree.max_workers + 1] {
+        for refused in [1, policy.tree.effective_max_workers() + 1] {
             std::fs::write(repo.path().join(ROUTING_POLICY_FILE), bounded(refused))?;
             assert!(load_routing_policy(repo.path()).is_err());
         }
         std::fs::write(repo.path().join(ROUTING_POLICY_FILE), bounded(2))?;
         let frozen = load_routing_policy(repo.path())?;
         assert_eq!(frozen.policy.tree.max_workers_per_coordinator, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_default_policy_omits_artificial_tree_caps_and_honors_repo_overrides() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let bundled = load_routing_policy(repo.path())?;
+        assert_eq!(bundled.source, "bundled-routing-policy");
+        assert_eq!(bundled.policy.tree.max_workers, None);
+        assert_eq!(bundled.policy.tree.max_depth, None);
+        assert_eq!(
+            bundled.policy.tree.effective_max_workers(),
+            DEFAULT_PROTOCOL_MAX_WORKERS
+        );
+        assert_eq!(
+            bundled.policy.tree.effective_max_depth(),
+            DEFAULT_PROTOCOL_MAX_DEPTH
+        );
+        assert_eq!(
+            bundled.policy.tree.effective_max_workers_per_coordinator(),
+            DEFAULT_PROTOCOL_MAX_WORKERS
+        );
+        let serialized = serde_json::to_string(&bundled.policy.tree)?;
+        assert!(!serialized.contains("max_workers"));
+        assert!(!serialized.contains("max_depth"));
+
+        // Explicit repo-local mars-routing-policy.json caps are strictly honored.
+        let mut override_value: serde_json::Value = serde_json::from_str(DEFAULT_POLICY)?;
+        override_value["tree"]["max_workers"] = serde_json::json!(2);
+        override_value["tree"]["max_depth"] = serde_json::json!(3);
+        std::fs::write(
+            repo.path().join(ROUTING_POLICY_FILE),
+            override_value.to_string(),
+        )?;
+        let overridden = load_routing_policy(repo.path())?;
+        assert_eq!(overridden.source, ROUTING_POLICY_FILE);
+        assert_eq!(overridden.policy.tree.max_workers, Some(2));
+        assert_eq!(overridden.policy.tree.max_depth, Some(3));
+        assert_eq!(overridden.policy.tree.effective_max_workers(), 2);
+        assert_eq!(overridden.policy.tree.effective_max_depth(), 3);
+        assert_eq!(
+            overridden
+                .policy
+                .tree
+                .effective_max_workers_per_coordinator(),
+            2
+        );
+
+        // Zero caps and depths above the protocol backstop are strictly rejected.
+        for (field, bad_value) in [
+            ("max_workers", 0usize),
+            ("max_depth", 0usize),
+            ("max_depth", DEFAULT_PROTOCOL_MAX_DEPTH + 1),
+        ] {
+            let mut invalid: serde_json::Value = serde_json::from_str(DEFAULT_POLICY)?;
+            invalid["tree"][field] = serde_json::json!(bad_value);
+            std::fs::write(repo.path().join(ROUTING_POLICY_FILE), invalid.to_string())?;
+            assert!(
+                load_routing_policy(repo.path()).is_err(),
+                "expected invalid {field}={bad_value} to fail validation"
+            );
+        }
         Ok(())
     }
 

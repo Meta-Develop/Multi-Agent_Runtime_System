@@ -301,7 +301,8 @@ fn invalid_scopes_are_refused() {
 )]
 fn overlapping_deep_and_oversized_plans_are_refused() {
     const TWO_PARTS: &str = "- Fix foo.py.\n- Fix bar.py.";
-    let many_count = MAX_ASSIGNMENT_PATHS.max(MAX_WORKERS);
+    let protocol_max_workers = crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS;
+    let many_count = MAX_ASSIGNMENT_PATHS.max(protocol_max_workers);
     let many = (0..=many_count)
         .map(|index| format!("many/file{index}.py"))
         .collect::<Vec<_>>();
@@ -344,7 +345,7 @@ fn overlapping_deep_and_oversized_plans_are_refused() {
     }
     let depth_error = refuse(BUG_GOAL, json!({"assignments": [deep]}), "too deep");
     assert!(depth_error.contains("max_depth"), "{depth_error}");
-    let children = (0..=MAX_WORKERS)
+    let children = (0..=protocol_max_workers)
         .map(|index| {
             node(
                 &format!("n{index}"),
@@ -925,8 +926,8 @@ fn an_unsealed_selection_is_refused_without_a_charge() {
 fn the_frozen_policy_limits_the_plan() {
     let fixture = fixture(&[]);
     let mut frozen = policy(&fixture.repo);
-    assert!(frozen.policy.tree.max_workers > 1);
-    frozen.policy.tree.max_workers = 1;
+    assert!(frozen.policy.tree.effective_max_workers() > 1);
+    frozen.policy.tree.max_workers = Some(1);
     frozen.policy.tree.max_workers_per_coordinator = None;
     frozen.sha256 = sha256_hex(&serde_json::to_vec(&frozen.policy).expect("encode policy"));
     let two = json!({"assignments": [

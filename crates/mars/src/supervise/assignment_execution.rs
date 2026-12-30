@@ -1549,7 +1549,7 @@ fn dispatch_isolated_parent_workers_inner(
                 .context("isolated tree depth overflow")?,
             flattened_index: index,
         });
-        if usize::from(schedule[index].depth) > frozen.policy.tree.max_depth {
+        if usize::from(schedule[index].depth) > frozen.policy.tree.effective_max_depth() {
             bail!("isolated Worker depth exceeds the loaded tree limit");
         }
         plan.assignments.push(subject.clone());
@@ -24521,7 +24521,7 @@ done
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,

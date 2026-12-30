@@ -186,8 +186,8 @@ impl<'inbox, 'parent> BoundParentTurnYield<'inbox, 'parent> {
             .get(context.index)
             .context("isolated parent is outside its validated schedule")?
             .depth;
-        if view.requests.len() > frozen.policy.tree.max_workers
-            || usize::from(depth) + 1 > frozen.policy.tree.max_depth
+        if view.requests.len() > frozen.policy.tree.effective_max_workers()
+            || usize::from(depth) + 1 > frozen.policy.tree.effective_max_depth()
         {
             bail!("isolated authored Worker tree exceeds its frozen policy bounds");
         }

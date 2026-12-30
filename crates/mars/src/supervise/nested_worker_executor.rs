@@ -2599,7 +2599,7 @@ mod authorization_scope_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,

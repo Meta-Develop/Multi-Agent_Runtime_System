@@ -8,9 +8,7 @@
     "coordinated_horizon_min": 5000,
     "coordinated_context_tokens_min": 32000,
     "coordinated_scope_paths_min": 2,
-    "min_independent_groups": 2,
-    "max_workers": 8,
-    "max_depth": 4
+    "min_independent_groups": 2
   },
   "default_role": {
     "preferred_effort": null,

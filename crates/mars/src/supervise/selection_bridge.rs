@@ -8643,8 +8643,12 @@ fn primary_pool_for_selection(
     if let Some(observation) = account_observation {
         return account_observation_primary_pool(runtime_name, admission, observation);
     }
-    let capacity = u64::try_from(admission.provider_inflight_bound)
-        .context("provider inflight bound does not fit selector pool units")?;
+    let capacity = u64::try_from(
+        admission
+            .provider_inflight_bound
+            .unwrap_or(admission.resolved_bound),
+    )
+    .context("provider inflight bound does not fit selector pool units")?;
     let admission_bytes = serde_json::to_vec(admission)
         .context("failed to normalize supervisor admission input for selection")?;
     Ok(RuntimePoolState { account_id: None,
@@ -13240,7 +13244,7 @@ pub(super) mod tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,

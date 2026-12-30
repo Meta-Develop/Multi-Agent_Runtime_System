@@ -4050,7 +4050,10 @@ fn assert_authenticated_park_has_no_assignment_side_effects(
         admission.effective.max_concurrent_children,
         Some(max_concurrent_children)
     );
-    assert_eq!(admission.provider_inflight_bound, max_concurrent_children);
+    assert_eq!(
+        admission.provider_inflight_bound,
+        Some(max_concurrent_children)
+    );
     assert_eq!(execution.concurrency.achieved_max_concurrent_children, 0);
     assert!(execution
         .concurrency
@@ -4946,7 +4949,7 @@ fn admission_resolution_uses_strictest_entrypoint_plan_quota_and_host_bound() {
         .expect("resolve admission policy");
 
     assert_eq!(resolved.effective.max_concurrent_children, Some(10));
-    assert_eq!(resolved.provider_inflight_bound, 7);
+    assert_eq!(resolved.provider_inflight_bound, Some(7));
     assert_eq!(resolved.host.memory_bound, Some(8));
     assert_eq!(resolved.host.fd_bound, Some(3));
     assert_eq!(resolved.host.disk_bound, Some(9));

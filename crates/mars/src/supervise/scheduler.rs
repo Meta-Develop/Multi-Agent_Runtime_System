@@ -47,22 +47,14 @@ use preclaim::{
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_schedule;
 
-/// Calibrated default entrypoint ceiling for `SupervisorConcurrencyPolicy::Auto`.
-///
-/// This is an upper bound (never a fixed minimum): downstream admission
-/// preflight (`SupervisorAdmissionPolicyInput::resolve_with_quota`) composes
-/// it via `min(...)` with `provider_inflight_limit` (conservative default 4
-/// unless configured), live quota bounds, measured host RAM/FD/disk guardrails
-/// (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
-/// breaker.
-pub const DEFAULT_AUTO_CONCURRENCY_CEILING: usize = 8;
-
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Use the calibrated network-bound entrypoint ceiling (`DEFAULT_AUTO_CONCURRENCY_CEILING`)
-    /// before provider, quota, and host-resource guardrails are composed downward
-    /// via `min(...)` by admission preflight.
+    /// Derive entrypoint concurrency directly from measured host resource
+    /// capacity (`HostProcessCapacity::supervisor_resources`, falling back
+    /// fail-closed to `fallback_children = 1` when unmeasurable) before
+    /// explicit operator, plan, and quota bounds and live runtime 429/budget
+    /// backoff + the swarm-health circuit breaker compose downward via `min(...)`.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
@@ -73,25 +65,24 @@ pub enum SupervisorConcurrencyPolicy {
 }
 
 impl SupervisorConcurrencyPolicy {
-    pub(crate) const fn resolve(self, capacity: HostProcessCapacity) -> usize {
+    pub(crate) const fn resolve(self, capacity: HostResourceCapacity) -> usize {
         match self {
             Self::Auto => {
-                // Scale the host network-bound baseline (`capacity.supervisor_children()`)
-                // and clamp to `DEFAULT_AUTO_CONCURRENCY_CEILING` so the constant acts
-                // strictly as an upper ceiling (never a fixed floor). Downstream
-                // admission preflight further clamps via `min(...)` against provider,
-                // quota, and measured host RAM/FD/disk guardrails.
-                let candidate = capacity.supervisor_children().saturating_mul(2);
-                if candidate == 0 {
+                if capacity.resolved_children == 0 {
                     1
-                } else if candidate < DEFAULT_AUTO_CONCURRENCY_CEILING {
-                    candidate
                 } else {
-                    DEFAULT_AUTO_CONCURRENCY_CEILING
+                    capacity.resolved_children
                 }
             }
             Self::Fixed(limit) => limit.get(),
         }
+    }
+
+    pub(crate) fn from_explicit_limit(max_concurrent_children: usize) -> Result<Self> {
+        validate_max_concurrent_children(max_concurrent_children)?;
+        let limit = NonZeroUsize::new(max_concurrent_children)
+            .ok_or_else(|| anyhow::anyhow!("max_concurrent_children must be at least 1"))?;
+        Ok(Self::Fixed(limit))
     }
 
     pub(crate) const fn configured_limit(self) -> Option<usize> {
@@ -9176,10 +9167,31 @@ fn refuse_planned_managed_worktree_conflicts(
     Ok(())
 }
 
+#[cfg(test)]
 fn prepare_supervisor_run(
     loaded: LoadedSupervisorPlan,
     options: &SupervisorRunOptions,
     max_concurrent_children: usize,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+) -> Result<PreparedSupervisorRun> {
+    let concurrency_policy =
+        SupervisorConcurrencyPolicy::from_explicit_limit(max_concurrent_children)?;
+    prepare_supervisor_run_with_policy(
+        loaded,
+        options,
+        concurrency_policy,
+        execution_runtime,
+        worktree_creation,
+        runtime_model_catalog,
+    )
+}
+
+fn prepare_supervisor_run_with_policy(
+    loaded: LoadedSupervisorPlan,
+    options: &SupervisorRunOptions,
+    concurrency_policy: SupervisorConcurrencyPolicy,
     execution_runtime: SupervisorExecutionRuntime,
     worktree_creation: SupervisorWorktreeCreation<'_>,
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
@@ -9196,7 +9208,6 @@ fn prepare_supervisor_run(
         assignment_metadata,
         mut plan_metadata,
     } = loaded;
-    validate_max_concurrent_children(max_concurrent_children)?;
     super::plan_validation::validate_effective_run_budget_reservations(
         &plan,
         &plan_metadata.run_budget,
@@ -9413,9 +9424,9 @@ fn prepare_supervisor_run(
             .attach_quota_config(&repo, options.run_id.as_str(), &quota_context.config)
             .context("failed to attach operator quota config to the run budget ledger")?;
     }
-    let admission_policy_input = SupervisorAdmissionPolicyInput::resolve_with_quota(
+    let admission_policy_input = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
         &repo,
-        max_concurrent_children,
+        concurrency_policy,
         plan_metadata.admission,
         options.admission_overrides,
         quota_context.as_ref(),
@@ -11582,7 +11593,7 @@ pub(super) fn acquire_normal_intake_catalog(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) admission_overrides: SupervisorAdmissionConfig,
-    pub(crate) max_concurrent_children: usize,
+    pub(crate) concurrency_policy: SupervisorConcurrencyPolicy,
     pub(crate) objective_profile: Option<&'a str>,
     /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
     pub(crate) codex_bin: &'a Path,
@@ -12029,9 +12040,9 @@ pub(crate) fn select_normal_intake(
                 (discovered, false)
             };
         let explicit_bins = config.explicit_additional_runtime_bins.unwrap_or(&[]);
-        let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
+        let admission = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
             repo,
-            config.max_concurrent_children,
+            config.concurrency_policy,
             SupervisorAdmissionConfig::default(),
             config.admission_overrides,
             quota_context.as_ref(),
@@ -15187,6 +15198,28 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    let concurrency_policy =
+        SupervisorConcurrencyPolicy::from_explicit_limit(max_concurrent_children)?;
+    run_supervisor_plan_with_policy_runner_and_creation(
+        loaded,
+        options,
+        concurrency_policy,
+        execution_runtime,
+        worktree_creation,
+        runtime_model_catalog,
+        external_runner,
+    )
+}
+
+pub(super) fn run_supervisor_plan_with_policy_runner_and_creation(
+    loaded: LoadedSupervisorPlan,
+    options: SupervisorRunOptions,
+    concurrency_policy: SupervisorConcurrencyPolicy,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
     let primary_base_snapshot = worktree_creation.primary_base_snapshot();
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
     let SupervisorRunStartGuards {
@@ -15228,10 +15261,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         dirs,
         manager,
         _process_registration,
-    } = prepare_supervisor_run(
+    } = prepare_supervisor_run_with_policy(
         loaded,
         &options,
-        max_concurrent_children,
+        concurrency_policy,
         execution_runtime,
         worktree_creation,
         runtime_model_catalog,
@@ -20548,7 +20581,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,
@@ -22214,7 +22247,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,
@@ -22534,7 +22567,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,

@@ -795,10 +795,22 @@ fn network_auto_policy_serializes_overlap_without_head_of_line_blocking() {
     let mut pending = BTreeSet::from([0, 1, 2]);
     let mut active = BTreeSet::new();
 
-    let auto_bound =
-        SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::from_parallelism(
-            NonZeroUsize::new(2).expect("test capacity is non-zero"),
-        ));
+    let auto_bound = SupervisorConcurrencyPolicy::Auto.resolve(
+        HostProcessCapacity::supervisor_resources_from_measurements(
+            HostResourceInputs {
+                memory_available_mib: Some(8_192),
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                fd_available: Some(1_024),
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                disk_available_mib: Some(4_096),
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+            },
+            None,
+            None,
+            None,
+        ),
+    );
     assert_eq!(auto_bound, 8);
 
     // Exercise the exact selector used by concurrent admission without coupling this scheduler
@@ -922,8 +934,19 @@ fn serial_overlapping_assignments_release_between_slots_with_legacy_scratch_name
 
     let serial_bound =
         SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::new(1).expect("serial limit is non-zero"))
-            .resolve(HostProcessCapacity::from_parallelism(
-                NonZeroUsize::new(8).expect("test capacity is non-zero"),
+            .resolve(HostProcessCapacity::supervisor_resources_from_measurements(
+                HostResourceInputs {
+                    memory_available_mib: Some(8_192),
+                    memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                    fd_available: Some(1_024),
+                    fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                    disk_available_mib: Some(4_096),
+                    disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                    fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                },
+                None,
+                None,
+                None,
             ));
     assert_eq!(serial_bound, 1);
     let report = {

@@ -1233,11 +1233,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
 #[test]
 fn failed_host_capacity_measurement_falls_back_to_one_lane() {
     let capacity = HostProcessCapacity::from_measurement(Err(io::Error::other("injected failure")));
-
-    assert_eq!(
-        capacity.supervisor_children(),
-        DEFAULT_NETWORK_BOUND_CHILDREN
-    );
+    assert_eq!(capacity.parallelism, NonZeroUsize::MIN);
     #[cfg(target_os = "linux")]
     assert_eq!(
         capacity.systemd_unit_slots(),
@@ -1246,15 +1242,34 @@ fn failed_host_capacity_measurement_falls_back_to_one_lane() {
 }
 
 #[test]
-fn measured_host_capacity_is_pinned_for_test_supervise_and_containment() {
+fn measured_host_capacity_is_pinned_for_test_containment() {
     let capacity = HostProcessCapacity::measured();
-
-    assert_eq!(
-        capacity.supervisor_children(),
-        DEFAULT_NETWORK_BOUND_CHILDREN
-    );
+    assert_eq!(capacity.parallelism.get(), TEST_HOST_PROCESS_PARALLELISM);
     #[cfg(target_os = "linux")]
     assert_eq!(capacity.systemd_unit_slots(), 4);
+}
+
+#[test]
+fn supervisor_resource_capacity_fails_closed_when_unmeasurable() {
+    let capacity = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: None,
+            memory_per_child_mib: 1_024,
+            fd_available: None,
+            fds_per_child: 128,
+            disk_available_mib: None,
+            disk_per_child_mib: 512,
+            fallback_children: 1,
+        },
+        None,
+        None,
+        None,
+    );
+
+    assert_eq!(capacity.memory_bound, None);
+    assert_eq!(capacity.fd_bound, None);
+    assert_eq!(capacity.disk_bound, None);
+    assert_eq!(capacity.resolved_children, 1);
 }
 
 #[test]

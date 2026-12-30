@@ -135,7 +135,7 @@ pub(super) fn apply_goal_spec_fanout(
     let tree = &frozen.policy.tree;
     let work_units = u32::try_from(proposal.assignments.len())
         .context("goal/spec workstream count exceeds the fan-out input range")?;
-    if proposal.assignments.len() > tree.max_workers {
+    if proposal.assignments.len() > tree.effective_max_workers() {
         bail!("validated workstreams exceed the frozen routing tree limits");
     }
     let capacity = FanOutCostModel::uncalibrated_prior().worker_capacity_tokens;
@@ -178,7 +178,7 @@ pub(super) fn apply_goal_spec_fanout(
         work_units,
         tokens_per_work_unit,
         minimum_workers,
-        plan_worker_ceiling: u32::try_from(tree.max_workers).unwrap_or(u32::MAX),
+        plan_worker_ceiling: u32::try_from(tree.effective_max_workers()).unwrap_or(u32::MAX),
         planning_gate: role_routing != GoalSpecRoleRouting::DirectWorker,
     })?;
     let selected_worker_count = record.selected_worker_count().with_context(|| {
