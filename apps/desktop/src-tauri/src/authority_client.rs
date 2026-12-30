@@ -576,8 +576,7 @@ impl AuthorityClient {
         }
         let response = self.exchange(payload)?;
         let result = wire_result(response, "login.start")?;
-        serde_json::from_value(result)
-            .map_err(|_| authority_decode_error("invalid login.start result"))
+        decode_login_ipc_status(result, "login.start")
     }
 
     pub(crate) fn login_status(
@@ -593,8 +592,7 @@ impl AuthorityClient {
             "binding": binding,
         }))?;
         let result = wire_result(response, "login.status")?;
-        serde_json::from_value(result)
-            .map_err(|_| authority_decode_error("invalid login.status result"))
+        decode_login_ipc_status(result, "login.status")
     }
 
     pub(crate) fn login_cancel(
@@ -610,8 +608,7 @@ impl AuthorityClient {
             "binding": binding,
         }))?;
         let result = wire_result(response, "login.cancel")?;
-        serde_json::from_value(result)
-            .map_err(|_| authority_decode_error("invalid login.cancel result"))
+        decode_login_ipc_status(result, "login.cancel")
     }
 
     #[cfg(test)]
@@ -745,6 +742,22 @@ fn decode_account_observation(
             .map_err(|_| authority_decode_error("invalid account.observe model evidence"))?;
     }
     Ok(observation)
+}
+
+fn decode_login_ipc_status(result: Value, operation: &str) -> Result<LoginIpcStatus> {
+    let status: LoginIpcStatus = serde_json::from_value(result)
+        .map_err(|_| authority_decode_error(&format!("invalid {operation} result")))?;
+    if let Some(authorization) = status.authorization.as_ref() {
+        if !crate::login::valid_login_authorization_user_code(
+            &status.binding.provider_id,
+            authorization,
+        ) {
+            return Err(authority_decode_error(&format!(
+                "invalid {operation} authorization"
+            )));
+        }
+    }
+    Ok(status)
 }
 
 fn decode_launch_status(
@@ -1796,6 +1809,64 @@ mod connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_login_ipc_status_validates_user_code_by_provider() {
+        let copilot_valid = json!({
+            "handle": "test-handle",
+            "binding": {
+                "providerId": "github-copilot",
+                "accountId": "work",
+                "accountIncarnation": "a".repeat(32)
+            },
+            "state": "waiting-for-user",
+            "authorization": {
+                "authorizationUrl": "https://github.com/login/device",
+                "userCode": "ABCD-1234"
+            }
+        });
+        let decoded =
+            decode_login_ipc_status(copilot_valid, "login.status").expect("valid copilot code");
+        assert_eq!(
+            decoded
+                .authorization
+                .as_ref()
+                .and_then(|auth| auth.user_code.as_deref()),
+            Some("ABCD-1234")
+        );
+
+        let oversized = "A".repeat(65);
+        for (provider, bad_code) in [
+            ("github-copilot", "gho_secret_token"),
+            ("github-copilot", "ABCD\n1234"),
+            ("github-copilot", ""),
+            ("github-copilot", "AB"),
+            ("github-copilot", oversized.as_str()),
+            ("codex-cli", "ABCD-1234"),
+            ("codex-cli", "gho_secret_token"),
+            ("cursor", "ABCD-1234"),
+        ] {
+            let payload = json!({
+                "handle": "test-handle",
+                "binding": {
+                    "providerId": provider,
+                    "accountId": "work",
+                    "accountIncarnation": "a".repeat(32)
+                },
+                "state": "waiting-for-user",
+                "authorization": {
+                    "authorizationUrl": "https://github.com/login/device",
+                    "userCode": bad_code
+                }
+            });
+            let error = decode_login_ipc_status(payload, "login.status")
+                .expect_err("invalid userCode must fail closed");
+            assert!(
+                !error.to_string().contains("gho_secret_token"),
+                "error must not echo secret: {error}"
+            );
+        }
+    }
 
     #[test]
     fn launch_status_decoding_is_closed_and_bound() {

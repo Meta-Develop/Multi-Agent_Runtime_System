@@ -4872,7 +4872,7 @@ mod tests {
         let adapter = ClaudeCodeAdapter::with_home(dir.path());
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30"]);
+        command.args(["-c", "exec sleep 30"]);
         let start = Instant::now();
         let task = tokio::spawn(async move {
             adapter

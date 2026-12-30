@@ -335,6 +335,11 @@ impl GithubCopilotAdapter {
             validate_token_bytes(token.as_bytes()).map_err(OAuthLoginRunError::Failed)?;
             Secret::new(token.as_bytes().to_vec())
         } else {
+            let Some(handoff) = handoff.as_ref() else {
+                return Err(OAuthLoginRunError::Failed(config_write(
+                    "GitHub Copilot device login requires caller-managed authorization handoff",
+                )));
+            };
             if self.device_flow_transport.is_none() && self.home.is_some() {
                 return Err(OAuthLoginRunError::Failed(config_write(
                     "OAuth device flow is unavailable in a hermetic context",
@@ -359,7 +364,7 @@ impl GithubCopilotAdapter {
                 client_id,
                 self.device_flow_transport.clone(),
                 &mut cancel,
-                handoff.as_ref(),
+                handoff,
             )
             .await?
         };
@@ -367,12 +372,19 @@ impl GithubCopilotAdapter {
         if *cancel.borrow() {
             return Err(OAuthLoginRunError::Cancelled);
         }
-        let store = self
-            .open_credential_store()
-            .map_err(OAuthLoginRunError::Failed)?;
-        store
-            .put(&SecretRef::for_account(PROVIDER_ID, &account.id), &secret)
-            .map_err(OAuthLoginRunError::Failed)?;
+        let adapter = self.clone_for_login_task();
+        let secret_ref = SecretRef::for_account(PROVIDER_ID, &account.id);
+        tokio::task::spawn_blocking(move || {
+            let store = adapter.open_credential_store()?;
+            store.put(&secret_ref, &secret)
+        })
+        .await
+        .map_err(|_| {
+            OAuthLoginRunError::Failed(config_write(
+                "GitHub Copilot credential storage task failed",
+            ))
+        })?
+        .map_err(OAuthLoginRunError::Failed)?;
         Ok(())
     }
 
@@ -898,7 +910,7 @@ async fn drive_device_flow_cancellable(
     client_id: &str,
     transport: Option<DeviceFlowTransport>,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
-    handoff: Option<&LoginUrlHandoff>,
+    handoff: &LoginUrlHandoff,
 ) -> std::result::Result<Secret, OAuthLoginRunError> {
     let start_bytes = device_flow_post_cancellable(
         DEVICE_CODE_URL,
@@ -965,17 +977,15 @@ async fn drive_device_flow_cancellable(
         .ok()
         .and_then(|now| u64::try_from((now + flow_duration).as_millis()).ok());
 
-    if let Some(handoff) = handoff {
-        if !handoff.publish(ActiveLoginAuthorization {
-            public: LoginAuthorization {
-                authorization_url: verification_uri,
-                user_code: Some(user_code.to_string()),
-                expires_at_unix_ms,
-            },
-            valid_until: deadline,
-        }) {
-            return Err(OAuthLoginRunError::Cancelled);
-        }
+    if !handoff.publish(ActiveLoginAuthorization {
+        public: LoginAuthorization {
+            authorization_url: verification_uri,
+            user_code: Some(user_code.to_string()),
+            expires_at_unix_ms,
+        },
+        valid_until: deadline,
+    }) {
+        return Err(OAuthLoginRunError::Cancelled);
     }
 
     loop {
@@ -1815,5 +1825,50 @@ mod tests {
             .err()
             .expect("hermetic device flow must refuse");
         assert!(error.to_string().contains("hermetic"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pending_oauth_login_without_handoff_fails_closed_before_polling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapter =
+            GithubCopilotAdapter::with_home(dir.path()).with_device_flow_transport(Arc::new(
+                |_url, _fields| panic!("device flow transport must not be polled without handoff"),
+            ));
+        let account = StoredAccountMetadata {
+            provider_id: PROVIDER_ID.to_string(),
+            id: "work".to_string(),
+            label: "Work".to_string(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::CredentialStore,
+            state: StoredAccountState::Pending,
+            account_incarnation: "a".repeat(32),
+            is_selected: false,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let result = adapter
+            .run_pending_oauth_login(
+                &account,
+                PendingOAuthHomePlan::NeedsInteractiveOAuth,
+                cancel_rx,
+                None,
+            )
+            .await;
+        match result {
+            Err(OAuthLoginRunError::Failed(Error::ConfigWrite { reason, .. })) => {
+                assert!(
+                    reason.contains("caller-managed authorization handoff"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            Err(OAuthLoginRunError::Failed(other)) => {
+                panic!("expected ConfigWrite handoff error, got {other:?}");
+            }
+            Err(OAuthLoginRunError::Cancelled) => {
+                panic!("expected fail-closed handoff error, got Cancelled");
+            }
+            Ok(()) => {
+                panic!("expected fail-closed handoff error, got Ok");
+            }
+        }
     }
 }

@@ -2096,3 +2096,99 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
         .expect("store get")
         .is_none());
 }
+
+#[test]
+fn github_copilot_automatic_mode_is_refused_before_registry_registration() {
+    use crate::account_authority::{GeminiLoginPort, LoginPort};
+    use crate::providers::github_copilot::GithubCopilotAdapter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).expect("data");
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+    let runtime = Runtime::new().expect("runtime");
+
+    let copilot = GithubCopilotAdapter::with_home(dir.path().join("home"))
+        .with_data_dir(&data)
+        .with_credential_store_factory(Arc::new(|| {
+            panic!("credential store must never be opened in Automatic mode")
+        }))
+        .with_device_flow_transport(Arc::new(|_url, _fields| {
+            panic!("transport must never be called in Automatic mode")
+        }));
+
+    let service = LoginService::new(
+        StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
+        runtime.handle().clone(),
+    );
+    let port = GeminiLoginPort::new(
+        service,
+        GeminiCliAdapter::default(),
+        ClaudeCodeAdapter::default(),
+    )
+    .with_copilot_adapter(copilot);
+
+    let request = LoginStartRequest {
+        provider_id: "github-copilot".into(),
+        account_id: "copilot-auto".into(),
+        label: "Copilot Auto".into(),
+        auth_kind: AuthKind::OAuth,
+        idempotency_key: "copilot-auto-key".into(),
+    };
+
+    let err_start = port
+        .start(request.clone())
+        .expect_err("automatic start must fail closed");
+    assert!(
+        matches!(
+            err_start,
+            crate::error::Error::NotImplemented("automatic browser login for device flow")
+        ),
+        "unexpected error: {err_start:?}"
+    );
+    let err_mode = port
+        .start_with_browser_mode(request, LoginBrowserMode::Automatic)
+        .expect_err("automatic browser mode must fail closed");
+    assert!(
+        matches!(
+            err_mode,
+            crate::error::Error::NotImplemented("automatic browser login for device flow")
+        ),
+        "unexpected error: {err_mode:?}"
+    );
+    assert!(
+        registry.load().expect("registry load").is_empty(),
+        "refused automatic start must not register a pending account"
+    );
+}
+
+#[test]
+fn sanitize_login_authorization_enforces_provider_and_user_code_format() {
+    use super::{sanitize_login_authorization, valid_login_authorization_user_code};
+
+    let valid = LoginAuthorization {
+        authorization_url: "https://github.com/login/device".into(),
+        user_code: Some("ABCD-1234".into()),
+        expires_at_unix_ms: None,
+    };
+    assert!(valid_login_authorization_user_code(
+        "github-copilot",
+        &valid
+    ));
+    assert!(sanitize_login_authorization("github-copilot", valid.clone()).is_some());
+    assert!(!valid_login_authorization_user_code("codex-cli", &valid));
+    assert!(sanitize_login_authorization("codex-cli", valid).is_none());
+
+    for bad in ["gho_secret_token", "ABCD\n1234", "", "AB", &"A".repeat(65)] {
+        let auth = LoginAuthorization {
+            authorization_url: "https://github.com/login/device".into(),
+            user_code: Some(bad.to_string()),
+            expires_at_unix_ms: None,
+        };
+        assert!(!valid_login_authorization_user_code(
+            "github-copilot",
+            &auth
+        ));
+        assert!(sanitize_login_authorization("github-copilot", auth).is_none());
+    }
+}

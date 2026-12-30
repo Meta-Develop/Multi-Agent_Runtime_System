@@ -768,6 +768,24 @@ fn production_login_port_starts_cursor_and_github_copilot() {
             .with_copilot_adapter(copilot),
         ));
     let provider_id = "github-copilot";
+    // Automatic mode (omitted browserMode) must fail closed before registry registration.
+    let auto_body = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": "login-auto",
+        "operation": "login.start",
+        "providerId": provider_id,
+        "accountId": "work",
+        "label": "Work",
+        "authKind": "oauth",
+        "idempotencyKey": "key-github-copilot-auto"
+    });
+    let refused_auto = dispatch_json(&config.context, &auto_body.to_string());
+    assert_eq!(refused_auto["error"]["code"], "unsupported-operation");
+    assert!(
+        config.context.registry.load().expect("metadata").is_empty(),
+        "automatic github-copilot start must not register a pending account"
+    );
+
     let body = serde_json::json!({
         "protocolVersion": PROTOCOL_VERSION,
         "requestId": "login",

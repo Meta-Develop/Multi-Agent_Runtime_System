@@ -388,6 +388,34 @@ pub fn valid_device_user_code(code: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+/// Validate that a public login authorization's optional `user_code` is
+/// permitted and well-formed for `provider_id`.
+///
+/// Only `github-copilot` uses device-flow user codes; any `user_code` on
+/// another provider or any malformed code fails closed.
+pub fn valid_login_authorization_user_code(
+    provider_id: &str,
+    authorization: &LoginAuthorization,
+) -> bool {
+    match authorization.user_code.as_deref() {
+        None => true,
+        Some(code) => provider_id == "github-copilot" && valid_device_user_code(code),
+    }
+}
+
+/// Sanitize a [`LoginAuthorization`] for `provider_id`, failing closed
+/// (returning `None`) if `user_code` is unexpected or malformed.
+pub fn sanitize_login_authorization(
+    provider_id: &str,
+    authorization: LoginAuthorization,
+) -> Option<LoginAuthorization> {
+    if valid_login_authorization_user_code(provider_id, &authorization) {
+        Some(authorization)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ActiveLoginAuthorization {
     pub public: LoginAuthorization,
     pub valid_until: Instant,
@@ -1076,6 +1104,11 @@ impl LoginService {
         }
         if request.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(request.provider_id));
+        }
+        if request.provider_id == "github-copilot" && browser_mode == LoginBrowserMode::Automatic {
+            return Err(Error::NotImplemented(
+                "automatic browser login for device flow",
+            ));
         }
         if request.auth_kind != AuthKind::OAuth {
             return Err(login_refused(

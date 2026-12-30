@@ -76,6 +76,14 @@ fn login_start_request(
     }
 }
 
+fn sanitize_login_ipc_status(mut view: LoginIpcStatus) -> LoginIpcStatus {
+    if let Some(authorization) = view.authorization.take() {
+        view.authorization =
+            crate::login::sanitize_login_authorization(&view.binding.provider_id, authorization);
+    }
+    view
+}
+
 #[tauri::command]
 pub(crate) async fn login_start(
     state: State<'_, ManagedLoginService>,
@@ -91,6 +99,7 @@ pub(crate) async fn login_start(
     tauri::async_runtime::spawn_blocking(move || service.start(request))
         .await
         .expect("login_start worker")
+        .map(sanitize_login_ipc_status)
 }
 
 #[tauri::command]
@@ -103,6 +112,7 @@ pub(crate) async fn login_status(
     tauri::async_runtime::spawn_blocking(move || service.status(&handle, &binding))
         .await
         .expect("login_status worker")
+        .map(sanitize_login_ipc_status)
 }
 
 #[tauri::command]
@@ -115,6 +125,7 @@ pub(crate) async fn login_cancel(
     tauri::async_runtime::spawn_blocking(move || service.cancel(&handle, &binding))
         .await
         .expect("login_cancel worker")
+        .map(sanitize_login_ipc_status)
 }
 
 /// The owner clicks an action for a live login, never supplies an arbitrary URL.
@@ -158,6 +169,9 @@ fn current_authorization_url(
         return Err(refused());
     }
     let authorization = view.authorization.as_ref().ok_or_else(refused)?;
+    if !crate::login::valid_login_authorization_user_code(&binding.provider_id, authorization) {
+        return Err(refused());
+    }
     if let Some(expires_at) = authorization.expires_at_unix_ms {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -517,5 +531,96 @@ mod tests {
         let mut cancelled = view;
         cancelled.status.state = LoginState::Cancelled;
         assert!(current_authorization_url(&cancelled, &status.handle, &status.binding).is_err());
+    }
+
+    #[test]
+    fn ipc_sanitization_and_authorization_url_enforce_user_code_rules() {
+        let handle = login_handle_from_json("copilot-owner-handle");
+        let copilot_binding = LoginAccountBinding {
+            provider_id: "github-copilot".to_string(),
+            account_id: "work".to_string(),
+            account_incarnation: "a".repeat(32),
+        };
+        let valid_copilot = LoginIpcStatus {
+            status: LoginStatus {
+                handle: handle.clone(),
+                binding: copilot_binding.clone(),
+                state: LoginState::WaitingForUser,
+                failure_reason: None,
+            },
+            authorization: Some(LoginAuthorization {
+                authorization_url: "https://github.com/login/device".to_string(),
+                user_code: Some("ABCD-1234".to_string()),
+                expires_at_unix_ms: None,
+            }),
+        };
+        let sanitized = sanitize_login_ipc_status(valid_copilot.clone());
+        assert_eq!(
+            sanitized
+                .authorization
+                .as_ref()
+                .and_then(|auth| auth.user_code.as_deref()),
+            Some("ABCD-1234")
+        );
+        assert_eq!(
+            current_authorization_url(&sanitized, &handle, &copilot_binding)
+                .expect("valid copilot authorization"),
+            "https://github.com/login/device"
+        );
+
+        let oversized = "A".repeat(65);
+        for bad_code in [
+            "gho_secret_token",
+            "ABCD\n1234",
+            "",
+            "AB",
+            oversized.as_str(),
+        ] {
+            let mut malformed = valid_copilot.clone();
+            malformed.authorization.as_mut().unwrap().user_code = Some(bad_code.to_string());
+            assert!(
+                sanitize_login_ipc_status(malformed.clone())
+                    .authorization
+                    .is_none(),
+                "malformed userCode {bad_code:?} must be stripped before webview"
+            );
+            assert!(
+                current_authorization_url(&malformed, &handle, &copilot_binding).is_err(),
+                "malformed userCode {bad_code:?} must be rejected by current_authorization_url"
+            );
+        }
+
+        let codex_binding = LoginAccountBinding {
+            provider_id: "codex-cli".to_string(),
+            account_id: "work".to_string(),
+            account_incarnation: "a".repeat(32),
+        };
+        let codex_url = format!(
+            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=FAKE-client&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=FAKE-state&code_challenge_method=S256&code_challenge={}",
+            "A".repeat(43),
+        );
+        let codex_with_user_code = LoginIpcStatus {
+            status: LoginStatus {
+                handle: handle.clone(),
+                binding: codex_binding.clone(),
+                state: LoginState::WaitingForUser,
+                failure_reason: None,
+            },
+            authorization: Some(LoginAuthorization {
+                authorization_url: codex_url,
+                user_code: Some("ABCD-1234".to_string()),
+                expires_at_unix_ms: None,
+            }),
+        };
+        assert!(
+            sanitize_login_ipc_status(codex_with_user_code.clone())
+                .authorization
+                .is_none(),
+            "non-device provider must never forward userCode to webview"
+        );
+        assert!(
+            current_authorization_url(&codex_with_user_code, &handle, &codex_binding).is_err(),
+            "non-device provider with userCode must be rejected"
+        );
     }
 }
