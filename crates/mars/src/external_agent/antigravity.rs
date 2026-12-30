@@ -273,21 +273,51 @@ fn write_private(_directory: &SecureOutputRoot, _name: &str, _bytes: &[u8]) -> R
 pub(super) fn stage(staging_root: &mut SecureOutputRoot) -> Result<AntigravityStaging> {
     // A managed account assignment never falls back to the ambient operator
     // session. Unit tests never read the real operator home.
-    let assigned = assigned_account_home().map(|home| session_dir_in_home(&home));
+    let assigned = assigned_account_home();
     #[cfg(test)]
-    let source: Option<PathBuf> = assigned;
+    let source = resolve_session_source_dir(assigned.as_deref(), None, None);
     #[cfg(not(test))]
-    let source = assigned.or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .map(|home| session_dir_in_home(&home))
-    });
+    let source = {
+        let mars_home = std::env::var_os("MARS_ANTIGRAVITY_HOME").map(PathBuf::from);
+        let ambient_home = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_session_source_dir(
+            assigned.as_deref(),
+            mars_home.as_deref(),
+            ambient_home.as_deref(),
+        )
+    };
     stage_from_dir(staging_root, source.as_deref())
 }
 
 fn session_dir_in_home(home: &Path) -> PathBuf {
     home.join(".gemini").join("antigravity-cli")
+}
+
+/// Resolves the directory containing Antigravity OAuth session files in strict
+/// priority order: explicit/assigned managed `HOME`, then `MARS_ANTIGRAVITY_HOME`
+/// (supporting either a managed `HOME` or a direct session directory), then the
+/// ambient `$HOME`. An explicit relative override fails closed without falling
+/// back to `$HOME`.
+fn resolve_session_source_dir(
+    explicit_home: Option<&Path>,
+    mars_antigravity_home: Option<&Path>,
+    ambient_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(home) = explicit_home {
+        return home.is_absolute().then(|| session_dir_in_home(home));
+    }
+    if let Some(override_home) = mars_antigravity_home.filter(|path| !path.as_os_str().is_empty()) {
+        if !override_home.is_absolute() {
+            return None;
+        }
+        if fs::symlink_metadata(override_home.join(TOKEN_FILE)).is_ok() {
+            return Some(override_home.to_path_buf());
+        }
+        return Some(session_dir_in_home(override_home));
+    }
+    ambient_home
+        .filter(|home| home.is_absolute())
+        .map(session_dir_in_home)
 }
 
 thread_local! {
@@ -338,6 +368,13 @@ fn stage_from_dir(
         Some(source) => load_oauth_session_from_dir(source)?,
         None => None,
     };
+    stage_session(staging_root, session)
+}
+
+fn stage_session(
+    staging_root: &mut SecureOutputRoot,
+    session: Option<AntigravityOAuthSession>,
+) -> Result<AntigravityStaging> {
     staging_root.verify_path_identity()?;
     let tmp = staging_root
         .create_child(OsStr::new("antigravity-tmp"))
@@ -374,6 +411,162 @@ fn stage_from_dir(
         return Err(error);
     }
     Ok(staging)
+}
+
+#[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+static CATALOG_STAGING_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Ephemeral parent-owned private staging directory for screened Antigravity
+/// catalog and usage probes (`agy models`, `agy usage --json`).
+///
+/// Created with mode `0700` below the owner-private runtime root
+/// (`/run/user/<uid>`, outside `/tmp` and `/var/tmp` so `PrivateTmp=yes` does
+/// not hide it). Systemd's `ProtectHome=tmpfs` covers `/home`, `/root`, and
+/// `/run/user`, and staging under `/run/user/<uid>` remains visible because
+/// `TrustedFixedNetworkProfile::read_write` explicitly bind-mounts the staging
+/// root over `/run/user`'s tmpfs via `BindPaths=` + `ReadWritePaths=`
+/// (matching `runtime_dir` and `ExternalOutputStaging`). Cleaned up
+/// unconditionally on [`Drop`].
+#[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+pub(crate) struct AntigravityCatalogStaging {
+    root_path: PathBuf,
+    root: Option<SecureOutputRoot>,
+    staging: Option<AntigravityStaging>,
+}
+
+#[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+impl AntigravityCatalogStaging {
+    /// Stages an ephemeral private Antigravity home and tmp below the Linux
+    /// owner-private runtime root (`/run/user/<uid>`).
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub(crate) fn stage_in_runtime_root(explicit_home: Option<&Path>) -> Result<Self> {
+        let runtime_root = crate::process_runner::trusted_linux_runtime_root()
+            .context("owner-private runtime root is unavailable for Antigravity catalog staging")?;
+        let assigned = explicit_home
+            .map(Path::to_path_buf)
+            .or_else(assigned_account_home);
+        let mars_home = std::env::var_os("MARS_ANTIGRAVITY_HOME").map(PathBuf::from);
+        let ambient_home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::stage_under(
+            &runtime_root,
+            assigned.as_deref(),
+            mars_home.as_deref(),
+            ambient_home.as_deref(),
+        )
+    }
+
+    fn stage_under(
+        runtime_root: &Path,
+        explicit_home: Option<&Path>,
+        mars_antigravity_home: Option<&Path>,
+        ambient_home: Option<&Path>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let source = resolve_session_source_dir(explicit_home, mars_antigravity_home, ambient_home);
+        let Some(session) = source
+            .as_deref()
+            .map(load_oauth_session_from_dir)
+            .transpose()?
+            .flatten()
+        else {
+            bail!(
+                "an authenticated Antigravity OAuth session (~/.gemini/antigravity-cli/{TOKEN_FILE}) is required for the Antigravity catalog probe"
+            );
+        };
+
+        let mut root_path = None;
+        for _ in 0..16 {
+            let sequence =
+                CATALOG_STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = runtime_root.join(format!(
+                ".mars-antigravity-catalog-{}-{sequence}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    root_path = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to create private Antigravity catalog staging {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+        let root_path = root_path
+            .context("private Antigravity catalog staging name collision limit was exhausted")?;
+        let mut root = match SecureOutputRoot::open_private(&root_path) {
+            Ok(root) => root,
+            Err(error) => {
+                let _ = fs::remove_dir(&root_path);
+                return Err(error);
+            }
+        };
+        let staging = match stage_session(&mut root, Some(session)) {
+            Ok(staging) => staging,
+            Err(error) => {
+                let _ = remove_catalog_root(&root);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            root_path,
+            root: Some(root),
+            staging: Some(staging),
+        })
+    }
+
+    /// Ephemeral root directory bound read-write for the probe process.
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
+    /// Points `HOME`, `TMPDIR`, and `SSH_CONNECTION=1` at the staged private
+    /// directories.
+    pub(crate) fn apply_environment(
+        &self,
+        environment: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let staging = self
+            .staging
+            .as_ref()
+            .context("Antigravity catalog staging is already torn down")?;
+        apply_environment(staging, environment)
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+fn remove_catalog_root(root: &SecureOutputRoot) -> Result<()> {
+    root.verify_path_identity()
+        .context("staged Antigravity catalog root identity changed before removal")?;
+    restore_owner_access(root.path())?;
+    fs::remove_dir_all(root.path()).with_context(|| {
+        format!(
+            "failed to remove staged Antigravity catalog root {}",
+            root.path().display()
+        )
+    })
+}
+
+#[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+impl Drop for AntigravityCatalogStaging {
+    fn drop(&mut self) {
+        if let Some(staging) = self.staging.take() {
+            let _ = staging.cleanup();
+        }
+        if let Some(root) = self.root.take() {
+            let _ = remove_catalog_root(&root);
+        }
+    }
 }
 
 /// Points the sanitized child at the private home. Fails closed without a
@@ -626,5 +819,187 @@ mod tests {
         assert_refused(source.path(), "exceeds the bounded read limit")?;
         write_mode(&token, b"", 0o600)?;
         assert_refused(source.path(), "is empty")
+    }
+
+    #[test]
+    fn catalog_staging_stages_private_home_tmp_env_and_cleans_up_on_drop() -> Result<()> {
+        let runtime_dir = private_dir()?;
+        let runtime_root = fs::canonicalize(runtime_dir.path())?;
+        let ambient_home = private_dir()?;
+        let source_cli = ambient_home.path().join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&source_cli)?;
+        fs::set_permissions(&source_cli, fs::Permissions::from_mode(0o700))?;
+        let document = token_document();
+        write_mode(&source_cli.join(TOKEN_FILE), document.as_bytes(), 0o600)?;
+        write_mode(&source_cli.join(SESSION_FILE), b"session-data", 0o644)?;
+        write_mode(&source_cli.join("history.jsonl"), b"private-history", 0o600)?;
+
+        let staged_root_path;
+        {
+            let staging = AntigravityCatalogStaging::stage_under(
+                &runtime_root,
+                None,
+                None,
+                Some(ambient_home.path()),
+            )?;
+            staged_root_path = staging.root_path().to_path_buf();
+            assert_eq!(staged_root_path.parent(), Some(runtime_root.as_path()));
+            assert_eq!(
+                fs::metadata(&staged_root_path)?.permissions().mode() & 0o777,
+                0o700
+            );
+
+            let mut environment = BTreeMap::from([
+                ("HOME".to_string(), "/ambient/home".to_string()),
+                ("SSL_CERT_FILE".to_string(), "/etc/ssl/cert.pem".to_string()),
+            ]);
+            staging.apply_environment(&mut environment)?;
+            let expected_home = staged_root_path.join("antigravity-home");
+            let expected_tmp = staged_root_path.join("antigravity-tmp");
+            assert_eq!(
+                environment.get("HOME").map(Path::new),
+                Some(expected_home.as_path())
+            );
+            assert_eq!(
+                environment.get("TMPDIR").map(Path::new),
+                Some(expected_tmp.as_path())
+            );
+            assert_eq!(
+                environment.get("SSH_CONNECTION").map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                environment.get("SSL_CERT_FILE").map(String::as_str),
+                Some("/etc/ssl/cert.pem")
+            );
+
+            let staged_cli = expected_home.join(".gemini").join("antigravity-cli");
+            assert_eq!(fs::read_dir(&staged_cli)?.count(), 2);
+            assert_eq!(fs::read(staged_cli.join(TOKEN_FILE))?, document.as_bytes());
+            assert_eq!(fs::read(staged_cli.join(SESSION_FILE))?, b"session-data");
+            assert!(!staged_cli.join("history.jsonl").exists());
+            for name in [TOKEN_FILE, SESSION_FILE] {
+                let mode = fs::metadata(staged_cli.join(name))?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+
+            // A read-only entry left inside the staging root must not block Drop cleanup.
+            let read_only = staged_root_path.join("readonly-child");
+            fs::create_dir(&read_only)?;
+            fs::write(read_only.join("ephemeral"), b"x")?;
+            fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500))?;
+        }
+
+        assert!(
+            !staged_root_path.exists(),
+            "catalog staging directory must be removed on Drop"
+        );
+        assert!(source_cli.join(TOKEN_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_staging_respects_home_precedence_and_fails_closed() -> Result<()> {
+        let runtime_dir = private_dir()?;
+        let runtime_root = fs::canonicalize(runtime_dir.path())?;
+
+        let make_home = |tag: &str| -> Result<(tempfile::TempDir, String)> {
+            let home = private_dir()?;
+            let cli = home.path().join(".gemini").join("antigravity-cli");
+            fs::create_dir_all(&cli)?;
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700))?;
+            let doc = format!(r#"{{"access_token":"{ACCESS}-{tag}"}}"#);
+            write_mode(&cli.join(TOKEN_FILE), doc.as_bytes(), 0o600)?;
+            Ok((home, doc))
+        };
+
+        let (ambient_home, _ambient_doc) = make_home("ambient")?;
+        let (mars_home, mars_doc) = make_home("mars")?;
+        let (explicit_home, explicit_doc) = make_home("explicit")?;
+
+        // MARS_ANTIGRAVITY_HOME (managed HOME style) wins over ambient HOME.
+        {
+            let staging = AntigravityCatalogStaging::stage_under(
+                &runtime_root,
+                None,
+                Some(mars_home.path()),
+                Some(ambient_home.path()),
+            )?;
+            let staged_token = staging
+                .root_path()
+                .join("antigravity-home/.gemini/antigravity-cli")
+                .join(TOKEN_FILE);
+            assert_eq!(fs::read(staged_token)?, mars_doc.as_bytes());
+        }
+
+        // MARS_ANTIGRAVITY_HOME (direct session directory style) also works.
+        {
+            let direct_session_dir = mars_home.path().join(".gemini").join("antigravity-cli");
+            let staging = AntigravityCatalogStaging::stage_under(
+                &runtime_root,
+                None,
+                Some(&direct_session_dir),
+                Some(ambient_home.path()),
+            )?;
+            let staged_token = staging
+                .root_path()
+                .join("antigravity-home/.gemini/antigravity-cli")
+                .join(TOKEN_FILE);
+            assert_eq!(fs::read(staged_token)?, mars_doc.as_bytes());
+        }
+
+        // Explicit managed home wins over MARS_ANTIGRAVITY_HOME and ambient HOME.
+        {
+            let staging = AntigravityCatalogStaging::stage_under(
+                &runtime_root,
+                Some(explicit_home.path()),
+                Some(mars_home.path()),
+                Some(ambient_home.path()),
+            )?;
+            let staged_token = staging
+                .root_path()
+                .join("antigravity-home/.gemini/antigravity-cli")
+                .join(TOKEN_FILE);
+            assert_eq!(fs::read(staged_token)?, explicit_doc.as_bytes());
+        }
+
+        // Relative MARS_ANTIGRAVITY_HOME fails closed without falling back to ambient HOME.
+        assert!(AntigravityCatalogStaging::stage_under(
+            &runtime_root,
+            None,
+            Some(Path::new("relative/agy-home")),
+            Some(ambient_home.path()),
+        )
+        .is_err());
+
+        // Missing token fails closed without leaving any staging directory behind.
+        let empty_home = private_dir()?;
+        assert!(AntigravityCatalogStaging::stage_under(
+            &runtime_root,
+            None,
+            None,
+            Some(empty_home.path()),
+        )
+        .is_err());
+
+        // Group/world-readable token fails closed.
+        let loose_home = private_dir()?;
+        let loose_cli = loose_home.path().join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&loose_cli)?;
+        write_mode(&loose_cli.join(TOKEN_FILE), mars_doc.as_bytes(), 0o644)?;
+        assert!(AntigravityCatalogStaging::stage_under(
+            &runtime_root,
+            None,
+            None,
+            Some(loose_home.path()),
+        )
+        .is_err());
+
+        assert_eq!(
+            fs::read_dir(&runtime_root)?.count(),
+            0,
+            "failed or dropped catalog staging must leave runtime_root empty"
+        );
+        Ok(())
     }
 }

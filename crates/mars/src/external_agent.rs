@@ -95,7 +95,7 @@ pub(crate) mod codex_app_server;
 mod codex_auth_writeback;
 mod codex_parent_evidence;
 
-mod antigravity;
+pub(crate) mod antigravity;
 #[cfg(test)]
 mod deepseek_boundary_tests;
 mod deepseek_capture;

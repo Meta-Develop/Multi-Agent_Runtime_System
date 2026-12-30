@@ -889,6 +889,7 @@ fn optional_cli_catalog_environment(
 
 #[cfg(not(test))]
 struct ScreenedAntigravityCatalogRunner<'a> {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     repo: &'a Path,
 }
 
@@ -908,21 +909,48 @@ impl crate::runtime_adapter::antigravity::AntigravityCatalogCommandRunner
                 program.display()
             )
         })?;
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut environment = optional_cli_catalog_environment(
-            &program,
-            spec.environment(),
-            &["HOME", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"],
-        );
         #[cfg(target_os = "linux")]
-        environment
-            .entry("SSH_CONNECTION".to_string())
-            .or_insert_with(|| "1".to_string());
+        let (staging, environment, current_dir, confinement_root) = {
+            let explicit_home = spec.environment().get("HOME").map(Path::new);
+            let staging =
+                crate::external_agent::antigravity::AntigravityCatalogStaging::stage_in_runtime_root(
+                    explicit_home,
+                )?;
+            let mut environment = optional_cli_catalog_environment(
+                &program,
+                spec.environment(),
+                &["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"],
+            );
+            staging.apply_environment(&mut environment)?;
+            let staging_root = staging.root_path().to_path_buf();
+            (staging, environment, staging_root.clone(), staging_root)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (environment, current_dir, confinement_root) = {
+            let mut environment = optional_cli_catalog_environment(
+                &program,
+                spec.environment(),
+                &["HOME", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"],
+            );
+            if !spec.environment().contains_key("HOME") {
+                if let Some(override_home) = std::env::var_os("MARS_ANTIGRAVITY_HOME")
+                    .and_then(|value| value.into_string().ok())
+                    .filter(|value| !value.is_empty() && Path::new(value).is_absolute())
+                {
+                    environment.insert("HOME".to_string(), override_home);
+                }
+            }
+            (
+                environment,
+                spec.current_dir().to_path_buf(),
+                self.repo.to_path_buf(),
+            )
+        };
         let process_spec = ProcessSpec::direct(
             "Antigravity runtime model catalog",
             &program,
             spec.args().iter().cloned(),
-            spec.current_dir(),
+            &current_dir,
             spec.capture_limit_bytes(),
         )
         .with_environment(EnvironmentMode::ClearAndSet(environment))
@@ -931,11 +959,13 @@ impl crate::runtime_adapter::antigravity::AntigravityCatalogCommandRunner
         .with_absolute_deadline(std::time::Instant::now() + spec.timeout())
         .with_private_runtime_home(false)
         .with_side_effect_confinement(SideEffectConfinementProfile::TrustedFixedNetwork(
-            crate::process_runner::TrustedFixedNetworkProfile::read_write(self.repo)
+            crate::process_runner::TrustedFixedNetworkProfile::read_write(&confinement_root)
                 .with_visible_read_only_root(program_parent),
         ));
         let output = run_process(process_spec)
             .context("Antigravity runtime model catalog process failed before verified evidence")?;
+        #[cfg(target_os = "linux")]
+        drop(staging);
         Ok(
             crate::runtime_adapter::antigravity::AntigravityCatalogCommandOutput {
                 status: output.status.and_then(|status| status.code()),

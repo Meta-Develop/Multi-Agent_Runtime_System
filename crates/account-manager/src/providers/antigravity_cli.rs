@@ -599,7 +599,7 @@ pub fn parse_antigravity_models_observation(
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    let cleaned = strip_ansi_sequences(text);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(text));
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
@@ -755,6 +755,20 @@ fn strip_ansi_sequences(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn collapse_cr_overwrites(cleaned: &str) -> String {
+    cleaned
+        .lines()
+        .map(|raw_line| {
+            raw_line
+                .trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn window_seconds(window: &str) -> Option<i64> {
@@ -992,7 +1006,7 @@ pub fn parse_antigravity_usage_snapshots(
     if bytes.is_empty() || bytes.len() > MAX_USAGE_BYTES {
         return None;
     }
-    let cleaned = strip_ansi_sequences(std::str::from_utf8(bytes).ok()?);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(std::str::from_utf8(bytes).ok()?));
     let trimmed = cleaned.trim();
     let groups = if trimmed.starts_with('{') || trimmed.starts_with('[') {
         parse_usage_json(trimmed)?

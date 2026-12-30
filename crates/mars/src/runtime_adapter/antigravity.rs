@@ -120,6 +120,7 @@ impl AntigravityCatalogCommandSpec {
         &self.args
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn current_dir(&self) -> &Path {
         &self.current_dir
     }
@@ -209,6 +210,20 @@ fn strip_ansi_sequences(raw: &str) -> String {
     out
 }
 
+fn collapse_cr_overwrites(cleaned: &str) -> String {
+    cleaned
+        .lines()
+        .map(|raw_line| {
+            raw_line
+                .trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn is_known_antigravity_effort(value: &str) -> bool {
     matches!(
         value,
@@ -242,7 +257,7 @@ pub fn parse_antigravity_model_catalog(
     }
     let text = std::str::from_utf8(bytes)
         .context("Antigravity model catalog output is not valid UTF-8")?;
-    let cleaned = strip_ansi_sequences(text);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(text));
     let trimmed = cleaned.trim();
 
     let mut seen_ids = BTreeSet::new();
@@ -860,7 +875,7 @@ pub fn parse_antigravity_usage(
         );
     }
     let text = std::str::from_utf8(bytes).context("Antigravity usage output is not valid UTF-8")?;
-    let cleaned = strip_ansi_sequences(text);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(text));
     let trimmed = cleaned.trim();
 
     let groups = if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -2534,6 +2549,51 @@ mod tests {
             Some(1_797_889_999_000),
         )?;
         assert_eq!(discovered, parsed);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_parsers_handle_carriage_return_spinner_prefixes() -> Result<()> {
+        let spinner_models = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\r\ngemini-4-neon-medium  Gemini Neon (Medium)\r\r\n";
+        let parsed = parse_antigravity_model_catalog(spinner_models.as_bytes(), 1_797_889_999_000)?;
+        assert_eq!(
+            parsed.slugs().collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high", "gemini-4-neon-medium"]
+        );
+
+        let trailing_cr_model = "gemini-4-neon-high  Gemini Neon (High)\r";
+        let parsed_trailing =
+            parse_antigravity_model_catalog(trailing_cr_model.as_bytes(), 1_797_889_999_000)?;
+        assert_eq!(
+            parsed_trailing.slugs().collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high"]
+        );
+
+        let spinner_json_models = "\r⠋ Fetching available models...\r{\"models\":[{\"id\":\"gemini-4-neon-high\",\"thinking_levels\":[\"low\",\"high\"]}]}\r";
+        let parsed_json_models =
+            parse_antigravity_model_catalog(spinner_json_models.as_bytes(), 1_797_889_999_000)?;
+        assert_eq!(
+            parsed_json_models.slugs().collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high"]
+        );
+        assert_eq!(
+            parsed_json_models.models()[0].supported_efforts,
+            vec!["low", "high"]
+        );
+
+        let spinner_usage = "\r⠋ Fetching usage...\r⠙ Fetching usage...\rGemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\r\nGemini Models\tFive Hour Limit Remaining\t91%\t2026-12-27T17:31:31Z\r";
+        let now = parse_rfc3339_unix_seconds("2026-12-27T13:22:00Z").expect("valid timestamp");
+        let usage = parse_antigravity_usage(spinner_usage.as_bytes(), (now as u64) * 1_000)?;
+        let summary = usage.gemini_group_summary_at(now).expect("gemini summary");
+        assert_eq!(summary.remaining_basis_points, 3_600);
+
+        let spinner_json_usage = "\r⠋ Fetching usage...\r{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"name\":\"Weekly Limit Remaining\",\"window\":\"weekly\",\"remaining_fraction\":0.36,\"reset_time\":\"2026-12-27T14:54:52Z\"}]}]}}}\r";
+        let json_usage =
+            parse_antigravity_usage(spinner_json_usage.as_bytes(), (now as u64) * 1_000)?;
+        let json_summary = json_usage
+            .gemini_group_summary_at(now)
+            .expect("spinner json gemini summary");
+        assert_eq!(json_summary.remaining_basis_points, 3_600);
         Ok(())
     }
 
