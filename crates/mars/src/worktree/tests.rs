@@ -7878,6 +7878,91 @@ fn confined_linked_commits_keep_guard_protocol_readable_in_both_state_modes() ->
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_managed_worktree_conflicts_detects_bindings_sorts_deduplicates_and_preserves_dirty_files(
+) {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+
+    let manager = WorktreeManager::new(&repo_path);
+    // Fresh repository with no managed registry reports no conflicts and creates no state.
+    assert!(manager
+        .inspect_managed_worktree_conflicts(["alpha", "zeta"])
+        .expect("inspect fresh repo")
+        .is_empty());
+    assert!(!repo.path().join("mars").exists());
+    assert!(!repo.path().join("maco").exists());
+
+    let alpha = manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "alpha".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("create alpha");
+    let zeta = manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "zeta".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("create zeta");
+
+    let alpha_tracked = alpha.path.join("README.md");
+    let alpha_untracked = alpha.path.join("dirty-notes.txt");
+    fs::write(&alpha_tracked, "modified alpha readme\n").expect("dirty alpha tracked");
+    fs::write(&alpha_untracked, "untracked alpha notes\n").expect("dirty alpha untracked");
+
+    let conflicts = manager
+        .inspect_managed_worktree_conflicts([
+            "zeta",
+            "unregistered-1",
+            "alpha",
+            "zeta",
+            "unregistered-2",
+            "alpha",
+        ])
+        .expect("inspect existing bindings");
+    assert_eq!(
+        conflicts,
+        vec![
+            ManagedWorktreeConflict {
+                name: "alpha".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+            ManagedWorktreeConflict {
+                name: "zeta".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+        ]
+    );
+
+    // Unregistered candidates alone return no conflicts.
+    assert!(manager
+        .inspect_managed_worktree_conflicts(["fresh-a", "fresh-b"])
+        .expect("inspect unregistered candidates")
+        .is_empty());
+
+    // Dirty tracked/untracked files and existing worktrees remain completely untouched.
+    assert!(alpha.path.is_dir());
+    assert!(zeta.path.is_dir());
+    assert_eq!(
+        fs::read_to_string(&alpha_tracked).expect("read alpha tracked"),
+        "modified alpha readme\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&alpha_untracked).expect("read alpha untracked"),
+        "untracked alpha notes\n"
+    );
+}
+
 include!("tests_part2.rs");
 include!("tests_part3.rs");
 

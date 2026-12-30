@@ -407,6 +407,34 @@ pub struct PendingWorktreeOperation {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedWorktreeConflictKind {
+    ExistingRegistryBinding,
+    InProgressRegistryOperation,
+}
+
+impl ManagedWorktreeConflictKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExistingRegistryBinding => "existing registry binding",
+            Self::InProgressRegistryOperation => "in-progress registry operation",
+        }
+    }
+}
+
+impl std::fmt::Display for ManagedWorktreeConflictKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ManagedWorktreeConflict {
+    pub name: String,
+    pub kind: ManagedWorktreeConflictKind,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorktreeRetentionPolicy {
     pub max_age: Option<Duration>,
@@ -4542,6 +4570,53 @@ impl WorktreeManager {
             .collect::<Vec<_>>();
         operations.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(operations)
+    }
+
+    /// Inspects authenticated managed worktree registry records and pending
+    /// durable operations for candidate agent identifiers without mutating
+    /// repository/registry state, recovering pending operations, or deleting
+    /// any worktree.
+    pub fn inspect_managed_worktree_conflicts<I, S>(
+        &self,
+        candidate_agent_ids: I,
+    ) -> Result<Vec<ManagedWorktreeConflict>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized_candidates = BTreeSet::new();
+        for candidate in candidate_agent_ids {
+            normalized_candidates.insert(normalize_agent_id(candidate.as_ref())?);
+        }
+        let repo = self.open_repository()?;
+        if normalized_candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(Vec::new());
+        };
+        let Some(registry) = registry_store.load_existing_read_only()? else {
+            return Ok(Vec::new());
+        };
+        registry_store.state_root.verify()?;
+        if let Some(context) = &registry_store.context {
+            context.revalidate()?;
+        }
+        let mut conflicts = Vec::new();
+        for name in normalized_candidates {
+            if registry.operations.contains_key(&name) {
+                conflicts.push(ManagedWorktreeConflict {
+                    name,
+                    kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+                });
+            } else if registry.records.contains_key(&name) {
+                conflicts.push(ManagedWorktreeConflict {
+                    name,
+                    kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+                });
+            }
+        }
+        Ok(conflicts)
     }
 
     pub fn gc(&self, options: WorktreeGcOptions) -> Result<WorktreeGcReport> {

@@ -8942,6 +8942,94 @@ struct PreparedSupervisorRun {
     _process_registration: Option<crate::run_ops::SupervisorProcessGuard>,
 }
 
+fn requires_fresh_managed_worktree_preflight(
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+) -> bool {
+    match worktree_creation {
+        SupervisorWorktreeCreation::Bound(_)
+        | SupervisorWorktreeCreation::BoundSourceHead(_, _)
+        | SupervisorWorktreeCreation::ContractWave(_, _)
+        | SupervisorWorktreeCreation::Snapshot(_, _) => true,
+        #[cfg(test)]
+        SupervisorWorktreeCreation::VerifiedTestOnly => true,
+        SupervisorWorktreeCreation::ExistingOnly
+        | SupervisorWorktreeCreation::PrimaryWorktree
+        | SupervisorWorktreeCreation::NonpublishableSimulation => false,
+        #[cfg(test)]
+        SupervisorWorktreeCreation::TestOnly => false,
+    }
+}
+
+fn planned_managed_worktree_agent_ids<'a>(
+    plan: &'a SupervisorPlan,
+    preclaim_decisions: &[PreclaimDecision],
+) -> Result<Vec<&'a str>> {
+    ensure!(
+        plan.assignments.len() == preclaim_decisions.len(),
+        "cannot inspect managed worktree conflicts for {} assignments with {} pre-claim decisions",
+        plan.assignments.len(),
+        preclaim_decisions.len()
+    );
+    let mut candidate_ids = Vec::new();
+    for (assignment, decision) in plan.assignments.iter().zip(preclaim_decisions) {
+        if !decision.allows_path_claim() {
+            continue;
+        }
+        candidate_ids.push(assignment.id.as_str());
+        // Isolated child workers allocate independent sibling worktrees named after
+        // each authored worker ID on the first managed parent cycle (2+ workers).
+        if is_managed_execution_coordinator(assignment) && assignment.worker_assignments.len() >= 2
+        {
+            for worker in &assignment.worker_assignments {
+                candidate_ids.push(worker.id.as_str());
+            }
+        }
+    }
+    Ok(candidate_ids)
+}
+
+fn format_managed_worktree_conflict_error(
+    run_id: &RunId,
+    conflicts: &[crate::worktree::ManagedWorktreeConflict],
+) -> String {
+    let conflict_summary = conflicts
+        .iter()
+        .map(|conflict| format!("'{}' ({})", conflict.name, conflict.kind))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remove_commands = conflicts
+        .iter()
+        .map(|conflict| format!("mars worktree remove {} --force", conflict.name))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "refusing to start supervised run '{}' before dispatch because {} planned managed worktree name(s) already collide with repository registry state: {}. Existing managed worktrees and dirty files were left untouched. Reclaim clean merged worktrees with `mars worktree gc`, or inspect and explicitly remove colliding worktrees with `{}` (or use distinct assignment/worker IDs in the plan).",
+        run_id.as_str(),
+        conflicts.len(),
+        conflict_summary,
+        remove_commands,
+    )
+}
+
+fn refuse_planned_managed_worktree_conflicts(
+    manager: &WorktreeManager,
+    run_id: &RunId,
+    plan: &SupervisorPlan,
+    preclaim_decisions: &[PreclaimDecision],
+) -> Result<()> {
+    let candidate_ids = planned_managed_worktree_agent_ids(plan, preclaim_decisions)?;
+    let conflicts = manager
+        .inspect_managed_worktree_conflicts(candidate_ids)
+        .context("failed to inspect existing managed worktree registry state before dispatch")?;
+    if !conflicts.is_empty() {
+        bail!(
+            "{}",
+            format_managed_worktree_conflict_error(run_id, &conflicts)
+        );
+    }
+    Ok(())
+}
+
 fn prepare_supervisor_run(
     loaded: LoadedSupervisorPlan,
     options: &SupervisorRunOptions,
@@ -9014,6 +9102,44 @@ fn prepare_supervisor_run(
         &options.run_id,
         options.allow_live_run_collision,
     )?;
+    if plan_metadata.shard_manifest.is_some() && worktree_creation.primary_base_snapshot().is_some()
+    {
+        bail!("sharded exploration cannot use a primary worktree snapshot");
+    }
+    if let Some(record) = worktree_creation.primary_base_snapshot() {
+        if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
+            bail!("primary base snapshot requires its bound run and explicit snapshot admission");
+        }
+    }
+    // The acceptance gate is evaluated from immutable assignment evidence before
+    // selector, quota-ledger attachment, or assignment admission policy state can
+    // affect the run. Evaluate before reserving artifacts/checkpoints so planned
+    // managed worktree collisions fail closed cleanly while skipping preclaim-parked
+    // assignments; persist every decision immediately after artifact reservation.
+    let preclaim_runtime =
+        preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
+    let preclaim_evidence = acquire_supervisor_preclaim_evidence(
+        &repo,
+        runtime,
+        preclaim_runtime,
+        &requested_plan,
+        &consultant,
+        &assignment_metadata,
+        &plan_metadata,
+    )?;
+    let preclaim_decisions =
+        evaluate_supervisor_preclaims(&plan, &requested_plan, &preclaim_evidence);
+    let manager = WorktreeManager::new(&repo);
+    if plan_metadata.evidence_only_reaudit.is_none()
+        && requires_fresh_managed_worktree_preflight(worktree_creation)
+    {
+        refuse_planned_managed_worktree_conflicts(
+            &manager,
+            &options.run_id,
+            &plan,
+            &preclaim_decisions,
+        )?;
+    }
     let process_registration =
         crate::run_ops::register_current_supervisor_process(&repo, "supervise", &options.run_id)
             .ok()
@@ -9024,14 +9150,7 @@ fn prepare_supervisor_run(
         options.run_id.clone(),
         "mars-supervise",
     )?;
-    if plan_metadata.shard_manifest.is_some() && worktree_creation.primary_base_snapshot().is_some()
-    {
-        bail!("sharded exploration cannot use a primary worktree snapshot");
-    }
     if let Some(record) = worktree_creation.primary_base_snapshot() {
-        if record.run_id != options.run_id.as_str() || options.allow_dirty_primary {
-            bail!("primary base snapshot requires its bound run and explicit snapshot admission");
-        }
         write_primary_base_snapshot_artifact(&mut artifact_writer, record)?;
     }
     super::helper_inventory::persist_catalog(&mut artifact_writer, &runtime_model_catalog)?;
@@ -9065,23 +9184,6 @@ fn prepare_supervisor_run(
         "ok",
         None,
     );
-    // The acceptance gate is evaluated from immutable assignment evidence before
-    // selector, quota-ledger attachment, or assignment admission policy state can
-    // affect the run. Persist every decision immediately after evaluation so any
-    // later preparation failure still leaves durable gate evidence.
-    let preclaim_runtime =
-        preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
-    let preclaim_evidence = acquire_supervisor_preclaim_evidence(
-        &repo,
-        runtime,
-        preclaim_runtime,
-        &requested_plan,
-        &consultant,
-        &assignment_metadata,
-        &plan_metadata,
-    )?;
-    let preclaim_decisions =
-        evaluate_supervisor_preclaims(&plan, &requested_plan, &preclaim_evidence);
     persist_prepared_preclaim_decisions(
         &repo,
         &options.run_id,
@@ -9296,7 +9398,6 @@ fn prepare_supervisor_run(
     )?;
     let run_dir = artifact_writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&artifact_writer);
-    let manager = WorktreeManager::new(&repo);
     Ok(PreparedSupervisorRun {
         plan,
         requested_plan,
@@ -26954,6 +27055,337 @@ mod selection_policy_tests {
             admit_grok_run_account_binding("issue-601-scheduler-observe", None);
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn coordinator_with_two_workers_plan(
+        coordinator_id: &str,
+        worker_a_id: &str,
+        worker_b_id: &str,
+    ) -> SupervisorPlan {
+        let mut plan = test_plan();
+        plan.assignments = vec![OrchestratorAssignment {
+            assignment_shape: None,
+            id: coordinator_id.to_string(),
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: Some(RoleCategory::DelegatingCoordinator),
+            selection_source: None,
+            assigned_paths: vec![
+                PathBuf::from("README.md"),
+                PathBuf::from(SELECTOR_TEST_TARGET),
+            ],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("Coordinate two isolated terminal workers".to_string()),
+            worker_assignments: vec![
+                WorkerAssignment {
+                    id: worker_a_id.to_string(),
+                    role: AgentRole::Worker,
+                    role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from("README.md")],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Update README".to_string()),
+                    environment_requirements: Vec::new(),
+                    report_path: None,
+                },
+                WorkerAssignment {
+                    id: worker_b_id.to_string(),
+                    role: AgentRole::Worker,
+                    role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+                    selection_source: None,
+                    assigned_paths: vec![PathBuf::from(SELECTOR_TEST_TARGET)],
+                    semantic_symbols: Vec::new(),
+                    semantic_modules: Vec::new(),
+                    task: Some("Update selector test target".to_string()),
+                    environment_requirements: Vec::new(),
+                    report_path: None,
+                },
+            ],
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }];
+        plan
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_supervised_run_fails_closed_on_managed_worktree_collision_with_zero_runner_calls(
+    ) -> Result<()> {
+        let (temporary, repo) = initialized_repository();
+        let manager = WorktreeManager::new(&repo);
+        let existing_worker = manager.create_for_test(crate::worktree::WorktreeCreateOptions {
+            agent_id: "worker-beta".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+        let dirty_tracked = existing_worker.path.join("README.md");
+        let dirty_untracked = existing_worker.path.join("uncommitted-draft.txt");
+        fs::write(&dirty_tracked, "dirty tracked contents\n")?;
+        fs::write(&dirty_untracked, "dirty untracked contents\n")?;
+
+        let plan = coordinator_with_two_workers_plan("coord-main", "worker-alpha", "worker-beta");
+        let catalog = test_runtime_model_catalog(&plan, SupervisorRuntime::Codex)?;
+        #[cfg(target_os = "linux")]
+        let _cam = install_positive_injected_cam_fixture(&temporary, &catalog)?;
+        let mut plan_metadata = SupervisorPlanMetadata::default();
+        let _routing_policy =
+            crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut plan_metadata)?;
+        let options = predispatch_options(&repo, temporary.path(), "distinct-fresh-run-1");
+        let run_id = options.run_id.clone();
+
+        let calls = AtomicUsize::new(0);
+        let runner =
+            |_command: &ExternalAgentCommand,
+             _cancellation: &ProcessCancellation,
+             _review_runtime: Option<ExternalPreActionReviewRuntime<'_>>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                panic!("managed worktree conflict preflight must prevent any provider turn")
+            };
+
+        let error = run_supervisor_plan_with_runner_and_creation(
+            LoadedSupervisorPlan {
+                plan: plan.clone(),
+                consultant: SupervisorConsultantPlan::default(),
+                assignment_metadata: AssignmentMetadata::new(),
+                plan_metadata: plan_metadata.clone(),
+            },
+            options,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            SupervisorWorktreeCreation::VerifiedTestOnly,
+            Ok(catalog.clone()),
+            &runner,
+        )
+        .expect_err("colliding isolated worker worktree must fail closed before dispatch");
+        let message = format!("{error:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            message.contains("worker-beta"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("existing registry binding"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("mars worktree gc"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("mars worktree remove worker-beta --force"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !repo.join(".mars/o2/runs").join(run_id.as_str()).exists(),
+            "run artifacts must not be reserved when preflight fails"
+        );
+        assert_eq!(
+            fs::read_to_string(&dirty_tracked)?,
+            "dirty tracked contents\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&dirty_untracked)?,
+            "dirty untracked contents\n"
+        );
+
+        // Now also register the top-level coordinator ID and confirm both colliding
+        // names are reported deterministically while preserving dirty files.
+        let existing_coord = manager.create_for_test(crate::worktree::WorktreeCreateOptions {
+            agent_id: "coord-main".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+        let coord_dirty = existing_coord.path.join("coord-dirty.txt");
+        fs::write(&coord_dirty, "coordinator dirty file\n")?;
+
+        let options_both = predispatch_options(&repo, temporary.path(), "distinct-fresh-run-2");
+        let run_id_both = options_both.run_id.clone();
+        let error_both = run_supervisor_plan_with_runner_and_creation(
+            LoadedSupervisorPlan {
+                plan,
+                consultant: SupervisorConsultantPlan::default(),
+                assignment_metadata: AssignmentMetadata::new(),
+                plan_metadata,
+            },
+            options_both,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            SupervisorWorktreeCreation::VerifiedTestOnly,
+            Ok(catalog),
+            &runner,
+        )
+        .expect_err("colliding coordinator and worker worktrees must fail closed");
+        let message_both = format!("{error_both:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let coord_pos = message_both
+            .find("'coord-main' (existing registry binding)")
+            .context("missing coord-main conflict")?;
+        let worker_pos = message_both
+            .find("'worker-beta' (existing registry binding)")
+            .context("missing worker-beta conflict")?;
+        assert!(
+            coord_pos < worker_pos,
+            "conflicts must be sorted: {message_both}"
+        );
+        assert!(
+            message_both.contains("mars worktree gc"),
+            "unexpected error: {message_both}"
+        );
+        assert!(
+            message_both.contains("mars worktree remove coord-main --force"),
+            "unexpected error: {message_both}"
+        );
+        assert!(
+            message_both.contains("mars worktree remove worker-beta --force"),
+            "unexpected error: {message_both}"
+        );
+        assert!(
+            !repo
+                .join(".mars/o2/runs")
+                .join(run_id_both.as_str())
+                .exists(),
+            "second colliding run must not reserve run artifacts"
+        );
+        assert_eq!(
+            fs::read_to_string(&coord_dirty)?,
+            "coordinator dirty file\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&dirty_tracked)?,
+            "dirty tracked contents\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&dirty_untracked)?,
+            "dirty untracked contents\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_worktree_preflight_skips_preclaim_parked_primary_existing_only_and_resume(
+    ) -> Result<()> {
+        let (temporary, repo) = initialized_repository();
+        let manager = WorktreeManager::new(&repo);
+        let _existing = manager.create_for_test(crate::worktree::WorktreeCreateOptions {
+            agent_id: "shared-lane".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+
+        let mut plan = test_plan();
+        plan.assignments = vec![OrchestratorAssignment {
+            assignment_shape: None,
+            id: "shared-lane".to_string(),
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: None,
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from(SELECTOR_TEST_TARGET)],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: None,
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }];
+        let catalog = test_runtime_model_catalog(&plan, SupervisorRuntime::Codex)?;
+        #[cfg(target_os = "linux")]
+        let _cam = install_positive_injected_cam_fixture(&temporary, &catalog)?;
+
+        // 1. Preclaim-parked assignment with an existing colliding worktree must be skipped.
+        let parked_evidence = PreclaimRunEvidence::missing();
+        let parked_decisions = evaluate_supervisor_preclaims(&plan, &plan, &parked_evidence);
+        assert!(
+            !parked_decisions[0].allows_path_claim(),
+            "expected assignment without verification target to be preclaim-parked"
+        );
+        refuse_planned_managed_worktree_conflicts(
+            &manager,
+            &RunId::new("parked-skip-run")?,
+            &plan,
+            &parked_decisions,
+        )?;
+
+        // 2. ExistingOnly (used by evidence-only re-audit) must NOT be rejected.
+        let mut existing_only_meta = SupervisorPlanMetadata::default();
+        let _routing_existing =
+            crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut existing_only_meta)?;
+        let existing_options =
+            predispatch_options(&repo, temporary.path(), "existing-only-not-rejected");
+        let existing_prepared = prepare_supervisor_run(
+            LoadedSupervisorPlan {
+                plan: plan.clone(),
+                consultant: SupervisorConsultantPlan::default(),
+                assignment_metadata: AssignmentMetadata::new(),
+                plan_metadata: existing_only_meta,
+            },
+            &existing_options,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            SupervisorWorktreeCreation::ExistingOnly,
+            Ok(catalog.clone()),
+        )?;
+        assert_eq!(existing_prepared.plan.assignments[0].id, "shared-lane");
+
+        // 3. PrimaryWorktree must NOT be rejected even when a managed worktree with
+        //    the same name exists in the registry.
+        let mut primary_meta = SupervisorPlanMetadata {
+            execution_target: Some(SupervisorExecutionTarget::PrimaryWorktree {
+                claim_paths: vec![PathBuf::from(SELECTOR_TEST_TARGET)],
+            }),
+            ..SupervisorPlanMetadata::default()
+        };
+        let _routing_primary =
+            crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut primary_meta)?;
+        let primary_options =
+            predispatch_options(&repo, temporary.path(), "primary-worktree-not-rejected");
+        let primary_prepared = prepare_supervisor_run(
+            LoadedSupervisorPlan {
+                plan,
+                consultant: SupervisorConsultantPlan::default(),
+                assignment_metadata: AssignmentMetadata::new(),
+                plan_metadata: primary_meta,
+            },
+            &primary_options,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            SupervisorWorktreeCreation::PrimaryWorktree,
+            Ok(catalog),
+        )?;
+        assert_eq!(primary_prepared.plan.assignments[0].id, "shared-lane");
+
+        // 4. Resume path on an existing checkpointed run must NOT be rejected by the
+        //    fresh-run worktree conflict preflight (it evaluates checkpoint lifecycle instead).
+        drop(existing_prepared);
+        let resume_report = crate::supervise::resume_supervisor_run(
+            &repo,
+            RunId::new("existing-only-not-rejected")?,
+        )?;
+        assert_ne!(
+            resume_report.diagnostic.as_deref(),
+            Some("managed worktree conflict")
+        );
+        assert!(
+            resume_report
+                .diagnostic
+                .as_deref()
+                .is_none_or(|diag| !diag.contains("mars worktree remove")),
+            "resume_supervisor_run must not fail with fresh-run worktree collision: {resume_report:#?}"
+        );
+        Ok(())
     }
 }
 
