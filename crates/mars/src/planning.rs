@@ -1035,14 +1035,16 @@ fn propose_task_decomposition_from_inventory(
         .iter()
         .map(|target| match_named_paths_in_text(target, &file_set))
         .collect::<Vec<_>>();
-    for (fragment, named) in fragments.iter().zip(&mut named_scopes) {
-        promote_explicit_creatable_fragment_paths(
-            repo,
-            &fragment.text,
-            named,
-            &file_set,
-            &inventory.nested_repository_boundaries,
-        );
+    if !spec_blocks_creatable_paths(title, body, &fragments, &named_scopes, &file_set) {
+        for (fragment, named) in fragments.iter().zip(&mut named_scopes) {
+            promote_explicit_creatable_fragment_paths(
+                repo,
+                &fragment.text,
+                named,
+                &file_set,
+                &inventory.nested_repository_boundaries,
+            );
+        }
     }
     let all_named_paths = named_scopes
         .iter()
@@ -2036,22 +2038,42 @@ fn looks_like_sibling_typo(candidate: &Path, file_set: &BTreeSet<PathBuf>) -> bo
         else {
             return false;
         };
-        if is_damerau_levenshtein_within_one(&candidate_name, &existing_name) {
-            return true;
-        }
+        let existing_stem = existing
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_lowercase);
         let existing_ext = existing
             .extension()
             .and_then(|ext| ext.to_str())
             .map(str::to_lowercase);
-        if candidate_ext.is_some() && candidate_ext == existing_ext {
-            if let (Some(cand_stem), Some(exist_stem)) = (
+        let distinct_extension_pair = matches!(
+            (
                 candidate_stem.as_deref(),
-                existing
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(str::to_lowercase)
-                    .as_deref(),
-            ) {
+                existing_stem.as_deref(),
+                candidate_ext.as_deref(),
+                existing_ext.as_deref(),
+            ),
+            (
+                Some(cand_stem),
+                Some(exist_stem),
+                Some(cand_ext),
+                Some(exist_ext),
+            ) if !cand_stem.is_empty()
+                && cand_stem == exist_stem
+                && !cand_ext.is_empty()
+                && !exist_ext.is_empty()
+                && cand_ext != exist_ext
+        );
+        if distinct_extension_pair {
+            return false;
+        }
+        if is_damerau_levenshtein_within_one(&candidate_name, &existing_name) {
+            return true;
+        }
+        if candidate_ext.is_some() && candidate_ext == existing_ext {
+            if let (Some(cand_stem), Some(exist_stem)) =
+                (candidate_stem.as_deref(), existing_stem.as_deref())
+            {
                 return is_damerau_levenshtein_within_one(cand_stem, exist_stem);
             }
         }
@@ -2140,7 +2162,11 @@ const CREATABLE_FRAGMENT_EXTRA_BLOCKERS: &[&str] = &[
     "if",
     "maybe",
     "might",
+    "non",
+    "nongoal",
+    "nongoals",
     "or",
+    "outofscope",
     "perhaps",
     "possibly",
     "potentially",
@@ -2390,28 +2416,114 @@ fn plain_fragment_words(sentence: &[GoalWord<'_>], extracted_tokens: &BTreeSet<S
     plain
 }
 
+fn has_disallowed_creatable_control_chars(text: &str) -> bool {
+    text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{0085}')
+    })
+}
+
+fn word_has_disallowed_non_ascii(word: &GoalWord<'_>, extracted_tokens: &BTreeSet<String>) -> bool {
+    if !word.raw.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return false;
+    }
+    !normalize_path_token(word.raw.trim_end_matches('?'))
+        .is_some_and(|token| extracted_tokens.contains(&token))
+}
+
+fn spec_blocks_creatable_paths(
+    title: &str,
+    body: &str,
+    fragments: &[TaskSpecFragment],
+    named_scopes: &[NamedPathMatch],
+    file_set: &BTreeSet<PathBuf>,
+) -> bool {
+    if has_disallowed_creatable_control_chars(title) || has_disallowed_creatable_control_chars(body)
+    {
+        return true;
+    }
+    let mut all_extracted_tokens: BTreeSet<String> = extract_path_tokens(title, Some(file_set))
+        .into_iter()
+        .chain(extract_path_tokens(body, Some(file_set)))
+        .collect();
+    for (fragment, named) in fragments.iter().zip(named_scopes) {
+        all_extracted_tokens.extend(extract_path_tokens(&fragment.text, Some(file_set)));
+        all_extracted_tokens.extend(named.unresolved.iter().cloned());
+    }
+    if spec_section_blocks_creatable_paths(title, &all_extracted_tokens)
+        || spec_section_blocks_creatable_paths(body, &all_extracted_tokens)
+    {
+        return true;
+    }
+    fragments.iter().any(|fragment| {
+        let (sentences, quotes_closed) = goal_sentences(&fragment.text);
+        !quotes_closed
+            || fragment_blocks_creatable_paths(&fragment.text, &sentences, &all_extracted_tokens)
+    })
+}
+
+fn spec_section_blocks_creatable_paths(section: &str, extracted_tokens: &BTreeSet<String>) -> bool {
+    if has_disallowed_creatable_control_chars(section) {
+        return true;
+    }
+    if section.trim().is_empty() {
+        return false;
+    }
+    let (_, quotes_closed) = goal_sentences(section);
+    if !quotes_closed {
+        return true;
+    }
+    let mut at_block_start = true;
+    for raw_line in section.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            at_block_start = true;
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let (line_text, starts_fragment) = strip_markdown_fragment_marker(trimmed);
+        let check_leading_verbs = at_block_start || starts_fragment;
+        let (sentences, _) = goal_sentences(line_text);
+        if fragment_blocks_creatable_paths_inner(
+            line_text,
+            &sentences,
+            extracted_tokens,
+            check_leading_verbs,
+        ) {
+            return true;
+        }
+        at_block_start = is_heading;
+    }
+    false
+}
+
 fn fragment_blocks_creatable_paths(
     fragment_text: &str,
     sentences: &[Vec<GoalWord<'_>>],
     extracted_tokens: &BTreeSet<String>,
 ) -> bool {
-    if fragment_text.chars().any(|c| {
-        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{0085}')
-    }) {
+    fragment_blocks_creatable_paths_inner(fragment_text, sentences, extracted_tokens, true)
+}
+
+fn fragment_blocks_creatable_paths_inner(
+    fragment_text: &str,
+    sentences: &[Vec<GoalWord<'_>>],
+    extracted_tokens: &BTreeSet<String>,
+    check_leading_verbs: bool,
+) -> bool {
+    if has_disallowed_creatable_control_chars(fragment_text) {
         return true;
     }
     for sentence in sentences {
-        if sentence.is_empty() {
+        if sentence.is_empty() || confirms_exact_scope(sentence) {
             continue;
         }
         if sentence.iter().any(|word| {
             let lower = word.raw.to_ascii_lowercase();
             lower.contains('?')
+                || word_has_disallowed_non_ascii(word, extracted_tokens)
                 || (!is_extracted_path_word(word, extracted_tokens)
-                    && (lower.contains("n't")
-                        || lower.contains("n\u{2019}t")
-                        || word.raw.chars().any(|c| c.is_alphabetic() && !c.is_ascii())))
+                    && (lower.contains("n't") || lower.contains("n\u{2019}t")))
         }) {
             return true;
         }
@@ -2429,17 +2541,19 @@ fn fragment_blocks_creatable_paths(
         }) {
             return true;
         }
-        let mut lead_words = plain.split_whitespace();
-        let first_non_polite = loop {
-            match lead_words.next() {
-                Some("please" | "also" | "then") => continue,
-                other => break other,
+        if check_leading_verbs {
+            let mut lead_words = plain.split_whitespace();
+            let first_non_polite = loop {
+                match lead_words.next() {
+                    Some("please" | "also" | "then") => continue,
+                    other => break other,
+                }
+            };
+            if first_non_polite
+                .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
+            {
+                return true;
             }
-        };
-        if first_non_polite
-            .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
-        {
-            return true;
         }
     }
     false
@@ -6020,6 +6134,10 @@ const NAMED_FILE_GOAL_BLOCKERS: &[&str] = &[
     "locked",
     "immutable",
     "as is",
+    "non goal",
+    "non goals",
+    "nongoal",
+    "nongoals",
     "out of scope",
     "off limits",
     "hands off",
@@ -13371,6 +13489,80 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 "{goal}: {error}"
             );
         }
+
+        for (title, body, rejected_target) in [
+            (
+                "Add a C/C++ adapter in src/repo_semantic/cpp.rs.",
+                "Do not create any new files.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "## Non-goals\n\n- Add a C/C++ adapter in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "Do not do any of the following:\n- Add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "Add a parser in src/repo_semantic/cpp.rs.\n\nはしないでください。",
+                "src/repo_semantic/cpp.rs",
+            ),
+        ] {
+            let error = decompose_with_test_inventory(repo, title, body, files.clone()).expect_err(
+                &format!(
+                    "cross-fragment blocker must fail closed for title={title:?} body={body:?}"
+                ),
+            );
+            assert!(
+                error.to_string().contains(&format!("'{rejected_target}'")),
+                "title={title:?} body={body:?}: {error}"
+            );
+        }
+
+        // Distinct header/source pairs with identical stems and different extensions
+        // (e.g. cpp.h beside cpp.c) remain creatable, while true sibling stem typos
+        // (repo_semantc.rs beside repo_semantic.rs) still fail closed.
+        write_file(
+            repo,
+            "src/repo_semantic/cpp.c",
+            "int parse_cpp(void) { return 0; }\n",
+        );
+        let files_with_c = vec![
+            PathBuf::from("src/repo_semantic.rs"),
+            PathBuf::from("src/repo_semantic/rust.rs"),
+            PathBuf::from("src/repo_semantic/cpp.c"),
+        ];
+        let header_proposal = decompose_with_test_inventory(
+            repo,
+            "Add a C/C++ header in src/repo_semantic/cpp.h.",
+            "Do not change any other files.",
+            files_with_c.clone(),
+        )?;
+        assert!(
+            header_proposal.coverage_gaps.is_empty(),
+            "unexpected coverage gaps for cpp.h beside cpp.c: {:?}",
+            header_proposal.coverage_gaps
+        );
+        assert_eq!(header_proposal.assignments.len(), 1);
+        assert_eq!(
+            header_proposal.assignments[0].assigned_paths,
+            vec![PathBuf::from("src/repo_semantic/cpp.h")]
+        );
+        let typo_error = decompose_with_test_inventory(
+            repo,
+            "",
+            "Add a parser in src/repo_semantc.rs.",
+            files_with_c,
+        )
+        .expect_err("sibling stem typo src/repo_semantc.rs must fail closed");
+        assert!(
+            typo_error.to_string().contains("'src/repo_semantc.rs'"),
+            "{typo_error}"
+        );
         Ok(())
     }
 
