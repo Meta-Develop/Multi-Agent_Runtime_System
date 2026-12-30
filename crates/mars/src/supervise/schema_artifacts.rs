@@ -2139,7 +2139,8 @@ fn admission_policy_input_schema_value() -> serde_json::Value {
                     "disk_available_mib": optional_positive.clone(),
                     "disk_available_source": source,
                     "disk_per_child_mib": {"type": "integer", "minimum": 1},
-                    "disk_bound": optional_positive,
+                    "disk_bound": optional_positive.clone(),
+                    "containment_slot_bound": optional_positive,
                     "fallback_children": {"type": "integer", "minimum": 1},
                     "resolved_bound": {"type": "integer", "minimum": 1}
                 }
@@ -7362,10 +7363,31 @@ mod write_schema_tests {
             .validate(&invalid_zero, admission_index)
             .is_err());
 
-        let mut invalid_source = configured_json;
+        let mut invalid_source = configured_json.clone();
         invalid_source["provider_inflight_source"] = json!("arbitrary_cap");
         assert!(admission_schemas
             .validate(&invalid_source, admission_index)
+            .is_err());
+
+        let mut with_containment_slots = configured_json.clone();
+        with_containment_slots["host"]["containment_slot_bound"] = json!(8);
+        assert!(admission_schemas
+            .validate(&with_containment_slots, admission_index)
+            .is_ok());
+
+        let mut without_containment_slots = configured_json.clone();
+        without_containment_slots["host"]
+            .as_object_mut()
+            .expect("host object")
+            .remove("containment_slot_bound");
+        assert!(admission_schemas
+            .validate(&without_containment_slots, admission_index)
+            .is_ok());
+
+        let mut invalid_containment_slots = configured_json;
+        invalid_containment_slots["host"]["containment_slot_bound"] = json!(0);
+        assert!(admission_schemas
+            .validate(&invalid_containment_slots, admission_index)
             .is_err());
 
         // Verify the report schema accepts bundled routing policy receipts without max_workers/max_depth

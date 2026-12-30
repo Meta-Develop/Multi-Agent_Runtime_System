@@ -1234,6 +1234,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
 fn failed_host_capacity_measurement_falls_back_to_one_lane() {
     let capacity = HostProcessCapacity::from_measurement(Err(io::Error::other("injected failure")));
     assert_eq!(capacity.parallelism, NonZeroUsize::MIN);
+    assert_eq!(capacity.ordinary_systemd_unit_slots(), 1);
     #[cfg(target_os = "linux")]
     assert_eq!(
         capacity.systemd_unit_slots(),
@@ -1245,6 +1246,10 @@ fn failed_host_capacity_measurement_falls_back_to_one_lane() {
 fn measured_host_capacity_is_pinned_for_test_containment() {
     let capacity = HostProcessCapacity::measured();
     assert_eq!(capacity.parallelism.get(), TEST_HOST_PROCESS_PARALLELISM);
+    assert_eq!(
+        capacity.ordinary_systemd_unit_slots(),
+        TEST_HOST_PROCESS_PARALLELISM
+    );
     #[cfg(target_os = "linux")]
     assert_eq!(capacity.systemd_unit_slots(), 4);
 }
@@ -1264,33 +1269,53 @@ fn supervisor_resource_capacity_fails_closed_when_unmeasurable() {
         None,
         None,
         None,
+        None,
     );
 
     assert_eq!(capacity.memory_bound, None);
     assert_eq!(capacity.fd_bound, None);
     assert_eq!(capacity.disk_bound, None);
+    assert_eq!(capacity.containment_slot_bound, None);
     assert_eq!(capacity.resolved_children, 1);
 }
 
 #[test]
 fn supervisor_resource_capacity_uses_the_strictest_explicit_host_bound() {
-    let capacity = HostProcessCapacity::supervisor_resources(
-        Path::new("."),
-        HostResourceInputs {
-            memory_available_mib: Some(8_192),
-            memory_per_child_mib: 1_024,
-            fd_available: Some(640),
-            fds_per_child: 128,
-            disk_available_mib: Some(9_000),
-            disk_per_child_mib: 1_000,
-            fallback_children: 1,
-        },
-    );
+    let inputs = HostResourceInputs {
+        memory_available_mib: Some(8_192),
+        memory_per_child_mib: 1_024,
+        fd_available: Some(640),
+        fds_per_child: 128,
+        disk_available_mib: Some(9_000),
+        disk_per_child_mib: 1_000,
+        fallback_children: 1,
+    };
+    let unconstrained =
+        HostProcessCapacity::supervisor_resources_from_measurements(inputs, None, None, None, None);
 
+    assert_eq!(unconstrained.memory_bound, Some(8));
+    assert_eq!(unconstrained.fd_bound, Some(5));
+    assert_eq!(unconstrained.disk_bound, Some(9));
+    assert_eq!(unconstrained.containment_slot_bound, None);
+    assert_eq!(unconstrained.resolved_children, 5);
+
+    let capacity = HostProcessCapacity::supervisor_resources(Path::new("."), inputs);
     assert_eq!(capacity.memory_bound, Some(8));
     assert_eq!(capacity.fd_bound, Some(5));
     assert_eq!(capacity.disk_bound, Some(9));
-    assert_eq!(capacity.resolved_children, 5);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            capacity.containment_slot_bound,
+            Some(TEST_HOST_PROCESS_PARALLELISM)
+        );
+        assert_eq!(capacity.resolved_children, TEST_HOST_PROCESS_PARALLELISM);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(capacity.containment_slot_bound, None);
+        assert_eq!(capacity.resolved_children, 5);
+    }
 }
 
 #[test]
@@ -1312,6 +1337,7 @@ fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() 
         None,
         None,
         Some(1_000_000),
+        None,
     );
     assert_eq!(disk_only.memory_bound, None);
     assert_eq!(disk_only.fd_bound, None);
@@ -1322,6 +1348,7 @@ fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() 
     let memory_only = HostProcessCapacity::supervisor_resources_from_measurements(
         base_inputs,
         Some(32_768),
+        None,
         None,
         None,
     );
@@ -1335,6 +1362,7 @@ fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() 
         base_inputs,
         None,
         Some(4_096),
+        None,
         None,
     );
     assert_eq!(fd_only.memory_bound, None);
@@ -1353,6 +1381,7 @@ fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() 
             measured_memory,
             measured_fds,
             measured_disk,
+            Some(8),
         );
         assert_eq!(
             partial.resolved_children, 1,
@@ -1369,6 +1398,7 @@ fn supervisor_resource_capacity_fails_closed_when_any_dimension_is_unmeasured() 
         Some(2_048),
         None,
         Some(1_000_000),
+        None,
     );
     assert_eq!(clamped_partial.memory_bound, Some(2));
     assert_eq!(clamped_partial.fd_bound, None);
@@ -1391,12 +1421,72 @@ fn supervisor_resource_capacity_scales_freely_when_all_dimensions_measured() {
         Some(32_768),
         Some(2_048),
         Some(1_000_000),
+        Some(64),
     );
 
     assert_eq!(capacity.memory_bound, Some(32));
     assert_eq!(capacity.fd_bound, Some(16));
     assert_eq!(capacity.disk_bound, Some(1_953));
+    assert_eq!(capacity.containment_slot_bound, Some(64));
     assert_eq!(capacity.resolved_children, 16);
+}
+
+#[test]
+fn supervisor_resource_capacity_clamps_to_linux_containment_slot_bound() {
+    let inputs = HostResourceInputs {
+        memory_available_mib: None,
+        memory_per_child_mib: 1_024,
+        fd_available: None,
+        fds_per_child: 128,
+        disk_available_mib: None,
+        disk_per_child_mib: 512,
+        fallback_children: 1,
+    };
+
+    // 8-CPU / 32 GiB Linux host: RAM allows 32, FD allows 512, disk allows 128,
+    // but ordinary systemd containment slots clamp admission cleanly to 8.
+    let eight_cpu = HostProcessCapacity::supervisor_resources_from_measurements(
+        inputs,
+        Some(32_768),
+        Some(65_536),
+        Some(65_536),
+        Some(8),
+    );
+    assert_eq!(eight_cpu.memory_bound, Some(32));
+    assert_eq!(eight_cpu.fd_bound, Some(512));
+    assert_eq!(eight_cpu.disk_bound, Some(128));
+    assert_eq!(eight_cpu.containment_slot_bound, Some(8));
+    assert_eq!(eight_cpu.resolved_children, 8);
+
+    // 64-CPU / 32 GiB Linux host: containment slots allow 64, so admission scales
+    // freely past 4 and 8 to the 32 GiB RAM bound (32).
+    let sixty_four_cpu = HostProcessCapacity::supervisor_resources_from_measurements(
+        inputs,
+        Some(32_768),
+        Some(65_536),
+        Some(65_536),
+        Some(64),
+    );
+    assert_eq!(sixty_four_cpu.memory_bound, Some(32));
+    assert_eq!(sixty_four_cpu.fd_bound, Some(512));
+    assert_eq!(sixty_four_cpu.disk_bound, Some(128));
+    assert_eq!(sixty_four_cpu.containment_slot_bound, Some(64));
+    assert_eq!(sixty_four_cpu.resolved_children, 32);
+
+    // Even when fallback_children is raised on a partial-probe host, Linux containment
+    // slots still clamp admission downward.
+    let partial_clamped = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            fallback_children: 16,
+            ..inputs
+        },
+        Some(32_768),
+        None,
+        Some(65_536),
+        Some(8),
+    );
+    assert_eq!(partial_clamped.containment_slot_bound, Some(8));
+    assert_eq!(partial_clamped.resolved_children, 8);
 }
 
 #[cfg(target_os = "linux")]
@@ -1406,6 +1496,11 @@ fn containment_slot_bound_tracks_injected_host_capacity_without_a_fixed_ceiling(
         let parallelism = NonZeroUsize::new(parallelism).expect("test parallelism is non-zero");
         let capacity = HostProcessCapacity::from_parallelism(parallelism);
         assert_eq!(capacity.systemd_unit_slots(), expected_slots);
+        assert_eq!(capacity.ordinary_systemd_unit_slots(), parallelism.get());
+        assert_eq!(
+            capacity.ordinary_systemd_unit_slots(),
+            capacity.systemd_unit_slots() - RESERVED_EXPEDITED_SYSTEMD_SLOTS
+        );
     }
 }
 

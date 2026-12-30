@@ -18806,6 +18806,13 @@
                         "host": {
                           "additionalProperties": false,
                           "properties": {
+                            "containment_slot_bound": {
+                              "minimum": 1,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
                             "disk_available_mib": {
                               "minimum": 1,
                               "type": [

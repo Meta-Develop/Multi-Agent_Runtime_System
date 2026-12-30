@@ -51,10 +51,12 @@ pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_sch
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
     /// Derive entrypoint concurrency directly from measured host RAM, FD, and
-    /// disk capacity (`HostProcessCapacity::supervisor_resources`, failing
-    /// closed to `fallback_children = 1` when any host dimension is unmeasured
-    /// and not explicitly configured) before composing via `min(...)` with
-    /// explicit `--max-concurrent-children`, plan `concurrency.*`,
+    /// disk capacity (`HostProcessCapacity::supervisor_resources`, bounded on
+    /// Linux by ordinary systemd containment execution slots
+    /// (`available_parallelism`) and failing closed to `fallback_children = 1`
+    /// when any host dimension is unmeasured and not explicitly configured)
+    /// before composing via `min(...)` with explicit
+    /// `--max-concurrent-children`, plan `concurrency.*`,
     /// `--provider-inflight-limit`, and `--quota-config` bounds. During
     /// execution, budget-pressure dynamic fan-out reduction narrows active
     /// concurrency and the swarm-health circuit breaker halts new admissions on
@@ -20605,6 +20607,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },
@@ -22271,6 +22274,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },
@@ -22591,6 +22595,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },

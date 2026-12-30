@@ -1365,6 +1365,8 @@ pub struct SupervisorHostResourcePolicyInput {
     pub disk_available_source: AdmissionInputSource,
     pub disk_per_child_mib: usize,
     pub disk_bound: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_slot_bound: Option<usize>,
     pub fallback_children: usize,
     pub resolved_bound: usize,
 }
@@ -1626,6 +1628,7 @@ impl SupervisorHostResourcePolicyInput {
             },
             disk_per_child_mib: capacity.disk_per_child_mib,
             disk_bound: capacity.disk_bound,
+            containment_slot_bound: capacity.containment_slot_bound,
             fallback_children: capacity.fallback_children,
             resolved_bound: capacity.resolved_children,
         }

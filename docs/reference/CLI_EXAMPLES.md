@@ -1766,19 +1766,21 @@ the child orchestrator id and changed paths.
 The retained supervisor runner does not apply worker changes to the primary worktree
 automatically. Omitting `--max-concurrent-children` selects `auto`, which
 derives entrypoint concurrency directly from measured host memory,
-file-descriptor, and disk capacity rather than a hardcoded 4/8 ceiling or the
-host CPU count. Final admission always takes the minimum of the
-measured/configured host bound AND any explicit `--max-concurrent-children`,
-plan `concurrency.*`, `--provider-inflight-limit` (unbounded by default unless
-explicitly configured), and `--quota-config` bounds — an explicit
-`--max-concurrent-children` value never bypasses the host capacity bound. During
-execution, budget-pressure dynamic fan-out reduction narrows concurrency as
-remaining budget tightens, and the swarm-health circuit breaker halts new
-admissions on failure/retry spikes while draining active children. There is no
-live provider probing: `provider_inflight_limit`, `--provider-inflight-limit`,
-and `--quota-config` are operator-supplied quota inputs. Host
-available/per-child inputs can likewise be specified in a plan's `concurrency`
-object or with the corresponding `--host-*-available-*` and
+file-descriptor, and disk capacity — bounded on Linux by the host's ordinary
+systemd containment execution slots (`available_parallelism`) so admission
+never saturates containment slot acquisition — rather than a hardcoded 4/8
+ceiling. Final admission always takes the minimum of the measured/configured
+host bound (including Linux containment slots when applicable) AND any explicit
+`--max-concurrent-children`, plan `concurrency.*`, `--provider-inflight-limit`
+(unbounded by default unless explicitly configured), and `--quota-config` bounds
+— an explicit `--max-concurrent-children` value never bypasses the host
+capacity bound. During execution, budget-pressure dynamic fan-out reduction
+narrows concurrency as remaining budget tightens, and the swarm-health circuit
+breaker halts new admissions on failure/retry spikes while draining active
+children. There is no live provider probing: `provider_inflight_limit`,
+`--provider-inflight-limit`, and `--quota-config` are operator-supplied quota
+inputs. Host available/per-child inputs can likewise be specified in a plan's
+`concurrency` object or with the corresponding `--host-*-available-*` and
 `--host-*-per-child-*` flags. Whenever any of host memory, file-descriptor, or
 disk capacity cannot be measured (and is not explicitly configured), admission
 fails closed to `host_fallback_children` (default one child), so hosts where

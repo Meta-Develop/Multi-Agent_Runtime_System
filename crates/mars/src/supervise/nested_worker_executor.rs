@@ -2617,6 +2617,7 @@ mod authorization_scope_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },

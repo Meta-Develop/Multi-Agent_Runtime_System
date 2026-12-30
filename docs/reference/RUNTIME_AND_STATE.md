@@ -148,14 +148,25 @@ The current implementation covers a local-first command-line slice:
   without launching an external executable; its successful output is always
   non-publishable. `mars plan`, `mars status`, and `mars collect` remain available. The
   supervisor scheduler launches opt-in O1 child orchestrators through the
-  Codex CLI in isolated child worktrees under an O2 supervisor, with
-  conservative network-bound fan-out as the default. Admission composes that
-  ceiling with configured provider quota and measured/configured host capacity,
-  and launches hierarchy-ready assignments concurrently only while their
-  normalized claim scopes are disjoint; `--max-concurrent-children 1` is the
-  explicit serial opt-out. Overlapping scopes are never admitted together. The
-  swarm-health cascade circuit breaker from Issue #24 is the admission safety
-  backstop for this higher default: a trip stops pending admissions and drains
+  Codex CLI in isolated child worktrees under an O2 supervisor. Omitting
+  `--max-concurrent-children` selects `auto`, which derives entrypoint
+  concurrency directly from measured host RAM, file-descriptor, and disk
+  capacity (`HostProcessCapacity::supervisor_resources`), bounded on Linux by
+  the host's ordinary systemd containment execution slots
+  (`available_parallelism`), with no hardcoded 4/8 ceiling; whenever any of
+  host memory, FD, or disk cannot be measured (and is not explicitly
+  configured), admission fails closed to `host_fallback_children` (default `1`)
+  unless `--host-fallback-children` or explicit host capacity inputs are
+  supplied. Admission always composes that measured/configured host bound via
+  `min(...)` with explicit `--max-concurrent-children`, plan `concurrency.*`,
+  `--provider-inflight-limit` (unbounded by default unless explicitly
+  configured), and `--quota-config` bounds, and launches hierarchy-ready
+  assignments concurrently only while their normalized claim scopes are
+  disjoint; `--max-concurrent-children 1` is the explicit serial opt-out.
+  Overlapping scopes are never admitted together. During execution,
+  budget-pressure dynamic fan-out reduction narrows concurrency as remaining
+  budget tightens, and the swarm-health cascade circuit breaker from Issue #24
+  is the admission safety backstop: a trip stops pending admissions and drains
   active assignments without weakening the resource or claim gates. Each child
   is instructed to read `AGENTS.md` and project-local `.agents` guidance before
   acting, never launch terminal worker or researcher assignments itself

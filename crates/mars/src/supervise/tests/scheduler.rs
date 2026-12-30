@@ -225,7 +225,16 @@ fn concurrent_test_host_overrides_resolve_expected_width_without_proc_probes() {
         concurrent_test_host_overrides(),
     )
     .expect("resolve concurrent test host overrides");
-    assert_eq!(resolved.host.resolved_bound, 8);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(resolved.host.containment_slot_bound, Some(3));
+        assert_eq!(resolved.host.resolved_bound, 3);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(resolved.host.containment_slot_bound, None);
+        assert_eq!(resolved.host.resolved_bound, 8);
+    }
     assert_eq!(resolved.resolved_bound, 2);
 }
 
@@ -834,6 +843,7 @@ fn network_auto_policy_serializes_overlap_without_head_of_line_blocking() {
             None,
             None,
             None,
+            None,
         ),
     );
     assert_eq!(auto_bound, 8);
@@ -969,6 +979,7 @@ fn serial_overlapping_assignments_release_between_slots_with_legacy_scratch_name
                     disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                     fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 },
+                None,
                 None,
                 None,
                 None,
