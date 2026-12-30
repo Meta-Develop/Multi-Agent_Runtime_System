@@ -888,7 +888,14 @@ fn review_would_dispatch(
         },
         changed_paths: paths(&[SCRIPT]),
     };
-    should_dispatch_parent_review(assignment, report, Some(&candidate), true, !floor_passed)
+    should_dispatch_parent_review(
+        assignment,
+        report,
+        Some(&candidate),
+        true,
+        !floor_passed,
+        None,
+    )
 }
 
 #[test]

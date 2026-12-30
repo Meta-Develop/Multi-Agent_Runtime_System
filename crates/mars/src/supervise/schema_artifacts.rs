@@ -5369,26 +5369,30 @@ fn finding_schema_value() -> serde_json::Value {
     })
 }
 
+fn encode_schema(schema: &serde_json::Value) -> Result<Vec<u8>> {
+    let mut bytes =
+        serde_json::to_vec(schema).context("failed to serialize supervise schema JSON")?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
+        bail!(
+            "supervise schema artifact exceeds its configured {} byte limit",
+            MAX_SUPERVISOR_REPORT_BYTES
+        );
+    }
+    Ok(bytes)
+}
+
 fn write_schema(
     writer: &mut ArtifactRunWriter,
     relative: &Path,
     schema: serde_json::Value,
 ) -> Result<()> {
-    (|| -> Result<()> {
-        let mut bytes =
-            serde_json::to_vec(&schema).context("failed to serialize supervise schema JSON")?;
-        bytes.push(b'\n');
-        if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
-            bail!(
-                "supervise artifact {} exceeds its configured {} byte limit",
-                relative.display(),
-                MAX_SUPERVISOR_REPORT_BYTES
-            );
-        }
-        writer.write_bytes(relative, &bytes, ArtifactFileDisposition::PrivateEvidence)?;
-        Ok(())
-    })()
-    .with_context(|| format!("failed to write schema {}", relative.display()))
+    let bytes = encode_schema(&schema)
+        .with_context(|| format!("failed to write schema {}", relative.display()))?;
+    writer
+        .write_bytes(relative, &bytes, ArtifactFileDisposition::PrivateEvidence)
+        .with_context(|| format!("failed to write schema {}", relative.display()))?;
+    Ok(())
 }
 
 pub(super) fn encode_final_report(report: &SupervisorFinalReport) -> Result<Vec<u8>> {
@@ -7199,6 +7203,34 @@ mod encode_final_report_tests {
 mod write_schema_tests {
     use super::*;
 
+    #[test]
+    fn encode_schema_produces_compact_json_and_enforces_size_limit() -> Result<()> {
+        for schema in [
+            worker_report_schema_value(),
+            terminal_worker_output_schema_value(),
+        ] {
+            let bytes = encode_schema(&schema)?;
+            assert!(
+                bytes.len() < 40_000,
+                "expected compact worker schema (< 40_000 bytes), got {} bytes",
+                bytes.len()
+            );
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            let newline_count = bytes.iter().filter(|&&b| b == b'\n').count();
+            assert_eq!(
+                newline_count, 1,
+                "compact schema must end with a single trailing newline, got {newline_count}"
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(parsed, schema);
+        }
+
+        let oversized = json!({"padding": "x".repeat(MAX_SUPERVISOR_REPORT_BYTES)});
+        assert!(encode_schema(&oversized).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn worker_report_schema_artifact_is_compact_and_valid_json() -> Result<()> {
         let temp = tempfile::tempdir()?;

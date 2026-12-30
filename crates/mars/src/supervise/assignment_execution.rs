@@ -4753,6 +4753,7 @@ struct CollectedChildAttempt<'a> {
     attempt: usize,
     attempt_report: OrchestratorReviewReport,
     report_shape_problems: Vec<String>,
+    valid_report_parsed: bool,
     primary_changes: PrimaryIntegrityChanges,
     sandbox_denials: Vec<SandboxDenialEvidence>,
     pre_action_refusals: Vec<GateDenial>,
@@ -8010,15 +8011,19 @@ fn collect_captured_child_attempt<'a>(
         evidence_only_source: context.evidence_only_reaudit.map(|source| &source.report),
         observed_changed_paths: observed_primary_scope_changes.as_deref(),
     };
-    let (mut attempt_report, report_shape_problems) = if let Some(parsed) = parsed {
-        super::acceptance::collect_managed_parent_report_for_runtime(
+    let CollectedChildReport {
+        report: mut attempt_report,
+        report_shape_problems,
+        valid_report_parsed,
+    } = if let Some(parsed) = parsed {
+        super::acceptance::collect_managed_parent_report_for_runtime_with_parse_status(
             report_collection,
             launch_runtime,
             Ok(parsed),
             worker_worktree_bindings.as_ref(),
         )
     } else {
-        collect_child_report_for_runtime(report_collection, launch_runtime)
+        collect_child_report_for_runtime_with_parse_status(report_collection, launch_runtime)
     };
     let materialization_gate = ManagedChildMaterializationGate {
         bound_managed_git_boundary:
@@ -8170,6 +8175,7 @@ fn collect_captured_child_attempt<'a>(
         attempt: captured_attempt,
         attempt_report,
         report_shape_problems,
+        valid_report_parsed,
         primary_changes,
         sandbox_denials,
         pre_action_refusals,
@@ -8462,6 +8468,7 @@ fn decide_child_attempt(
         attempt: _,
         mut attempt_report,
         report_shape_problems,
+        valid_report_parsed: _,
         primary_changes,
         sandbox_denials,
         pre_action_refusals,
@@ -10848,6 +10855,62 @@ fn parent_auditor_gate_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn evaluate_parent_auditor_gate_failure(
+    assignment: &OrchestratorAssignment,
+    final_report_path: &Path,
+    child_containment_verified: bool,
+    child_gate_terminal: bool,
+    parent_review_skipped_for_mechanical_failure: bool,
+    auditor_environment_blocked: bool,
+    pre_auditor_candidate_present: bool,
+    child_report: &mut OrchestratorReviewReport,
+    parent_auditor_reports: &[AuditorReport],
+    ledger: &RunBudgetLedger,
+) -> Result<Option<ParentAuditorGateFailure>> {
+    // Only a failed incomplete terminal leaf may skip parent review; never
+    // allow a succeeded report to bypass parent review or auditor validation.
+    let parent_review_skipped =
+        parent_review_skipped_for_mechanical_failure && report_failed(child_report);
+    if parent_review_skipped {
+        child_report.status = ReviewStatus::Failed;
+        child_report.accepted = false;
+        child_report.rejected = true;
+    }
+    // A child gate may have stopped before parent review was eligible, or
+    // parent review may have been deliberately skipped for a parent-observed
+    // mechanically failed incomplete leaf. Its absent auditor is not another
+    // review failure and must keep the child's own execution failure.
+    // Retained candidate evidence does not reopen a terminal validation or
+    // integrity gate. Evidence custody and review eligibility are independent.
+    let parent_review_pending = !child_gate_terminal
+        && !parent_review_skipped
+        && (!report_failed(child_report) || pre_auditor_candidate_present);
+    if !child_gate_terminal
+        && child_containment_verified
+        && child_report.environment_failures.is_empty()
+        && !auditor_environment_blocked
+        && child_report.review_lens_aggregate.is_none()
+    {
+        validate_auditor_reports_with_skip(
+            assignment,
+            final_report_path,
+            child_report,
+            parent_review_skipped,
+        );
+    }
+    // A skipped terminal review is not a failure of the Auditor, but it is
+    // also not acceptance of the child or authority for follow-up work.
+    parent_auditor_gate_failure(
+        assignment,
+        child_report,
+        parent_auditor_reports,
+        parent_review_pending,
+        child_gate_terminal,
+        ledger,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decide_parent_auditor_gate(
     context: &AssignmentExecutionContext<'_, '_>,
     outcome: &mut AssignmentExecutionOutcome,
@@ -10856,6 +10919,7 @@ fn decide_parent_auditor_gate(
     final_report_path: &Path,
     child_containment_verified: bool,
     child_gate_terminal: bool,
+    parent_review_skipped_for_mechanical_failure: bool,
     weekly_retry_blocked: bool,
     assignment_containment_verified: bool,
     auditor_primary_integrity_failed: bool,
@@ -10869,28 +10933,16 @@ fn decide_parent_auditor_gate(
 ) -> Result<ParentAuditorGateDisposition> {
     let AssignmentExecutionContext { artifacts, .. } = context;
     let assignment = &preflight.assignment;
-    // A child gate may have stopped before parent review was eligible. Its
-    // absent auditor is not another review failure and must keep that denial.
-    // Retained candidate evidence does not reopen a terminal validation or
-    // integrity gate. Evidence custody and review eligibility are independent.
-    let parent_review_pending =
-        !child_gate_terminal && (!report_failed(&child_report) || pre_auditor_candidate.is_some());
-    if !child_gate_terminal
-        && child_containment_verified
-        && child_report.environment_failures.is_empty()
-        && !auditor_environment_blocked
-        && child_report.review_lens_aggregate.is_none()
-    {
-        validate_auditor_reports(assignment, final_report_path, &mut child_report);
-    }
-    // A skipped terminal review is not a failure of the Auditor, but it is
-    // also not acceptance of the child or authority for follow-up work.
-    let failure = parent_auditor_gate_failure(
+    let failure = evaluate_parent_auditor_gate_failure(
         assignment,
-        &child_report,
-        parent_auditor_reports,
-        parent_review_pending,
+        final_report_path,
+        child_containment_verified,
         child_gate_terminal,
+        parent_review_skipped_for_mechanical_failure,
+        auditor_environment_blocked,
+        pre_auditor_candidate.is_some(),
+        &mut child_report,
+        parent_auditor_reports,
         context.budget_ledger,
     )?;
     let parent_auditor_failed = failure.is_some();
@@ -11465,6 +11517,7 @@ fn execute_supervisor_assignment_inner(
             let mut child_containment_verified = false;
             let mut child_gate_terminal = false;
             let mut child_weekly_exhaustion = false;
+            let mut child_observed_execution = None;
             loop {
                 // Keep initial artifact naming (`<id>.json`) when no retries are
                 // configured; expand the loop only if a live Vibe capacity retry
@@ -11656,6 +11709,10 @@ fn execute_supervisor_assignment_inner(
                     &active_budget_policy,
                 );
                 let attempt_external_run = collected.external_run.clone();
+                let attempt_observed_execution = ParentObservedChildExecution::from_external_run(
+                    &attempt_external_run,
+                    collected.valid_report_parsed,
+                );
                 review_worker_journals.clone_from(&collected._worker_journal_evidence);
                 let disposition = match decide_child_attempt(
                     context,
@@ -11735,6 +11792,7 @@ fn execute_supervisor_assignment_inner(
                         child_weekly_exhaustion = attempt_external_run
                             .observed_weekly_allowance_exhaustion()
                             .is_some();
+                        child_observed_execution = Some(attempt_observed_execution);
                         child_result =
                             Some((report, outcome_identity.model_provenance, recorded_attempt));
                         child_containment_verified = containment_verified;
@@ -11897,12 +11955,26 @@ fn execute_supervisor_assignment_inner(
                     child_gate_terminal = true;
                 }
             }
+            let parent_review_skipped_for_mechanical_failure = !child_gate_terminal
+                && child_observed_execution.is_some_and(|observed| {
+                    is_parent_observed_mechanically_failed_incomplete_leaf(
+                        assignment,
+                        &child_report,
+                        observed,
+                    )
+                });
+            if parent_review_skipped_for_mechanical_failure {
+                child_report.status = ReviewStatus::Failed;
+                child_report.accepted = false;
+                child_report.rejected = true;
+            }
             let parent_review_required = should_dispatch_parent_review(
                 assignment,
                 &child_report,
                 pre_auditor_candidate.as_ref(),
                 child_containment_verified,
                 child_gate_terminal,
+                child_observed_execution,
             );
             if assignment.role == AgentRole::ChildOrchestrator {
                 let preliminary =
@@ -12152,6 +12224,7 @@ fn execute_supervisor_assignment_inner(
                 &final_report_path,
                 child_containment_verified,
                 child_gate_terminal,
+                parent_review_skipped_for_mechanical_failure,
                 child_weekly_exhaustion,
                 assignment_containment_verified,
                 auditor_primary_integrity_failed,
@@ -12177,7 +12250,10 @@ fn execute_supervisor_assignment_inner(
                     candidate,
                     containment_verified,
                 } => {
-                    if !parent_review_dispatched && !parent_auditor_required(assignment, &report) {
+                    if !parent_review_dispatched
+                        && (parent_review_skipped_for_mechanical_failure
+                            || !parent_auditor_required(assignment, &report))
+                    {
                         persist_proven_no_parent_review_cycle_costs(
                             artifacts,
                             &mut terminal_attempt_outcome,
@@ -14506,6 +14582,7 @@ mod decomposition_tests {
             true,
             false,
             false,
+            false,
             auditor_collection.containment_verified,
             auditor_collection.primary_integrity_failed,
             auditor_collection.sandbox_denied,
@@ -15272,6 +15349,7 @@ mod decomposition_tests {
             options.run_id.as_str(),
             &final_report_path,
             true,
+            false,
             false,
             false,
             true,
@@ -18175,6 +18253,7 @@ done
             run_id.as_str(),
             &context.dirs.reports.join("planning.json"),
             true,
+            false,
             false,
             false,
             true,
@@ -26207,4 +26286,447 @@ fn closed_loop_isolated_base_candidate_capture_uses_effective_expected_source_he
         "isolated-base candidate patch must exclude primary->base core diff"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod mechanically_failed_leaf_review_gate_tests {
+    use super::*;
+
+    fn test_assignment(
+        id: &str,
+        role: AgentRole,
+        phase: AssignmentPhase,
+    ) -> OrchestratorAssignment {
+        OrchestratorAssignment {
+            assignment_shape: None,
+            id: id.to_string(),
+            phase,
+            runtime: None,
+            role,
+            role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("README.md")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("bounded task".to_string()),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }
+    }
+
+    fn test_report(
+        id: &str,
+        role: AgentRole,
+        status: ReviewStatus,
+    ) -> Result<OrchestratorReviewReport> {
+        Ok(serde_json::from_value(json!({
+            "id": id,
+            "role": role,
+            "assigned_paths": ["README.md"],
+            "semantic_symbols": [],
+            "semantic_modules": [],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": [],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "worker_reports": [],
+            "audit_reports": [],
+            "decomposition_completions": [],
+            "accepted": false,
+            "rejected": true,
+            "status": status,
+            "remaining_risk": "child timed out before completing",
+            "next_safe_action": "retry with narrowed scope"
+        }))?)
+    }
+
+    fn test_candidate(id: &str) -> SupervisorCandidateInspection {
+        SupervisorCandidateInspection {
+            binding: CandidateValidationBinding {
+                version: VALIDATION_BINDING_VERSION,
+                agent_id: id.to_string(),
+                primary_head: None,
+                agent_head: None,
+                merge_base: None,
+                diff_oid: "1".repeat(40),
+            },
+            changed_paths: vec![PathBuf::from("README.md")],
+        }
+    }
+
+    #[test]
+    fn mechanically_failed_incomplete_leaf_skips_review_without_auditor_repair_or_missing_auditor_finding(
+    ) -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let candidate = test_candidate("worker-timeout");
+        for role in [AgentRole::Worker, AgentRole::Researcher, AgentRole::Auditor] {
+            let assignment = test_assignment("worker-timeout", role, AssignmentPhase::Execution);
+            for observed in [
+                ParentObservedChildExecution {
+                    process_timed_out: true,
+                    process_exit_code: None,
+                    valid_report_parsed: false,
+                },
+                ParentObservedChildExecution {
+                    process_timed_out: false,
+                    process_exit_code: Some(1),
+                    valid_report_parsed: false,
+                },
+            ] {
+                let mut report = test_report("worker-timeout", role, ReviewStatus::Missing)?;
+                report.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: "external child process timed out without a valid report".to_string(),
+                    paths: vec![PathBuf::from("reports/worker-timeout.json")],
+                });
+                let skipped = is_parent_observed_mechanically_failed_incomplete_leaf(
+                    &assignment,
+                    &report,
+                    observed,
+                );
+                assert!(skipped);
+                assert!(!should_dispatch_parent_review(
+                    &assignment,
+                    &report,
+                    Some(&candidate),
+                    true,
+                    false,
+                    Some(observed),
+                ));
+
+                let failure = evaluate_parent_auditor_gate_failure(
+                    &assignment,
+                    Path::new("reports/worker-timeout.json"),
+                    true,
+                    false,
+                    skipped,
+                    false,
+                    true,
+                    &mut report,
+                    &[],
+                    &ledger,
+                )?;
+                assert_eq!(report.status, ReviewStatus::Failed);
+                assert!(!report.accepted);
+                assert!(report.rejected);
+                assert_eq!(report.findings.len(), 1);
+                assert!(!report.findings.iter().any(|finding| {
+                    finding
+                        .message
+                        .contains("lacks accepted parent-launched review auditor report")
+                        || finding
+                            .message
+                            .contains("omitted required review auditor report")
+                }));
+                assert!(
+                    failure.is_none(),
+                    "deliberately skipped parent review must not emit AuditorRepair"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parsed_failed_researcher_with_nonzero_commands_run_still_requires_parent_review(
+    ) -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let assignment = test_assignment(
+            "researcher-grep-miss",
+            AgentRole::Researcher,
+            AssignmentPhase::Execution,
+        );
+        let candidate = test_candidate("researcher-grep-miss");
+        let mut report = test_report(
+            "researcher-grep-miss",
+            AgentRole::Researcher,
+            ReviewStatus::Failed,
+        )?;
+        report.commands_run.push(serde_json::from_value(json!({
+            "command": ["grep", "-q", "needle", "README.md"],
+            "cwd": ".",
+            "exit_code": 1,
+            "status": "failed",
+            "timeout_seconds": 30,
+            "duration_ms": 5,
+            "timed_out": false
+        }))?);
+        assert!(report.worker_reports.is_empty());
+
+        let observed = ParentObservedChildExecution {
+            process_timed_out: false,
+            process_exit_code: Some(0),
+            valid_report_parsed: true,
+        };
+        let skipped =
+            is_parent_observed_mechanically_failed_incomplete_leaf(&assignment, &report, observed);
+        assert!(!skipped);
+        assert!(should_dispatch_parent_review(
+            &assignment,
+            &report,
+            Some(&candidate),
+            true,
+            false,
+            Some(observed),
+        ));
+
+        let failure = evaluate_parent_auditor_gate_failure(
+            &assignment,
+            Path::new("reports/researcher-grep-miss.json"),
+            true,
+            false,
+            skipped,
+            false,
+            true,
+            &mut report,
+            &[],
+            &ledger,
+        )?
+        .context("unreviewed parsed Failed Researcher report must trigger AuditorRepair")?;
+        assert!(report.findings.iter().any(|finding| {
+            finding
+                .message
+                .contains("lacks accepted parent-launched review auditor report")
+        }));
+        assert!(matches!(
+            failure.reason,
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            }
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decide_parent_auditor_gate_preserves_mechanical_failure_without_auditor_repair() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        Repository::init(&repo)?;
+        fs::write(repo.join("README.md"), "baseline\n")?;
+        {
+            let git_repo = Repository::open(&repo)?;
+            let mut index = git_repo.index()?;
+            index.add_path(Path::new("README.md"))?;
+            let tree_id = index.write_tree()?;
+            let tree = git_repo.find_tree(tree_id)?;
+            let sig = git2::Signature::now("Test", "test@example.com")?;
+            git_repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        }
+
+        let assignment = test_assignment(
+            "worker-timeout",
+            AgentRole::Worker,
+            AssignmentPhase::Execution,
+        );
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "verify mechanically failed leaf gate disposition".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 2,
+            max_child_retries: 0,
+            max_gate_corrections: 1,
+            child_timeout_seconds: 10,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: default_supervisor_review_lenses(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![assignment.clone()],
+        };
+        let options = SupervisorRunOptions {
+            repo: repo.clone(),
+            plan_file: temp.path().join("plan.json"),
+            run_id: RunId::new("mech-fail-gate")?,
+            parent_node: None,
+            codex_bin: PathBuf::from("unused-codex"),
+            runtime: SupervisorRuntime::Fake,
+            allow_dirty_primary: false,
+            allow_live_run_collision: false,
+            development_codex_network: false,
+            admission_overrides: SupervisorAdmissionConfig::default(),
+            budget_overrides: RunBudgetLimits::default(),
+            budget_max_duration_seconds: None,
+            machine_global_retention: None,
+        };
+        let mut artifact_writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            options.run_id.clone(),
+            "mech-fail-gate-test",
+        )?;
+        let run_dir = artifact_writer.run_dir().to_path_buf();
+        let dirs = RunDirs::for_writer(&artifact_writer);
+        let manager = WorktreeManager::new(&repo);
+        let sync_store = SyncStore::open(&repo)?;
+        let semantic_store = SemanticIntentStore::open(&repo)?;
+        let assignment_schedule = vec![AssignmentScheduleEntry {
+            assignment_id: assignment.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let field_guide = SupervisorFieldGuidePrompt::empty()?;
+        let budget_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let budget_config = SupervisorBudgetConfig::default();
+        let consultant = SupervisorConsultantPlan::default();
+        let assignment_metadata = AssignmentMetadata::new();
+        let runtime_model_catalog = RuntimeModelCatalog::LocalDeterministicFake;
+        let cancellation = ProcessCancellation::new();
+        let mut journal = initialize_orchestration_event_journal(
+            &repo,
+            &options.run_id,
+            options.parent_node.as_deref(),
+        );
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut artifact_writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+        let runner = |_: &ExternalAgentCommand,
+                      _: &ProcessCancellation,
+                      _: Option<ExternalPreActionReviewRuntime<'_>>|
+         -> ExternalAgentRun {
+            unreachable!("external runner should not be called in parent-auditor gate test")
+        };
+        let context = AssignmentExecutionContext {
+            index: 0,
+            concurrent_mode: false,
+            plan: &plan,
+            requested_plan: &plan,
+            execution_target: None,
+            budget_config: &budget_config,
+            consultant: &consultant,
+            assignment_metadata: &assignment_metadata,
+            assignment: &assignment,
+            evidence_only_reaudit: None,
+            options: &options,
+            repo: &repo,
+            run_dir: &run_dir,
+            dirs: &dirs,
+            execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
+            worktree_creation: SupervisorWorktreeCreation::TestOnly,
+            manager: &manager,
+            reused: false,
+            sync_store: &sync_store,
+            semantic_store: &semantic_store,
+            prepared_semantic_token: None,
+            prepared_semantic_findings: &[],
+            prepared_semantic_signals: &[],
+            prepared_semantic_failed: false,
+            assignment_schedule: &assignment_schedule,
+            field_guide: &field_guide,
+            serial_semantic_warn_intents: None,
+            semantic_block_order: None,
+            semantic_block_gate: None,
+            artifacts: &artifacts,
+            budget_ledger: &budget_ledger,
+            budget_policy: AssignmentBudgetPolicy::default(),
+            admission_commit: None,
+            runtime_model_catalog: &runtime_model_catalog,
+            cancellation,
+            external_runner: &runner,
+        };
+        let mut outcome = AssignmentExecutionOutcome {
+            gate_tracker: Some(GateCorrectionTracker::new(plan.max_gate_corrections)),
+            ..AssignmentExecutionOutcome::default()
+        };
+        let preflight = match prepare_assignment_execution(&context, &mut outcome)? {
+            AssignmentExecutionDisposition::Continue(preflight) => preflight,
+            AssignmentExecutionDisposition::Complete => {
+                bail!("preflight unexpectedly completed")
+            }
+        };
+        let candidate = inspect_assignment_candidate(&context, &preflight)?;
+
+        let mut report = test_report("worker-timeout", AgentRole::Worker, ReviewStatus::Missing)?;
+        report.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: "required child report is missing or invalid: timed out".to_string(),
+            paths: vec![PathBuf::from("reports/worker-timeout.json")],
+        });
+        let observed = ParentObservedChildExecution {
+            process_timed_out: true,
+            process_exit_code: None,
+            valid_report_parsed: false,
+        };
+        let skipped =
+            is_parent_observed_mechanically_failed_incomplete_leaf(&assignment, &report, observed);
+        assert!(skipped);
+        assert!(!should_dispatch_parent_review(
+            &assignment,
+            &report,
+            Some(&candidate),
+            true,
+            false,
+            Some(observed),
+        ));
+
+        let mut retry_feedback = None;
+        let disposition = decide_parent_auditor_gate(
+            &context,
+            &mut outcome,
+            &preflight,
+            options.run_id.as_str(),
+            &dirs.reports.join("worker-timeout.json"),
+            true,
+            false,
+            skipped,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some(candidate),
+            report,
+            &[],
+            &[],
+            &mut retry_feedback,
+        )?;
+        assert!(retry_feedback.is_none());
+        let ParentAuditorGateDisposition::Complete {
+            report,
+            candidate,
+            containment_verified,
+        } = disposition
+        else {
+            bail!("mechanically failed incomplete leaf must not trigger AuditorRepair retry");
+        };
+        assert!(containment_verified);
+        assert!(candidate.is_none());
+        assert_eq!(report.status, ReviewStatus::Failed);
+        assert!(!report.accepted);
+        assert!(report.rejected);
+        assert!(
+            report.gate_denials.is_empty(),
+            "expected no bogus AuditorRepair denial, got {:?}",
+            report.gate_denials
+        );
+        assert!(
+            report.gate_correction_outcomes.is_empty(),
+            "expected no bogus gate correction outcome, got {:?}",
+            report.gate_correction_outcomes
+        );
+        assert_eq!(report.findings.len(), 1);
+        assert!(report.findings[0].message.contains("timed out"));
+        assert!(!report.findings.iter().any(|finding| {
+            finding
+                .message
+                .contains("lacks accepted parent-launched review auditor report")
+                || finding
+                    .message
+                    .contains("omitted required review auditor report")
+        }));
+        Ok(())
+    }
 }
