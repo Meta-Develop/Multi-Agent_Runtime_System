@@ -27,10 +27,9 @@ const COPILOT_TOKEN_ENV = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']
 
 /**
  * Adds a stored account for one adapter. The nickname is the account id.
- * OAuth adapters use the core login lifecycle. Mistral Vibe can also import
- * MISTRAL_API_KEY from the native parent process.
- * GitHub Copilot imports a token from the native parent process here (the
- * OAuth device flow prints its code in a terminal: `mars account add copilot`).
+ * OAuth adapters use the core login lifecycle (including GitHub Copilot's
+ * OAuth device flow). Mistral Vibe can also import MISTRAL_API_KEY and
+ * GitHub Copilot can import a GitHub token from the native parent process.
  * Every added account joins the provider's multi-account usage ranking. This
  * webview never accepts a secret.
  */
@@ -74,11 +73,6 @@ export default function AddAccountForm({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (provider.id === COPILOT_PROVIDER_ID) {
-      // The device-flow code is shown on a terminal, never in this window.
-      await add('api-key')
-      return
-    }
     await add(provider.authKinds.includes('oauth') ? 'oauth' : undefined)
   }
 
@@ -174,6 +168,45 @@ export default function AddAccountForm({
           </ol>
         </div>
       )}
+      {provider.id === COPILOT_PROVIDER_ID && (
+        <div className="mt-6">
+          <h3 className="text-[13px] font-semibold">Import GitHub token</h3>
+          <ol
+            className="mt-3 list-decimal space-y-4 pl-5 text-[13px]"
+            start={flow.steps.length + 2}
+          >
+            <li className="text-ink-muted">
+              Start or restart this application with{' '}
+              {COPILOT_TOKEN_ENV.map((envName, index) => (
+                <Fragment key={envName}>
+                  {index > 0 &&
+                    (index === COPILOT_TOKEN_ENV.length - 1 ? ' or ' : ', ')}
+                  <code className="font-mono">{envName}</code>
+                </Fragment>
+              ))}{' '}
+              set to that account&apos;s GitHub token in the native parent
+              process (the first one set is used). Restart again with a
+              different token before importing another account.
+            </li>
+            <li>
+              <Button
+                disabled={disabled}
+                variant="secondary"
+                onClick={() => {
+                  void add('api-key')
+                }}
+              >
+                Import GitHub token for {provider.displayName}
+              </Button>
+              <p id={importExplanationId} className="mt-1.5 text-ink-muted">
+                The token is copied into CredentialStore and used only for this
+                account&apos;s launches and live Copilot quota. It is never
+                typed into or returned to this window.
+              </p>
+            </li>
+          </ol>
+        </div>
+      )}
       {validation !== null && (
         <p id={errorId} className="mt-3 text-[13px] text-danger" role="alert">
           {validation}
@@ -221,30 +254,18 @@ function addFlow(provider: ProviderDescriptor): {
   }
   if (provider.id === COPILOT_PROVIDER_ID) {
     return {
-      heading: `Add a ${provider.displayName} account`,
+      heading: `Sign in to ${provider.displayName}`,
       steps: [
         <>
-          Start or restart this application with{' '}
-          {COPILOT_TOKEN_ENV.map((name, index) => (
-            <Fragment key={name}>
-              {index > 0 &&
-                (index === COPILOT_TOKEN_ENV.length - 1 ? ' or ' : ', ')}
-              <code className="font-mono">{name}</code>
-            </Fragment>
-          ))}{' '}
-          set to that account&apos;s GitHub token in the native parent process
-          (the first one set is used). Restart again with a different token
-          before importing another account.
-        </>,
-        <>
-          Prefer the OAuth device flow? Run{' '}
-          <code className="font-mono">mars account add copilot</code> in a
-          terminal, which shows the verification code there.
+          Clicking Sign in opens{' '}
+          <code className="font-mono">github.com/login/device</code> in your
+          browser and displays a one-time verification code right here. Enter
+          that code in GitHub to finish signing in.
         </>,
       ],
-      submitLabel: `Import GitHub token for ${provider.displayName}`,
+      submitLabel: `Sign in to ${provider.displayName}`,
       submitHint:
-        'The token is copied into CredentialStore and used only for this account’s launches and live Copilot quota. It is never typed into or returned to this window.',
+        'Registered accounts are ranked by live Copilot quota and reset timing. This window never takes a password or token.',
     }
   }
   if (provider.id === 'vibe-cli') {

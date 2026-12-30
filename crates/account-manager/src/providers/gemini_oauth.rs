@@ -406,6 +406,7 @@ where
         if !handoff.publish(ActiveLoginAuthorization {
             public: LoginAuthorization {
                 authorization_url: url.to_string(),
+                user_code: None,
                 expires_at_unix_ms,
             },
             valid_until: deadline.into_std(),

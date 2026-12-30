@@ -616,7 +616,7 @@ fn production_login_port_supports_antigravity_vibe_and_claude_browser_modes() {
 }
 
 #[test]
-fn production_login_port_starts_cursor_and_leaves_github_copilot_unimplemented() {
+fn production_login_port_starts_cursor_and_github_copilot() {
     fn fake_cursor_login(home: &std::path::Path) -> std::io::Result<i32> {
         use std::io::Write;
 
@@ -660,6 +660,101 @@ fn production_login_port_starts_cursor_and_leaves_github_copilot_unimplemented()
         StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
         runtime.handle().clone(),
     );
+    let copilot =
+        coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter::with_home(
+            dir.path().join("copilot-home"),
+        )
+        .with_data_dir(&data)
+        .with_credential_store_factory(Arc::new(|| {
+            #[derive(Default)]
+            struct InMemoryStore(
+                std::sync::Mutex<
+                    std::collections::HashMap<
+                        coding_agent_manager_lib::storage::SecretRef,
+                        Vec<u8>,
+                    >,
+                >,
+            );
+            impl coding_agent_manager_lib::storage::CredentialStore for InMemoryStore {
+                fn id(&self) -> &'static str {
+                    "protocol-test-memory"
+                }
+                fn is_available(&self) -> bool {
+                    true
+                }
+                fn put(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                    secret: &coding_agent_manager_lib::storage::Secret,
+                ) -> coding_agent_manager_lib::error::Result<()> {
+                    self.0
+                        .lock()
+                        .expect("lock")
+                        .insert(key.clone(), secret.expose().to_vec());
+                    Ok(())
+                }
+                fn get(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                ) -> coding_agent_manager_lib::error::Result<
+                    Option<coding_agent_manager_lib::storage::Secret>,
+                > {
+                    Ok(self
+                        .0
+                        .lock()
+                        .expect("lock")
+                        .get(key)
+                        .map(|bytes| coding_agent_manager_lib::storage::Secret::new(bytes.clone())))
+                }
+                fn delete(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                ) -> coding_agent_manager_lib::error::Result<()> {
+                    self.0.lock().expect("lock").remove(key);
+                    Ok(())
+                }
+            }
+            static SHARED: std::sync::OnceLock<Arc<InMemoryStore>> = std::sync::OnceLock::new();
+            let shared = Arc::clone(SHARED.get_or_init(|| Arc::new(InMemoryStore::default())));
+            struct SharedRef(Arc<InMemoryStore>);
+            impl coding_agent_manager_lib::storage::CredentialStore for SharedRef {
+                fn id(&self) -> &'static str {
+                    self.0.id()
+                }
+                fn is_available(&self) -> bool {
+                    self.0.is_available()
+                }
+                fn put(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                    secret: &coding_agent_manager_lib::storage::Secret,
+                ) -> coding_agent_manager_lib::error::Result<()> {
+                    self.0.put(key, secret)
+                }
+                fn get(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                ) -> coding_agent_manager_lib::error::Result<
+                    Option<coding_agent_manager_lib::storage::Secret>,
+                > {
+                    self.0.get(key)
+                }
+                fn delete(
+                    &self,
+                    key: &coding_agent_manager_lib::storage::SecretRef,
+                ) -> coding_agent_manager_lib::error::Result<()> {
+                    self.0.delete(key)
+                }
+            }
+            Ok(Box::new(SharedRef(shared)))
+        }))
+        .with_device_flow_transport(Arc::new(|url, _fields| {
+            if url.ends_with("/login/device/code") {
+                Ok(br#"{"device_code":"FAKE-proto-dev","user_code":"PROT-2026","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#.to_vec())
+            } else {
+                Ok(br#"{"access_token":"FAKE-proto-copilot-token","token_type":"bearer"}"#.to_vec())
+            }
+        }));
     let ctx = AuthorityContext::new(registry).without_registry_fallback();
     let config = AuthorityServerConfig::new(ctx)
         .expect("config")
@@ -669,9 +764,28 @@ fn production_login_port_starts_cursor_and_leaves_github_copilot_unimplemented()
                 GeminiCliAdapter::default(),
                 ClaudeCodeAdapter::default(),
             )
-            .with_cursor_adapter(cursor),
+            .with_cursor_adapter(cursor)
+            .with_copilot_adapter(copilot),
         ));
     let provider_id = "github-copilot";
+    // Automatic mode (omitted browserMode) must fail closed before registry registration.
+    let auto_body = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": "login-auto",
+        "operation": "login.start",
+        "providerId": provider_id,
+        "accountId": "work",
+        "label": "Work",
+        "authKind": "oauth",
+        "idempotencyKey": "key-github-copilot-auto"
+    });
+    let refused_auto = dispatch_json(&config.context, &auto_body.to_string());
+    assert_eq!(refused_auto["error"]["code"], "unsupported-operation");
+    assert!(
+        config.context.registry.load().expect("metadata").is_empty(),
+        "automatic github-copilot start must not register a pending account"
+    );
+
     let body = serde_json::json!({
         "protocolVersion": PROTOCOL_VERSION,
         "requestId": "login",
@@ -680,18 +794,48 @@ fn production_login_port_starts_cursor_and_leaves_github_copilot_unimplemented()
         "accountId": "work",
         "label": "Work",
         "authKind": "oauth",
-        "idempotencyKey": format!("key-{provider_id}")
+        "idempotencyKey": format!("key-{provider_id}"),
+        "browserMode": "caller-managed"
     });
-    let response = dispatch_json(&config.context, &body.to_string());
+    let started_copilot = dispatch_json(&config.context, &body.to_string());
+    assert!(started_copilot["error"].is_null(), "{started_copilot}");
+    assert_eq!(started_copilot["result"]["state"], "waiting-for-user");
     assert_eq!(
-        response["error"]["code"], "unsupported-operation",
-        "{provider_id}"
+        started_copilot["result"]["binding"]["providerId"],
+        provider_id
     );
-    assert_eq!(
-        response["error"]["message"], "operation is not implemented",
-        "{provider_id}"
+    let copilot_status_body = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": "status-copilot",
+        "operation": "login.status",
+        "handle": started_copilot["result"]["handle"],
+        "binding": started_copilot["result"]["binding"]
+    });
+    let mut saw_user_code = false;
+    let mut copilot_ready = false;
+    for _ in 0..300 {
+        let status = dispatch_json(&config.context, &copilot_status_body.to_string());
+        assert!(status["error"].is_null(), "{status}");
+        if status["result"]["authorization"]["userCode"] == "PROT-2026" {
+            assert_eq!(
+                status["result"]["authorization"]["authorizationUrl"],
+                "https://github.com/login/device"
+            );
+            saw_user_code = true;
+        }
+        if status["result"]["state"] == "ready" {
+            copilot_ready = true;
+            break;
+        }
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        });
+    }
+    assert!(
+        saw_user_code,
+        "github-copilot must surface userCode over protocol"
     );
-    assert!(config.context.registry.load().expect("metadata").is_empty());
+    assert!(copilot_ready, "github-copilot login did not reach ready");
     assert!(!managed_home.exists());
 
     let body = serde_json::json!({
@@ -750,7 +894,14 @@ fn production_login_port_starts_cursor_and_leaves_github_copilot_unimplemented()
         .selected_binding("cursor")
         .expect("selection")
         .is_none());
-    assert_eq!(config.context.registry.load().expect("metadata").len(), 1);
+    let copilot_account = config
+        .context
+        .registry
+        .complete("github-copilot", "work")
+        .expect("complete copilot");
+    assert_eq!(copilot_account.state, StoredAccountState::Complete);
+    assert!(!copilot_account.is_selected);
+    assert_eq!(config.context.registry.load().expect("metadata").len(), 2);
     assert_eq!(
         std::fs::read(managed_home.join(".cursor/auth.json"))
             .expect("fake runner output")
@@ -1470,6 +1621,7 @@ impl LoginPort for HandoffLogin {
                 || LoginAuthorization {
                     authorization_url:
                         "https://accounts.google.com/o/oauth2/v2/auth?state=FAKE-protocol".into(),
+                    user_code: None,
                     expires_at_unix_ms: None,
                 },
             ),
@@ -1538,11 +1690,10 @@ fn production_port_refuses_caller_managed_mode_for_other_providers_before_regist
         .expect("config")
         .with_gemini_login(service, GeminiCliAdapter::default())
         .context;
-    for provider in ["vibe-cli", "github-copilot"] {
-        let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":provider,"accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":format!("other-mode-{provider}"),"browserMode":"caller-managed"});
-        let response = dispatch_json(&ctx, &body.to_string());
-        assert_eq!(response["error"]["code"], "unsupported-operation");
-    }
+    let provider = "vibe-cli";
+    let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":provider,"accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":format!("other-mode-{provider}"),"browserMode":"caller-managed"});
+    let response = dispatch_json(&ctx, &body.to_string());
+    assert_eq!(response["error"]["code"], "unsupported-operation");
     assert!(ctx.registry.load().expect("metadata").is_empty());
 }
 

@@ -774,7 +774,10 @@ fn antigravity_launch_selects_only_the_managed_home_and_keeps_ambient_environmen
     assert!(!spec.requires_credential());
     assert_eq!(
         spec.plain_environment(),
-        vec![("HOME".to_string(), home.as_os_str().to_os_string())]
+        vec![
+            ("HOME".to_string(), home.as_os_str().to_os_string()),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(), "1".into()),
+        ]
     );
     assert!(
         spec.environment_removals().is_empty(),

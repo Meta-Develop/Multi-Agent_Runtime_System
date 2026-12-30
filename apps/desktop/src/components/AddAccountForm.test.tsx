@@ -115,37 +115,47 @@ describe('AddAccountForm multi-account providers', () => {
     expect(screen.queryByText(/Import API key/)).toBeNull()
   })
 
-  it('imports a GitHub token from the parent process for GitHub Copilot and never runs OAuth in the window', async () => {
+  it('offers OAuth device sign-in as primary and parent-process token import as secondary for GitHub Copilot', async () => {
     const user = userEvent.setup()
     const onAdd = vi.fn().mockResolvedValue(true)
     render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
 
     expect(
-      screen.getByRole('heading', { name: 'Add a GitHub Copilot account' }),
+      screen.getByRole('heading', { name: 'Sign in to GitHub Copilot' }),
+    ).toBeVisible()
+    expect(screen.getByText('github.com/login/device')).toBeVisible()
+    expect(screen.getByText(/one-time verification code/)).toBeVisible()
+    expect(
+      screen.getByRole('heading', { name: 'Import GitHub token' }),
     ).toBeVisible()
     expect(screen.getByText('COPILOT_GITHUB_TOKEN')).toBeVisible()
     expect(screen.getByText('GH_TOKEN')).toBeVisible()
     expect(screen.getByText('GITHUB_TOKEN')).toBeVisible()
-    expect(screen.getByText('mars account add copilot')).toBeVisible()
     expect(screen.queryByText(/Import API key/)).toBeNull()
-    expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull()
     expect(screen.getByText('copilot login')).toBeVisible()
 
     await user.type(screen.getByLabelText('Nickname'), 'personal')
     await user.click(
       screen.getByRole('button', {
+        name: 'Sign in to GitHub Copilot',
+      }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('personal', 'oauth')
+
+    await user.type(screen.getByLabelText('Nickname'), 'work')
+    await user.click(
+      screen.getByRole('button', {
         name: 'Import GitHub token for GitHub Copilot',
       }),
     )
-    expect(onAdd).toHaveBeenCalledTimes(1)
-    expect(onAdd).toHaveBeenCalledWith('personal', 'api-key')
+    expect(onAdd).toHaveBeenLastCalledWith('work', 'api-key')
   })
 
-  it('submits the GitHub Copilot form with Enter as a token import', async () => {
+  it('submits the GitHub Copilot form with Enter as OAuth sign-in', async () => {
     const user = userEvent.setup()
     const onAdd = vi.fn().mockResolvedValue(true)
     render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
     await user.type(screen.getByLabelText('Nickname'), 'work{Enter}')
-    expect(onAdd).toHaveBeenCalledWith('work', 'api-key')
+    expect(onAdd).toHaveBeenCalledWith('work', 'oauth')
   })
 })

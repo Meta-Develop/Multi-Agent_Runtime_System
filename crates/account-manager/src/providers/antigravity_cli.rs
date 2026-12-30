@@ -56,6 +56,7 @@ const PROVIDER_ID: &str = "antigravity-cli";
 const AMBIENT_ACCOUNT_ID: &str = "antigravity-cli-on-disk";
 const TOKEN_FILE: &str = "antigravity-oauth-token-unified";
 const SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
+const FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 const MAX_USAGE_BYTES: usize = 256 * 1024;
 const MAX_MODELS_BYTES: usize = 512 * 1024;
 const MAX_MODELS_COUNT: usize = 512;
@@ -204,7 +205,14 @@ impl AntigravityCliAdapter {
                     )));
                 }
                 let mut command = Command::new(self.program());
-                command.arg("login").env("HOME", home).current_dir(home);
+                command
+                    .arg("login")
+                    .env("HOME", home)
+                    .env(FORCE_FILE_TOKEN_STORAGE_ENV, "1")
+                    .env_remove("XDG_CONFIG_HOME")
+                    .env_remove("XDG_DATA_HOME")
+                    .env_remove("XDG_STATE_HOME")
+                    .current_dir(home);
                 return crate::login::run_vendor_oauth_handoff(
                     command,
                     PROVIDER_ID,
@@ -334,6 +342,10 @@ impl AntigravityCliAdapter {
                 .arg("login")
                 .current_dir(self.resolved_working_directory()?)
                 .env("HOME", managed_home)
+                .env(FORCE_FILE_TOKEN_STORAGE_ENV, "1")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -631,8 +643,10 @@ fn run_agy_command(
         .env_remove("XDG_STATE_HOME")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
-        // Treat headless probes as SSH sessions so `agy` reads the isolated
-        // file-backed OAuth token store instead of probing a desktop keyring.
+        // Force `agy` onto the isolated file-backed OAuth token store instead
+        // of probing a desktop keyring (e.g., macOS Keychain). Keep
+        // `SSH_CONNECTION=1` for headless probe compatibility.
+        .env(FORCE_FILE_TOKEN_STORAGE_ENV, "1")
         .env("SSH_CONNECTION", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1292,12 +1306,14 @@ impl ProviderAdapter for AntigravityCliAdapter {
         let home = self.managed_home(account)?;
         let _operation = HomeOperationGuard::acquire(&home)?;
         gate_managed_home(&home, true)?;
-        // `HOME` is the isolation mechanism. `PATH`, `TMPDIR` and the rest of
-        // the inherited environment are deliberately left untouched; no other
-        // inherited variable is a verified Antigravity auth override.
+        // `HOME` is the isolation mechanism, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+        // keeps `agy` on the isolated file store instead of probing a desktop
+        // keyring (e.g., macOS Keychain). `PATH`, `TMPDIR` and the rest of the
+        // inherited environment are deliberately left untouched.
         Ok(LaunchSpec::new(self.program())
             .current_dir(self.resolved_working_directory()?)
-            .set_plain_env("HOME", home.as_os_str()))
+            .set_plain_env("HOME", home.as_os_str())
+            .set_plain_env(FORCE_FILE_TOKEN_STORAGE_ENV, "1"))
     }
 
     fn managed_account_plan(&self) -> Option<ManagedAccountPlan> {
@@ -1632,5 +1648,111 @@ mod tests {
                 .expect("valid recovery");
             assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_login_and_run_agy_command_force_file_token_storage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_home = dir.path().join("user");
+        let data = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        let managed_home = dir.path().join("managed");
+        for path in [&user_home, &workspace, &managed_home] {
+            fs::create_dir_all(path).expect("mkdir");
+        }
+        let log_path = dir.path().join("env.log");
+        let script_path = dir.path().join("fake-agy");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"${{XDG_CONFIG_HOME:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{XDG_STATE_HOME:-unset}}\" \"$*\" > '{}'\nprintf '{{\"status\":\"SUCCESS\",\"groups\":[]}}\\n'\n",
+                log_path.display()
+            ),
+        )
+        .expect("write script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let adapter = AntigravityCliAdapter::with_home(&user_home)
+            .with_data_dir(&data)
+            .with_working_directory(&workspace)
+            .with_program(&script_path);
+        adapter.run_login(&managed_home).expect("run_login");
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("login log"),
+            format!("{}|1|unset|unset|unset|login", managed_home.display())
+        );
+
+        let output = run_agy_command(
+            &script_path,
+            &managed_home,
+            &["usage", "--json"],
+            MAX_USAGE_BYTES,
+            Duration::from_secs(2),
+        )
+        .expect("run_agy_command");
+        assert!(!output.is_empty());
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("usage log"),
+            format!(
+                "{}|1|unset|unset|unset|usage --json",
+                managed_home.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_pending_oauth_login_handoff_forces_file_token_storage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let managed_home = dir.path().join("managed");
+        fs::create_dir_all(&managed_home).expect("mkdir");
+        let log_path = dir.path().join("handoff-env.log");
+        let script_path = dir.path().join("fake-agy-handoff");
+        let auth_url = format!(
+            "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge={}&code_challenge_method=S256&prompt=consent&redirect_uri=http%3A%2F%2Flocalhost%3A53827%2Fauth%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=fixture-state",
+            "D".repeat(43)
+        );
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"${{XDG_CONFIG_HOME:-unset}}\" \"${{XDG_DATA_HOME:-unset}}\" \"${{XDG_STATE_HOME:-unset}}\" \"$*\" > '{}'\nprintf '%s\\n' '{}'\n",
+                log_path.display(),
+                auth_url
+            ),
+        )
+        .expect("write script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let adapter = AntigravityCliAdapter::default()
+            .with_data_dir(&data)
+            .with_program(&script_path);
+        let (published_tx, mut published_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handoff = crate::login::LoginUrlHandoff::new(move |authorization| {
+            published_tx
+                .send(authorization.map(|value| value.public.authorization_url))
+                .is_ok()
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let result = adapter
+            .run_pending_oauth_login(
+                &managed_home,
+                PendingOAuthHomePlan::NeedsInteractiveOAuth,
+                cancel_rx,
+                Some(handoff),
+            )
+            .await;
+        assert!(result.is_ok(), "expected handoff login to succeed");
+
+        assert_eq!(published_rx.recv().await, Some(Some(auth_url)));
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("handoff env log"),
+            format!("{}|1|unset|unset|unset|login", managed_home.display())
+        );
     }
 }

@@ -23,6 +23,7 @@ use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::codex_cli::CodexCliAdapter;
 use crate::providers::cursor::CursorAdapter;
 use crate::providers::gemini_cli::GeminiCliAdapter;
+use crate::providers::github_copilot::GithubCopilotAdapter;
 use crate::providers::grok_cli::GrokCliAdapter;
 use crate::providers::vibe_cli::VibeCliAdapter;
 
@@ -151,6 +152,7 @@ pub struct GeminiLoginPort {
     cursor: CursorAdapter,
     antigravity: AntigravityCliAdapter,
     vibe: VibeCliAdapter,
+    copilot: GithubCopilotAdapter,
 }
 
 impl GeminiLoginPort {
@@ -167,6 +169,7 @@ impl GeminiLoginPort {
             cursor: CursorAdapter::default(),
             antigravity: AntigravityCliAdapter::default(),
             vibe: VibeCliAdapter::default(),
+            copilot: GithubCopilotAdapter::default(),
         }
     }
 
@@ -185,6 +188,12 @@ impl GeminiLoginPort {
     /// Use an explicitly configured Vibe CLI adapter for managed login.
     pub fn with_vibe_adapter(mut self, vibe: VibeCliAdapter) -> Self {
         self.vibe = vibe;
+        self
+    }
+
+    /// Use an explicitly configured GitHub Copilot adapter for managed login.
+    pub fn with_copilot_adapter(mut self, copilot: GithubCopilotAdapter) -> Self {
+        self.copilot = copilot;
         self
     }
 }
@@ -228,6 +237,11 @@ impl LoginPort for GeminiLoginPort {
                 &self.antigravity,
                 browser_mode,
             ),
+            "github-copilot" => self.service.start_pending_oauth_with_browser_mode(
+                request,
+                &self.copilot,
+                browser_mode,
+            ),
             _ => Err(crate::error::Error::NotImplemented(
                 "caller-managed browser login",
             )),
@@ -258,7 +272,7 @@ impl LoginPort for GeminiLoginPort {
             "cursor" => self.service.start_pending_oauth(request, &self.cursor),
             "antigravity-cli" => self.service.start_pending_oauth(request, &self.antigravity),
             "vibe-cli" => self.service.start_pending_oauth(request, &self.vibe),
-            // github-copilot is allow-listed; PendingOAuthLogin is not implemented.
+            "github-copilot" => self.service.start_pending_oauth(request, &self.copilot),
             _ => Err(Error::NotImplemented("login.start")),
         }
     }
