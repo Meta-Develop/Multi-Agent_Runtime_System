@@ -327,13 +327,13 @@ authenticated state integrity, and crash-safe quarantine recovery:
     applicable) via `min(...)` with explicit `--max-concurrent-children`, plan
     `concurrency.*`, `--provider-inflight-limit` (unbounded by default unless
     explicitly configured), and `--quota-config` bounds. A shared run-wide
-    Worker dispatch gate bounds total concurrent Workers — including direct
-    top-level Workers and nested isolated Workers across concurrent
-    coordinators — within the run's resolved concurrency bound / measured Linux
-    containment slot bound (noting that containment slots remain shared with
-    other concurrent runs by the same user). During execution, budget-pressure
+    dispatch gate bounds ALL concurrent provider processes launched by the run
+    — coordinators, continuations, direct and nested Workers, and auditors —
+    within the run's resolved concurrency bound / measured Linux containment
+    slot bound (noting that containment slots remain shared with other
+    concurrent runs by the same user). During execution, budget-pressure
     dynamic fan-out reduction narrows active concurrency (including the shared
-    Worker dispatch gate limit) as remaining budget tightens, and the
+    run-wide dispatch gate limit) as remaining budget tightens, and the
     swarm-health circuit breaker halts new admissions on failure/retry spikes
     while draining active children.
 - **Verification scope vs. measured Criterion baselines:**

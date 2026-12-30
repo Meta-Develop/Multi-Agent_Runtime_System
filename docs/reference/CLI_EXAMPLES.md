@@ -1788,15 +1788,15 @@ fails closed to `host_fallback_children` (default one child), so hosts where
 RAM, FD, and disk cannot all be measured require explicit host capacity inputs
 or `--host-fallback-children` to exceed 1. Zero inputs are rejected before
 dispatch.
-A run-wide Worker dispatch gate bounds total concurrent Workers across the run
-— including direct top-level Workers and nested isolated Workers across
-concurrent coordinators — within the run's resolved concurrency bound
-(including the measured Linux containment slot bound when applicable) and
-narrows dynamically under budget-pressure fan-out reduction; note that Linux
-containment slots remain shared with other concurrent runs by the same user. At
-width one, isolated nested Workers run in authored order through settlement.
-Observed budget exhaustion records typed admission refusals for queued
-Workers without another provider invocation.
+A shared run-wide dispatch gate bounds ALL concurrent provider processes
+launched by the run — coordinators, continuations, direct and nested Workers,
+and auditors — within the run's resolved concurrency bound (including the
+measured Linux containment slot bound when applicable) and narrows dynamically
+under budget-pressure fan-out reduction; note that Linux containment slots
+remain shared with other concurrent runs by the same user. At width one,
+isolated nested Workers run in authored order through settlement. Observed
+budget exhaustion records typed admission refusals for queued provider turns
+without another provider invocation.
 `max_child_assignments` separately bounds plan fan-out; it is not the concurrency
 limit.
 

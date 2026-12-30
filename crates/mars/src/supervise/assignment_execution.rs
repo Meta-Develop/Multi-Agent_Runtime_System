@@ -1624,42 +1624,43 @@ fn dispatch_isolated_parent_workers_inner(
                     )));
                     continue;
                 }
-                // Acquire a run-wide Worker dispatch permit before spawning so total
-                // active Workers across all concurrent coordinators stay within the
-                // run's resolved concurrency / Linux containment slot bound.
-                // Coordinators hold zero permits while waiting; the spawned Worker
-                // owns the permit and drops it on completion, error, or panic.
+                // Acquire a run-wide dispatch permit before spawning so total
+                // active provider processes across coordinators, Workers, and
+                // auditors stay within the run's resolved concurrency / Linux
+                // containment slot bound. Coordinators hold zero permits while
+                // waiting; the spawned Worker owns the permit and drops it on
+                // completion, error, or panic.
                 let worker_dispatch_permit = match run_worker_gate {
                     Some(gate) => match gate.acquire_while(&group_cancellation, || {
                         context.budget_ledger.dispatch_stopped()
                     }) {
                         Ok(permit) => Some(permit),
+                        Err(RunWorkerDispatchAcquireError::Stopped) => {
+                            let mut child = AssignmentExecutionOutcome {
+                                gate_tracker: Some(GateCorrectionTracker::new(
+                                    plan.max_gate_corrections,
+                                )),
+                                ..Default::default()
+                            };
+                            let result = refuse_stopped_isolated_worker(
+                                context,
+                                parent_preflight,
+                                subject,
+                                &mut child,
+                            )
+                            .and_then(|()| {
+                                Err(anyhow!(
+                                    "isolated Worker budget admission refused before dispatch"
+                                ))
+                            });
+                            results.push((result, child));
+                            continue;
+                        }
                         Err(RunWorkerDispatchAcquireError::Cancelled) => {
-                            if context.budget_ledger.dispatch_stopped() {
-                                let mut child = AssignmentExecutionOutcome {
-                                    gate_tracker: Some(GateCorrectionTracker::new(
-                                        plan.max_gate_corrections,
-                                    )),
-                                    ..Default::default()
-                                };
-                                let result = refuse_stopped_isolated_worker(
-                                    context,
-                                    parent_preflight,
-                                    subject,
-                                    &mut child,
-                                )
-                                .and_then(|()| {
-                                    Err(anyhow!(
-                                        "isolated Worker budget admission refused before dispatch"
-                                    ))
-                                });
-                                results.push((result, child));
-                            } else {
-                                results.push((
-                                    Err(anyhow!("isolated Worker cancelled before dispatch")),
-                                    AssignmentExecutionOutcome::default(),
-                                ));
-                            }
+                            results.push((
+                                Err(anyhow!("isolated Worker cancelled before dispatch")),
+                                AssignmentExecutionOutcome::default(),
+                            ));
                             continue;
                         }
                     },
@@ -3113,6 +3114,9 @@ struct PreparedChildAttempt<'a> {
     launch_runtime: SupervisorRuntime,
     budget_reservation: DispatchBudgetReservation<'a>,
     pre_action_review_context: Option<ReviewContext>,
+    // Declared after `budget_reservation` so struct drop order always releases
+    // the live budget reservation before releasing the run-wide dispatch permit.
+    dispatch_permit: Option<RunWorkerDispatchPermit>,
 }
 
 fn bind_codex_assignment_native_delegation(
@@ -4524,6 +4528,40 @@ fn prepare_child_attempt_with_purpose<'a>(
             }
         };
     }
+    // Acquire the run-wide dispatch permit strictly BEFORE budget reservation so
+    // no task waits on a permit while holding a live budget reservation.
+    // Isolated nested Workers already acquired their permit before spawning in
+    // `dispatch_isolated_parent_workers_inner` and must not acquire a second one.
+    let acquires_dispatch_permit = !matches!(purpose, ChildAttemptPurpose::IsolatedWorker { .. });
+    let dispatch_cancellation = preflight.managed_process_cancellation().cancellation();
+    let dispatch_permit = if acquires_dispatch_permit {
+        match budget_policy.worker_dispatch_gate.as_ref() {
+            Some(gate) => match gate
+                .acquire_while(dispatch_cancellation, || budget_ledger.dispatch_stopped())
+            {
+                Ok(permit) => Some(permit),
+                Err(RunWorkerDispatchAcquireError::Stopped) => {
+                    // Fall through to `reserve_dispatch_budget_cancellable` so it
+                    // records the typed budget refusal without launching.
+                    None
+                }
+                Err(RunWorkerDispatchAcquireError::Cancelled) => {
+                    drop(incoming_output_root);
+                    drop(capture_output_root);
+                    with_supervisor_artifacts(artifacts, |writer, _| {
+                        discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
+                    })?;
+                    bail!(
+                        "assignment '{}' cancelled before acquiring run-wide dispatch permit",
+                        assignment.id
+                    );
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     let budget_admission = reserve_dispatch_budget_cancellable(
         &budget_plan,
         budget_config,
@@ -4588,6 +4626,21 @@ fn prepare_child_attempt_with_purpose<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     };
+    if acquires_dispatch_permit
+        && budget_policy.worker_dispatch_gate.is_some()
+        && dispatch_permit.is_none()
+    {
+        drop(budget_reservation);
+        drop(incoming_output_root);
+        drop(capture_output_root);
+        with_supervisor_artifacts(artifacts, |writer, _| {
+            discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
+        })?;
+        bail!(
+            "assignment '{}' cannot launch without an active run-wide dispatch permit",
+            assignment.id
+        );
+    }
     if continuation_policy.is_none() {
         if let Some(event) = budget_policy
             .selector_decisions
@@ -4785,6 +4838,7 @@ fn prepare_child_attempt_with_purpose<'a>(
             launch_runtime,
             budget_reservation,
             pre_action_review_context,
+            dispatch_permit,
         },
     )))
 }
@@ -5760,6 +5814,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     let cancellation = preflight.managed_process_cancellation.cancellation();
     let assignment = &preflight.assignment;
     let worktree = &preflight.worktree;
+    // Bind `dispatch_permit` before `budget_reservation` so reverse local drop
+    // order always settles/releases the budget reservation before the permit.
+    let dispatch_permit = prepared.dispatch_permit;
     let attempt_artifacts = prepared.attempt_artifacts;
     let corrective_retry_used = prepared.corrective_retry_used;
     let mut command = prepared.command;
@@ -6294,6 +6351,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     );
     let budget_binding_persistence =
         persist_live_budget_binding(artifacts, &budget_reservation, true);
+    // Release the run-wide dispatch permit as soon as this single provider
+    // process turn has completed and settled its live budget reservation.
+    drop(dispatch_permit);
     if usage_settlement
         .as_ref()
         .is_some_and(|result| result.is_ok())
@@ -6909,6 +6969,12 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
     mut prepared: Box<PreparedChildAttempt<'budget>>,
     endpoint: WorkerInboxEndpoint<'turn>,
 ) -> Result<Box<AttachedParentCapture<'budget, 'turn>>> {
+    // Take the initial parent turn's run-wide dispatch permit immediately so
+    // `prepared` (retained inside `AttachedParentCapture` across nested
+    // Workers) can never hold a permit while waiting for subordinate Workers.
+    // Declared before `abandon_unstarted_attached_parent` consumes `prepared`
+    // so budget reservation always drops before the permit.
+    let dispatch_permit = prepared.dispatch_permit.take();
     if let Err(error) = require_attached_parent_dispatch(context, preflight, &prepared) {
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
@@ -7243,6 +7309,9 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
             None
         }
     };
+    // Release the initial coordinator parent-turn permit before returning the
+    // capture, guaranteeing zero held permits before nested Worker dispatch.
+    drop(dispatch_permit);
     Ok(Box::new(AttachedParentCapture {
         prepared,
         endpoint: shutdown,
@@ -9043,6 +9112,9 @@ struct PreparedParentAuditor<'a> {
     launch_runtime: SupervisorRuntime,
     scope_workspace: tempfile::TempDir,
     selection_guard: Option<crate::selection::routing_policy::RoutingPolicyGuard>,
+    // Declared after `auditor_budget_reservation` so struct drop order always
+    // releases the live budget reservation before releasing the dispatch permit.
+    dispatch_permit: Option<RunWorkerDispatchPermit>,
 }
 
 struct ParentAuditorLensExecution<'a> {
@@ -9723,6 +9795,38 @@ fn prepare_parent_auditor<'a>(
         "before_review_admission",
         &assignment.id,
     );
+    // Acquire the run-wide dispatch permit strictly BEFORE budget reservation
+    // so no auditor waits on a permit while holding a live budget reservation.
+    let auditor_cancellation = preflight.managed_process_cancellation().cancellation();
+    let auditor_dispatch_permit = match budget_policy.worker_dispatch_gate.as_ref() {
+        Some(gate) => {
+            match gate.acquire_while(auditor_cancellation, || budget_ledger.dispatch_stopped()) {
+                Ok(permit) => Some(permit),
+                Err(RunWorkerDispatchAcquireError::Stopped) => {
+                    // Fall through to `reserve_dispatch_budget_cancellable` so it
+                    // records the typed budget refusal and returns `GateComplete`
+                    // without launching.
+                    None
+                }
+                Err(RunWorkerDispatchAcquireError::Cancelled) => {
+                    drop(auditor_incoming_root);
+                    drop(auditor_capture_root);
+                    with_supervisor_artifacts(artifacts, |writer, _| {
+                        discard_invocation_scratches(
+                            writer,
+                            &auditor_incoming_scratch,
+                            &auditor_capture_scratch,
+                        )
+                    })?;
+                    bail!(
+                    "parent review auditor '{}' cancelled before acquiring run-wide dispatch permit",
+                    auditor_id
+                );
+                }
+            }
+        }
+        None => None,
+    };
     let auditor_budget_reservation = match reserve_dispatch_budget_cancellable(
         plan,
         budget_config,
@@ -9778,6 +9882,22 @@ fn prepare_parent_auditor<'a>(
             return Ok(ParentAuditorPreparation::GateComplete { verdict });
         }
     };
+    if budget_policy.worker_dispatch_gate.is_some() && auditor_dispatch_permit.is_none() {
+        drop(auditor_budget_reservation);
+        drop(auditor_incoming_root);
+        drop(auditor_capture_root);
+        with_supervisor_artifacts(artifacts, |writer, _| {
+            discard_invocation_scratches(
+                writer,
+                &auditor_incoming_scratch,
+                &auditor_capture_scratch,
+            )
+        })?;
+        bail!(
+            "parent review auditor '{}' cannot launch without an active run-wide dispatch permit",
+            auditor_id
+        );
+    }
     let grant = admit_parent_auditor_process_intent(
         options.run_id.as_str(),
         auditor_id.as_str(),
@@ -9806,6 +9926,7 @@ fn prepare_parent_auditor<'a>(
             auditor_budget_reservation,
             launch_runtime,
             scope_workspace,
+            dispatch_permit: auditor_dispatch_permit,
         },
     )))
 }
@@ -9920,7 +10041,10 @@ fn dispatch_and_collect_parent_auditor(
     prepared: Box<PreparedParentAuditor<'_>>,
     frame: &mut ParentAuditorDispatchFrame<'_>,
 ) -> Result<ParentAuditorCollection> {
-    let prepared = *prepared;
+    let mut prepared = *prepared;
+    // Take `dispatch_permit` before binding `auditor_budget_reservation` so
+    // reverse local drop order always releases the reservation before the permit.
+    let dispatch_permit = prepared.dispatch_permit.take();
     let journal_parent_id = frame.journal_parent_id;
     let auditor_attempt = frame.auditor_attempt;
     let review_cost_binding = &mut frame.review_cost_binding;
@@ -9949,6 +10073,7 @@ fn dispatch_and_collect_parent_auditor(
         mut auditor_budget_reservation,
         launch_runtime,
         scope_workspace: _scope_workspace,
+        dispatch_permit: _,
     } = prepared;
     record_shared_orchestration_event(
         artifacts,
@@ -10124,6 +10249,9 @@ fn dispatch_and_collect_parent_auditor(
         auditor_budget_reservation.reservation.id,
         native_outcome_cost_microunits(&auditor_run),
     );
+    // Release the run-wide dispatch permit as soon as this single auditor turn
+    // has completed and settled its live budget reservation.
+    drop(dispatch_permit);
     let usage_settlement = usage_settlement?;
     completion_checkpoint?;
     pricing_charge?;
@@ -11632,41 +11760,6 @@ fn execute_supervisor_assignment_inner(
                     )?;
                     outcome.selection_decisions.extend(decisions);
                 }
-                // Direct top-level Workers share the run-wide Worker dispatch gate
-                // with nested Workers so combined active Workers never exceed the
-                // run's resolved concurrency bound. Coordinators never hold this permit.
-                let direct_worker_dispatch_permit = if !managed_parent_cycle
-                    && assignment.role == AgentRole::Worker
-                {
-                    match active_budget_policy.worker_dispatch_gate.as_ref() {
-                        Some(gate) => match gate.acquire_while(
-                            preflight.managed_process_cancellation().cancellation(),
-                            || context.budget_ledger.dispatch_stopped(),
-                        ) {
-                            Ok(permit) => Some(permit),
-                            Err(RunWorkerDispatchAcquireError::Cancelled)
-                                if context.budget_ledger.dispatch_stopped()
-                                    && !preflight
-                                        .managed_process_cancellation()
-                                        .cancellation()
-                                        .is_cancelled() =>
-                            {
-                                // Fall through to `prepare_child_attempt` so it records the
-                                // typed budget refusal and returns `Complete` without launching.
-                                None
-                            }
-                            Err(RunWorkerDispatchAcquireError::Cancelled) => {
-                                bail!(
-                                    "direct Worker '{}' cancelled before acquiring run-wide worker dispatch permit",
-                                    assignment.id
-                                );
-                            }
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                };
                 let prepared = match if managed_parent_cycle {
                     prepare_managed_parent_initial_attempt(
                         context,
@@ -11700,16 +11793,6 @@ fn execute_supervisor_assignment_inner(
                     AssignmentExecutionDisposition::Continue(prepared) => prepared,
                     AssignmentExecutionDisposition::Complete => return Ok(()),
                 };
-                if !managed_parent_cycle
-                    && assignment.role == AgentRole::Worker
-                    && active_budget_policy.worker_dispatch_gate.is_some()
-                    && direct_worker_dispatch_permit.is_none()
-                {
-                    bail!(
-                        "direct Worker '{}' cannot launch without an active run-wide worker dispatch permit",
-                        assignment.id
-                    );
-                }
                 let attempted_launch_model_provenance = prepared.model_provenance.clone();
                 let attempt_settlement = (
                     prepared.budget_reservation.ledger,
@@ -11744,16 +11827,14 @@ fn execute_supervisor_assignment_inner(
                     }
                     dispatched
                 } else {
-                    let result = dispatch_and_collect_child_attempt(
+                    dispatch_and_collect_child_attempt(
                         context,
                         outcome,
                         &preflight,
                         journal_parent_id,
                         attempt,
                         prepared,
-                    );
-                    drop(direct_worker_dispatch_permit);
-                    result
+                    )
                 } {
                     Ok(collected) => collected,
                     Err(error) => {
@@ -26848,6 +26929,1217 @@ mod mechanically_failed_leaf_review_gate_tests {
                     .message
                     .contains("omitted required review auditor report")
         }));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod run_dispatch_gate_production_wiring_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Condvar;
+
+    fn test_frozen_routing_policy(
+        max_workers: usize,
+    ) -> Result<crate::selection::routing_policy::FrozenRoutingPolicy> {
+        let mut policy: crate::selection::routing_policy::LoadedRoutingPolicy =
+            serde_json::from_str(include_str!("../selection/data/routing-policy.json"))?;
+        policy.tree.max_workers = Some(max_workers);
+        policy.tree.max_workers_per_coordinator = Some(max_workers);
+        policy.tree.max_depth = Some(3);
+        policy.validate()?;
+        Ok(crate::selection::routing_policy::FrozenRoutingPolicy {
+            sha256: crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&policy)?),
+            policy,
+            source: "run-dispatch-gate-production-wiring-test".to_string(),
+        })
+    }
+
+    fn coordinator_assignment(
+        id: &str,
+        paths: Vec<PathBuf>,
+        workers: Vec<WorkerAssignment>,
+    ) -> OrchestratorAssignment {
+        OrchestratorAssignment {
+            assignment_shape: None,
+            id: id.to_string(),
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: None,
+            selection_source: None,
+            assigned_paths: paths,
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some(format!("Coordinate {id}")),
+            worker_assignments: workers,
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }
+    }
+
+    fn test_unused_external_runner(
+        _command: &ExternalAgentCommand,
+        _cancellation: &ProcessCancellation,
+        _review: Option<ExternalPreActionReviewRuntime<'_>>,
+    ) -> ExternalAgentRun {
+        panic!("shared run dispatch gate test fixture must not invoke an external provider")
+    }
+
+    fn terminal_worker_assignment(id: &str, path: &str) -> WorkerAssignment {
+        WorkerAssignment {
+            id: id.to_string(),
+            role: AgentRole::Worker,
+            role_category: Some(RoleCategory::NonDelegatingTerminalWorker),
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from(path)],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some(format!("Execute {id}")),
+            environment_requirements: Vec::new(),
+            report_path: None,
+        }
+    }
+
+    fn accepted_child_report(assignment: &OrchestratorAssignment) -> OrchestratorReviewReport {
+        OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
+            id: assignment.id.clone(),
+            role: assignment.role,
+            assigned_paths: assignment.assigned_paths.clone(),
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            claim_token: None,
+            semantic_intent_token: None,
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            files_changed: Vec::new(),
+            validation_results: Vec::new(),
+            findings: Vec::new(),
+            field_guide_entries: Vec::new(),
+            worker_reports: Vec::new(),
+            audit_reports: Vec::new(),
+            review_lens_aggregate: None,
+            decomposition_completions: Vec::new(),
+            licensed_breakage_review: None,
+            generated_follow_up_tasks: Vec::new(),
+            gate_denials: Vec::new(),
+            gate_correction_outcomes: Vec::new(),
+            accepted: true,
+            rejected: false,
+            status: ReviewStatus::Succeeded,
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        }
+    }
+
+    fn commit_files(repo: &Path, files: &[&str]) -> Result<()> {
+        let git = crate::git_repository::open(repo)?;
+        git.config()?.set_str("user.name", "Fixture Owner")?;
+        git.config()?
+            .set_str("user.email", "fixture@example.invalid")?;
+        let mut index = git.index()?;
+        for relative in files {
+            let full = repo.join(relative);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&full, format!("fixture {relative}\n"))?;
+            index.add_path(Path::new(relative))?;
+        }
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = git.find_tree(tree_id)?;
+        let signature = git2::Signature::now("Fixture Owner", "fixture@example.invalid")?;
+        let parent = git.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let parents = parent.iter().collect::<Vec<_>>();
+        git.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "fixture baseline",
+            &tree,
+            &parents,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_run_dispatch_gate_bounds_production_coordinators_isolated_workers_and_auditors(
+    ) -> Result<()> {
+        const BOUND: usize = 4;
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo, "main")?;
+        commit_files(
+            &repo,
+            &[
+                "src/a1.rs",
+                "src/a2.rs",
+                "src/a3.rs",
+                "src/a4.rs",
+                "src/b.rs",
+                "src/c.rs",
+                "src/d.rs",
+            ],
+        )?;
+
+        let isolated_workers = vec![
+            terminal_worker_assignment("iso-w1", "src/a1.rs"),
+            terminal_worker_assignment("iso-w2", "src/a2.rs"),
+            terminal_worker_assignment("iso-w3", "src/a3.rs"),
+            terminal_worker_assignment("iso-w4", "src/a4.rs"),
+        ];
+        let coord_a = coordinator_assignment(
+            "coord-a",
+            vec![
+                PathBuf::from("src/a1.rs"),
+                PathBuf::from("src/a2.rs"),
+                PathBuf::from("src/a3.rs"),
+                PathBuf::from("src/a4.rs"),
+            ],
+            isolated_workers.clone(),
+        );
+        let coord_b = coordinator_assignment("coord-b", vec![PathBuf::from("src/b.rs")], vec![]);
+        let coord_c = coordinator_assignment("coord-c", vec![PathBuf::from("src/c.rs")], vec![]);
+        let coord_d = coordinator_assignment("coord-d", vec![PathBuf::from("src/d.rs")], vec![]);
+
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "shared run dispatch gate production wiring test".to_string(),
+            task_file: None,
+            max_depth: 3,
+            max_child_assignments: 4,
+            max_child_retries: 0,
+            max_gate_corrections: 0,
+            child_timeout_seconds: 10,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: default_supervisor_review_lenses(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![
+                coord_a.clone(),
+                coord_b.clone(),
+                coord_c.clone(),
+                coord_d.clone(),
+            ],
+        };
+        let assignment_schedule = plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(idx, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: idx,
+            })
+            .collect::<Vec<_>>();
+
+        let run_id = RunId::new("shared-dispatch-gate-wiring")?;
+        let mut artifact_writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "shared-dispatch-gate-wiring",
+        )?;
+        let run_dir = artifact_writer.run_dir().to_path_buf();
+        let dirs = RunDirs::for_writer(&artifact_writer);
+        fs::create_dir_all(&dirs.schemas)?;
+        let schema_path = dirs.schemas.join("orchestrator-review-report.schema.json");
+        let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
+        let auditor_schema_path = dirs.schemas.join("auditor-report.schema.json");
+        fs::write(&schema_path, "{\"type\":\"object\"}\n")?;
+        fs::write(&worker_schema_path, "{\"type\":\"object\"}\n")?;
+        fs::write(&auditor_schema_path, "{\"type\":\"object\"}\n")?;
+
+        let manager = WorktreeManager::new(&repo);
+        let sync_store = SyncStore::open(&repo)?;
+        let semantic_store = SemanticIntentStore::open(&repo)?;
+        let field_guide = SupervisorFieldGuidePrompt::empty()?;
+        let budget_config = SupervisorBudgetConfig::default();
+        let consultant = SupervisorConsultantPlan::default();
+        let assignment_metadata = AssignmentMetadata::new();
+        let budget_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let runtime_model_catalog = RuntimeModelCatalog::LocalDeterministicFake;
+        let codex_catalog =
+            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.1-sol"])?);
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut artifact_writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+
+        let shared_gate = RunWorkerDispatchGate::new(BOUND);
+        let mut shared_policy = AssignmentBudgetPolicy::default();
+        shared_policy.worker_dispatch_limit = BOUND;
+        shared_policy.worker_dispatch_gate = Some(shared_gate.clone());
+
+        let make_options = |runtime: SupervisorRuntime| SupervisorRunOptions {
+            repo: repo.clone(),
+            plan_file: temp.path().join("plan.json"),
+            run_id: run_id.clone(),
+            parent_node: None,
+            codex_bin: PathBuf::from("never-invoke-provider"),
+            runtime,
+            allow_dirty_primary: false,
+            allow_live_run_collision: false,
+            development_codex_network: false,
+            admission_overrides: SupervisorAdmissionConfig::default(),
+            budget_overrides: RunBudgetLimits::default(),
+            budget_max_duration_seconds: None,
+            machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
+                config: temp.path().join("unused-retention.json"),
+                root_id: "runtime".to_string(),
+                owner: "mars-supervise".to_string(),
+                correction_correlation_id: run_id.as_str().to_string(),
+            }),
+        };
+        let fake_options = make_options(SupervisorRuntime::Fake);
+        let codex_options = make_options(SupervisorRuntime::Codex);
+        let root_cancel = ProcessCancellation::new();
+        let runner = test_unused_external_runner;
+
+        let make_fake_context =
+            |index: usize, cancellation: ProcessCancellation| AssignmentExecutionContext {
+                index,
+                concurrent_mode: true,
+                plan: &plan,
+                requested_plan: &plan,
+                budget_config: &budget_config,
+                consultant: &consultant,
+                assignment_metadata: &assignment_metadata,
+                assignment: &plan.assignments[index],
+                evidence_only_reaudit: None,
+                options: &fake_options,
+                repo: &repo,
+                run_dir: &run_dir,
+                dirs: &dirs,
+                execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
+                execution_target: None,
+                worktree_creation: SupervisorWorktreeCreation::TestOnly,
+                manager: &manager,
+                reused: false,
+                sync_store: &sync_store,
+                semantic_store: &semantic_store,
+                prepared_semantic_token: None,
+                prepared_semantic_findings: &[],
+                prepared_semantic_signals: &[],
+                prepared_semantic_failed: false,
+                assignment_schedule: &assignment_schedule,
+                field_guide: &field_guide,
+                serial_semantic_warn_intents: None,
+                semantic_block_order: None,
+                semantic_block_gate: None,
+                artifacts: &artifacts,
+                budget_ledger: &budget_ledger,
+                budget_policy: shared_policy.clone(),
+                admission_commit: None,
+                runtime_model_catalog: &runtime_model_catalog,
+                cancellation,
+                external_runner: &runner,
+            };
+
+        // Prepare worktrees/preflights for coordinators B, C, D.
+        let ctx_b = make_fake_context(1, root_cancel.child_scope());
+        let ctx_c = make_fake_context(2, root_cancel.child_scope());
+        let ctx_d = make_fake_context(3, root_cancel.child_scope());
+        let mut outcome_b = AssignmentExecutionOutcome {
+            gate_tracker: Some(GateCorrectionTracker::new(0)),
+            ..Default::default()
+        };
+        let mut outcome_c = AssignmentExecutionOutcome {
+            gate_tracker: Some(GateCorrectionTracker::new(0)),
+            ..Default::default()
+        };
+        let mut outcome_d = AssignmentExecutionOutcome {
+            gate_tracker: Some(GateCorrectionTracker::new(0)),
+            ..Default::default()
+        };
+        let AssignmentExecutionDisposition::Continue(preflight_b) =
+            prepare_assignment_execution(&ctx_b, &mut outcome_b)?
+        else {
+            bail!("coord-b preflight unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(preflight_c) =
+            prepare_assignment_execution(&ctx_c, &mut outcome_c)?
+        else {
+            bail!("coord-c preflight unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(preflight_d) =
+            prepare_assignment_execution(&ctx_d, &mut outcome_d)?
+        else {
+            bail!("coord-d preflight unexpectedly completed");
+        };
+
+        // =====================================================================
+        // Phase A: 3 active production coordinator turns + 1 production isolated
+        // Worker batch (4 Workers) sharing bound = 4.
+        // =====================================================================
+        let AssignmentExecutionDisposition::Continue(prepared_b) = prepare_child_attempt(
+            &ctx_b,
+            &mut outcome_b,
+            &shared_policy,
+            &preflight_b,
+            run_id.as_str(),
+            1,
+            1,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-b preparation unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(prepared_c) = prepare_child_attempt(
+            &ctx_c,
+            &mut outcome_c,
+            &shared_policy,
+            &preflight_c,
+            run_id.as_str(),
+            1,
+            1,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-c preparation unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(prepared_d) = prepare_child_attempt(
+            &ctx_d,
+            &mut outcome_d,
+            &shared_policy,
+            &preflight_d,
+            run_id.as_str(),
+            1,
+            1,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-d preparation unexpectedly completed");
+        };
+        // Removing the acquire from coordinator dispatch fails this assertion.
+        assert_eq!(
+            shared_gate.active_count(),
+            3,
+            "3 active production coordinator turns must hold 3 permits on the shared gate"
+        );
+
+        // Prepare Coordinator A's isolated Worker grants (4 disjoint Workers).
+        let frozen_routing = test_frozen_routing_policy(BOUND)?;
+        let _routing_guard =
+            crate::selection::routing_policy::bind_routing_policy(Some(frozen_routing.clone()))?;
+        let coord_a_worktree = manager.create(crate::worktree::WorktreeCreateOptions {
+            agent_id: coord_a.id.clone(),
+            branch: None,
+            base: None,
+            worktree_root: Some(temp.path().join("worktrees")),
+        })?;
+        let coord_a_claim =
+            sync_store.claim_paths_for_run(&run_id, &coord_a.id, &coord_a.assigned_paths)?;
+        let coord_a_cancel = root_cancel.child_scope();
+        let coord_a_preflight = AssignmentExecutionPreflight {
+            nested_turn_attempt: AtomicUsize::new(1),
+            journal_parent_id: run_id.as_str(),
+            environment_requirements: Vec::new(),
+            semantic_token: None,
+            child_base_head: current_head_oid(&coord_a_worktree.path)?,
+            mandatory_worktree_controls: provision_mandatory_worktree_controls(
+                &coord_a_worktree.path,
+            )?,
+            worktree: coord_a_worktree,
+            worktree_write_lease: Some(manager.acquire_write_execution_lease(&coord_a.id)?),
+            primary_scope_baseline: None,
+            claim: coord_a_claim.clone(),
+            managed_process_cancellation: sync_store
+                .managed_process_cancellation_for_claim(coord_a_claim.token, &coord_a_cancel)?,
+            assignment: coord_a.clone(),
+            _semantic_block_turn: None,
+        };
+        let source_digest = "fixture-isolated-source-digest".to_string();
+        let mut grants = Vec::new();
+        let mut release_states = Vec::new();
+        for (idx, worker) in isolated_workers.iter().enumerate() {
+            let sub_claim = sync_store.claim_subordinate_paths_for_run(
+                &run_id,
+                &coord_a_claim,
+                &worker.id,
+                &worker.assigned_paths,
+                &source_digest,
+            )?;
+            release_states.push((
+                sub_claim.clone(),
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            ));
+            grants.push(
+                bound_parent_turn::IsolatedWorkerDispatchAuthority::new_for_test(
+                    idx + 1,
+                    format!("req-{}", idx + 1),
+                    worker.clone(),
+                    run_id.clone(),
+                    1,
+                    coord_a_claim.clone(),
+                    source_digest.clone(),
+                    sub_claim,
+                ),
+            );
+        }
+
+        let active_coordinators = Arc::new(AtomicUsize::new(3));
+        let active_isolated = Arc::new(AtomicUsize::new(0));
+        let peak_isolated = Arc::new(AtomicUsize::new(0));
+        let peak_combined = Arc::new(AtomicUsize::new(3));
+        let entered_isolated = Arc::new(AtomicUsize::new(0));
+        let first_worker_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_all_workers = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+
+        let hook_active_coordinators = Arc::clone(&active_coordinators);
+        let hook_active_isolated = Arc::clone(&active_isolated);
+        let hook_peak_isolated = Arc::clone(&peak_isolated);
+        let hook_peak_combined = Arc::clone(&peak_combined);
+        let hook_entered_isolated = Arc::clone(&entered_isolated);
+        let hook_first_worker = Arc::clone(&first_worker_gate);
+        let hook_release_workers = Arc::clone(&release_all_workers);
+        let hook_cancel = coord_a_cancel.clone();
+        let _hook = install_budget_admission_test_hook(
+            run_id.as_str(),
+            Arc::new(move |stage, owner| {
+                if stage != "preparing" || !owner.starts_with("iso-w") {
+                    return;
+                }
+                let now_isolated = hook_active_isolated.fetch_add(1, Ordering::SeqCst) + 1;
+                hook_peak_isolated.fetch_max(now_isolated, Ordering::SeqCst);
+                let now_combined = hook_active_coordinators.load(Ordering::SeqCst) + now_isolated;
+                hook_peak_combined.fetch_max(now_combined, Ordering::SeqCst);
+                let entered = hook_entered_isolated.fetch_add(1, Ordering::SeqCst) + 1;
+                if entered == 1 {
+                    let (lock, cv) = &*hook_first_worker;
+                    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *ready = true;
+                    cv.notify_all();
+                }
+                // Hold all spawned isolated Workers concurrently until all 4 have
+                // entered (after coordinators release) so we prove scale-up to 4.
+                let (lock, cv) = &*hook_release_workers;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.0 += 1;
+                if state.0 >= BOUND {
+                    state.1 = true;
+                    cv.notify_all();
+                } else {
+                    let (guard, _) = cv
+                        .wait_timeout_while(state, Duration::from_secs(5), |s| !s.1)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(guard);
+                }
+                // Stop before spawning any external provider binary; workers still
+                // hold their dispatch permits until their thread exits cleanly.
+                hook_cancel.cancel();
+                hook_active_isolated.fetch_sub(1, Ordering::SeqCst);
+            }),
+        );
+
+        let coord_a_context = AssignmentExecutionContext {
+            index: 0,
+            concurrent_mode: true,
+            plan: &plan,
+            requested_plan: &plan,
+            budget_config: &budget_config,
+            consultant: &consultant,
+            assignment_metadata: &assignment_metadata,
+            assignment: &plan.assignments[0],
+            evidence_only_reaudit: None,
+            options: &codex_options,
+            repo: &repo,
+            run_dir: &run_dir,
+            dirs: &dirs,
+            execution_runtime: SupervisorExecutionRuntime::Verified,
+            execution_target: None,
+            worktree_creation: SupervisorWorktreeCreation::TestOnly,
+            manager: &manager,
+            reused: false,
+            sync_store: &sync_store,
+            semantic_store: &semantic_store,
+            prepared_semantic_token: None,
+            prepared_semantic_findings: &[],
+            prepared_semantic_signals: &[],
+            prepared_semantic_failed: false,
+            assignment_schedule: &assignment_schedule,
+            field_guide: &field_guide,
+            serial_semantic_warn_intents: None,
+            semantic_block_order: None,
+            semantic_block_gate: None,
+            artifacts: &artifacts,
+            budget_ledger: &budget_ledger,
+            budget_policy: shared_policy.clone(),
+            admission_commit: None,
+            runtime_model_catalog: &codex_catalog,
+            cancellation: coord_a_cancel.clone(),
+            external_runner: &runner,
+        };
+
+        std::thread::scope(|scope| -> Result<()> {
+            let isolated_handle = scope.spawn(|| {
+                let _routing = crate::selection::routing_policy::bind_routing_policy(Some(
+                    frozen_routing.clone(),
+                ))
+                .expect("bind routing policy for isolated worker dispatcher");
+                let mut coord_a_outcome = AssignmentExecutionOutcome::default();
+                let _ = dispatch_isolated_parent_workers_inner(
+                    &coord_a_context,
+                    &coord_a_preflight,
+                    1,
+                    grants,
+                    &mut coord_a_outcome,
+                    &shared_policy,
+                    &release_states,
+                );
+            });
+
+            // Wait until the 1st isolated Worker acquires the 4th permit and enters.
+            {
+                let (lock, cv) = &*first_worker_gate;
+                let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (ready, timeout) = cv
+                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(
+                    !timeout.timed_out() && *ready,
+                    "first isolated Worker failed to enter while 1 slot remained"
+                );
+            }
+            // Give the dispatcher plenty of time to over-admit if gating were missing.
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                entered_isolated.load(Ordering::SeqCst),
+                1,
+                "only 1 isolated Worker may run concurrently while 3 coordinator turns hold permits (bound={BOUND})"
+            );
+            assert_eq!(shared_gate.active_count(), BOUND);
+            assert_eq!(peak_combined.load(Ordering::SeqCst), BOUND);
+
+            // Complete all 3 production coordinator turns so they drop their permits.
+            for (ctx, outcome, preflight, prepared) in [
+                (&ctx_b, &mut outcome_b, &preflight_b, prepared_b),
+                (&ctx_c, &mut outcome_c, &preflight_c, prepared_c),
+                (&ctx_d, &mut outcome_d, &preflight_d, prepared_d),
+            ] {
+                let captured = dispatch_and_capture_child_attempt(
+                    ctx,
+                    outcome,
+                    preflight,
+                    run_id.as_str(),
+                    1,
+                    prepared,
+                )?;
+                active_coordinators.fetch_sub(1, Ordering::SeqCst);
+                drop(captured);
+            }
+
+            isolated_handle
+                .join()
+                .expect("isolated Worker batch thread must not panic");
+            Ok(())
+        })?;
+        drop(_hook);
+
+        assert_eq!(shared_gate.active_count(), 0);
+        assert_eq!(
+            peak_combined.load(Ordering::SeqCst),
+            BOUND,
+            "active coordinators + isolated Workers must never exceed bound={BOUND}"
+        );
+        assert_eq!(
+            peak_isolated.load(Ordering::SeqCst),
+            BOUND,
+            "isolated Workers must scale up to bound={BOUND} once coordinators release permits"
+        );
+        for (claim, _) in &release_states {
+            let _ = sync_store.release(claim.token);
+        }
+        let _ = sync_store.release(coord_a_claim.token);
+
+        // =====================================================================
+        // Phase B: 3 active production coordinator turns + 2 concurrent
+        // production parent auditor turns sharing the SAME bound = 4 gate.
+        // =====================================================================
+        let AssignmentExecutionDisposition::Continue(prepared_b2) = prepare_child_attempt(
+            &ctx_b,
+            &mut outcome_b,
+            &shared_policy,
+            &preflight_b,
+            run_id.as_str(),
+            2,
+            2,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-b phase-B preparation unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(prepared_c2) = prepare_child_attempt(
+            &ctx_c,
+            &mut outcome_c,
+            &shared_policy,
+            &preflight_c,
+            run_id.as_str(),
+            2,
+            2,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-c phase-B preparation unexpectedly completed");
+        };
+        let AssignmentExecutionDisposition::Continue(prepared_d2) = prepare_child_attempt(
+            &ctx_d,
+            &mut outcome_d,
+            &shared_policy,
+            &preflight_d,
+            run_id.as_str(),
+            2,
+            2,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?
+        else {
+            bail!("coord-d phase-B preparation unexpectedly completed");
+        };
+        assert_eq!(shared_gate.active_count(), 3);
+
+        let lens = plan.review_lenses[0].clone();
+        let report_b = accepted_child_report(&coord_b);
+        let report_c = accepted_child_report(&coord_c);
+        let report_b_json = serde_json::to_string(&report_b)?;
+        let report_c_json = serde_json::to_string(&report_c)?;
+        let request_b = build_review_lens_request(
+            &lens,
+            ReviewLensRequestSources {
+                child_transcript: "coord-b transcript",
+                diff: "",
+                output_report: &report_b_json,
+            },
+        )?;
+        let request_c = build_review_lens_request(
+            &lens,
+            ReviewLensRequestSources {
+                child_transcript: "coord-c transcript",
+                diff: "",
+                output_report: &report_c_json,
+            },
+        )?;
+        let coverage_b = ReviewCoverageRequirement {
+            worker_ids: Vec::new(),
+            paths: coord_b.assigned_paths.clone(),
+        };
+        let coverage_c = ReviewCoverageRequirement {
+            worker_ids: Vec::new(),
+            paths: coord_c.assigned_paths.clone(),
+        };
+
+        let auditor1_prepared = Arc::new((Mutex::new(false), Condvar::new()));
+        let auditor1_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let auditor2_prepared = Arc::new(AtomicBool::new(false));
+        let auditor2_ready_cv = Arc::new((Mutex::new(false), Condvar::new()));
+
+        std::thread::scope(|scope| -> Result<()> {
+            let auditor1_handle = scope.spawn(|| -> Result<()> {
+                let mut local_outcome = AssignmentExecutionOutcome {
+                    gate_tracker: Some(GateCorrectionTracker::new(0)),
+                    ..Default::default()
+                };
+                let mut child_report = report_b.clone();
+                let mut auditor_attempt = 0usize;
+                let ParentAuditorPreparation::Ready(prepared_auditor) = prepare_parent_auditor(
+                    &ctx_b,
+                    &mut local_outcome,
+                    &preflight_b,
+                    run_id.as_str(),
+                    &mut child_report,
+                    &mut auditor_attempt,
+                    ParentAuditorLensExecution {
+                        budget_policy: &shared_policy,
+                        lens: &lens,
+                        lens_index: 0,
+                        expected_request: &request_b,
+                        required_coverage: &coverage_b,
+                    },
+                )?
+                else {
+                    bail!("auditor 1 unexpectedly did not prepare");
+                };
+                {
+                    let (lock, cv) = &*auditor1_prepared;
+                    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *ready = true;
+                    cv.notify_all();
+                }
+                {
+                    let (lock, cv) = &*auditor1_release;
+                    let released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (released, timeout) = cv
+                        .wait_timeout_while(released, Duration::from_secs(5), |r| !*r)
+                        .unwrap_or_else(|e| e.into_inner());
+                    assert!(!timeout.timed_out() && *released);
+                }
+                let mut review_cost_binding = ParentWorkerAttemptReviewCostBinding::bind(
+                    &coord_b.id,
+                    2,
+                    ParentDispatchedReviewCycleSlot::FirstCycle,
+                );
+                review_cost_binding.begin_stacked_parent_review_lenses(1);
+                let mut frame = ParentAuditorDispatchFrame {
+                    journal_parent_id: run_id.as_str(),
+                    auditor_attempt,
+                    review_cost_binding: &mut review_cost_binding,
+                };
+                let _ = dispatch_and_collect_parent_auditor(
+                    &ctx_b,
+                    &mut local_outcome,
+                    &preflight_b,
+                    &mut child_report,
+                    prepared_auditor,
+                    &mut frame,
+                )?;
+                Ok(())
+            });
+
+            // Wait for Auditor 1 to acquire the 4th permit.
+            {
+                let (lock, cv) = &*auditor1_prepared;
+                let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (ready, timeout) = cv
+                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(!timeout.timed_out() && *ready);
+            }
+            assert_eq!(shared_gate.active_count(), BOUND);
+
+            // Launch Auditor 2 while 3 coordinators + Auditor 1 saturate bound = 4.
+            let auditor2_handle = scope.spawn(|| -> Result<()> {
+                let mut local_outcome = AssignmentExecutionOutcome {
+                    gate_tracker: Some(GateCorrectionTracker::new(0)),
+                    ..Default::default()
+                };
+                let mut child_report = report_c.clone();
+                let mut auditor_attempt = 0usize;
+                let ParentAuditorPreparation::Ready(prepared_auditor) = prepare_parent_auditor(
+                    &ctx_c,
+                    &mut local_outcome,
+                    &preflight_c,
+                    run_id.as_str(),
+                    &mut child_report,
+                    &mut auditor_attempt,
+                    ParentAuditorLensExecution {
+                        budget_policy: &shared_policy,
+                        lens: &lens,
+                        lens_index: 0,
+                        expected_request: &request_c,
+                        required_coverage: &coverage_c,
+                    },
+                )?
+                else {
+                    bail!("auditor 2 unexpectedly did not prepare");
+                };
+                auditor2_prepared.store(true, Ordering::SeqCst);
+                {
+                    let (lock, cv) = &*auditor2_ready_cv;
+                    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *ready = true;
+                    cv.notify_all();
+                }
+                let mut review_cost_binding = ParentWorkerAttemptReviewCostBinding::bind(
+                    &coord_c.id,
+                    2,
+                    ParentDispatchedReviewCycleSlot::FirstCycle,
+                );
+                review_cost_binding.begin_stacked_parent_review_lenses(1);
+                let mut frame = ParentAuditorDispatchFrame {
+                    journal_parent_id: run_id.as_str(),
+                    auditor_attempt,
+                    review_cost_binding: &mut review_cost_binding,
+                };
+                let _ = dispatch_and_collect_parent_auditor(
+                    &ctx_c,
+                    &mut local_outcome,
+                    &preflight_c,
+                    &mut child_report,
+                    prepared_auditor,
+                    &mut frame,
+                )?;
+                Ok(())
+            });
+
+            // Removing the acquire from parent auditor dispatch fails this assertion.
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                !auditor2_prepared.load(Ordering::SeqCst),
+                "second parent auditor must block while 3 coordinators + 1 auditor saturate bound={BOUND}"
+            );
+            assert_eq!(shared_gate.active_count(), BOUND);
+
+            // Release 1 coordinator turn -> Auditor 2 must unblock and complete.
+            let captured_b2 = dispatch_and_capture_child_attempt(
+                &ctx_b,
+                &mut outcome_b,
+                &preflight_b,
+                run_id.as_str(),
+                2,
+                prepared_b2,
+            )?;
+            drop(captured_b2);
+            {
+                let (lock, cv) = &*auditor2_ready_cv;
+                let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (ready, timeout) = cv
+                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(
+                    !timeout.timed_out() && *ready,
+                    "auditor 2 failed to unblock after coordinator released a permit"
+                );
+            }
+            auditor2_handle
+                .join()
+                .expect("auditor 2 thread must not panic")?;
+
+            // Release Auditor 1 and the remaining 2 coordinator turns.
+            {
+                let (lock, cv) = &*auditor1_release;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *released = true;
+                cv.notify_all();
+            }
+            auditor1_handle
+                .join()
+                .expect("auditor 1 thread must not panic")?;
+            let captured_c2 = dispatch_and_capture_child_attempt(
+                &ctx_c,
+                &mut outcome_c,
+                &preflight_c,
+                run_id.as_str(),
+                2,
+                prepared_c2,
+            )?;
+            drop(captured_c2);
+            let captured_d2 = dispatch_and_capture_child_attempt(
+                &ctx_d,
+                &mut outcome_d,
+                &preflight_d,
+                run_id.as_str(),
+                2,
+                prepared_d2,
+            )?;
+            drop(captured_d2);
+            Ok(())
+        })?;
+
+        assert_eq!(shared_gate.active_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_stop_on_saturated_dispatch_gate_records_refusal_instead_of_cancellation() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo, "main")?;
+        commit_files(&repo, &["src/a.rs"])?;
+
+        let assignment =
+            coordinator_assignment("coord-stop", vec![PathBuf::from("src/a.rs")], vec![]);
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "budget stop vs cancel on saturated dispatch gate".to_string(),
+            task_file: None,
+            max_depth: 2,
+            max_child_assignments: 1,
+            max_child_retries: 0,
+            max_gate_corrections: 0,
+            child_timeout_seconds: 10,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: default_supervisor_review_lenses(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![assignment.clone()],
+        };
+        let assignment_schedule = vec![AssignmentScheduleEntry {
+            assignment_id: assignment.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let run_id = RunId::new("dispatch-gate-stop-vs-cancel")?;
+        let mut artifact_writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "dispatch-gate-stop-vs-cancel",
+        )?;
+        let run_dir = artifact_writer.run_dir().to_path_buf();
+        let dirs = RunDirs::for_writer(&artifact_writer);
+        fs::create_dir_all(&dirs.schemas)?;
+        let schema_path = dirs.schemas.join("orchestrator-review-report.schema.json");
+        let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
+        let auditor_schema_path = dirs.schemas.join("auditor-report.schema.json");
+        fs::write(&schema_path, "{\"type\":\"object\"}\n")?;
+        fs::write(&worker_schema_path, "{\"type\":\"object\"}\n")?;
+        fs::write(&auditor_schema_path, "{\"type\":\"object\"}\n")?;
+
+        let manager = WorktreeManager::new(&repo);
+        let sync_store = SyncStore::open(&repo)?;
+        let semantic_store = SemanticIntentStore::open(&repo)?;
+        let field_guide = SupervisorFieldGuidePrompt::empty()?;
+        let budget_config = SupervisorBudgetConfig::default();
+        let consultant = SupervisorConsultantPlan::default();
+        let assignment_metadata = AssignmentMetadata::new();
+        let budget_ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(10),
+            ..Default::default()
+        })?;
+        // Exhaust hard token budget so `dispatch_stopped()` latches true.
+        let BudgetAdmission::Admitted { reservation, .. } =
+            budget_ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 5,
+                cost_usd: None,
+            })?
+        else {
+            bail!("fixture reservation refused");
+        };
+        budget_ledger.reconcile(
+            reservation.id,
+            crate::supervise_budget::UsageMeasurement::Reliable {
+                tokens: 10,
+                cost_usd: Some(0.0),
+            },
+        )?;
+        assert!(budget_ledger.dispatch_stopped());
+
+        let shared_gate = RunWorkerDispatchGate::new(1);
+        let root_cancel = ProcessCancellation::new();
+        // Saturate the single-slot gate so any wait must break via Stopped/Cancelled.
+        let held_permit = shared_gate
+            .acquire(&root_cancel)
+            .expect("saturate single-slot gate");
+        let mut shared_policy = AssignmentBudgetPolicy::default();
+        shared_policy.worker_dispatch_limit = 1;
+        shared_policy.worker_dispatch_gate = Some(shared_gate.clone());
+
+        let options = SupervisorRunOptions {
+            repo: repo.clone(),
+            plan_file: temp.path().join("plan.json"),
+            run_id: run_id.clone(),
+            parent_node: None,
+            codex_bin: PathBuf::from("never-invoke-provider"),
+            runtime: SupervisorRuntime::Fake,
+            allow_dirty_primary: false,
+            allow_live_run_collision: false,
+            development_codex_network: false,
+            admission_overrides: SupervisorAdmissionConfig::default(),
+            budget_overrides: RunBudgetLimits::default(),
+            budget_max_duration_seconds: None,
+            machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
+                config: temp.path().join("unused-retention.json"),
+                root_id: "runtime".to_string(),
+                owner: "mars-supervise".to_string(),
+                correction_correlation_id: run_id.as_str().to_string(),
+            }),
+        };
+        let runtime_model_catalog = RuntimeModelCatalog::LocalDeterministicFake;
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut artifact_writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+        let runner = test_unused_external_runner;
+        let child_cancel = root_cancel.child_scope();
+        let context = AssignmentExecutionContext {
+            index: 0,
+            concurrent_mode: true,
+            plan: &plan,
+            requested_plan: &plan,
+            budget_config: &budget_config,
+            consultant: &consultant,
+            assignment_metadata: &assignment_metadata,
+            assignment: &plan.assignments[0],
+            evidence_only_reaudit: None,
+            options: &options,
+            repo: &repo,
+            run_dir: &run_dir,
+            dirs: &dirs,
+            execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
+            execution_target: None,
+            worktree_creation: SupervisorWorktreeCreation::TestOnly,
+            manager: &manager,
+            reused: false,
+            sync_store: &sync_store,
+            semantic_store: &semantic_store,
+            prepared_semantic_token: None,
+            prepared_semantic_findings: &[],
+            prepared_semantic_signals: &[],
+            prepared_semantic_failed: false,
+            assignment_schedule: &assignment_schedule,
+            field_guide: &field_guide,
+            serial_semantic_warn_intents: None,
+            semantic_block_order: None,
+            semantic_block_gate: None,
+            artifacts: &artifacts,
+            budget_ledger: &budget_ledger,
+            budget_policy: shared_policy.clone(),
+            admission_commit: None,
+            runtime_model_catalog: &runtime_model_catalog,
+            cancellation: child_cancel.clone(),
+            external_runner: &runner,
+        };
+        let mut outcome = AssignmentExecutionOutcome {
+            gate_tracker: Some(GateCorrectionTracker::new(0)),
+            ..Default::default()
+        };
+        let AssignmentExecutionDisposition::Continue(preflight) =
+            prepare_assignment_execution(&context, &mut outcome)?
+        else {
+            bail!("preflight unexpectedly completed");
+        };
+
+        // 1) Budget-stopped child attempt records budget refusal (not cancellation).
+        let child_disposition = prepare_child_attempt(
+            &context,
+            &mut outcome,
+            &shared_policy,
+            &preflight,
+            run_id.as_str(),
+            1,
+            1,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )?;
+        assert!(matches!(
+            child_disposition,
+            AssignmentExecutionDisposition::Complete
+        ));
+        assert!(outcome.budget_dispatch_stopped);
+
+        // 2) Budget-stopped parent auditor records budget refusal (not cancellation).
+        let lens = plan.review_lenses[0].clone();
+        let mut child_report = accepted_child_report(&assignment);
+        let report_json = serde_json::to_string(&child_report)?;
+        let expected_request = build_review_lens_request(
+            &lens,
+            ReviewLensRequestSources {
+                child_transcript: "transcript",
+                diff: "",
+                output_report: &report_json,
+            },
+        )?;
+        let coverage = ReviewCoverageRequirement {
+            worker_ids: Vec::new(),
+            paths: assignment.assigned_paths.clone(),
+        };
+        let mut auditor_attempt = 0usize;
+        let auditor_disposition = prepare_parent_auditor(
+            &context,
+            &mut outcome,
+            &preflight,
+            run_id.as_str(),
+            &mut child_report,
+            &mut auditor_attempt,
+            ParentAuditorLensExecution {
+                budget_policy: &shared_policy,
+                lens: &lens,
+                lens_index: 0,
+                expected_request: &expected_request,
+                required_coverage: &coverage,
+            },
+        )?;
+        assert!(matches!(
+            auditor_disposition,
+            ParentAuditorPreparation::GateComplete { .. }
+        ));
+
+        // 3) Genuine ProcessCancellation reports cancellation on both paths.
+        child_cancel.cancel();
+        let child_err = prepare_child_attempt(
+            &context,
+            &mut outcome,
+            &shared_policy,
+            &preflight,
+            run_id.as_str(),
+            2,
+            2,
+            &None,
+            &schema_path,
+            &worker_schema_path,
+            &auditor_schema_path,
+            None,
+        )
+        .err()
+        .context("cancelled child must return error")?;
+        assert!(
+            child_err
+                .to_string()
+                .contains("cancelled before acquiring run-wide dispatch permit"),
+            "unexpected child cancel error: {child_err:#}"
+        );
+        let auditor_err = prepare_parent_auditor(
+            &context,
+            &mut outcome,
+            &preflight,
+            run_id.as_str(),
+            &mut child_report,
+            &mut auditor_attempt,
+            ParentAuditorLensExecution {
+                budget_policy: &shared_policy,
+                lens: &lens,
+                lens_index: 0,
+                expected_request: &expected_request,
+                required_coverage: &coverage,
+            },
+        )
+        .err()
+        .context("cancelled auditor must return error")?;
+        assert!(
+            auditor_err
+                .to_string()
+                .contains("cancelled before acquiring run-wide dispatch permit"),
+            "unexpected auditor cancel error: {auditor_err:#}"
+        );
+
+        drop(held_permit);
+        assert_eq!(shared_gate.active_count(), 0);
         Ok(())
     }
 }

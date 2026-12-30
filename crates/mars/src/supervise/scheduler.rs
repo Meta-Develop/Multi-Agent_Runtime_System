@@ -1141,14 +1141,26 @@ struct RunWorkerDispatchState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunWorkerDispatchAcquireError {
     Cancelled,
+    Stopped,
 }
 
-/// Run-wide, panic-safe RAII concurrency gate shared across all concurrent
-/// coordinators and direct top-level Workers within one supervised run.
+/// Run-wide, panic-safe RAII concurrency gate shared across all external
+/// provider process turns launched within one supervised run: direct top-level
+/// assignments (Workers, non-managed coordinators, researchers, auditors, gate
+/// classifiers), managed coordinator initial and continuation turns, serial and
+/// isolated nested Workers, and parent review auditors.
 ///
-/// Deadlock-freedom invariant: a coordinator awaiting its nested Workers holds
-/// zero permits from this gate; only active leaf Worker executions hold a
-/// permit, and every permit releases unconditionally on [`Drop`].
+/// Deadlock-freedom invariants:
+/// - No thread holding a [`RunWorkerDispatchPermit`] ever waits on another
+///   thread or task that acquires a [`RunWorkerDispatchPermit`]. Coordinators
+///   release their parent-turn permit before dispatching nested Workers and
+///   re-acquire a fresh permit only for their post-Worker continuation turn;
+///   assignments release their attempt permit before parent review auditors
+///   acquire permits.
+/// - Lock ordering: every provider turn acquires its dispatch permit strictly
+///   before acquiring a live budget reservation and settles/drops its budget
+///   reservation before dropping the permit. Every permit releases
+///   unconditionally on [`Drop`].
 #[derive(Debug, Clone)]
 pub(super) struct RunWorkerDispatchGate {
     inner: Arc<(Mutex<RunWorkerDispatchState>, std::sync::Condvar)>,
@@ -1225,8 +1237,11 @@ impl RunWorkerDispatchGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if cancellation.is_cancelled() || stop_waiting() {
+            if cancellation.is_cancelled() {
                 return Err(RunWorkerDispatchAcquireError::Cancelled);
+            }
+            if stop_waiting() {
+                return Err(RunWorkerDispatchAcquireError::Stopped);
             }
             if state.active < state.limit {
                 state.active = state.active.saturating_add(1);
@@ -1256,8 +1271,9 @@ pub(super) struct AssignmentBudgetPolicy {
     /// Inner dispatch inherits the run bound, including provider, quota, host
     /// capacity and any subsequent fan-out degradation. Zero fails closed to one.
     pub(super) worker_dispatch_limit: usize,
-    /// Shared run-wide dispatch gate bounding combined active Workers across
-    /// all concurrent coordinators and direct top-level Workers.
+    /// Shared run-wide dispatch gate bounding all concurrent external provider
+    /// processes across the run (coordinators, continuations, direct and nested
+    /// Workers, researchers, gate classifiers, and parent auditors).
     pub(super) worker_dispatch_gate: Option<RunWorkerDispatchGate>,
     model_overrides: BTreeMap<AgentRole, RoleModelSelection>,
     worker_effort_degradation_steps: usize,
@@ -34026,6 +34042,47 @@ mod run_worker_dispatch_gate_tests {
 
         assert_eq!(controller.effective_fan_out, 4);
         assert_eq!(shared_gate.limit(), 4);
+    }
+
+    #[test]
+    fn acquire_while_distinguishes_budget_stop_from_process_cancellation() {
+        let gate = RunWorkerDispatchGate::new(1);
+        let cancel = ProcessCancellation::new();
+        let held = gate.acquire(&cancel).expect("initial permit must succeed");
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_for_waiter = Arc::clone(&stopped);
+        let waiter_gate = gate.clone();
+        let waiter_cancel = cancel.child_scope();
+        let waiter = std::thread::spawn(move || {
+            waiter_gate.acquire_while(&waiter_cancel, || {
+                stopped_for_waiter.load(Ordering::Acquire)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        stopped.store(true, Ordering::Release);
+        assert_eq!(
+            waiter.join().expect("waiter must not panic").unwrap_err(),
+            RunWorkerDispatchAcquireError::Stopped
+        );
+
+        let cancel_waiter_gate = gate.clone();
+        let cancel_waiter_cancel = cancel.child_scope();
+        let cancel_waiter = std::thread::spawn(move || {
+            cancel_waiter_gate.acquire_while(&cancel_waiter_cancel, || false)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.cancel();
+        assert_eq!(
+            cancel_waiter
+                .join()
+                .expect("cancel waiter must not panic")
+                .unwrap_err(),
+            RunWorkerDispatchAcquireError::Cancelled
+        );
+
+        drop(held);
+        assert_eq!(gate.active_count(), 0);
     }
 }
 
