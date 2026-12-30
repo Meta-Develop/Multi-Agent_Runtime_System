@@ -3000,17 +3000,26 @@ fn run_supervise_command(
                 .as_deref()
                 .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
                 .transpose()?;
-            // Bind fresh-run operator priors before automatic normal intake so
-            // whole-plan feasibility evaluates the same prior dataset that
-            // preflight will enforce.
-            let _fresh_prior_data_guard = if !resume_existing {
+            // Freeze and bind fresh-run operator priors before live planning and
+            // automatic normal intake so planning and whole-plan feasibility
+            // evaluate the same prior dataset that preflight will enforce.
+            let fresh_prior_data = if !resume_existing {
                 prior_data
                     .as_deref()
-                    .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
+                    .map(|path| supervise::FrozenOperatorPriorData::read(&resolved_repo, path))
                     .transpose()?
             } else {
                 None
             };
+            let _fresh_prior_data_guard = fresh_prior_data
+                .as_ref()
+                .map(|snapshot| {
+                    supervise::FrozenOperatorPriorData::bind_for_repo(
+                        Some(snapshot),
+                        &resolved_repo,
+                    )
+                })
+                .transpose()?;
             let additional_runtime_bins = args
                 .additional_runtime_bin
                 .iter()
@@ -3066,7 +3075,8 @@ fn run_supervise_command(
                             correction_correlation_id: resolved_run_id.as_str().to_string(),
                         },
                         max_refinement_rounds: live_planner_max_refinement_rounds,
-                    },
+                    }
+                    .with_frozen_prior_data(fresh_prior_data.as_ref()),
                 )?,
                 None => LivePlannerOutcome::Deterministic,
             };
@@ -3619,6 +3629,7 @@ fn execute_supervise_plan(
         live_planner_runtime,
         live_planner_max_refinement_rounds,
         runtime_bin,
+        prior_data,
         repo,
         objective_profile,
         default_machine_global,
@@ -3653,6 +3664,17 @@ fn execute_supervise_plan(
             );
         }
     }
+    let _prior_data_guard = if !live_planner || from_goal.is_none() || shard_preview {
+        match prior_data.as_deref() {
+            Some(path) => match supervise::bind_operator_prior_data(&repo, path) {
+                Ok(guard) => Some(guard),
+                Err(error) => return emit_supervisor_plan_error(error, json),
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut _live_planner_guard = None;
     let mut resolved_runtime_root_id = machine_global_runtime_root_id.clone();
     let (checked_plan, mut plan) = match (task_file, from_goal) {
@@ -3711,7 +3733,8 @@ fn execute_supervise_plan(
                             correction_correlation_id: plan_run_id.as_str().to_string(),
                         },
                         max_refinement_rounds,
-                    },
+                    }
+                    .with_prior_data(prior_data.as_deref()),
                 ) {
                     Ok(LivePlannerOutcome::Deterministic) => {}
                     Ok(LivePlannerOutcome::Planned(guard)) => {
@@ -3938,6 +3961,9 @@ struct PlanSuperviseArgs {
     /// Optional explicit executable for the live planner runtime.
     #[arg(long = "runtime-bin", value_name = "PATH", requires = "live_planner")]
     runtime_bin: Option<PathBuf>,
+    /// Repository-relative strict versioned operator prior/capability snapshot.
+    #[arg(long, value_name = "REPO_RELATIVE_FILE")]
+    prior_data: Option<PathBuf>,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -9999,7 +10025,21 @@ mod peer_capacity_cli_tests {
             "- Define src/schema.py.\n- Implement src/core.py.\n- Add tests/test_core.py.\n",
         )?;
         let mg_config = temp.path().join("machine-global.json");
-        std::fs::write(&mg_config, "{}")?;
+        std::fs::write(
+            &mg_config,
+            serde_json::to_vec(&crate::machine_global::MachineGlobalConfig {
+                version: 1,
+                state_root: temp.path().join("machine-state"),
+                repository_state_root: None,
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mg_config, std::fs::Permissions::from_mode(0o600))?;
+        }
 
         let reply_json = serde_json::json!({
             "assignments": [
@@ -10110,6 +10150,401 @@ mod peer_capacity_cli_tests {
             Some(&serde_json::json!([["schema"], ["impl"], ["tests"]]))
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn cli_live_planner_operator_prior_snapshot_json() -> Result<String> {
+        let models = [
+            ("codex", "cli-operator-empty-baseline-codex"),
+            ("claude-code", "cli-operator-empty-baseline-claude"),
+        ];
+        let prior_rows = models
+            .iter()
+            .map(|(runtime, model)| {
+                serde_json::json!({
+                    "runtime": runtime,
+                    "model": model,
+                    "observed_on": "2026-10-29",
+                    "source_id": "cli-live-planner-empty-baseline-test",
+                    "prior_scope": "operator dated prior for CLI live planner empty-baseline test",
+                    "limitations": ["test fixture only"],
+                    "prohibited": false,
+                    "prohibition_reason": null,
+                    "prohibited_authority_roles": [],
+                    "long_context_eligible": true,
+                    "task_shape_ceiling": {
+                        "boundedness": ["tightly_bounded", "bounded", "cross_cutting"],
+                        "maximum_risk": "critical",
+                        "maximum_context": "long",
+                        "maximum_horizon": "long"
+                    },
+                    "strong_gate_fallback_efforts": [],
+                    "strength_rank": 90,
+                    "api_pricing": {
+                        "input_microusd_per_mtok": 2000000,
+                        "cached_input_microusd_per_mtok": 500000,
+                        "output_microusd_per_mtok": 8000000
+                    },
+                    "class_fit": [
+                        {
+                            "task_class": "review_gate",
+                            "effort": "medium",
+                            "quality_basis_points": 9200,
+                            "sample_size": 4,
+                            "execution_cost_microunits": 10000,
+                            "review_cost_microunits": 0,
+                            "rework_cost_microunits": 0,
+                            "rereview_cost_microunits": 0
+                        },
+                        {
+                            "task_class": "localized_code_change",
+                            "effort": "medium",
+                            "quality_basis_points": 9200,
+                            "sample_size": 4,
+                            "execution_cost_microunits": 10000,
+                            "review_cost_microunits": 0,
+                            "rework_cost_microunits": 0,
+                            "rereview_cost_microunits": 0
+                        }
+                    ],
+                    "authority_evidence": [],
+                    "one_shot_environment_fallbacks": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let capability_rows = models
+            .iter()
+            .map(|(_, model)| {
+                serde_json::json!({
+                    "model": model,
+                    "capability": "general_judgment",
+                    "eligible": true,
+                    "evidence": "operator-declared CLI live planner capability fixture",
+                    "as_of": "2026-10-29"
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "dataset_id": "cli-operator-live-planner-priors",
+            "revision": "baseline.1+cli-operator-live-planner",
+            "published_on": "2026-10-29",
+            "models": prior_rows,
+            "capability_policy": {
+                "id": "cli-operator-live-planner-capability-v1",
+                "version": 1,
+                "source": "operator-owned dated capability fixture",
+                "models": capability_rows
+            }
+        }))?)
+    }
+
+    #[test]
+    fn plan_from_goal_live_planner_prior_data_parses_and_routes_through_dry_run() -> Result<()> {
+        let parsed = Cli::try_parse_from([
+            "mars",
+            "plan",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--prior-data",
+            "priors.json",
+        ])?;
+        let Command::Plan(args) = parsed.command else {
+            bail!("expected plan command");
+        };
+        assert!(args.live_planner);
+        assert_eq!(args.prior_data, Some(PathBuf::from("priors.json")));
+
+        let omitted =
+            Cli::try_parse_from(["mars", "plan", "--from-goal", "goal.md", "--live-planner"])?;
+        let Command::Plan(omitted_args) = omitted.command else {
+            bail!("expected plan command");
+        };
+        assert_eq!(omitted_args.prior_data, None);
+
+        let dry_run = Cli::try_parse_from(route_literal_instruction_args([
+            "mars",
+            "run",
+            "--dry-run",
+            "--from-goal",
+            "goal.md",
+            "--live-planner",
+            "--prior-data",
+            "priors.json",
+        ]))?;
+        let Command::Plan(dry_run_args) = dry_run.command else {
+            bail!("expected dry-run plan command");
+        };
+        assert!(dry_run_args.live_planner);
+        assert_eq!(dry_run_args.prior_data, Some(PathBuf::from("priors.json")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_and_run_live_planner_thread_prior_data_against_empty_baseline_and_fail_closed_on_invalid_paths(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        let repository = git2::Repository::init(&repo)?;
+        {
+            let mut config = repository.config()?;
+            config.set_str("user.name", "mars test")?;
+            config.set_str("user.email", "mars-test@example.invalid")?;
+        }
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::write(repo.join("README.md"), "# greenfield repo\n")?;
+        std::fs::write(
+            repo.join("priors.json"),
+            cli_live_planner_operator_prior_snapshot_json()?,
+        )?;
+        {
+            let mut index = repository.index()?;
+            index.add_path(Path::new("README.md"))?;
+            index.add_path(Path::new("priors.json"))?;
+            index.write()?;
+            let tree = repository.find_tree(index.write_tree()?)?;
+            let sig = git2::Signature::now("mars test", "mars-test@example.invalid")?;
+            repository.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])?;
+        }
+        let goal = temp.path().join("goal.md");
+        std::fs::write(&goal, "- Create src/app.py.\n")?;
+        let mg_config = temp.path().join("machine-global.json");
+        std::fs::write(
+            &mg_config,
+            serde_json::to_vec(&crate::machine_global::MachineGlobalConfig {
+                version: 1,
+                state_root: temp.path().join("machine-state"),
+                repository_state_root: None,
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mg_config, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let reply_json = serde_json::json!({
+            "assignments": [
+                {
+                    "id": "app",
+                    "task": "Create src/app.py.",
+                    "fragment_ids": ["fragment-001"],
+                    "assigned_paths": [],
+                    "new_files": ["src/app.py"]
+                }
+            ]
+        })
+        .to_string();
+
+        let repo_str = repo.to_str().context("utf8 repo path")?;
+        let goal_str = goal.to_str().context("utf8 goal path")?;
+        let mg_str = mg_config.to_str().context("utf8 mg config path")?;
+
+        supervise::live_planner::with_production_empty_baseline_priors_for_cli_test(
+            || -> Result<()> {
+                // Without --prior-data, live planner selection fails closed against the empty
+                // embedded baseline with explicit --prior-data guidance.
+                let missing_prior = Cli::try_parse_from([
+                    "mars",
+                    "plan",
+                    "--repo",
+                    repo_str,
+                    "--from-goal",
+                    goal_str,
+                    "--live-planner",
+                    "--live-planner-runtime",
+                    "claude-code",
+                    "--machine-global-config",
+                    mg_str,
+                    "--machine-global-runtime-root-id",
+                    "runtime-custom",
+                ])?;
+                let Command::Plan(missing_prior_args) = missing_prior.command else {
+                    bail!("expected plan command");
+                };
+                let reply_for_missing = reply_json.clone();
+                let err = supervise::live_planner::with_test_plan_and_bind_override(
+                    move |launch| {
+                        assert_eq!(launch.prior_data_relative_path(), None);
+                        supervise::live_planner::plan_and_bind_with_fake_runner_for_cli_test(
+                            launch,
+                            &reply_for_missing,
+                        )
+                    },
+                    || execute_supervise_plan(missing_prior_args, None),
+                )
+                .err()
+                .context("empty baseline without --prior-data must fail closed")?;
+                let err_text = format!("{err:#}");
+                assert!(
+                    err_text.contains("embedded model priors are empty")
+                        && err_text.contains("--prior-data"),
+                    "expected --prior-data refusal guidance, got: {err_text}"
+                );
+
+                // Invalid or out-of-repo --prior-data paths fail closed before any planner turn.
+                for bad_prior in ["../escape.json", "missing.json"] {
+                    let bad_live = Cli::try_parse_from([
+                        "mars",
+                        "plan",
+                        "--repo",
+                        repo_str,
+                        "--from-goal",
+                        goal_str,
+                        "--live-planner",
+                        "--prior-data",
+                        bad_prior,
+                        "--machine-global-config",
+                        mg_str,
+                        "--machine-global-runtime-root-id",
+                        "runtime-custom",
+                    ])?;
+                    let Command::Plan(bad_live_args) = bad_live.command else {
+                        bail!("expected plan command");
+                    };
+                    let override_called = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let override_called_flag = override_called.clone();
+                    let err = supervise::live_planner::with_test_plan_and_bind_override(
+                        move |_| {
+                            override_called_flag.set(true);
+                            bail!("override must not run on invalid --prior-data")
+                        },
+                        || execute_supervise_plan(bad_live_args, None),
+                    );
+                    assert!(
+                        err.is_err(),
+                        "bad prior path '{bad_prior}' must fail closed"
+                    );
+                    assert!(
+                        !override_called.get(),
+                        "invalid --prior-data '{bad_prior}' must fail before live planner dispatch"
+                    );
+
+                    // Deterministic plan mode must also reject invalid/out-of-repo --prior-data.
+                    let bad_det = Cli::try_parse_from([
+                        "mars",
+                        "plan",
+                        "--repo",
+                        repo_str,
+                        "--from-goal",
+                        goal_str,
+                        "--prior-data",
+                        bad_prior,
+                    ])?;
+                    let Command::Plan(bad_det_args) = bad_det.command else {
+                        bail!("expected plan command");
+                    };
+                    assert!(execute_supervise_plan(bad_det_args, None).is_err());
+                }
+
+                // With a valid repository-relative --prior-data snapshot, `mars plan --from-goal
+                // --live-planner` succeeds against the empty baseline for both Codex and adapter
+                // runtimes.
+                for runtime_arg in ["claude-code", "codex"] {
+                    let valid = Cli::try_parse_from([
+                        "mars",
+                        "plan",
+                        "--repo",
+                        repo_str,
+                        "--from-goal",
+                        goal_str,
+                        "--live-planner",
+                        "--live-planner-runtime",
+                        runtime_arg,
+                        "--prior-data",
+                        "priors.json",
+                        "--machine-global-config",
+                        mg_str,
+                        "--machine-global-runtime-root-id",
+                        "runtime-custom",
+                        "--json",
+                    ])?;
+                    let Command::Plan(valid_args) = valid.command else {
+                        bail!("expected plan command");
+                    };
+                    let reply_for_valid = reply_json.clone();
+                    let output = supervise::live_planner::with_test_plan_and_bind_override(
+                        move |launch| {
+                            assert_eq!(
+                                launch.prior_data_relative_path(),
+                                Some(Path::new("priors.json"))
+                            );
+                            supervise::live_planner::plan_and_bind_with_fake_runner_for_cli_test(
+                                launch,
+                                &reply_for_valid,
+                            )
+                        },
+                        || execute_supervise_plan(valid_args, None),
+                    )?;
+                    let SupervisePlanOutput::Rendered(plan_doc) = output else {
+                        bail!("expected rendered plan JSON output for {runtime_arg}");
+                    };
+                    let plan_json = serde_json::to_value(&*plan_doc)?;
+                    let assignments = plan_json
+                        .get("assignments")
+                        .and_then(Value::as_array)
+                        .context("rendered plan JSON missing assignments array")?;
+                    assert_eq!(assignments.len(), 1);
+                    assert_eq!(
+                        assignments[0].get("assigned_paths"),
+                        Some(&serde_json::json!(["src/app.py"]))
+                    );
+                }
+
+                // `mars run --from-goal --live-planner --prior-data` threads the frozen operator
+                // prior snapshot into `LivePlannerLaunch`.
+                let run_cli = Cli::try_parse_from([
+                    "mars",
+                    "run",
+                    "--repo",
+                    repo_str,
+                    "--from-goal",
+                    goal_str,
+                    "--live-planner",
+                    "--live-planner-runtime",
+                    "claude-code",
+                    "--prior-data",
+                    "priors.json",
+                    "--machine-global-config",
+                    mg_str,
+                    "--machine-global-runtime-root-id",
+                    "runtime-custom",
+                ])?;
+                let Command::Run(run_args) = run_cli.command else {
+                    bail!("expected run command");
+                };
+                let observed_run_prior = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let observed_run_prior_ref = observed_run_prior.clone();
+                let run_err = supervise::live_planner::with_test_plan_and_bind_override(
+                    move |launch| {
+                        *observed_run_prior_ref.borrow_mut() =
+                            launch.prior_data_relative_path().map(Path::to_path_buf);
+                        Ok(supervise::live_planner::LivePlannerOutcome::NeedsOwner(
+                            crate::planning::OwnerQuestion {
+                                question: "Confirm prior-data forwarding in run?".to_string(),
+                                reason: None,
+                                options: Vec::new(),
+                            },
+                        ))
+                    },
+                    || run_supervise_command(SuperviseSubcommand::Run(*run_args), None, None),
+                )
+                .err()
+                .context("needs_owner live planner outcome must stop run cleanly")?;
+                assert!(
+                    format!("{run_err:#}").contains("Confirm prior-data forwarding in run?"),
+                    "unexpected run error: {run_err:#}"
+                );
+                assert_eq!(
+                    observed_run_prior.borrow().as_deref(),
+                    Some(Path::new("priors.json"))
+                );
+                Ok(())
+            },
+        )
     }
 }
 

@@ -151,6 +151,114 @@ pub(crate) struct LivePlannerLaunch<'a> {
     pub max_refinement_rounds: usize,
 }
 
+/// Optional operator prior/capability input bound for one live planner run.
+#[derive(Clone, Copy)]
+pub(crate) enum LivePlannerPriorData<'a> {
+    /// Repository-relative operator prior/capability snapshot path (`--prior-data`).
+    RepoRelativePath(&'a Path),
+    /// Validated repository-local operator prior/capability snapshot.
+    Frozen(&'a FrozenOperatorPriorData),
+    /// In-memory operator prior/capability snapshot for focused unit tests.
+    #[cfg(test)]
+    Snapshot(&'a super::prior_input::OperatorPriorSnapshot),
+}
+
+/// [`LivePlannerLaunch`] paired with optional operator prior data.
+pub(crate) struct LivePlannerLaunchWithPriors<'a> {
+    pub launch: LivePlannerLaunch<'a>,
+    pub prior_data: Option<LivePlannerPriorData<'a>>,
+}
+
+impl<'a> std::ops::Deref for LivePlannerLaunchWithPriors<'a> {
+    type Target = LivePlannerLaunch<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.launch
+    }
+}
+
+impl<'a> LivePlannerLaunch<'a> {
+    /// Attach an optional repository-relative `--prior-data` path to this launch.
+    pub(crate) fn with_prior_data(
+        self,
+        prior_data: Option<&'a Path>,
+    ) -> LivePlannerLaunchWithPriors<'a> {
+        LivePlannerLaunchWithPriors {
+            launch: self,
+            prior_data: prior_data.map(LivePlannerPriorData::RepoRelativePath),
+        }
+    }
+
+    /// Attach an optional validated [`FrozenOperatorPriorData`] snapshot to this launch.
+    pub(crate) fn with_frozen_prior_data(
+        self,
+        prior_data: Option<&'a FrozenOperatorPriorData>,
+    ) -> LivePlannerLaunchWithPriors<'a> {
+        LivePlannerLaunchWithPriors {
+            launch: self,
+            prior_data: prior_data.map(LivePlannerPriorData::Frozen),
+        }
+    }
+
+    /// Attach an optional in-memory operator prior snapshot for focused tests.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn with_operator_prior_snapshot(
+        self,
+        snapshot: Option<&'a super::prior_input::OperatorPriorSnapshot>,
+    ) -> LivePlannerLaunchWithPriors<'a> {
+        LivePlannerLaunchWithPriors {
+            launch: self,
+            prior_data: snapshot.map(LivePlannerPriorData::Snapshot),
+        }
+    }
+}
+
+pub(crate) trait LivePlannerLaunchRequest<'a> {
+    fn as_launch(&self) -> &LivePlannerLaunch<'a>;
+    fn operator_prior_data(&self) -> Option<LivePlannerPriorData<'a>>;
+}
+
+impl<'a> LivePlannerLaunchRequest<'a> for LivePlannerLaunch<'a> {
+    fn as_launch(&self) -> &LivePlannerLaunch<'a> {
+        self
+    }
+
+    fn operator_prior_data(&self) -> Option<LivePlannerPriorData<'a>> {
+        None
+    }
+}
+
+impl<'a> LivePlannerLaunchRequest<'a> for LivePlannerLaunchWithPriors<'a> {
+    fn as_launch(&self) -> &LivePlannerLaunch<'a> {
+        &self.launch
+    }
+
+    fn operator_prior_data(&self) -> Option<LivePlannerPriorData<'a>> {
+        self.prior_data
+    }
+}
+
+fn bind_live_planner_prior_data(
+    repo: &Path,
+    prior_data: Option<LivePlannerPriorData<'_>>,
+) -> Result<Option<OperatorPriorDataGuard>> {
+    match prior_data {
+        None => Ok(None),
+        Some(LivePlannerPriorData::RepoRelativePath(path)) => {
+            super::prior_input::bind_operator_prior_data(repo, path).map(Some)
+        }
+        Some(LivePlannerPriorData::Frozen(snapshot)) => {
+            snapshot.verify_source(repo)?;
+            FrozenOperatorPriorData::bind_for_repo(Some(snapshot), repo).map(Some)
+        }
+        #[cfg(test)]
+        Some(LivePlannerPriorData::Snapshot(snapshot)) => {
+            super::prior_input::bind_test_operator_prior_snapshot(snapshot).map(Some)
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BoundPlan {
     repo: PathBuf,
@@ -201,7 +309,48 @@ pub(crate) enum LivePlannerOutcome {
 }
 
 #[cfg(test)]
-type TestPlanAndBindOverride = Box<dyn Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome>>;
+pub(crate) struct LivePlannerLaunchView<'a> {
+    pub launch: &'a LivePlannerLaunch<'a>,
+    pub prior_data: Option<LivePlannerPriorData<'a>>,
+}
+
+#[cfg(test)]
+impl<'a> std::ops::Deref for LivePlannerLaunchView<'a> {
+    type Target = LivePlannerLaunch<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.launch
+    }
+}
+
+#[cfg(all(test, unix))]
+impl<'a> LivePlannerLaunchView<'a> {
+    pub(crate) fn prior_data_relative_path(&self) -> Option<&Path> {
+        match self.prior_data {
+            Some(LivePlannerPriorData::RepoRelativePath(path)) => Some(path),
+            Some(LivePlannerPriorData::Frozen(snapshot)) => {
+                Some(Path::new(&snapshot.provenance().relative_path))
+            }
+            Some(LivePlannerPriorData::Snapshot(_)) => Some(Path::new("prior.json")),
+            None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> LivePlannerLaunchRequest<'a> for LivePlannerLaunchView<'a> {
+    fn as_launch(&self) -> &LivePlannerLaunch<'a> {
+        self.launch
+    }
+
+    fn operator_prior_data(&self) -> Option<LivePlannerPriorData<'a>> {
+        self.prior_data
+    }
+}
+
+#[cfg(test)]
+type TestPlanAndBindOverride =
+    Box<dyn Fn(&LivePlannerLaunchView<'_>) -> Result<LivePlannerOutcome>>;
 
 #[cfg(test)]
 thread_local! {
@@ -211,7 +360,7 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn with_test_plan_and_bind_override<T>(
-    override_fn: impl Fn(&LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> + 'static,
+    override_fn: impl Fn(&LivePlannerLaunchView<'_>) -> Result<LivePlannerOutcome> + 'static,
     f: impl FnOnce() -> T,
 ) -> T {
     struct Restore(Option<TestPlanAndBindOverride>);
@@ -228,19 +377,25 @@ pub(crate) fn with_test_plan_and_bind_override<T>(
 
 /// Plan `launch.goal` with the live planner if deterministic planning is not
 /// enough. Every failure is an error.
-pub(crate) fn plan_and_bind(launch: &LivePlannerLaunch<'_>) -> Result<LivePlannerOutcome> {
+pub(crate) fn plan_and_bind<'a>(
+    request: &impl LivePlannerLaunchRequest<'a>,
+) -> Result<LivePlannerOutcome> {
+    let launch = request.as_launch();
+    let prior_data = request.operator_prior_data();
+    let _prior_data_guard = bind_live_planner_prior_data(launch.repo, prior_data)?;
     #[cfg(test)]
     {
         let override_result = TEST_PLAN_AND_BIND_OVERRIDE.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|override_fn| override_fn(launch))
+            slot.borrow().as_ref().map(|override_fn| {
+                let view = LivePlannerLaunchView { launch, prior_data };
+                override_fn(&view)
+            })
         });
         if let Some(result) = override_result {
             return result;
         }
     }
-    plan_and_bind_with_runner(launch, &select_live_model, &run_external_agent)
+    plan_and_bind_with_runner_bound(launch, &select_live_model, &run_external_agent)
 }
 
 /// Exact Researcher model and effort from the selected runtime's catalog and the
@@ -420,7 +575,19 @@ fn select_executable_researcher_for_adapter_runtime(
     })
 }
 
-fn plan_and_bind_with_runner(
+#[cfg(all(test, unix))]
+fn plan_and_bind_with_runner<'a>(
+    request: &impl LivePlannerLaunchRequest<'a>,
+    model_selector: &ModelSelector<'_>,
+    runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+) -> Result<LivePlannerOutcome> {
+    let launch = request.as_launch();
+    let _prior_data_guard =
+        bind_live_planner_prior_data(launch.repo, request.operator_prior_data())?;
+    plan_and_bind_with_runner_bound(launch, model_selector, runner)
+}
+
+fn plan_and_bind_with_runner_bound(
     launch: &LivePlannerLaunch<'_>,
     model_selector: &ModelSelector<'_>,
     runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
@@ -2977,13 +3144,293 @@ mod recursive_planning_tests {
         }
         Ok(())
     }
+
+    #[cfg(unix)]
+    fn operator_live_planner_prior_snapshot_json() -> Result<String> {
+        let models = [
+            ("codex", "operator-empty-baseline-codex"),
+            ("claude-code", "operator-empty-baseline-claude"),
+            ("gemini-cli", "operator-empty-baseline-gemini"),
+            ("antigravity", "operator-empty-baseline-agy"),
+        ];
+        let prior_rows = models
+            .iter()
+            .map(|(runtime, model)| {
+                json!({
+                    "runtime": runtime,
+                    "model": model,
+                    "observed_on": "2026-10-29",
+                    "source_id": "operator-live-planner-empty-baseline-test",
+                    "prior_scope": "operator dated prior for live planner empty-baseline test",
+                    "limitations": ["test fixture only"],
+                    "prohibited": false,
+                    "prohibition_reason": null,
+                    "prohibited_authority_roles": [],
+                    "long_context_eligible": true,
+                    "task_shape_ceiling": {
+                        "boundedness": ["tightly_bounded", "bounded", "cross_cutting"],
+                        "maximum_risk": "critical",
+                        "maximum_context": "long",
+                        "maximum_horizon": "long"
+                    },
+                    "strong_gate_fallback_efforts": [],
+                    "strength_rank": 90,
+                    "api_pricing": {
+                        "input_microusd_per_mtok": 2000000,
+                        "cached_input_microusd_per_mtok": 500000,
+                        "output_microusd_per_mtok": 8000000
+                    },
+                    "class_fit": [
+                        {
+                            "task_class": "review_gate",
+                            "effort": "medium",
+                            "quality_basis_points": 9200,
+                            "sample_size": 4,
+                            "execution_cost_microunits": 10000,
+                            "review_cost_microunits": 0,
+                            "rework_cost_microunits": 0,
+                            "rereview_cost_microunits": 0
+                        },
+                        {
+                            "task_class": "localized_code_change",
+                            "effort": "medium",
+                            "quality_basis_points": 9200,
+                            "sample_size": 4,
+                            "execution_cost_microunits": 10000,
+                            "review_cost_microunits": 0,
+                            "rework_cost_microunits": 0,
+                            "rereview_cost_microunits": 0
+                        }
+                    ],
+                    "authority_evidence": [],
+                    "one_shot_environment_fallbacks": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let capability_rows = models
+            .iter()
+            .map(|(_, model)| {
+                json!({
+                    "model": model,
+                    "capability": "general_judgment",
+                    "eligible": true,
+                    "evidence": "operator-declared planning capability fixture",
+                    "as_of": "2026-10-29"
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "dataset_id": "operator-live-planner-priors",
+            "revision": "baseline.1+operator-live-planner",
+            "published_on": "2026-10-29",
+            "models": prior_rows,
+            "capability_policy": {
+                "id": "operator-live-planner-capability-v1",
+                "version": 1,
+                "source": "operator-owned dated capability fixture",
+                "models": capability_rows
+            }
+        }))?)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_planner_selects_models_from_operator_prior_snapshot_against_empty_baseline_and_restores_scope(
+    ) -> Result<()> {
+        with_production_empty_baseline_priors_for_cli_test(|| -> Result<()> {
+            let prior_json = operator_live_planner_prior_snapshot_json()?;
+            let (_temp, repo) = init_repo(
+                &[
+                    ("foo.py", "def foo():\n    return 1\n"),
+                    ("priors.json", prior_json.as_str()),
+                ],
+                &["tests"],
+            );
+            let policy = load_routing_policy(&repo)?;
+            assert!(selector_priors_with_terminal_worker_economics()?
+                .models
+                .is_empty());
+
+            // Against the empty baseline without --prior-data, both Codex and adapter
+            // Researcher selectors fail closed with explicit --prior-data guidance.
+            {
+                let _policy = bind_routing_policy(Some(policy.clone()))?;
+                let mut codex_catalog = CodexRuntimeModelCatalog::from_slugs([
+                    "gpt-6.3-astra",
+                    "operator-empty-baseline-codex",
+                ])?;
+                codex_catalog.client_version = Some("0.179.0".to_string());
+                let err = select_executable_researcher_codex(&codex_catalog, &policy)
+                    .expect_err("empty baseline Codex Researcher selection must fail closed");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("embedded model priors are empty") && msg.contains("--prior-data"),
+                    "expected --prior-data guidance for Codex, got: {msg}"
+                );
+            }
+            for runtime in [
+                SupervisorRuntime::ClaudeCode,
+                SupervisorRuntime::GeminiCli,
+                SupervisorRuntime::Antigravity,
+            ] {
+                let _policy = bind_routing_policy(Some(policy.clone()))?;
+                let err = select_executable_researcher_for_adapter_runtime(runtime, &policy)
+                    .expect_err("empty baseline adapter Researcher selection must fail closed");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("embedded model priors are empty") && msg.contains("--prior-data"),
+                    "{}: expected --prior-data guidance, got: {msg}",
+                    runtime_name(runtime)
+                );
+            }
+
+            let expected_models = [
+                (SupervisorRuntime::Codex, "operator-empty-baseline-codex"),
+                (
+                    SupervisorRuntime::ClaudeCode,
+                    "operator-empty-baseline-claude",
+                ),
+                (
+                    SupervisorRuntime::GeminiCli,
+                    "operator-empty-baseline-gemini",
+                ),
+                (
+                    SupervisorRuntime::Antigravity,
+                    "operator-empty-baseline-agy",
+                ),
+            ];
+            for (_, expected_model) in expected_models {
+                assert!(trusted_model_capability(expected_model).is_none());
+            }
+            assert!(super::super::prior_input::current_priors().is_none());
+
+            let run_id = RunId::new(RUN)?;
+            let retention = MachineGlobalRetentionBinding {
+                config: repo.join("unused-machine-global.json"),
+                root_id: "runtime".to_string(),
+                owner: "mars-test".to_string(),
+                correction_correlation_id: RUN.to_string(),
+            };
+            let question_reply = json!({
+                "needs_owner": {
+                    "question": "Which module should own the new check?"
+                }
+            })
+            .to_string();
+
+            // Invalid or out-of-repo prior paths fail closed before any planner turn,
+            // even when the goal would otherwise resolve deterministically.
+            for bad_prior in [Path::new("../escape.json"), Path::new("missing.json")] {
+                let bad_launch = LivePlannerLaunch {
+                    repo: &repo,
+                    run_id: &run_id,
+                    goal: "Fix foo.py.",
+                    runtime: Some(SupervisorRuntime::Codex),
+                    codex_bin: Path::new("codex"),
+                    runtime_bin: None,
+                    budget_overrides: RunBudgetLimits::default(),
+                    budget_max_duration_seconds: None,
+                    rolling_quota: None,
+                    machine_global_retention: retention.clone(),
+                    max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
+                }
+                .with_prior_data(Some(bad_prior));
+                assert!(plan_and_bind(&bad_launch).is_err());
+                assert!(super::super::prior_input::current_priors().is_none());
+            }
+
+            // With an explicit operator prior snapshot on LivePlannerLaunch, plan_and_bind
+            // installs both priors and capability policy during selection and execution
+            // across Codex and all adapter runtimes, then restores the empty baseline on return.
+            for (runtime, expected_model) in expected_models {
+                let launch = LivePlannerLaunch {
+                    repo: &repo,
+                    run_id: &run_id,
+                    goal: "fix the bug in foo.py and add a regression test",
+                    runtime: Some(runtime),
+                    codex_bin: Path::new("codex"),
+                    runtime_bin: None,
+                    budget_overrides: RunBudgetLimits::default(),
+                    budget_max_duration_seconds: None,
+                    rolling_quota: None,
+                    machine_global_retention: retention.clone(),
+                    max_refinement_rounds: DEFAULT_MAX_REFINEMENT_ROUNDS,
+                }
+                .with_prior_data(Some(Path::new("priors.json")));
+
+                let observed_model = RefCell::new(None);
+                let selector =
+                    |_: &LivePlannerLaunch<'_>, policy: &FrozenRoutingPolicy| match runtime {
+                        SupervisorRuntime::Codex => {
+                            let mut catalog =
+                                CodexRuntimeModelCatalog::from_slugs([expected_model])?;
+                            catalog.client_version = Some("0.179.0".to_string());
+                            select_executable_researcher_codex(&catalog, policy)
+                        }
+                        SupervisorRuntime::ClaudeCode
+                        | SupervisorRuntime::GeminiCli
+                        | SupervisorRuntime::Antigravity => {
+                            select_executable_researcher_for_adapter_runtime(runtime, policy)
+                        }
+                        other => bail!("unexpected runtime '{}'", runtime_name(other)),
+                    };
+                let outcome = with_test_live_planner_default_program_override(
+                    |rt| Ok(PathBuf::from(rt.default_binary())),
+                    || {
+                        plan_and_bind_with_runner(&launch, &selector, &|command| {
+                            assert_eq!(
+                                trusted_model_capability(expected_model),
+                                Some(ModelCapabilityClass::GeneralJudgment)
+                            );
+                            *observed_model.borrow_mut() = command.model.clone();
+                            fs::write(&command.output_last_message, &question_reply)
+                                .expect("write fake question reply");
+                            super::super::tests::injected_verified_run(command)
+                        })
+                    },
+                );
+                #[cfg(target_os = "linux")]
+                {
+                    let outcome = outcome?;
+                    assert!(matches!(outcome, LivePlannerOutcome::NeedsOwner(_)));
+                    assert_eq!(
+                        observed_model.into_inner().as_deref(),
+                        Some(expected_model),
+                        "runtime {} must launch with operator prior model",
+                        runtime_name(runtime)
+                    );
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = outcome;
+                }
+
+                // Scoped guard must restore prior state on return.
+                assert!(super::super::prior_input::current_priors().is_none());
+                assert!(trusted_model_capability(expected_model).is_none());
+                assert!(selector_priors_with_terminal_worker_economics()?
+                    .models
+                    .is_empty());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_production_empty_baseline_priors_for_cli_test<T>(f: impl FnOnce() -> T) -> T {
+    super::selection_bridge::with_production_empty_baseline_priors_for_test(f)
 }
 
 #[cfg(test)]
-pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test(
-    launch: &LivePlannerLaunch<'_>,
+pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test<'a>(
+    request: &impl LivePlannerLaunchRequest<'a>,
     reply_json: &str,
 ) -> Result<LivePlannerOutcome> {
+    let launch = request.as_launch();
+    let _prior_data_guard =
+        bind_live_planner_prior_data(launch.repo, request.operator_prior_data())?;
     let runtime = effective_live_planner_runtime(launch.runtime);
     let policy = load_routing_policy(&discover_repo_root(launch.repo)?)
         .context("failed to load live planner routing policy in CLI test")?;
@@ -2996,7 +3443,17 @@ pub(crate) fn plan_and_bind_with_fake_runner_for_cli_test(
     let reply = reply_json.to_string();
     let model_selector = |_: &LivePlannerLaunch<'_>, policy: &FrozenRoutingPolicy| match runtime {
         SupervisorRuntime::Codex => {
-            let mut catalog = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+            let mut slugs = BTreeSet::from(["gpt-6.3-astra".to_string()]);
+            if let Some(priors) = super::prior_input::current_priors() {
+                slugs.extend(
+                    priors
+                        .models
+                        .into_iter()
+                        .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+                        .map(|prior| prior.model),
+                );
+            }
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs)?;
             catalog.client_version = Some("0.179.0".to_string());
             select_executable_researcher_codex(&catalog, policy)
         }

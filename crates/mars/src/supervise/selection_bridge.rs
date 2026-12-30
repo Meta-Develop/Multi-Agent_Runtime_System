@@ -186,6 +186,20 @@ thread_local! {
         RefCell::new(None)
     };
     static TEST_SELECTOR_TRIPLE_RUNNER_UP_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_USE_PRODUCTION_EMPTY_BASELINE_PRIORS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_production_empty_baseline_priors_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_USE_PRODUCTION_EMPTY_BASELINE_PRIORS.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = TEST_USE_PRODUCTION_EMPTY_BASELINE_PRIORS.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
 }
 
 #[cfg(all(test, unix))]
@@ -5851,6 +5865,10 @@ pub(super) fn selector_priors_with_terminal_worker_economics() -> Result<selecti
 
 pub(super) fn base_selector_priors_with_terminal_worker_economics(
 ) -> Result<selection::PriorDataset> {
+    #[cfg(test)]
+    if TEST_USE_PRODUCTION_EMPTY_BASELINE_PRIORS.with(Cell::get) {
+        return Ok(selection::production_built_in_prior_dataset()?);
+    }
     let mut priors = selection::built_in_prior_dataset()?;
     #[cfg(test)]
     if TEST_SELECTOR_TRIPLE_RUNNER_UP_ENABLED.with(Cell::get) {
@@ -10182,6 +10200,11 @@ pub(super) fn selection_refusal_message(decision: &SelectionProvenance, role: Ag
     message.push_str(&selection::runtime_model_policy::missing_model_guidance(
         input,
     ));
+    if input.priors.models.is_empty() {
+        message.push_str(
+            "; embedded model priors are empty; supply a repository-relative operator prior/capability snapshot via --prior-data <REPO_RELATIVE_FILE>",
+        );
+    }
     for catalog in &input.catalogs {
         if catalog.models.is_empty()
             && catalog
@@ -12625,8 +12648,77 @@ pub(super) mod tests {
                 message.contains("no usable codex model") && message.contains("0.177.0"),
                 "{message}"
             );
+            assert!(
+                !message.contains("embedded model priors are empty"),
+                "{message}"
+            );
         }
         Ok(())
+    }
+
+    #[test]
+    fn selection_refusal_message_emits_prior_data_guidance_when_priors_models_is_empty(
+    ) -> Result<()> {
+        let _policy = bind_fixture_routing_policy()?;
+        let advertised = AdvertisedCatalogSet::empty();
+        let admission = test_admission();
+        let profile = default_resolved_profile();
+
+        with_production_empty_baseline_priors_for_test(|| -> Result<()> {
+            let empty_baseline = selector_priors_with_terminal_worker_economics()?;
+            assert!(empty_baseline.models.is_empty());
+
+            for (runtime, catalog) in [
+                (
+                    SupervisorRuntime::Codex,
+                    RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs([
+                        "gpt-6.3-astra",
+                    ])?),
+                ),
+                (
+                    SupervisorRuntime::ClaudeCode,
+                    RuntimeModelCatalog::OperatorDeclared,
+                ),
+            ] {
+                for role in [AgentRole::Researcher, AgentRole::Supervisor] {
+                    let input = selection_input_for_role(SelectionInputForRoleArgs {
+                        role,
+                        runtime,
+                        catalog: &catalog,
+                        advertised: &advertised,
+                        admission: &admission,
+                        resolved_objective_profile: &profile,
+                        quota_context: None,
+                        quota_ledger: None,
+                        account_observation: None,
+                        signals: DynamicSignals {
+                            retry_count: 0,
+                            budget_signal: BudgetSignal::Continue,
+                            previous_choice: None,
+                            prior_failed_choices: Vec::new(),
+                            previous_catalog_digest: None,
+                            environment_rejections: Vec::new(),
+                            review_author_runtime: None,
+                            accepted_task_cost_context: None,
+                            accepted_task_cost_observations: Vec::new(),
+                        },
+                        debug_override: None,
+                        history: None,
+                    })?;
+                    assert!(input.priors.models.is_empty());
+                    let refused = select_with_live_switch_cost(&input)?;
+                    assert_eq!(refused.status, DecisionStatus::FailClosed);
+                    let message = selection_refusal_message(&refused, role);
+                    assert!(
+                        message.contains("embedded model priors are empty")
+                            && message.contains("repository-relative")
+                            && message.contains("--prior-data"),
+                        "{runtime:?} {role:?}: {message}"
+                    );
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]
