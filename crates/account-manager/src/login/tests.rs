@@ -119,6 +119,7 @@ fn start_request(account_id: &str, key: &str) -> LoginStartRequest {
         label: account_id.to_string(),
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
+        device_auth: false,
     }
 }
 
@@ -155,6 +156,7 @@ fn codex_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         label: account_id.to_string(),
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
+        device_auth: false,
     }
 }
 
@@ -184,6 +186,7 @@ fn claude_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         label: account_id.to_string(),
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
+        device_auth: false,
     }
 }
 
@@ -230,6 +233,7 @@ fn grok_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         label: account_id.to_string(),
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
+        device_auth: false,
     }
 }
 
@@ -1793,6 +1797,7 @@ fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
                 label: "Antigravity Work".into(),
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "agy-port-ready".into(),
+                device_auth: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -1828,6 +1833,7 @@ fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
             label: "Vibe Work".into(),
             auth_kind: AuthKind::OAuth,
             idempotency_key: "vibe-port-ready".into(),
+            device_auth: false,
         })
         .expect("vibe start");
     for _ in 0..200 {
@@ -1972,6 +1978,7 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
                 label: "Copilot Work".into(),
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "copilot-ready-key".into(),
+                device_auth: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -2052,6 +2059,7 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
                 label: "Copilot Cancel".into(),
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "copilot-cancel-key".into(),
+                device_auth: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -2134,6 +2142,7 @@ fn github_copilot_automatic_mode_is_refused_before_registry_registration() {
         label: "Copilot Auto".into(),
         auth_kind: AuthKind::OAuth,
         idempotency_key: "copilot-auto-key".into(),
+        device_auth: false,
     };
 
     let err_start = port
@@ -2176,19 +2185,228 @@ fn sanitize_login_authorization_enforces_provider_and_user_code_format() {
         &valid
     ));
     assert!(sanitize_login_authorization("github-copilot", valid.clone()).is_some());
-    assert!(!valid_login_authorization_user_code("codex-cli", &valid));
-    assert!(sanitize_login_authorization("codex-cli", valid).is_none());
+    assert!(valid_login_authorization_user_code("codex-cli", &valid));
+    assert!(sanitize_login_authorization("codex-cli", valid.clone()).is_some());
+    for non_device in ["claude-code", "antigravity-cli", "gemini-cli", "cursor"] {
+        assert!(!valid_login_authorization_user_code(non_device, &valid));
+        assert!(sanitize_login_authorization(non_device, valid.clone()).is_none());
+    }
 
     for bad in ["gho_secret_token", "ABCD\n1234", "", "AB", &"A".repeat(65)] {
-        let auth = LoginAuthorization {
-            authorization_url: "https://github.com/login/device".into(),
-            user_code: Some(bad.to_string()),
-            expires_at_unix_ms: None,
-        };
-        assert!(!valid_login_authorization_user_code(
-            "github-copilot",
-            &auth
-        ));
-        assert!(sanitize_login_authorization("github-copilot", auth).is_none());
+        for device_provider in ["github-copilot", "codex-cli"] {
+            let auth = LoginAuthorization {
+                authorization_url: "https://github.com/login/device".into(),
+                user_code: Some(bad.to_string()),
+                expires_at_unix_ms: None,
+            };
+            assert!(!valid_login_authorization_user_code(device_provider, &auth));
+            assert!(sanitize_login_authorization(device_provider, auth).is_none());
+        }
     }
+}
+
+#[test]
+fn codex_device_authorization_url_and_code_extraction_fail_closed() {
+    use super::{extract_codex_device_user_code, vendor_authorization_url};
+
+    let device_url = "https://auth.openai.com/codex/device";
+    assert_eq!(
+        vendor_authorization_url("codex-cli", device_url),
+        Some(device_url.to_string())
+    );
+    assert_eq!(
+        vendor_authorization_url("codex-cli", "   https://auth.openai.com/codex/device  "),
+        Some(device_url.to_string())
+    );
+    for rejected in [
+        "http://auth.openai.com/codex/device",
+        "https://auth.openai.com/codex/device?foo=bar",
+        "https://auth.openai.com/codex/device#frag",
+        "https://auth.openai.com/codex/device/",
+        "https://auth.openai.com/device",
+        "https://auth.openai.com:444/codex/device",
+        "https://user@auth.openai.com/codex/device",
+        "https://evil.example/codex/device",
+    ] {
+        assert!(
+            vendor_authorization_url("codex-cli", rejected).is_none(),
+            "codex-cli must reject {rejected}"
+        );
+    }
+    assert!(vendor_authorization_url("claude-code", device_url).is_none());
+    assert!(vendor_authorization_url("github-copilot", device_url).is_none());
+
+    assert_eq!(
+        extract_codex_device_user_code("   VN73-N2PIQ  "),
+        Some("VN73-N2PIQ".to_string())
+    );
+    assert_eq!(
+        extract_codex_device_user_code("ABCD-1234-EF56"),
+        Some("ABCD-1234-EF56".to_string())
+    );
+    for rejected in [
+        "Welcome to Codex [v0.177.4]",
+        "v0.177.4",
+        "VN73N2PIQ",
+        "vn73-n2piq",
+        "A-B",
+        "-VN73-N2PIQ",
+        "VN73--N2PIQ",
+        "VN73-N2PIQ-",
+        "https://auth.openai.com/codex/device",
+        &format!("{}-{}", "A".repeat(17), "B".repeat(4)),
+    ] {
+        assert!(
+            extract_codex_device_user_code(rejected).is_none(),
+            "device code extractor must reject {rejected:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_device_handoff_captures_stdout_url_and_code_and_reaps_on_cancel() {
+    use super::run_vendor_oauth_device_handoff;
+
+    let (published_tx, mut published_rx) = tokio::sync::mpsc::unbounded_channel();
+    let handoff = LoginUrlHandoff::new(move |authorization| {
+        published_tx
+            .send(authorization.map(|value| value.public))
+            .is_ok()
+    });
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "test \"$BROWSER\" = /bin/true && test \"$NO_COLOR\" = 1 || exit 7; \
+         printf 'Welcome to Codex [v0.177.4]\\n'; \
+         printf 'PRE-PROMPT-CODE\\n'; \
+         printf 'OpenAI\\x27s command-line coding agent\\n\\n'; \
+         printf 'Follow these steps to sign in with ChatGPT using device code authorization:\\n\\n'; \
+         printf '1. Open this link in your browser and sign in to your account\\n'; \
+         printf '   https://auth.openai.com/codex/device\\n\\n'; \
+         printf '2. Enter this one-time code (expires in 15 minutes)\\n'; \
+         printf '   VN73-N2PIQ\\n\\n'; \
+         printf 'Continue only if you started this login in Codex.\\n'; \
+         exec sleep 30",
+        "owned-codex-device-fixture",
+    ]);
+    let task = tokio::spawn(run_vendor_oauth_device_handoff(
+        command,
+        "codex-cli",
+        cancel_rx,
+        handoff,
+    ));
+    let published = tokio::time::timeout(Duration::from_secs(2), published_rx.recv())
+        .await
+        .expect("bounded device publication")
+        .expect("publication")
+        .expect("authorization");
+    assert_eq!(
+        published.authorization_url,
+        "https://auth.openai.com/codex/device"
+    );
+    assert_eq!(published.user_code.as_deref(), Some("VN73-N2PIQ"));
+    assert!(published.expires_at_unix_ms.is_some());
+
+    cancel_tx.send(true).expect("cancel owned child");
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("bounded kill and reap")
+        .expect("task");
+    assert!(matches!(result, Err(OAuthLoginRunError::Cancelled)));
+    assert!(
+        matches!(published_rx.recv().await, Some(None)),
+        "producer drop invalidates device authorization"
+    );
+    assert!(published_rx.recv().await.is_none());
+}
+
+#[test]
+fn device_auth_refuses_non_codex_and_automatic_mode_before_begin_add() {
+    let (_grok_dir, grok_adapter, grok_registry) = grok_oauth_adapter(write_grok_auth_fixture);
+    let (_grok_rt, grok_service) = service(&grok_registry);
+    let mut grok_req = grok_start_request("grok-dev", "grok-device-key");
+    grok_req.device_auth = true;
+    let err = grok_service
+        .start_pending_oauth_with_browser_mode(
+            grok_req,
+            &grok_adapter,
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect_err("non-codex device auth must fail closed");
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::NotImplemented("device auth login")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        grok_registry.load().expect("registry").is_empty(),
+        "refused non-codex device auth must not register pending account"
+    );
+
+    let (_codex_dir, codex_adapter, codex_registry) = codex_oauth_adapter(write_codex_auth_fixture);
+    let (_codex_rt, codex_service) = service(&codex_registry);
+    let mut codex_req = codex_start_request("codex-dev-auto", "codex-device-auto-key");
+    codex_req.device_auth = true;
+    let err = codex_service
+        .start_pending_oauth_with_browser_mode(
+            codex_req,
+            &codex_adapter,
+            LoginBrowserMode::Automatic,
+        )
+        .expect_err("automatic browser mode for device auth must fail closed");
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::NotImplemented("automatic browser login for device flow")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        codex_registry.load().expect("registry").is_empty(),
+        "refused automatic codex device auth must not register pending account"
+    );
+}
+
+#[test]
+fn device_auth_idempotency_fingerprint_rejects_flag_mismatch() {
+    let (_dir, adapter, registry) = codex_cancel_driver_adapter();
+    let (_rt, service) = service(&registry);
+    let req = codex_start_request("codex-fp", "shared-fp-key");
+    let started = service
+        .start_pending_oauth_with_browser_mode(
+            req.clone(),
+            &adapter,
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("initial start");
+    let mut different = req;
+    different.device_auth = true;
+    let err = service
+        .start_pending_oauth_with_browser_mode(different, &adapter, LoginBrowserMode::CallerManaged)
+        .expect_err("reusing idempotency key with different device_auth must fail closed");
+    assert!(matches!(err, crate::error::Error::ConfigWrite { .. }));
+    let _ = service.cancel(&started.handle, &started.binding);
+}
+
+#[tokio::test]
+async fn codex_adapter_refuses_device_auth_without_handoff() {
+    let (_dir, adapter, _registry) = codex_oauth_adapter(write_codex_auth_fixture);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let result = adapter
+        .run_pending_oauth_login_with_device_auth(
+            Path::new("/nonexistent"),
+            crate::providers::PendingOAuthHomePlan::NeedsInteractiveOAuth,
+            rx,
+            None,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(OAuthLoginRunError::Failed(_))),
+        "device_auth without handoff must fail closed immediately"
+    );
 }

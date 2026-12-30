@@ -157,5 +157,60 @@ describe('AddAccountForm multi-account providers', () => {
     render(<AddAccountForm provider={COPILOT} disabled={false} onAdd={onAdd} />)
     await user.type(screen.getByLabelText('Nickname'), 'work{Enter}')
     expect(onAdd).toHaveBeenCalledWith('work', 'oauth')
+    expect(
+      screen.queryByRole('button', { name: 'Sign in with device code' }),
+    ).toBeNull()
+  })
+
+  it('offers normal browser OAuth and device-code fallback for Codex CLI with nickname validation', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    render(
+      <AddAccountForm provider={provider({})} disabled={false} onAdd={onAdd} />,
+    )
+
+    expect(
+      screen.getByRole('button', { name: 'Sign in to Codex CLI' }),
+    ).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Sign in with device code' }),
+    ).toBeVisible()
+    expect(screen.getByText('auth.openai.com/codex/device')).toBeVisible()
+
+    // Empty nickname is rejected before invoking device-code sign-in.
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in with device code' }),
+    )
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Enter an account name.',
+    )
+    expect(onAdd).not.toHaveBeenCalled()
+
+    // Reserved Codex live-slot nickname is rejected by the same validation.
+    await user.type(screen.getByLabelText('Nickname'), 'codex-cli-on-disk')
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in with device code' }),
+    )
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      '`codex-cli-on-disk` is reserved for the live on-disk Codex identity; choose a different name.',
+    )
+    expect(onAdd).not.toHaveBeenCalled()
+
+    // Valid nickname with primary button starts normal OAuth without deviceAuth.
+    await user.clear(screen.getByLabelText('Nickname'))
+    await user.type(screen.getByLabelText('Nickname'), 'personal')
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in to Codex CLI' }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('personal', 'oauth')
+
+    // Valid nickname with device-code button passes { deviceAuth: true }.
+    await user.type(screen.getByLabelText('Nickname'), 'work')
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in with device code' }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('work', 'oauth', {
+      deviceAuth: true,
+    })
   })
 })

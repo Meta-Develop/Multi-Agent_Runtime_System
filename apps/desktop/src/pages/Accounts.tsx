@@ -331,7 +331,7 @@ export default function Accounts() {
               key={activeAddProvider.id}
               provider={activeAddProvider}
               disabled={busy}
-              onAdd={async (accountId, authKind) => {
+              onAdd={async (accountId, authKind, options) => {
                 addStartedEpochRef.current = listingEpoch
                 setAddModalTrackingNotice(true)
                 const succeeded = await runMutation(
@@ -340,6 +340,8 @@ export default function Accounts() {
                   accountId,
                   accountId,
                   authKind,
+                  undefined,
+                  options,
                 )
                 if (succeeded) {
                   setAddPanelOpen(false)

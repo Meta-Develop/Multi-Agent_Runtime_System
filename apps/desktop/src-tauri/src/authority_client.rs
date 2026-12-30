@@ -549,15 +549,16 @@ impl AuthorityClient {
     }
 
     pub(crate) fn login_start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
-        let caller_managed = matches!(
-            request.provider_id.as_str(),
-            "gemini-cli"
-                | "codex-cli"
-                | "grok-cli"
-                | "cursor"
-                | "antigravity-cli"
-                | "github-copilot"
-        );
+        let caller_managed = request.device_auth
+            || matches!(
+                request.provider_id.as_str(),
+                "gemini-cli"
+                    | "codex-cli"
+                    | "grok-cli"
+                    | "cursor"
+                    | "antigravity-cli"
+                    | "github-copilot"
+            );
         let mut payload = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "requestId": next_request_id(),
@@ -573,6 +574,12 @@ impl AuthorityClient {
                 .as_object_mut()
                 .expect("object")
                 .insert("browserMode".to_string(), json!("caller-managed"));
+        }
+        if request.device_auth {
+            payload
+                .as_object_mut()
+                .expect("object")
+                .insert("deviceAuth".to_string(), json!(true));
         }
         let response = self.exchange(payload)?;
         let result = wire_result(response, "login.start")?;
@@ -1835,6 +1842,29 @@ mod tests {
             Some("ABCD-1234")
         );
 
+        let codex_device_valid = json!({
+            "handle": "test-handle",
+            "binding": {
+                "providerId": "codex-cli",
+                "accountId": "work",
+                "accountIncarnation": "a".repeat(32)
+            },
+            "state": "waiting-for-user",
+            "authorization": {
+                "authorizationUrl": "https://auth.openai.com/codex/device",
+                "userCode": "VN73-N2PIQ"
+            }
+        });
+        let decoded_codex = decode_login_ipc_status(codex_device_valid, "login.status")
+            .expect("valid codex device code");
+        assert_eq!(
+            decoded_codex
+                .authorization
+                .as_ref()
+                .and_then(|auth| auth.user_code.as_deref()),
+            Some("VN73-N2PIQ")
+        );
+
         let oversized = "A".repeat(65);
         for (provider, bad_code) in [
             ("github-copilot", "gho_secret_token"),
@@ -1842,8 +1872,13 @@ mod tests {
             ("github-copilot", ""),
             ("github-copilot", "AB"),
             ("github-copilot", oversized.as_str()),
-            ("codex-cli", "ABCD-1234"),
             ("codex-cli", "gho_secret_token"),
+            ("codex-cli", "ABCD\n1234"),
+            ("codex-cli", ""),
+            ("codex-cli", "AB"),
+            ("codex-cli", oversized.as_str()),
+            ("claude-code", "ABCD-1234"),
+            ("antigravity-cli", "ABCD-1234"),
             ("cursor", "ABCD-1234"),
         ] {
             let payload = json!({
@@ -2285,6 +2320,7 @@ mod tests {
                         label: "Work".into(),
                         auth_kind: AuthKind::OAuth,
                         idempotency_key: "test-request".into(),
+                        device_auth: false,
                     })
                     .unwrap();
                 assert_eq!(
@@ -2335,9 +2371,62 @@ mod tests {
                         label: "Work".into(),
                         auth_kind: AuthKind::OAuth,
                         idempotency_key: "test-claude-auto".into(),
+                        device_auth: false,
                     })
                     .unwrap();
                 assert!(status.authorization.is_none());
+                server.join().unwrap();
+            }
+
+            // Codex device-code fallback sends deviceAuth: true and caller-managed browserMode,
+            // and preserves the returned device URL + userCode.
+            {
+                let (_guard, root) = private_tempdir();
+                let socket = root.join("authority.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let client = AuthorityClient::connect(&socket).unwrap();
+                let binding = json!({"providerId":"codex-cli","accountId":"work","accountIncarnation":"a".repeat(32)});
+                let authorization = json!({
+                    "authorizationUrl": "https://auth.openai.com/codex/device",
+                    "userCode": "VN73-N2PIQ"
+                });
+                let expected_authorization = authorization.clone();
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_nonblocking(false).unwrap();
+                    let deadline = std::time::Instant::now() + REQUEST_IO_DEADLINE;
+                    apply_io_deadline(&stream, deadline).unwrap();
+                    let request = read_framed(&mut stream, MAX_REQUEST_BYTES, deadline).unwrap();
+                    crate::account_authority::decode_request(&request)
+                        .expect("strict protocol accepts deviceAuth");
+                    let request: Value = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(request["browserMode"], "caller-managed");
+                    assert_eq!(request["deviceAuth"], true);
+                    assert_eq!(request["providerId"], "codex-cli");
+                    let result = json!({"handle":"test-handle", "binding":binding, "state":"waiting-for-user", "authorization":authorization});
+                    let response =
+                        AuthorityResponse::result(request["requestId"].as_str().unwrap(), result);
+                    write_framed(
+                        &mut stream,
+                        &serde_json::to_vec(&response).unwrap(),
+                        deadline,
+                    )
+                    .unwrap();
+                });
+                let status = client
+                    .login_start(LoginStartRequest {
+                        provider_id: "codex-cli".into(),
+                        account_id: "work".into(),
+                        label: "Work".into(),
+                        auth_kind: AuthKind::OAuth,
+                        idempotency_key: "test-codex-device".into(),
+                        device_auth: true,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(status.authorization.as_ref().unwrap()).unwrap(),
+                    expected_authorization
+                );
                 server.join().unwrap();
             }
         }

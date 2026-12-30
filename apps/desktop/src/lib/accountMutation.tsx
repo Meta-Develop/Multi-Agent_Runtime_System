@@ -48,6 +48,7 @@ export interface OAuthLoginSession {
   handle: string
   binding: LoginStatus['binding']
   idempotencyKey: string
+  deviceAuth: boolean
   cancelRequested: boolean
   pollStopped: boolean
   lastState: LoginState
@@ -87,6 +88,7 @@ interface AccountMutationValue {
     accountName: string,
     authKind?: AuthKind,
     expectedIncarnation?: string,
+    options?: { deviceAuth?: boolean },
   ) => Promise<boolean>
   runLaunch: (
     provider: ProviderDescriptor,
@@ -144,17 +146,24 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const clearIdempotencyKey = useCallback(
-    (providerId: string, accountId: string) => {
-      idempotencyKeysRef.current.delete(`${providerId}:${accountId}`)
+    (providerId: string, accountId: string, deviceAuth?: boolean) => {
+      idempotencyKeysRef.current.delete(
+        oauthIdempotencyMapKey(providerId, accountId, deviceAuth),
+      )
     },
     [],
   )
 
   const finishOAuthSession = useCallback(
-    (providerId: string, accountId: string, handle?: string) => {
+    (
+      providerId: string,
+      accountId: string,
+      handle?: string,
+      deviceAuth?: boolean,
+    ) => {
       clearPollTimer()
       pollGenerationRef.current += 1
-      clearIdempotencyKey(providerId, accountId)
+      clearIdempotencyKey(providerId, accountId, deviceAuth)
       if (handle !== undefined) {
         autoOpenedHandlesRef.current.delete(handle)
       } else {
@@ -277,6 +286,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           session.providerId,
           session.accountId,
           session.handle,
+          session.deviceAuth,
         )
         return
       }
@@ -293,6 +303,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           session.providerId,
           session.accountId,
           session.handle,
+          session.deviceAuth,
         )
         return
       }
@@ -310,6 +321,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           session.providerId,
           session.accountId,
           session.handle,
+          session.deviceAuth,
         )
         return
       }
@@ -490,7 +502,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     async (
       provider: ProviderDescriptor,
       accountId: string,
+      options?: { deviceAuth?: boolean },
     ): Promise<boolean> => {
+      const deviceAuth = options?.deviceAuth === true
       const existing = oauthRef.current
       if (existing !== null && isActiveLoginState(existing.lastState)) {
         return false
@@ -503,7 +517,11 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         setOAuth(null)
       }
 
-      const idempotencyMapKey = `${provider.id}:${accountId}`
+      const idempotencyMapKey = oauthIdempotencyMapKey(
+        provider.id,
+        accountId,
+        deviceAuth,
+      )
       let idempotencyKey = idempotencyKeysRef.current.get(idempotencyMapKey)
       if (idempotencyKey === undefined) {
         idempotencyKey = newIdempotencyKey()
@@ -532,6 +550,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           label: accountId,
           authKind: 'oauth',
           idempotencyKey,
+          ...(deviceAuth ? { deviceAuth: true } : {}),
         })
         if (
           status.binding.providerId !== provider.id ||
@@ -550,6 +569,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           handle: status.handle,
           binding: status.binding,
           idempotencyKey,
+          deviceAuth,
           cancelRequested: false,
           pollStopped: false,
           lastState: status.state,
@@ -564,7 +584,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         applyOAuthStatus(status, session)
         return status.state === 'ready'
       } catch (cause: unknown) {
-        clearIdempotencyKey(provider.id, accountId)
+        clearIdempotencyKey(provider.id, accountId, deviceAuth)
         setNotice({
           tone: 'failure',
           message: oauthFailedMessage(
@@ -598,6 +618,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       accountName: string,
       authKind?: AuthKind,
       expectedIncarnation?: string,
+      options?: { deviceAuth?: boolean },
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -607,7 +628,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         (authKind === 'oauth' ||
           (authKind === undefined && provider.authKinds.includes('oauth')))
       ) {
-        return startOAuthLogin(provider, accountId)
+        return startOAuthLogin(provider, accountId, options)
       }
       busyRef.current = true
       setPending(null)
@@ -1148,6 +1169,14 @@ function retainsVendorHome(
     provider.id === 'antigravity-cli' ||
     (provider.id === 'vibe-cli' && authKind === 'oauth')
   )
+}
+
+function oauthIdempotencyMapKey(
+  providerId: string,
+  accountId: string,
+  deviceAuth?: boolean,
+): string {
+  return `${providerId}:${accountId}:${deviceAuth ? 'device' : 'browser'}`
 }
 
 function normalizeUserCode(value: string | null | undefined): string | null {

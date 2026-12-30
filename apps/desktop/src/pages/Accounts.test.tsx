@@ -2175,6 +2175,165 @@ describe('Accounts page', () => {
     }
   })
 
+  it('starts Codex CLI device-code OAuth fallback, auto-opens browser, and displays userCode with working Copy code button', async () => {
+    const codexBinding = loginBinding({
+      providerId: 'codex-cli',
+      accountId: 'work',
+    })
+    const open = vi.fn(async () => undefined)
+    const writeText = vi.fn(async () => undefined)
+    const originalClipboard = navigator.clipboard
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    stubInvoke({
+      providers: [provider()],
+      listings: [listing('codex-cli')],
+      loginStart: async () =>
+        loginStatusFixture('waiting-for-user', {
+          binding: codexBinding,
+          authorization: {
+            authorizationUrl: 'https://auth.openai.com/codex/device',
+            userCode: 'VN73-N2PIQ',
+          },
+        }),
+      loginOpenAuthorization: open,
+    })
+
+    const nickname = await mountAccountsNicknameField()
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(nickname, { target: { value: 'work' } })
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Sign in with device code' }),
+      )
+      await flushReactUpdates()
+
+      expect(callsOf('login_start')).toHaveLength(1)
+      expect(callsOf('login_start')[0]?.[1]).toEqual({
+        providerId: 'codex-cli',
+        accountId: 'work',
+        label: 'work',
+        authKind: 'oauth',
+        idempotencyKey: expect.any(String),
+        deviceAuth: true,
+      })
+      expect(open).toHaveBeenCalledTimes(1)
+
+      const dialog = screen.getByRole('dialog', {
+        name: 'Add Codex CLI account',
+      })
+      expect(within(dialog).getByTestId('oauth-user-code')).toHaveTextContent(
+        'VN73-N2PIQ',
+      )
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        /Opened Codex CLI sign-in in your browser\. Enter the verification code below to finish signing in\./i,
+      )
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Copy code' }))
+      await flushReactUpdates()
+      expect(writeText).toHaveBeenCalledWith('VN73-N2PIQ')
+      expect(
+        within(dialog).getByRole('button', { name: 'Copied' }),
+      ).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
+
+  it('uses a fresh idempotencyKey when switching from a cancelled Codex browser login to device code for the same nickname', async () => {
+    const browserBinding = loginBinding({
+      providerId: 'codex-cli',
+      accountId: 'work',
+      accountIncarnation: 'inc-browser-1',
+    })
+    const deviceBinding = loginBinding({
+      providerId: 'codex-cli',
+      accountId: 'work',
+      accountIncarnation: 'inc-device-1',
+    })
+    let startCount = 0
+    stubInvoke({
+      providers: [provider()],
+      listings: [listing('codex-cli')],
+      loginStart: async () => {
+        startCount += 1
+        if (startCount === 1) {
+          return loginStatusFixture('waiting-for-user', {
+            handle: 'handle-browser-1',
+            binding: browserBinding,
+            authorization: {
+              authorizationUrl: 'https://auth.openai.com/oauth/authorize',
+            },
+          })
+        }
+        return loginStatusFixture('waiting-for-user', {
+          handle: 'handle-device-1',
+          binding: deviceBinding,
+          authorization: {
+            authorizationUrl: 'https://auth.openai.com/codex/device',
+            userCode: 'VN73-N2PIQ',
+          },
+        })
+      },
+      loginCancel: async ({ handle, binding }) =>
+        loginStatusFixture('cancelled', { handle, binding }),
+    })
+
+    const nickname = await mountAccountsNicknameField()
+    vi.useFakeTimers()
+    try {
+      await submitOAuthSignIn(nickname, 'Codex CLI')
+
+      const dialog = screen.getByRole('dialog', {
+        name: 'Add Codex CLI account',
+      })
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Cancel sign-in' }),
+      )
+      await flushReactUpdates()
+
+      fireEvent.click(
+        within(dialog).getByRole('button', {
+          name: 'Sign in with device code',
+        }),
+      )
+      await flushReactUpdates()
+
+      const startCalls = callsOf('login_start')
+      expect(startCalls).toHaveLength(2)
+      const firstPayload = startCalls[0]?.[1] as Record<string, unknown>
+      const secondPayload = startCalls[1]?.[1] as Record<string, unknown>
+      expect(firstPayload).toEqual({
+        providerId: 'codex-cli',
+        accountId: 'work',
+        label: 'work',
+        authKind: 'oauth',
+        idempotencyKey: expect.any(String),
+      })
+      expect(firstPayload).not.toHaveProperty('deviceAuth')
+      expect(secondPayload).toEqual({
+        providerId: 'codex-cli',
+        accountId: 'work',
+        label: 'work',
+        authKind: 'oauth',
+        idempotencyKey: expect.any(String),
+        deviceAuth: true,
+      })
+      expect(secondPayload.idempotencyKey).not.toBe(firstPayload.idempotencyKey)
+      expect(within(dialog).getByTestId('oauth-user-code')).toHaveTextContent(
+        'VN73-N2PIQ',
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('forwards the displayed accountIncarnation when confirming deletion', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => {})
