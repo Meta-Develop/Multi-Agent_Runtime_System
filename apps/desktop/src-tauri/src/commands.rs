@@ -4038,6 +4038,11 @@ mod tests {
             let candidates = macos_gui_standard_bin_dirs(Some(invalid_home));
             assert_eq!(candidates, baseline, "home={invalid_home:?}");
             assert!(
+                candidates.iter().all(|path| path.has_root()),
+                "all candidate dirs must be rooted for home={invalid_home:?}"
+            );
+            #[cfg(unix)]
+            assert!(
                 candidates.iter().all(|path| path.is_absolute()),
                 "all candidate dirs must be absolute for home={invalid_home:?}"
             );
@@ -4045,8 +4050,19 @@ mod tests {
                 augmented_path_with_candidates(None, candidates, |_| true).expect("baseline dirs");
             let parts: Vec<PathBuf> = std::env::split_paths(&updated).collect();
             assert!(
+                parts.iter().all(|path| path.has_root()),
+                "no relative entry may be appended for home={invalid_home:?}"
+            );
+            #[cfg(unix)]
+            assert!(
                 parts.iter().all(|path| path.is_absolute()),
                 "no relative entry may be appended for home={invalid_home:?}"
+            );
+            assert!(
+                !parts
+                    .iter()
+                    .any(|path| path.ends_with(".local/bin") || path.ends_with(".nix-profile/bin")),
+                "no home-relative bin dir may be appended for home={invalid_home:?}"
             );
         }
     }
