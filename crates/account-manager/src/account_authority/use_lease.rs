@@ -49,6 +49,20 @@ impl PendingLoginLease {
         SelectedUseLease::acquire_while_registry_held(metadata_path, &selected)
             .map(|lease| Self { _lease: lease })
     }
+
+    pub(crate) fn acquire_exclusive_while_registry_files_held(
+        metadata_path: &Path,
+        binding: &PendingLoginBinding,
+    ) -> Result<Self> {
+        let selected = SelectedAccountBinding {
+            provider_id: binding.provider_id.clone(),
+            account_id: binding.account_id.clone(),
+            account_incarnation: binding.account_incarnation.clone(),
+            selection_revision: 0,
+        };
+        SelectedUseLease::acquire_exclusive_while_registry_held(metadata_path, &selected)
+            .map(|lease| Self { _lease: lease })
+    }
 }
 
 impl SelectedUseLease {
@@ -105,7 +119,7 @@ impl SelectedUseLease {
                 }
             }
         } else {
-            FileExt::lock_shared(&file)
+            FileExt::try_lock_shared(&file)
         };
         result.map_err(|source| {
             if is_lock_contention(&source) {

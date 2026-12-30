@@ -63,6 +63,8 @@ use super::{
     ProviderAdapter,
 };
 use crate::account_authority::StoredAccountRegistry;
+#[cfg(any(target_os = "macos", test))]
+use crate::backup::BackupId;
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -107,11 +109,6 @@ type QuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
 /// Hermetic seam for reading Keychain-backed Claude OAuth credentials JSON
 /// bytes when `<dir>/.credentials.json` is absent.
 type KeychainCredentialsReader = fn(&Path, bool) -> Result<Option<Zeroizing<Vec<u8>>>>;
-
-#[cfg(target_os = "macos")]
-pub(crate) fn macos_keychain_credentials_present(dir: &Path, is_default_live_dir: bool) -> bool {
-    claude_switch::macos_keychain_credentials_present(dir, is_default_live_dir)
-}
 
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
@@ -798,6 +795,103 @@ fn write_reason(error: Error) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct KeychainSwitchContext<'a> {
+    store: &'a BackupStore,
+    backup: &'a BackupId,
+    journal: &'a Path,
+    provider_id: &'a str,
+    paths: &'a claude_switch::LivePaths,
+    prior_kc: Option<Zeroizing<Vec<u8>>>,
+    next_kc: &'a Map<String, Value>,
+    next_credentials_if_file_exists: Option<&'a Map<String, Value>>,
+    next_identity: &'a Map<String, Value>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn activate_keychain_switch_with<W, D, C>(
+    ctx: KeychainSwitchContext<'_>,
+    mut write_kc_bytes: W,
+    mut delete_kc: D,
+    clear_journal_fn: C,
+) -> Result<()>
+where
+    W: FnMut(&[u8]) -> Result<()>,
+    D: FnMut() -> Result<()>,
+    C: FnOnce(&Path, &str) -> Result<()>,
+{
+    let next_kc_bytes = match serde_json::to_vec(&Value::Object(ctx.next_kc.clone())) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            return Err(claude_switch::abort_switch(
+                ctx.store,
+                ctx.backup,
+                ctx.journal,
+                ctx.provider_id,
+                "macOS Keychain credentials could not be serialized",
+            ));
+        }
+    };
+    if let Err(error) = write_kc_bytes(&next_kc_bytes) {
+        return Err(claude_switch::abort_switch(
+            ctx.store,
+            ctx.backup,
+            ctx.journal,
+            ctx.provider_id,
+            write_reason(error),
+        ));
+    }
+    let mut rollback_kc_and_fail = |reason: String| {
+        match &ctx.prior_kc {
+            Some(prior_bytes) => {
+                let _ = write_kc_bytes(prior_bytes);
+            }
+            None => {
+                let _ = delete_kc();
+            }
+        }
+        Err(claude_switch::abort_switch(
+            ctx.store,
+            ctx.backup,
+            ctx.journal,
+            ctx.provider_id,
+            reason,
+        ))
+    };
+    if let Some(next_credentials) = ctx.next_credentials_if_file_exists {
+        if let Err(error) = claude_switch::write_json_object(
+            &ctx.paths.credentials,
+            next_credentials,
+            ctx.provider_id,
+        ) {
+            return rollback_kc_and_fail(write_reason(error));
+        }
+    }
+    if let Err(error) =
+        claude_switch::write_json_object(&ctx.paths.identity, ctx.next_identity, ctx.provider_id)
+    {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    if let Some(next_credentials) = ctx.next_credentials_if_file_exists {
+        if let Err(error) = claude_switch::verify_json_object(
+            &ctx.paths.credentials,
+            next_credentials,
+            ctx.provider_id,
+        ) {
+            return rollback_kc_and_fail(write_reason(error));
+        }
+    }
+    if let Err(error) =
+        claude_switch::verify_json_object(&ctx.paths.identity, ctx.next_identity, ctx.provider_id)
+    {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    if let Err(error) = clear_journal_fn(ctx.journal, ctx.provider_id) {
+        return rollback_kc_and_fail(write_reason(error));
+    }
+    Ok(())
+}
+
 fn leftover_managed_path(dir: &Path) -> PathBuf {
     let mut current = dir.to_path_buf();
     for _ in 0..32 {
@@ -878,10 +972,10 @@ impl ClaudeCodeAdapter {
         };
         let paths = claude_switch::live_paths(&home);
         let cred_bytes = match fs::read(&paths.credentials) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => Zeroizing::new(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 match self.read_keychain_credentials(&home.join(".claude"), true) {
-                    Ok(Some(bytes)) => bytes.to_vec(),
+                    Ok(Some(bytes)) => bytes,
                     Ok(None) => return LiveSlot::Absent,
                     Err(error) => return LiveSlot::Damaged(error),
                 }
@@ -2055,69 +2149,64 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         };
         let paths = claude_switch::live_paths(&home);
         let live = claude_switch::load_live_for_switch(&paths, self.id())?;
-        #[cfg(target_os = "macos")]
-        let use_macos_keychain_switch = self.home.is_none()
-            && matches!(
-                fs::symlink_metadata(claude_switch::stored_paths(&dir).credentials),
-                Err(error) if error.kind() == ErrorKind::NotFound
-            );
-        #[cfg(not(target_os = "macos"))]
-        let use_macos_keychain_switch = false;
-
         let next_identity =
             claude_switch::apply_member(&live.identity, ACCOUNT_KEY, stored.account);
         #[cfg(target_os = "macos")]
-        if use_macos_keychain_switch {
+        if self.home.is_none() {
             let live_dir = home.join(".claude");
-            let existing_kc = match claude_switch::read_macos_keychain_credentials(&live_dir, true)?
-            {
-                Some(bytes) => {
-                    claude_switch::parse_object_bytes(&bytes, &paths.credentials, self.id())?
+            let live_credentials_exists = match fs::symlink_metadata(&paths.credentials) {
+                Ok(_) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(self.config_read(format!(
+                        "{} ({})",
+                        paths.credentials.display(),
+                        error.kind()
+                    )));
                 }
-                None => Map::new(),
             };
-            let next_kc = claude_switch::apply_member(&existing_kc, OAUTH_KEY, stored.oauth);
-            let store = self.backup_store()?;
-            let backup = store.snapshot(self.id(), &self.config_paths())?;
-            let journal = claude_switch::journal_path(&data_dir);
-            if let Err(error) = claude_switch::write_journal(&journal, &backup, self.id()) {
-                let _ = claude_switch::clear_journal(&journal, self.id());
-                return Err(error);
+            let prior_kc = claude_switch::read_macos_keychain_credentials(&live_dir, true)?;
+            if prior_kc.is_some() || !live_credentials_exists {
+                let existing_kc = match prior_kc.as_deref() {
+                    Some(bytes) => {
+                        claude_switch::parse_object_bytes(bytes, &paths.credentials, self.id())?
+                    }
+                    None => Map::new(),
+                };
+                let next_kc =
+                    claude_switch::apply_member(&existing_kc, OAUTH_KEY, stored.oauth.clone());
+                let next_credentials = live_credentials_exists.then(|| {
+                    claude_switch::apply_member(&live.credentials, OAUTH_KEY, stored.oauth)
+                });
+                let store = self.backup_store()?;
+                let backup = store.snapshot(self.id(), &self.config_paths())?;
+                let journal = claude_switch::journal_path(&data_dir);
+                if let Err(error) = claude_switch::write_journal(&journal, &backup, self.id()) {
+                    let _ = claude_switch::clear_journal(&journal, self.id());
+                    return Err(error);
+                }
+                return activate_keychain_switch_with(
+                    KeychainSwitchContext {
+                        store: &store,
+                        backup: &backup,
+                        journal: &journal,
+                        provider_id: self.id(),
+                        paths: &paths,
+                        prior_kc,
+                        next_kc: &next_kc,
+                        next_credentials_if_file_exists: next_credentials.as_ref(),
+                        next_identity: &next_identity,
+                    },
+                    |bytes| {
+                        claude_switch::write_macos_keychain_credentials_bytes(
+                            &live_dir, true, bytes,
+                        )
+                    },
+                    || claude_switch::delete_macos_keychain_credentials(&live_dir, true),
+                    claude_switch::clear_journal,
+                );
             }
-            let fail = |reason: String| {
-                Err(claude_switch::abort_switch(
-                    &store,
-                    &backup,
-                    &journal,
-                    self.id(),
-                    reason,
-                ))
-            };
-            if let Err(error) =
-                claude_switch::write_macos_keychain_credentials(&live_dir, true, &next_kc)
-            {
-                return fail(write_reason(error));
-            }
-            if let Err(error) =
-                claude_switch::write_json_object(&paths.identity, &next_identity, self.id())
-            {
-                let _ =
-                    claude_switch::write_macos_keychain_credentials(&live_dir, true, &existing_kc);
-                return fail(write_reason(error));
-            }
-            if let Err(error) =
-                claude_switch::verify_json_object(&paths.identity, &next_identity, self.id())
-            {
-                let _ =
-                    claude_switch::write_macos_keychain_credentials(&live_dir, true, &existing_kc);
-                return fail(write_reason(error));
-            }
-            if let Err(error) = claude_switch::clear_journal(&journal, self.id()) {
-                return fail(write_reason(error));
-            }
-            return Ok(());
         }
-        let _ = use_macos_keychain_switch;
         let next_credentials =
             claude_switch::apply_member(&live.credentials, OAUTH_KEY, stored.oauth);
 
@@ -5280,5 +5369,153 @@ mod tests {
             .launch_spec(&completed)
             .expect("launch_spec succeeds for keychain-backed account");
         assert_eq!(spec.program, Path::new("claude"));
+    }
+
+    #[test]
+    fn keychain_switch_rollback_deletes_new_entry_when_no_prior_entry_existed() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let paths = claude_switch::live_paths(&home);
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        let original_identity = r#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#;
+        fs::write(&paths.identity, original_identity).expect("write identity");
+
+        let store = BackupStore::new(data.join("backups"));
+        let backup = store
+            .snapshot("claude-code", std::slice::from_ref(&paths.identity))
+            .expect("snapshot");
+        let journal = claude_switch::journal_path(&data);
+        claude_switch::write_journal(&journal, &backup, "claude-code").expect("journal");
+
+        let next_kc = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "FAKE-new-token"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let next_identity = serde_json::json!({
+            "oauthAccount": {"emailAddress": "new@example.com"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+
+        let keychain_state: RefCell<Option<Vec<u8>>> = RefCell::new(None);
+        let delete_calls = RefCell::new(0usize);
+        let result = activate_keychain_switch_with(
+            KeychainSwitchContext {
+                store: &store,
+                backup: &backup,
+                journal: &journal,
+                provider_id: "claude-code",
+                paths: &paths,
+                prior_kc: None,
+                next_kc: &next_kc,
+                next_credentials_if_file_exists: None,
+                next_identity: &next_identity,
+            },
+            |bytes| {
+                *keychain_state.borrow_mut() = Some(bytes.to_vec());
+                Ok(())
+            },
+            || {
+                *delete_calls.borrow_mut() += 1;
+                *keychain_state.borrow_mut() = None;
+                Ok(())
+            },
+            |_journal, provider| {
+                Err(claude_switch::config_write(
+                    provider,
+                    "injected clear_journal failure",
+                ))
+            },
+        );
+        assert!(result.is_err(), "clear_journal failure must abort switch");
+        assert_eq!(
+            *delete_calls.borrow(),
+            1,
+            "rollback must delete newly created Keychain entry rather than writing empty JSON"
+        );
+        assert!(
+            keychain_state.borrow().is_none(),
+            "Keychain entry must be absent after rollback"
+        );
+        let restored_identity = fs::read_to_string(&paths.identity).expect("read identity");
+        assert_eq!(restored_identity, original_identity);
+    }
+
+    #[test]
+    fn keychain_switch_rollback_restores_exact_prior_bytes_and_files_on_clear_journal_failure() {
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let paths = claude_switch::live_paths(&home);
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        let original_identity = r#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#;
+        fs::write(&paths.identity, original_identity).expect("write identity");
+
+        let store = BackupStore::new(data.join("backups"));
+        let backup = store
+            .snapshot("claude-code", std::slice::from_ref(&paths.identity))
+            .expect("snapshot");
+        let journal = claude_switch::journal_path(&data);
+        claude_switch::write_journal(&journal, &backup, "claude-code").expect("journal");
+
+        let prior_raw = br#"{"claudeAiOauth":{"accessToken":"FAKE-prior-token"},"extra":true}"#;
+        let next_kc = serde_json::json!({
+            "claudeAiOauth": {"accessToken": "FAKE-new-token"},
+            "extra": true
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let next_identity = serde_json::json!({
+            "oauthAccount": {"emailAddress": "new@example.com"}
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+
+        let keychain_state: RefCell<Option<Vec<u8>>> = RefCell::new(Some(prior_raw.to_vec()));
+        let result = activate_keychain_switch_with(
+            KeychainSwitchContext {
+                store: &store,
+                backup: &backup,
+                journal: &journal,
+                provider_id: "claude-code",
+                paths: &paths,
+                prior_kc: Some(Zeroizing::new(prior_raw.to_vec())),
+                next_kc: &next_kc,
+                next_credentials_if_file_exists: None,
+                next_identity: &next_identity,
+            },
+            |bytes| {
+                *keychain_state.borrow_mut() = Some(bytes.to_vec());
+                Ok(())
+            },
+            || {
+                *keychain_state.borrow_mut() = None;
+                Ok(())
+            },
+            |_journal, provider| {
+                Err(claude_switch::config_write(
+                    provider,
+                    "injected clear_journal failure",
+                ))
+            },
+        );
+        assert!(result.is_err(), "clear_journal failure must abort switch");
+        assert_eq!(
+            keychain_state.borrow().as_deref(),
+            Some(prior_raw.as_slice()),
+            "Keychain entry must be restored to exact prior bytes"
+        );
+        let restored_identity = fs::read_to_string(&paths.identity).expect("read identity");
+        assert_eq!(restored_identity, original_identity);
     }
 }

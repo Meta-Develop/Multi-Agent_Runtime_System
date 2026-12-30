@@ -385,3 +385,117 @@ fn policy_writes_wait_for_the_launch_policy_lock() {
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
     });
 }
+
+#[test]
+fn begin_reauthenticate_refuses_auth_kind_or_material_change_on_complete_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    let before_bytes = fs::read(registry.metadata_path()).unwrap();
+    let before_account = registry.account(PROVIDER, "work").unwrap();
+    assert_eq!(before_account.state, StoredAccountState::Complete);
+    assert_eq!(before_account.auth_kind, AuthKind::ApiKey);
+    assert_eq!(
+        before_account.material,
+        StoredAccountMaterial::CredentialStore
+    );
+
+    let result = registry.begin_reauthenticate_with_lease_and_prepare(
+        PROVIDER,
+        "work",
+        "Work",
+        AuthKind::OAuth,
+        StoredAccountMaterial::VendorHome,
+        |_| Ok(()),
+    );
+    assert!(
+        matches!(result, Err(Error::ConfigWrite { .. })),
+        "re-authenticating a Complete ApiKey account as OAuth must fail closed"
+    );
+    assert_eq!(
+        fs::read(registry.metadata_path()).unwrap(),
+        before_bytes,
+        "stored accounts file must remain untouched on disk"
+    );
+    assert_eq!(registry.account(PROVIDER, "work").unwrap(), before_account);
+}
+
+#[test]
+fn complete_account_reauthentication_and_selected_use_lease_are_mutually_exclusive() {
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(directory.path().join("accounts.json"));
+    let store = Store::default();
+    add(&registry, &store, "work");
+    let selected = registry
+        .select_complete_revision(PROVIDER, "work", None)
+        .unwrap();
+
+    // 1. While a launch holds a SelectedUseLease on a Complete account,
+    //    begin_reauthenticate_with_lease_and_prepare must fail closed immediately
+    //    with AccountAuthorityBusy.
+    let (use_lease, _) = registry.acquire_selected_use_snapshot(&selected).unwrap();
+    let start = Instant::now();
+    let reauth_while_in_use = registry.begin_reauthenticate_with_lease_and_prepare(
+        PROVIDER,
+        "work",
+        "Work",
+        AuthKind::ApiKey,
+        StoredAccountMaterial::CredentialStore,
+        |_| Ok(()),
+    );
+    assert!(
+        matches!(reauth_while_in_use, Err(Error::AccountAuthorityBusy { .. })),
+        "re-authentication must fail closed while SelectedUseLease is held"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "re-authentication contention must return immediately"
+    );
+    drop(use_lease);
+
+    // 2. While re-authentication holds its exclusive lease on a Complete account,
+    //    acquire_selected_use_snapshot must fail closed immediately with
+    //    AccountAuthorityBusy (never blocking or succeeding).
+    let (updated, reauth_lease, ()) = registry
+        .begin_reauthenticate_with_lease_and_prepare(
+            PROVIDER,
+            "work",
+            "Work",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let updated_binding = SelectedAccountBinding {
+        provider_id: PROVIDER.to_owned(),
+        account_id: updated.id.clone(),
+        account_incarnation: updated.account_incarnation.clone(),
+        selection_revision: selected.selection_revision,
+    };
+    let start = Instant::now();
+    let launch_while_reauthing = registry.acquire_selected_use_snapshot(&updated_binding);
+    assert!(
+        matches!(
+            launch_while_reauthing,
+            Err(Error::AccountAuthorityBusy { .. })
+        ),
+        "SelectedUseLease must fail closed while Complete re-authentication lease is held"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "SelectedUseLease contention must return immediately without blocking"
+    );
+
+    // Once re-authentication finishes and drops its lease, launch succeeds again.
+    drop(reauth_lease);
+    let (_lease_after, account_after) = registry
+        .acquire_selected_use_snapshot(&updated_binding)
+        .unwrap();
+    assert_eq!(
+        account_after.account_incarnation,
+        updated.account_incarnation
+    );
+}

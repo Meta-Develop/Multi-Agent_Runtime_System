@@ -1805,19 +1805,7 @@ fn oauth_material_present(provider_id: &str, home: &Path) -> bool {
     match provider_id {
         "gemini-cli" => home.join(".gemini/oauth_creds.json").is_file(),
         "codex-cli" => home.join("auth.json").is_file(),
-        "claude-code" => {
-            if home.join(".credentials.json").is_file() {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                crate::providers::claude_code::macos_keychain_credentials_present(home, false)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                false
-            }
-        }
+        "claude-code" => home.join(".credentials.json").is_file(),
         "grok-cli" => home.join("auth.json").is_file(),
         "cursor" => home.join(".cursor/auth.json").is_file(),
         "antigravity-cli" => home

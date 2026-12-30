@@ -456,6 +456,16 @@ impl StoredAccountRegistry {
                 format!("account `{account_id}` is being deleted and cannot be re-authenticated"),
             ));
         }
+        if existing.state == StoredAccountState::Complete
+            && (existing.auth_kind != auth_kind || existing.material != material)
+        {
+            return Err(metadata_write_error(
+                provider_id,
+                format!(
+                    "complete account `{account_id}` cannot change auth kind or material during re-authentication"
+                ),
+            ));
+        }
         refuse_account_authority_mutations(&self.path, &existing)?;
 
         let updated = StoredAccountMetadata {
@@ -477,9 +487,15 @@ impl StoredAccountRegistry {
             account_id: updated.id.clone(),
             account_incarnation: updated.account_incarnation.clone(),
         };
-        let lease = super::use_lease::PendingLoginLease::acquire_while_registry_files_held(
-            &self.path, &binding,
-        )?;
+        let lease = if existing.state == StoredAccountState::Complete {
+            super::use_lease::PendingLoginLease::acquire_exclusive_while_registry_files_held(
+                &self.path, &binding,
+            )?
+        } else {
+            super::use_lease::PendingLoginLease::acquire_while_registry_files_held(
+                &self.path, &binding,
+            )?
+        };
         let prepared = prepare(&updated)?;
         document.accounts[index] = updated.clone();
         self.write_document(&document)?;

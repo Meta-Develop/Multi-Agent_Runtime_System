@@ -85,6 +85,7 @@ pub(super) fn journal_path(data_dir: &Path) -> PathBuf {
 /// credentials: `"Claude Code-credentials"` for the default `~/.claude`
 /// directory, or `"Claude Code-credentials-<first-8-sha256-hex>"` for a
 /// custom `CLAUDE_CONFIG_DIR`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn claude_macos_keychain_service(dir: &Path, is_default_live_dir: bool) -> String {
     if is_default_live_dir {
         return "Claude Code-credentials".to_string();
@@ -147,12 +148,12 @@ pub(crate) fn read_macos_keychain_credentials(
     }
 }
 
-/// Write Claude Code OAuth credentials JSON object to macOS Keychain.
+/// Write raw Claude Code OAuth credentials JSON bytes to macOS Keychain.
 #[cfg(target_os = "macos")]
-pub(crate) fn write_macos_keychain_credentials(
+pub(crate) fn write_macos_keychain_credentials_bytes(
     dir: &Path,
     is_default_live_dir: bool,
-    object: &Map<String, Value>,
+    bytes: &[u8],
 ) -> Result<()> {
     use apple_native_keyring_store::keychain::Store as NativeStore;
     use keyring_core::api::CredentialStoreApi;
@@ -164,14 +165,6 @@ pub(crate) fn write_macos_keychain_credentials(
         )
     })?;
     let service = claude_macos_keychain_service(dir, is_default_live_dir);
-    let bytes = Zeroizing::new(serde_json::to_vec(&Value::Object(object.clone())).map_err(
-        |_| {
-            config_write(
-                "claude-code",
-                "macOS Keychain credentials could not be serialized",
-            )
-        },
-    )?);
     let store = NativeStore::new().map_err(|_| {
         config_write(
             "claude-code",
@@ -184,7 +177,7 @@ pub(crate) fn write_macos_keychain_credentials(
             "macOS Keychain credential entry could not be addressed",
         )
     })?;
-    entry.set_secret(&bytes).map_err(|_| {
+    entry.set_secret(bytes).map_err(|_| {
         config_write(
             "claude-code",
             "macOS Keychain credentials could not be written",
@@ -192,13 +185,38 @@ pub(crate) fn write_macos_keychain_credentials(
     })
 }
 
-/// Whether a non-empty Claude Code Keychain credentials entry exists for `dir`.
+/// Delete Claude Code OAuth credentials from macOS Keychain if present.
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_keychain_credentials_present(dir: &Path, is_default_live_dir: bool) -> bool {
-    matches!(
-        read_macos_keychain_credentials(dir, is_default_live_dir),
-        Ok(Some(bytes)) if !bytes.is_empty()
-    )
+pub(crate) fn delete_macos_keychain_credentials(
+    dir: &Path,
+    is_default_live_dir: bool,
+) -> Result<()> {
+    use apple_native_keyring_store::keychain::Store as NativeStore;
+    use keyring_core::api::CredentialStoreApi;
+
+    let Some(user) = macos_keychain_username() else {
+        return Ok(());
+    };
+    let service = claude_macos_keychain_service(dir, is_default_live_dir);
+    let store = NativeStore::new().map_err(|_| {
+        config_write(
+            "claude-code",
+            "macOS Keychain credential store could not be opened",
+        )
+    })?;
+    let entry = store.build(&service, &user, None).map_err(|_| {
+        config_write(
+            "claude-code",
+            "macOS Keychain credential entry could not be addressed",
+        )
+    })?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+        Err(_) => Err(config_write(
+            "claude-code",
+            "macOS Keychain credentials could not be deleted",
+        )),
+    }
 }
 
 pub(super) fn config_read(provider: &str, reason: impl Into<String>) -> Error {
