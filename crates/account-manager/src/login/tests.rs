@@ -16,9 +16,10 @@ use crate::providers::{
 
 use super::LoginStatus;
 #[cfg(unix)]
-use super::{run_vendor_oauth_handoff, LoginUrlHandoff, OAuthLoginRunError};
+use super::{run_vendor_oauth_handoff, LoginUrlHandoff};
 use super::{
     vendor_authorization_url, ActiveLoginAuthorization, LoginAuthorization, LoginBrowserMode,
+    OAuthLoginRunError,
 };
 
 const PROVIDER_ID: &str = "gemini-cli";
