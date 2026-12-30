@@ -1031,20 +1031,36 @@ fn propose_task_decomposition_from_inventory(
         .iter()
         .map(|fragment| fragment_target_text(&fragment.text))
         .collect::<Vec<_>>();
-    let named_scopes = targets
+    let mut named_scopes = targets
         .iter()
         .map(|target| match_named_paths_in_text(target, &file_set))
         .collect::<Vec<_>>();
+    if !spec_blocks_creatable_paths(title, body, &fragments, &named_scopes, &file_set) {
+        for (fragment, named) in fragments.iter().zip(&mut named_scopes) {
+            promote_explicit_creatable_fragment_paths(
+                repo,
+                &fragment.text,
+                named,
+                &file_set,
+                &inventory.nested_repository_boundaries,
+            );
+        }
+    }
     let all_named_paths = named_scopes
         .iter()
         .flat_map(|named| named.resolved.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let existing_named_paths = all_named_paths
+        .iter()
+        .filter(|path| file_set.contains(*path))
+        .cloned()
         .collect::<BTreeSet<_>>();
     let scan_files = if targets.iter().zip(&named_scopes).any(|(target, named)| {
         !target.is_empty() && named.resolved.is_empty() && named.unresolved.is_empty()
     }) {
         &file_set
     } else {
-        &all_named_paths
+        &existing_named_paths
     };
     let semantic_scan = repo_semantic::scan_repository_with_exclusions(
         repo,
@@ -1625,6 +1641,9 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
                 if !has_phrase_boundaries(&lowered, index, directive_end) {
                     continue;
                 }
+                if has_blocked_new_file_directive_prefix(line.get(..index)?) {
+                    return None;
+                }
                 directive_count = directive_count.checked_add(1)?;
                 if directive_count != 1 {
                     return None;
@@ -1648,6 +1667,78 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
         return None;
     }
     Some(target)
+}
+
+fn has_blocked_new_file_directive_prefix(prefix: &str) -> bool {
+    let current_sentence = prefix
+        .rfind(['.', '!'])
+        .and_then(|idx| prefix.get(idx + 1..))
+        .unwrap_or(prefix);
+    if current_sentence.contains('?') {
+        return true;
+    }
+    let lowered = current_sentence.to_ascii_lowercase();
+    if lowered.contains("n't") || lowered.contains("n\u{2019}t") {
+        return true;
+    }
+    let normalized = lowered.replace(['\'', '\u{2018}', '\u{2019}'], "");
+    let mut words = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    while matches!(words.peek().copied(), Some("please" | "also" | "then")) {
+        words.next();
+    }
+    if words
+        .peek()
+        .copied()
+        .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
+    {
+        return true;
+    }
+    words.any(|word| {
+        READ_ONLY_REQUESTS.contains(&word)
+            || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+            || matches!(
+                word,
+                "no" | "not"
+                    | "never"
+                    | "none"
+                    | "neither"
+                    | "nor"
+                    | "cannot"
+                    | "cant"
+                    | "dont"
+                    | "doesnt"
+                    | "didnt"
+                    | "shouldnt"
+                    | "mustnt"
+                    | "wont"
+                    | "wouldnt"
+                    | "couldnt"
+                    | "isnt"
+                    | "arent"
+                    | "without"
+                    | "avoid"
+                    | "avoiding"
+                    | "refrain"
+                    | "forbid"
+                    | "forbidden"
+                    | "prohibit"
+                    | "prohibited"
+                    | "disallowed"
+                    | "banned"
+                    | "stop"
+                    | "skip"
+                    | "skipping"
+                    | "omit"
+                    | "omitting"
+                    | "instead"
+                    | "rather"
+                    | "hypothetical"
+                    | "hypothetically"
+            )
+    })
 }
 
 fn has_phrase_boundaries(text: &str, start: usize, end: usize) -> bool {
@@ -1831,6 +1922,1045 @@ pub(crate) fn safe_new_file_parent(repo: &Path, target: &Path) -> bool {
         parent = relative.parent();
     }
     true
+}
+
+fn has_hidden_path_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_none_or(|part| part.starts_with('.'))
+    })
+}
+
+fn promote_explicit_creatable_fragment_paths(
+    repo: &Path,
+    fragment_text: &str,
+    named: &mut NamedPathMatch,
+    file_set: &BTreeSet<PathBuf>,
+    nested_repository_boundaries: &[PathBuf],
+) {
+    if named.unresolved.is_empty() {
+        return;
+    }
+    let mut extracted_tokens: BTreeSet<String> = extract_path_tokens(fragment_text, Some(file_set))
+        .into_iter()
+        .collect();
+    extracted_tokens.extend(named.unresolved.iter().cloned());
+    let creation_targets = extract_fragment_creation_targets(fragment_text, &extracted_tokens);
+    if creation_targets.is_empty() {
+        return;
+    }
+    let mut remaining_unresolved = Vec::with_capacity(named.unresolved.len());
+    for token in std::mem::take(&mut named.unresolved) {
+        let explicitly_targeted = (creation_targets.file_directive_targets.contains(&token)
+            && !is_ambiguous_bare_filename(&token, file_set))
+            || (token.contains('/') && creation_targets.subject_in_path_targets.contains(&token));
+        if explicitly_targeted {
+            if let Some(creatable) = safe_creatable_fragment_new_file_target(
+                repo,
+                &token,
+                file_set,
+                nested_repository_boundaries,
+            ) {
+                named.resolved.insert(creatable);
+                continue;
+            }
+        }
+        remaining_unresolved.push(token);
+    }
+    named.unresolved = remaining_unresolved;
+}
+
+fn safe_creatable_fragment_new_file_target(
+    repo: &Path,
+    token: &str,
+    file_set: &BTreeSet<PathBuf>,
+    nested_repository_boundaries: &[PathBuf],
+) -> Option<PathBuf> {
+    if !is_plain_new_file_name(token) {
+        return None;
+    }
+    let normalized =
+        safe_missing_new_file_target(repo, token, file_set, nested_repository_boundaries)?;
+    if has_hidden_path_component(&normalized) || looks_like_sibling_typo(&normalized, file_set) {
+        return None;
+    }
+    let key = portable_path_key(&normalized)?;
+    if file_set.iter().any(|existing| {
+        portable_path_key(existing).is_some_and(|existing_key| {
+            existing_key
+                .strip_prefix(&key)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }) {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn looks_like_sibling_typo(candidate: &Path, file_set: &BTreeSet<PathBuf>) -> bool {
+    let Some(candidate_name) = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_lowercase)
+    else {
+        return false;
+    };
+    let candidate_stem = candidate
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_lowercase);
+    let candidate_ext = candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_lowercase);
+    let candidate_parent = candidate.parent();
+    let candidate_parent_key = candidate_parent.and_then(portable_path_key);
+
+    file_set.iter().any(|existing| {
+        let existing_parent = existing.parent();
+        let same_parent = existing_parent == candidate_parent
+            || matches!(
+                (
+                    &candidate_parent_key,
+                    existing_parent.and_then(portable_path_key),
+                ),
+                (Some(cand_key), Some(existing_key)) if cand_key == &existing_key
+            );
+        if !same_parent {
+            return false;
+        }
+        let Some(existing_name) = existing
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase)
+        else {
+            return false;
+        };
+        let existing_stem = existing
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_lowercase);
+        let existing_ext = existing
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_lowercase);
+        let distinct_extension_pair = matches!(
+            (
+                candidate_stem.as_deref(),
+                existing_stem.as_deref(),
+                candidate_ext.as_deref(),
+                existing_ext.as_deref(),
+            ),
+            (
+                Some(cand_stem),
+                Some(exist_stem),
+                Some(cand_ext),
+                Some(exist_ext),
+            ) if !cand_stem.is_empty()
+                && cand_stem == exist_stem
+                && !cand_ext.is_empty()
+                && !exist_ext.is_empty()
+                && cand_ext != exist_ext
+        );
+        if distinct_extension_pair {
+            return false;
+        }
+        if is_damerau_levenshtein_within_one(&candidate_name, &existing_name) {
+            return true;
+        }
+        if candidate_ext.is_some() && candidate_ext == existing_ext {
+            if let (Some(cand_stem), Some(exist_stem)) =
+                (candidate_stem.as_deref(), existing_stem.as_deref())
+            {
+                return is_damerau_levenshtein_within_one(cand_stem, exist_stem);
+            }
+        }
+        false
+    })
+}
+
+fn is_damerau_levenshtein_within_one(a: &str, b: &str) -> bool {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let len_a = a_chars.len();
+    let len_b = b_chars.len();
+    if len_a.abs_diff(len_b) > 1 {
+        return false;
+    }
+    let common_prefix = a_chars
+        .iter()
+        .zip(&b_chars)
+        .take_while(|(ca, cb)| ca == cb)
+        .count();
+    if common_prefix == len_a && common_prefix == len_b {
+        return true;
+    }
+    if len_a == len_b {
+        if a_chars.get(common_prefix + 1..) == b_chars.get(common_prefix + 1..) {
+            return true;
+        }
+        if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (
+            a_chars.get(common_prefix),
+            a_chars.get(common_prefix + 1),
+            b_chars.get(common_prefix),
+            b_chars.get(common_prefix + 1),
+        ) {
+            return a0 == b1
+                && a1 == b0
+                && a_chars.get(common_prefix + 2..) == b_chars.get(common_prefix + 2..);
+        }
+        return false;
+    }
+    let (longer, shorter) = if len_a > len_b {
+        (&a_chars, &b_chars)
+    } else {
+        (&b_chars, &a_chars)
+    };
+    longer.get(common_prefix + 1..) == shorter.get(common_prefix..)
+}
+
+fn is_ambiguous_bare_filename(token: &str, file_set: &BTreeSet<PathBuf>) -> bool {
+    let path = Path::new(token);
+    if path.components().count() != 1 {
+        return false;
+    }
+    file_set
+        .iter()
+        .filter(|file| {
+            file.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(path.as_os_str()))
+        })
+        .take(2)
+        .count()
+        > 1
+}
+
+#[derive(Default)]
+struct FragmentCreationTargets {
+    file_directive_targets: BTreeSet<String>,
+    subject_in_path_targets: BTreeSet<String>,
+}
+
+impl FragmentCreationTargets {
+    fn is_empty(&self) -> bool {
+        self.file_directive_targets.is_empty() && self.subject_in_path_targets.is_empty()
+    }
+}
+
+/// Additional fragment-wide blockers for deterministic new-file promotion:
+/// conditional, hypothetical, alternative, interrogative, and refusal words
+/// beyond `NAMED_FILE_GOAL_BLOCKERS`, `READ_ONLY_REQUESTS`, and `SOURCE_WORDS`.
+const CREATABLE_FRAGMENT_EXTRA_BLOCKERS: &[&str] = &[
+    "assuming",
+    "could",
+    "denied",
+    "deny",
+    "disallow",
+    "how",
+    "if",
+    "maybe",
+    "might",
+    "non",
+    "nongoal",
+    "nongoals",
+    "or",
+    "outofscope",
+    "perhaps",
+    "possibly",
+    "potentially",
+    "prevent",
+    "preventing",
+    "refuse",
+    "refusing",
+    "reject",
+    "rejecting",
+    "should",
+    "suppose",
+    "unless",
+    "what",
+    "whether",
+    "who",
+    "whose",
+    "why",
+    "would",
+];
+
+/// Sentence-leading verbs that indicate read-only or exploratory requests
+/// (beyond `READ_ONLY_REQUESTS`), even without a trailing `?`.
+const CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS: &[&str] = &[
+    "ask",
+    "assess",
+    "check",
+    "checking",
+    "confirm",
+    "consider",
+    "determine",
+    "evaluate",
+    "explore",
+    "find",
+    "list",
+    "look",
+    "print",
+    "read",
+    "search",
+    "see",
+    "show",
+    "verify",
+    "view",
+    "wonder",
+];
+
+/// Comparison, citation, or reference words disallowed inside the `<subject>`
+/// phrase of `add|create|implement <subject> in|at <path>` (in addition to
+/// `SOURCE_WORDS`, `NAMED_FILE_GOAL_BLOCKERS`, `FILE_RELATIONS`,
+/// `READ_ONLY_REQUESTS`, and `QUESTION_OBJECTS`).
+const CREATION_SUBJECT_CITATION_OR_REFERENCE_WORDS: &[&str] = &[
+    "another",
+    "as",
+    "at",
+    "caused",
+    "cited",
+    "clone",
+    "cloned",
+    "copied",
+    "copies",
+    "copy",
+    "current",
+    "declared",
+    "defined",
+    "described",
+    "documented",
+    "duplicate",
+    "existing",
+    "filed",
+    "former",
+    "found",
+    "from",
+    "implemented",
+    "in",
+    "latter",
+    "like",
+    "listed",
+    "located",
+    "matched",
+    "matching",
+    "mentioned",
+    "mirrored",
+    "modeled",
+    "modelled",
+    "noted",
+    "observed",
+    "occurring",
+    "one",
+    "ones",
+    "original",
+    "other",
+    "present",
+    "previous",
+    "prior",
+    "quoted",
+    "raised",
+    "referenced",
+    "referencing",
+    "reported",
+    "reproduced",
+    "same",
+    "seen",
+    "shown",
+    "similar",
+    "stored",
+    "tracked",
+    "triggered",
+    "used",
+];
+
+fn extract_fragment_creation_targets(
+    fragment_text: &str,
+    extracted_tokens: &BTreeSet<String>,
+) -> FragmentCreationTargets {
+    const MAX_CREATION_SUBJECT_WORDS: usize = 12;
+
+    let (sentences, quotes_closed) = goal_sentences(fragment_text);
+    if !quotes_closed
+        || fragment_blocks_creatable_paths(fragment_text, &sentences, extracted_tokens)
+    {
+        return FragmentCreationTargets::default();
+    }
+
+    let mut result = FragmentCreationTargets::default();
+    for sentence in &sentences {
+        if sentence.is_empty() {
+            continue;
+        }
+        for index in 0..sentence.len() {
+            let Some(verb_word) = sentence.get(index) else {
+                break;
+            };
+            if verb_word.quoted || verb_word.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+                continue;
+            }
+            let verb = verb_word.plain();
+            let verb = verb.trim_matches(['*', '_']);
+            if !matches!(verb, "create" | "add" | "implement") {
+                continue;
+            }
+            if !has_allowed_creation_verb_prefix(sentence, index, extracted_tokens) {
+                continue;
+            }
+
+            // Form (a): explicit file creation directive
+            // `create|add [a|an|the] [new] file|files [named|called|at|in] <path> ...`
+            if matches!(verb, "create" | "add") {
+                let mut cursor = index.saturating_add(1);
+                if plain_unquoted_word(sentence, cursor)
+                    .is_some_and(|word| matches!(word.as_str(), "a" | "an" | "the"))
+                {
+                    cursor = cursor.saturating_add(1);
+                }
+                if plain_unquoted_word(sentence, cursor).is_some_and(|word| word == "new") {
+                    cursor = cursor.saturating_add(1);
+                }
+                if sentence.get(cursor).is_some_and(|word| {
+                    !word.quoted
+                        && !word.raw.ends_with([',', ';', '.', '!', '?'])
+                        && matches!(word.plain().trim_matches(['*', '_']), "file" | "files")
+                }) {
+                    cursor = cursor.saturating_add(1);
+                    if plain_unquoted_word(sentence, cursor).is_some_and(|word| {
+                        matches!(word.as_str(), "named" | "called" | "at" | "in")
+                    }) {
+                        cursor = cursor.saturating_add(1);
+                    }
+                    let targets = collect_creation_target_list(sentence, cursor, extracted_tokens);
+                    if !targets.is_empty() {
+                        result.file_directive_targets.extend(targets);
+                        continue;
+                    }
+                }
+            }
+
+            // Form (b): explicit subject creation in/at a path
+            // `add|create|implement [a|an|the] <subject> in|at <path> ...`
+            let mut cursor = index.saturating_add(1);
+            if plain_unquoted_word(sentence, cursor)
+                .is_some_and(|word| matches!(word.as_str(), "a" | "an" | "the"))
+            {
+                cursor = cursor.saturating_add(1);
+            }
+            let subject_start = cursor;
+            let mut subject_words = 0_usize;
+            while let Some(word) = sentence.get(cursor) {
+                if subject_words > MAX_CREATION_SUBJECT_WORDS || word.quoted {
+                    break;
+                }
+                let plain = word.plain();
+                let plain_trimmed = plain.trim_matches(['*', '_']);
+                if !word.raw.ends_with([',', ';', ':', '.', '!', '?'])
+                    && matches!(plain_trimmed, "in" | "at")
+                {
+                    if subject_words > 0
+                        && is_valid_creation_subject_phrase(
+                            sentence.get(subject_start..cursor).unwrap_or_default(),
+                            extracted_tokens,
+                        )
+                    {
+                        let targets = collect_creation_target_list(
+                            sentence,
+                            cursor.saturating_add(1),
+                            extracted_tokens,
+                        );
+                        result.subject_in_path_targets.extend(targets);
+                    }
+                    break;
+                }
+                if word.raw.ends_with([',', ';', ':', '.', '!', '?'])
+                    || plain_trimmed.is_empty()
+                    || is_creation_subject_clause_breaker(plain_trimmed)
+                    || is_extracted_path_word(word, extracted_tokens)
+                {
+                    break;
+                }
+                subject_words = subject_words.saturating_add(1);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+    }
+    result
+}
+
+fn is_extracted_path_word(word: &GoalWord<'_>, extracted_tokens: &BTreeSet<String>) -> bool {
+    extract_creation_target_from_word(word).is_some_and(|token| extracted_tokens.contains(&token))
+        || normalize_path_token(word.raw.trim_end_matches('?'))
+            .is_some_and(|token| extracted_tokens.contains(&token))
+}
+
+fn plain_fragment_words(sentence: &[GoalWord<'_>], extracted_tokens: &BTreeSet<String>) -> String {
+    let mut plain = String::from(" ");
+    for word in sentence
+        .iter()
+        .filter(|word| !is_extracted_path_word(word, extracted_tokens))
+    {
+        let lower = word
+            .raw
+            .to_ascii_lowercase()
+            .replace(['\'', '\u{2018}', '\u{2019}'], "");
+        for part in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if !part.is_empty() {
+                plain.push_str(part);
+                plain.push(' ');
+            }
+        }
+    }
+    plain
+}
+
+fn has_disallowed_creatable_control_chars(text: &str) -> bool {
+    text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{0085}')
+    })
+}
+
+fn word_has_disallowed_non_ascii(word: &GoalWord<'_>, extracted_tokens: &BTreeSet<String>) -> bool {
+    if !word.raw.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return false;
+    }
+    !normalize_path_token(word.raw.trim_end_matches('?'))
+        .is_some_and(|token| extracted_tokens.contains(&token))
+}
+
+fn spec_blocks_creatable_paths(
+    title: &str,
+    body: &str,
+    fragments: &[TaskSpecFragment],
+    named_scopes: &[NamedPathMatch],
+    file_set: &BTreeSet<PathBuf>,
+) -> bool {
+    if has_disallowed_creatable_control_chars(title) || has_disallowed_creatable_control_chars(body)
+    {
+        return true;
+    }
+    let mut all_extracted_tokens: BTreeSet<String> = extract_path_tokens(title, Some(file_set))
+        .into_iter()
+        .chain(extract_path_tokens(body, Some(file_set)))
+        .collect();
+    for (fragment, named) in fragments.iter().zip(named_scopes) {
+        all_extracted_tokens.extend(extract_path_tokens(&fragment.text, Some(file_set)));
+        all_extracted_tokens.extend(named.unresolved.iter().cloned());
+    }
+    if spec_section_blocks_creatable_paths(title, &all_extracted_tokens)
+        || spec_section_blocks_creatable_paths(body, &all_extracted_tokens)
+    {
+        return true;
+    }
+    fragments.iter().any(|fragment| {
+        let (sentences, quotes_closed) = goal_sentences(&fragment.text);
+        !quotes_closed
+            || fragment_blocks_creatable_paths(&fragment.text, &sentences, &all_extracted_tokens)
+    })
+}
+
+fn spec_section_blocks_creatable_paths(section: &str, extracted_tokens: &BTreeSet<String>) -> bool {
+    if has_disallowed_creatable_control_chars(section) {
+        return true;
+    }
+    if section.trim().is_empty() {
+        return false;
+    }
+    let (_, quotes_closed) = goal_sentences(section);
+    if !quotes_closed {
+        return true;
+    }
+    let mut at_block_start = true;
+    for raw_line in section.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            at_block_start = true;
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let (line_text, starts_fragment) = strip_markdown_fragment_marker(trimmed);
+        let check_leading_verbs = at_block_start || starts_fragment;
+        let (sentences, _) = goal_sentences(line_text);
+        if fragment_blocks_creatable_paths_inner(
+            line_text,
+            &sentences,
+            extracted_tokens,
+            check_leading_verbs,
+        ) {
+            return true;
+        }
+        at_block_start = is_heading;
+    }
+    false
+}
+
+fn fragment_blocks_creatable_paths(
+    fragment_text: &str,
+    sentences: &[Vec<GoalWord<'_>>],
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    fragment_blocks_creatable_paths_inner(fragment_text, sentences, extracted_tokens, true)
+}
+
+fn fragment_blocks_creatable_paths_inner(
+    fragment_text: &str,
+    sentences: &[Vec<GoalWord<'_>>],
+    extracted_tokens: &BTreeSet<String>,
+    check_leading_verbs: bool,
+) -> bool {
+    if has_disallowed_creatable_control_chars(fragment_text) {
+        return true;
+    }
+    for sentence in sentences {
+        if sentence.is_empty() || confirms_exact_scope(sentence) {
+            continue;
+        }
+        if sentence.iter().any(|word| {
+            let lower = word.raw.to_ascii_lowercase();
+            lower.contains('?')
+                || word_has_disallowed_non_ascii(word, extracted_tokens)
+                || (!is_extracted_path_word(word, extracted_tokens)
+                    && (lower.contains("n't") || lower.contains("n\u{2019}t")))
+        }) {
+            return true;
+        }
+        let plain = plain_fragment_words(sentence, extracted_tokens);
+        if NAMED_FILE_GOAL_BLOCKERS
+            .iter()
+            .any(|blocker| plain.contains(&format!(" {blocker} ")))
+        {
+            return true;
+        }
+        if plain.split_whitespace().any(|word| {
+            READ_ONLY_REQUESTS.contains(&word)
+                || SOURCE_WORDS.contains(&word)
+                || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+        }) {
+            return true;
+        }
+        if check_leading_verbs {
+            let mut lead_words = plain.split_whitespace();
+            let first_non_polite = loop {
+                match lead_words.next() {
+                    Some("please" | "also" | "then") => continue,
+                    other => break other,
+                }
+            };
+            if first_non_polite
+                .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn plain_unquoted_word(sentence: &[GoalWord<'_>], index: usize) -> Option<String> {
+    let word = sentence.get(index)?;
+    if word.quoted || word.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+        return None;
+    }
+    let plain = word.plain();
+    let trimmed = plain.trim_matches(['*', '_']);
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn has_allowed_creation_verb_prefix(
+    sentence: &[GoalWord<'_>],
+    verb_index: usize,
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    let Some(prefix) = sentence.get(..verb_index) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.iter().any(|word| word.raw.ends_with([':', '?'])) {
+        return false;
+    }
+
+    // Peel optional polite/sequence modifiers immediately preceding the verb.
+    let mut end = prefix.len();
+    let mut saw_then = false;
+    let mut peeled_modifiers = 0_usize;
+    while end > 0 && peeled_modifiers < 2 {
+        let Some(word) = prefix.get(end - 1) else {
+            break;
+        };
+        if word.quoted || word.raw.ends_with([';', ':', '.', '!', '?']) {
+            break;
+        }
+        let plain = word.plain();
+        let plain_trimmed = plain.trim_matches(['*', '_']);
+        if matches!(plain_trimmed, "please" | "also" | "then") {
+            if plain_trimmed == "then" {
+                saw_then = true;
+            }
+            end -= 1;
+            peeled_modifiers += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Start of fragment/sentence with optional polite/sequence lead-in.
+    if end == 0 {
+        return true;
+    }
+
+    // Clause boundary (`and`, `&`, `then`, `,`, or `;`) after preceding
+    // non-blocked imperative clause(s).
+    let mut has_clause_boundary = saw_then;
+    if let Some(last) = prefix.get(end - 1) {
+        if !last.quoted && !last.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+            let plain = last.plain();
+            let plain_trimmed = plain.trim_matches(['*', '_']);
+            if matches!(plain_trimmed, "and" | "&") {
+                has_clause_boundary = true;
+                end -= 1;
+            }
+        }
+    }
+    if end > 0
+        && prefix
+            .get(end - 1)
+            .is_some_and(|last| !last.quoted && last.raw.ends_with([',', ';']))
+    {
+        has_clause_boundary = true;
+    }
+    if !has_clause_boundary || end == 0 {
+        return false;
+    }
+
+    let Some(preceding) = prefix.get(..end) else {
+        return false;
+    };
+    let mut clause_start = 0_usize;
+    let mut first_clause = true;
+    for (idx, word) in preceding.iter().enumerate() {
+        let is_last = idx + 1 == preceding.len();
+        let ends_subclause = !word.quoted && word.raw.ends_with([',', ';']);
+        if ends_subclause || is_last {
+            let Some(clause) = preceding.get(clause_start..=idx) else {
+                return false;
+            };
+            if !is_allowed_preceding_imperative_clause(clause, first_clause, extracted_tokens) {
+                return false;
+            }
+            clause_start = idx + 1;
+            first_clause = false;
+        }
+    }
+    true
+}
+
+fn is_allowed_preceding_imperative_clause(
+    clause: &[GoalWord<'_>],
+    is_first_clause: bool,
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    let mut index = 0_usize;
+    if !is_first_clause {
+        if let Some(word) = clause.get(index) {
+            if !word.quoted && matches!(word.plain().trim_matches(['*', '_']), "and" | "&") {
+                index += 1;
+            }
+        }
+    }
+    let mut skipped_polite = 0_usize;
+    while skipped_polite < 2 {
+        let Some(word) = clause.get(index) else {
+            break;
+        };
+        if !word.quoted
+            && matches!(
+                word.plain().trim_matches(['*', '_']),
+                "please" | "also" | "then"
+            )
+        {
+            index += 1;
+            skipped_polite += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(head) = clause.get(index) else {
+        return false;
+    };
+    if head.quoted {
+        return false;
+    }
+    if !is_first_clause
+        && index + 1 == clause.len()
+        && is_extracted_path_word(head, extracted_tokens)
+    {
+        return true;
+    }
+    if head.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+        return false;
+    }
+    let head_plain = head.plain();
+    let head_trimmed = head_plain.trim_matches(['*', '_']);
+    is_allowed_imperative_clause_verb(head_trimmed)
+}
+
+fn is_allowed_imperative_clause_verb(verb: &str) -> bool {
+    is_edit_verb(verb)
+        || matches!(
+            verb,
+            "create"
+                | "register"
+                | "wire"
+                | "export"
+                | "expose"
+                | "move"
+                | "rename"
+                | "extract"
+                | "split"
+                | "merge"
+                | "enable"
+                | "configure"
+                | "integrate"
+                | "connect"
+                | "hook"
+                | "port"
+                | "migrate"
+                | "write"
+                | "generate"
+                | "build"
+                | "make"
+                | "use"
+        )
+}
+
+fn is_valid_creation_subject_phrase(
+    subject: &[GoalWord<'_>],
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    if subject.is_empty() {
+        return false;
+    }
+    let plain = plain_fragment_words(subject, extracted_tokens);
+    if NAMED_FILE_GOAL_BLOCKERS
+        .iter()
+        .any(|blocker| plain.contains(&format!(" {blocker} ")))
+    {
+        return false;
+    }
+    !plain.split_whitespace().any(|word| {
+        SOURCE_WORDS.contains(&word)
+            || FILE_RELATIONS.contains(&word)
+            || READ_ONLY_REQUESTS.contains(&word)
+            || QUESTION_OBJECTS.contains(&word)
+            || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+            || CREATION_SUBJECT_CITATION_OR_REFERENCE_WORDS.contains(&word)
+    })
+}
+
+fn collect_creation_target_list(
+    sentence: &[GoalWord<'_>],
+    start: usize,
+    extracted_tokens: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut index = start;
+    while let Some(word) = sentence.get(index) {
+        let Some(token) =
+            extract_creation_target_from_word(word).filter(|tok| extracted_tokens.contains(tok))
+        else {
+            break;
+        };
+        targets.push(token);
+        let next_is_conjunction = sentence.get(index.saturating_add(1)).is_some_and(|next| {
+            !next.quoted && matches!(next.raw.to_ascii_lowercase().as_str(), "and" | "&")
+        });
+        let next_index = index
+            .saturating_add(1)
+            .saturating_add(usize::from(next_is_conjunction));
+        if !(next_is_conjunction || word.ends_with_comma()) {
+            break;
+        }
+        let next_is_path = sentence
+            .get(next_index)
+            .and_then(extract_creation_target_from_word)
+            .is_some_and(|tok| extracted_tokens.contains(&tok));
+        if !next_is_path {
+            break;
+        }
+        index = next_index;
+    }
+    targets
+}
+
+fn extract_creation_target_from_word(word: &GoalWord<'_>) -> Option<String> {
+    if word.quoted {
+        return None;
+    }
+    let mut raw = word.raw.trim_end_matches([',', ';', ':', '!', '?']).trim();
+    raw = raw
+        .strip_suffix('.')
+        .filter(|stem| !stem.ends_with('.'))
+        .unwrap_or(raw);
+    if let Some((label, _destination)) =
+        raw.strip_suffix(')').and_then(|link| link.split_once("]("))
+    {
+        raw = label.trim_start_matches('[');
+    }
+    loop {
+        let stripped = raw
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .or_else(|| {
+                raw.strip_prefix('[')
+                    .and_then(|inner| inner.strip_suffix(']'))
+            })
+            .or_else(|| {
+                raw.strip_prefix("**")
+                    .and_then(|inner| inner.strip_suffix("**"))
+            })
+            .or_else(|| {
+                raw.strip_prefix('*')
+                    .and_then(|inner| inner.strip_suffix('*'))
+            })
+            .or_else(|| {
+                raw.strip_prefix('`')
+                    .and_then(|inner| inner.strip_suffix('`'))
+            })
+            .or_else(|| {
+                raw.strip_prefix('"')
+                    .and_then(|inner| inner.strip_suffix('"'))
+            })
+            .or_else(|| {
+                raw.strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+            })
+            .or_else(|| {
+                raw.strip_prefix('\u{2018}')
+                    .and_then(|inner| inner.strip_suffix('\u{2019}'))
+            });
+        match stripped {
+            Some(inner) => raw = inner,
+            None => break,
+        }
+    }
+    raw = raw
+        .strip_suffix('.')
+        .filter(|stem| !stem.ends_with('.'))
+        .unwrap_or(raw);
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.starts_with("./")
+        || raw.contains("/./")
+        || raw.contains("..")
+        || raw.contains('\\')
+        || raw.ends_with("'s")
+        || raw.ends_with("\u{2019}s")
+        || raw.contains(['`', '"', '\'', '(', ')', ':'])
+        || raw.contains("#L")
+    {
+        return None;
+    }
+    normalize_plain_path_token(raw)
+}
+
+fn is_creation_subject_clause_breaker(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "&"
+            | "or"
+            | "but"
+            | "then"
+            | "while"
+            | "when"
+            | "where"
+            | "if"
+            | "unless"
+            | "because"
+            | "although"
+            | "though"
+            | "that"
+            | "which"
+            | "who"
+            | "whose"
+            | "so"
+            | "before"
+            | "after"
+            | "without"
+            | "except"
+            | "excluding"
+            | "instead"
+            | "rather"
+            | "vs"
+            | "versus"
+            | "to"
+            | "from"
+            | "into"
+            | "onto"
+            | "by"
+            | "about"
+            | "against"
+            | "under"
+            | "over"
+            | "between"
+            | "through"
+            | "across"
+            | "per"
+            | "via"
+            | "edit"
+            | "update"
+            | "modify"
+            | "fix"
+            | "repair"
+            | "refactor"
+            | "rewrite"
+            | "change"
+            | "adjust"
+            | "correct"
+            | "improve"
+            | "harden"
+            | "simplify"
+            | "tighten"
+            | "delete"
+            | "remove"
+            | "drop"
+            | "strip"
+            | "inspect"
+            | "review"
+            | "audit"
+            | "analyze"
+            | "analyse"
+            | "explain"
+            | "describe"
+            | "register"
+            | "wire"
+            | "export"
+            | "import"
+            | "move"
+            | "rename"
+            | "copy"
+            | "not"
+            | "never"
+            | "no"
+            | "dont"
+            | "don't"
+            | "don\u{2019}t"
+            | "cannot"
+            | "can't"
+            | "can\u{2019}t"
+            | "avoid"
+            | "skip"
+            | "omit"
+            | "ignore"
+            | "leave"
+            | "keep"
+    )
 }
 
 pub fn propose_task_decomposition_with_optional_provider(
@@ -5004,6 +6134,10 @@ const NAMED_FILE_GOAL_BLOCKERS: &[&str] = &[
     "locked",
     "immutable",
     "as is",
+    "non goal",
+    "non goals",
+    "nongoal",
+    "nongoals",
     "out of scope",
     "off limits",
     "hands off",
@@ -6070,7 +7204,10 @@ fn credible_path_token(
         Some("create") => true,
         Some("file" | "path" | "directory") => preceding
             .find(|word| !matches!(word.as_str(), "a" | "an" | "the" | "new"))
-            .is_some_and(|word| word == "create" || FILE_EDIT_VERBS.contains(&word.as_str())),
+            .is_some_and(|word| {
+                matches!(word.as_str(), "create" | "add")
+                    || FILE_EDIT_VERBS.contains(&word.as_str())
+            }),
         Some("edit") => quoted && path.extension().is_some(),
         _ => false,
     }
@@ -11950,5 +13087,524 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             format!("{error:#}").contains("outside parent 'coarse-root' scope"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn mixed_fragment_with_explicit_subject_creation_and_existing_files_succeeds_and_assesses_routing(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo)?;
+        write_file(
+            repo,
+            "src/repo_semantic.rs",
+            "pub mod rust;\npub fn adapter_for(path: &str) -> bool { !path.is_empty() }\n",
+        );
+        write_file(
+            repo,
+            "src/repo_semantic/rust.rs",
+            "pub fn parse_rust() {}\n",
+        );
+        write_file(repo, "src/merge_semantic.rs", "pub fn merge_files() {}\n");
+        commit_all_test_files(&repository, "Initial semantic fixture");
+
+        let goal = "Add a C/C++ adapter in src/repo_semantic/cpp.rs and register it in src/repo_semantic.rs and src/merge_semantic.rs.";
+        let first = with_index_inventory_for_test(|| propose_task_decomposition(repo, "", goal))?;
+        let second = with_index_inventory_for_test(|| propose_task_decomposition(repo, "", goal))?;
+        assert_eq!(first, second);
+        assert!(
+            first.coverage_gaps.is_empty(),
+            "unexpected coverage gaps: {:?}",
+            first.coverage_gaps
+        );
+        assert!(!first.diagnostics.degraded, "{:?}", first.diagnostics);
+        assert_eq!(first.assignments.len(), 1);
+        assert_eq!(
+            first.assignments[0].assigned_paths,
+            vec![
+                PathBuf::from("src/merge_semantic.rs"),
+                PathBuf::from("src/repo_semantic/cpp.rs"),
+                PathBuf::from("src/repo_semantic.rs"),
+            ]
+        );
+        assert!(!repo.join("src/repo_semantic/cpp.rs").exists());
+
+        let document = with_index_inventory_for_test(|| {
+            crate::supervise::supervisor_plan_document_from_goal_spec(repo, "", goal)
+        })?;
+        assert!(
+            document.get("task_routing_assessment").is_some(),
+            "expected task_routing_assessment in plan document: {document}"
+        );
+        let assignments = document["assignments"]
+            .as_array()
+            .expect("plan assignments array");
+        assert!(
+            assignments.iter().any(|assignment| {
+                assignment["phase"] == "execution"
+                    && assignment["assigned_paths"]
+                        == serde_json::json!([
+                            "src/merge_semantic.rs",
+                            "src/repo_semantic/cpp.rs",
+                            "src/repo_semantic.rs"
+                        ])
+            }),
+            "expected execution assignment with mixed existing and new paths: {document}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_fragment_with_explicit_file_creation_directive_succeeds_deterministically(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo)?;
+        write_file(repo, "src/repo_semantic.rs", "pub mod rust;\n");
+        write_file(
+            repo,
+            "src/repo_semantic/rust.rs",
+            "pub fn parse_rust() {}\n",
+        );
+        commit_all_test_files(&repository, "Initial semantic fixture");
+
+        for (goal, expected) in [
+            (
+                "Create a new file at src/repo_semantic/cpp.rs and update src/repo_semantic.rs.",
+                vec![
+                    PathBuf::from("src/repo_semantic/cpp.rs"),
+                    PathBuf::from("src/repo_semantic.rs"),
+                ],
+            ),
+            (
+                "Create new file `src/repo_semantic/cpp.rs` and update `src/repo_semantic.rs`.",
+                vec![
+                    PathBuf::from("src/repo_semantic/cpp.rs"),
+                    PathBuf::from("src/repo_semantic.rs"),
+                ],
+            ),
+            (
+                "Update src/repo_semantic.rs and implement the C/C++ adapter at src/repo_semantic/cpp.rs.",
+                vec![
+                    PathBuf::from("src/repo_semantic/cpp.rs"),
+                    PathBuf::from("src/repo_semantic.rs"),
+                ],
+            ),
+            (
+                "Add a C/C++ adapter in src/repo_semantic/cpp.rs, create a new file at src/repo_semantic/cpp_tests.rs, and register it in src/repo_semantic.rs.",
+                vec![
+                    PathBuf::from("src/repo_semantic/cpp.rs"),
+                    PathBuf::from("src/repo_semantic/cpp_tests.rs"),
+                    PathBuf::from("src/repo_semantic.rs"),
+                ],
+            ),
+        ] {
+            let first =
+                with_index_inventory_for_test(|| propose_task_decomposition(repo, "", goal))?;
+            let second =
+                with_index_inventory_for_test(|| propose_task_decomposition(repo, "", goal))?;
+            assert_eq!(first, second, "{goal}");
+            assert!(
+                first.coverage_gaps.is_empty(),
+                "{goal}: {:?}",
+                first.coverage_gaps
+            );
+            assert_eq!(first.assignments.len(), 1, "{goal}");
+            assert_eq!(first.assignments[0].assigned_paths, expected, "{goal}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn creatable_fragment_paths_fail_closed_for_missing_parents_protected_dirs_and_traversal(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo)?;
+        write_file(repo, "src/repo_semantic.rs", "pub mod rust;\n");
+        write_file(
+            repo,
+            "src/repo_semantic/rust.rs",
+            "pub fn parse_rust() {}\n",
+        );
+        commit_all_test_files(&repository, "Initial semantic fixture");
+        for dir in [".mars", ".agents", ".github/workflows", "target"] {
+            fs::create_dir_all(repo.join(dir))?;
+        }
+        let nested = repo.join("vendor/nested");
+        git2::Repository::init(&nested)?;
+
+        let files = vec![
+            PathBuf::from("src/repo_semantic.rs"),
+            PathBuf::from("src/repo_semantic/rust.rs"),
+        ];
+        for (goal, rejected_target) in [
+            (
+                "Add a C/C++ adapter in src/nonexistent/cpp.rs.",
+                "src/nonexistent/cpp.rs",
+            ),
+            (
+                "Add a C/C++ adapter in src/nonexistent/cpp.rs and register it in src/repo_semantic.rs.",
+                "src/nonexistent/cpp.rs",
+            ),
+            (
+                "Create a new file at src/nonexistent/cpp.rs and update src/repo_semantic.rs.",
+                "src/nonexistent/cpp.rs",
+            ),
+            (
+                "Add a C/C++ adapter in .git/foo.rs and register it in src/repo_semantic.rs.",
+                ".git/foo.rs",
+            ),
+            (
+                "Create a new file at .mars/foo.rs and update src/repo_semantic.rs.",
+                ".mars/foo.rs",
+            ),
+            (
+                "Create a new file at .agents/foo.rs and update src/repo_semantic.rs.",
+                ".agents/foo.rs",
+            ),
+            (
+                "Add a C/C++ adapter in .agents/foo.rs and register it in src/repo_semantic.rs.",
+                ".agents/foo.rs",
+            ),
+            (
+                "Create a new file at .github/workflows/ci.yml and update src/repo_semantic.rs.",
+                ".github/workflows/ci.yml",
+            ),
+            (
+                "Add a C/C++ adapter in target/foo.rs and register it in src/repo_semantic.rs.",
+                "target/foo.rs",
+            ),
+            (
+                "Add a C/C++ adapter in ../escape.rs and register it in src/repo_semantic.rs.",
+                "../escape.rs",
+            ),
+            (
+                "Create a new file at src/../escape.rs and update src/repo_semantic.rs.",
+                "src/../escape.rs",
+            ),
+            (
+                "Create a new file at ./src/repo_semantic/cpp.rs and update src/repo_semantic.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Add a C/C++ adapter in vendor/nested/cpp.rs and register it in src/repo_semantic.rs.",
+                "vendor/nested/cpp.rs",
+            ),
+        ] {
+            let result = if goal.contains("vendor/nested") {
+                propose_task_decomposition_from_inventory(
+                    repo,
+                    task_spec_fragments("", goal)?,
+                    "",
+                    goal,
+                    PlanningFileInventory {
+                        files: files.clone(),
+                        nested_repository_boundaries: vec![PathBuf::from("vendor/nested")],
+                    },
+                    TaskPathProposalDiagnostics::default(),
+                )
+            } else {
+                decompose_with_test_inventory(repo, "", goal, files.clone())
+            };
+            let error = result.expect_err(&format!("must fail closed for {goal}"));
+            assert!(
+                error.to_string().contains(&format!("'{rejected_target}'")),
+                "{goal}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creatable_fragment_paths_fail_closed_for_symlinked_parent_directories() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        let repository = git2::Repository::init(&repo)?;
+        write_file(&repo, "src/repo_semantic.rs", "pub mod rust;\n");
+        write_file(
+            &repo,
+            "src/repo_semantic/rust.rs",
+            "pub fn parse_rust() {}\n",
+        );
+        commit_all_test_files(&repository, "Initial semantic fixture");
+        symlink(&outside, repo.join("src/outside_link"))?;
+        symlink(repo.join("src/repo_semantic"), repo.join("src/inside_link"))?;
+
+        let files = vec![
+            PathBuf::from("src/repo_semantic.rs"),
+            PathBuf::from("src/repo_semantic/rust.rs"),
+        ];
+        for (goal, rejected_target) in [
+            (
+                "Add a C/C++ adapter in src/outside_link/cpp.rs and register it in src/repo_semantic.rs.",
+                "src/outside_link/cpp.rs",
+            ),
+            (
+                "Create a new file at src/inside_link/cpp.rs and update src/repo_semantic.rs.",
+                "src/inside_link/cpp.rs",
+            ),
+        ] {
+            let error = decompose_with_test_inventory(&repo, "", goal, files.clone())
+                .expect_err(&format!("symlinked parent must fail closed for {goal}"));
+            assert!(
+                error.to_string().contains(&format!("'{rejected_target}'")),
+                "{goal}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn creatable_fragment_paths_fail_closed_for_typos_and_non_creation_intents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        write_file(repo, "src/repo_semantic.rs", "pub mod rust;\n");
+        write_file(
+            repo,
+            "src/repo_semantic/rust.rs",
+            "pub fn parse_rust() {}\n",
+        );
+        let files = vec![
+            PathBuf::from("src/repo_semantic.rs"),
+            PathBuf::from("src/repo_semantic/rust.rs"),
+        ];
+
+        for (goal, rejected_target) in [
+            (
+                "Fix the C/C++ adapter in src/repo_semantic/cppp.rs.",
+                "src/repo_semantic/cppp.rs",
+            ),
+            (
+                "Update src/repo_semantic/missing.rs.",
+                "src/repo_semantic/missing.rs",
+            ),
+            (
+                "Modify the C/C++ adapter in src/repo_semantic/missing.rs.",
+                "src/repo_semantic/missing.rs",
+            ),
+            (
+                "Refactor the C/C++ adapter in src/repo_semantic/missing.rs.",
+                "src/repo_semantic/missing.rs",
+            ),
+            (
+                "Check the C/C++ adapter in src/repo_semantic/missing.rs.",
+                "src/repo_semantic/missing.rs",
+            ),
+            (
+                "Inspect how to add a C/C++ adapter in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not update src/repo_semantic.rs or add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "You are not allowed to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "You are not allowed to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not under any circumstances add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not under any circumstances create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Please inspect how to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Please inspect how to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Check how to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Check how to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Add a parser like the one in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a test for the bug reported in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a C/C++ adapter in src/repo_semantic/cpp.rs and register it in src/repo_semantic/typo.rs.",
+                "src/repo_semantic/typo.rs",
+            ),
+            (
+                "Add a C/C++ adapter in cppp.rs and register it in src/repo_semantic.rs.",
+                "cppp.rs",
+            ),
+            (
+                "Add a helper to src/repo_semantic/missing.rs.",
+                "src/repo_semantic/missing.rs",
+            ),
+            (
+                "Add error handling in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a null check in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a test for the crash in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a parser in src/repo_semantic/cpp.rs はしないでください。",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Add a parser in src/repo_semantic/cpp.rs\u{2028}Do not create it.",
+                "src/repo_semantic/cpp.rs",
+            ),
+        ] {
+            let error = decompose_with_test_inventory(repo, "", goal, files.clone())
+                .expect_err(&format!("non-creation intent must fail closed for {goal}"));
+            assert!(
+                error.to_string().contains(&format!("'{rejected_target}'")),
+                "{goal}: {error}"
+            );
+        }
+
+        for (title, body, rejected_target) in [
+            (
+                "Add a C/C++ adapter in src/repo_semantic/cpp.rs.",
+                "Do not create any new files.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "## Non-goals\n\n- Add a C/C++ adapter in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "Do not do any of the following:\n- Add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "",
+                "Add a parser in src/repo_semantic/cpp.rs.\n\nはしないでください。",
+                "src/repo_semantic/cpp.rs",
+            ),
+        ] {
+            let error = decompose_with_test_inventory(repo, title, body, files.clone()).expect_err(
+                &format!(
+                    "cross-fragment blocker must fail closed for title={title:?} body={body:?}"
+                ),
+            );
+            assert!(
+                error.to_string().contains(&format!("'{rejected_target}'")),
+                "title={title:?} body={body:?}: {error}"
+            );
+        }
+
+        // Distinct header/source pairs with identical stems and different extensions
+        // (e.g. cpp.h beside cpp.c) remain creatable, while true sibling stem typos
+        // (repo_semantc.rs beside repo_semantic.rs) still fail closed.
+        write_file(
+            repo,
+            "src/repo_semantic/cpp.c",
+            "int parse_cpp(void) { return 0; }\n",
+        );
+        let files_with_c = vec![
+            PathBuf::from("src/repo_semantic.rs"),
+            PathBuf::from("src/repo_semantic/rust.rs"),
+            PathBuf::from("src/repo_semantic/cpp.c"),
+        ];
+        let header_proposal = decompose_with_test_inventory(
+            repo,
+            "Add a C/C++ header in src/repo_semantic/cpp.h.",
+            "Do not change any other files.",
+            files_with_c.clone(),
+        )?;
+        assert!(
+            header_proposal.coverage_gaps.is_empty(),
+            "unexpected coverage gaps for cpp.h beside cpp.c: {:?}",
+            header_proposal.coverage_gaps
+        );
+        assert_eq!(header_proposal.assignments.len(), 1);
+        assert_eq!(
+            header_proposal.assignments[0].assigned_paths,
+            vec![PathBuf::from("src/repo_semantic/cpp.h")]
+        );
+        let typo_error = decompose_with_test_inventory(
+            repo,
+            "",
+            "Add a parser in src/repo_semantc.rs.",
+            files_with_c,
+        )
+        .expect_err("sibling stem typo src/repo_semantc.rs must fail closed");
+        assert!(
+            typo_error.to_string().contains("'src/repo_semantc.rs'"),
+            "{typo_error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_new_file_creation_preserves_question_content_dotfiles_and_literal_prefixes(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        fs::create_dir_all(repo.join("docs"))?;
+
+        let files = BTreeSet::new();
+        for (goal, expected_path) in [
+            (
+                "Create a new file named faq.md containing exactly one line: Why?",
+                "faq.md",
+            ),
+            ("Create a new file named .gitignore.", ".gitignore"),
+            ("Then create a new file named x.md.", "x.md"),
+            (
+                "In the docs folder, create a new file named docs/x.md.",
+                "docs/x.md",
+            ),
+        ] {
+            let assignment = authoritative_new_file_creation_assignment(
+                repo,
+                goal,
+                "",
+                &[TaskSpecFragment {
+                    id: "fragment-001".to_string(),
+                    text: goal.to_string(),
+                }],
+                &files,
+                &[],
+            )
+            .unwrap_or_else(|| panic!("expected literal new-file assignment for {goal}"));
+            assert_eq!(
+                assignment.assigned_paths,
+                vec![PathBuf::from(expected_path)],
+                "{goal}"
+            );
+        }
+        Ok(())
     }
 }
