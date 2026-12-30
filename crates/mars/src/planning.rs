@@ -1626,10 +1626,6 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
         "add new file",
     ];
 
-    if text.contains('?') {
-        return None;
-    }
-
     let mut parsed_target = None;
     let mut directive_count = 0_usize;
     for line in text.lines() {
@@ -1643,7 +1639,7 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
                 if !has_phrase_boundaries(&lowered, index, directive_end) {
                     continue;
                 }
-                if !has_allowed_new_file_directive_prefix(line.get(..index)?) {
+                if has_blocked_new_file_directive_prefix(line.get(..index)?) {
                     return None;
                 }
                 directive_count = directive_count.checked_add(1)?;
@@ -1671,46 +1667,76 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
     Some(target)
 }
 
-fn has_allowed_new_file_directive_prefix(prefix: &str) -> bool {
-    let trimmed = prefix.trim();
-    if trimmed.is_empty() {
+fn has_blocked_new_file_directive_prefix(prefix: &str) -> bool {
+    let current_sentence = prefix
+        .rfind(['.', '!'])
+        .and_then(|idx| prefix.get(idx + 1..))
+        .unwrap_or(prefix);
+    if current_sentence.contains('?') {
         return true;
     }
-    let (without_marker, _) = strip_markdown_fragment_marker(trimmed);
-    let body = without_marker.trim();
-    if body.is_empty() {
+    let lowered = current_sentence.to_ascii_lowercase();
+    if lowered.contains("n't") || lowered.contains("n\u{2019}t") {
         return true;
     }
-    // Allow an explicit `Scope: <path> only.` sentence immediately preceding the directive.
-    let current_sentence = if let Some(last_end) = body.rfind(['.', '!']) {
-        let preceding = body.get(..=last_end).unwrap_or_default().trim();
-        let rest = body
-            .get(last_end.saturating_add(1)..)
-            .unwrap_or_default()
-            .trim();
-        if !preceding.is_empty()
-            && !scope_sentences(preceding).all(|sentence| {
-                let sentence = sentence.trim();
-                sentence.is_empty() || explicit_scope_declarations(sentence).next().is_some()
-            })
-        {
-            return false;
-        }
-        rest
-    } else {
-        body
-    };
-    let (current_sentence, _) = strip_markdown_fragment_marker(current_sentence);
-    let words: Vec<String> = current_sentence
-        .split_whitespace()
-        .map(|raw| {
-            raw.trim_matches(['*', '_'])
-                .trim_end_matches(',')
-                .to_ascii_lowercase()
-        })
+    let normalized = lowered.replace(['\'', '\u{2018}', '\u{2019}'], "");
+    let mut words = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
-        .collect();
-    words.is_empty() || matches!(words.as_slice(), [word] if word == "please")
+        .peekable();
+    while matches!(words.peek().copied(), Some("please" | "also" | "then")) {
+        words.next();
+    }
+    if words
+        .peek()
+        .copied()
+        .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
+    {
+        return true;
+    }
+    words.any(|word| {
+        READ_ONLY_REQUESTS.contains(&word)
+            || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+            || matches!(
+                word,
+                "no" | "not"
+                    | "never"
+                    | "none"
+                    | "neither"
+                    | "nor"
+                    | "cannot"
+                    | "cant"
+                    | "dont"
+                    | "doesnt"
+                    | "didnt"
+                    | "shouldnt"
+                    | "mustnt"
+                    | "wont"
+                    | "wouldnt"
+                    | "couldnt"
+                    | "isnt"
+                    | "arent"
+                    | "without"
+                    | "avoid"
+                    | "avoiding"
+                    | "refrain"
+                    | "forbid"
+                    | "forbidden"
+                    | "prohibit"
+                    | "prohibited"
+                    | "disallowed"
+                    | "banned"
+                    | "stop"
+                    | "skip"
+                    | "skipping"
+                    | "omit"
+                    | "omitting"
+                    | "instead"
+                    | "rather"
+                    | "hypothetical"
+                    | "hypothetically"
+            )
+    })
 }
 
 fn has_phrase_boundaries(text: &str, start: usize, end: usize) -> bool {
@@ -1830,7 +1856,6 @@ fn safe_missing_new_file_target(
     let normalized = normalize_repo_relative_path(target_path).ok()?;
     if normalized.as_os_str().is_empty()
         || is_protected_new_file_path(&normalized)
-        || has_hidden_path_component(&normalized)
         || file_set.contains(&normalized)
         || nested_repository_boundaries
             .iter()
@@ -1956,6 +1981,9 @@ fn safe_creatable_fragment_new_file_target(
     }
     let normalized =
         safe_missing_new_file_target(repo, token, file_set, nested_repository_boundaries)?;
+    if has_hidden_path_component(&normalized) || looks_like_sibling_typo(&normalized, file_set) {
+        return None;
+    }
     let key = portable_path_key(&normalized)?;
     if file_set.iter().any(|existing| {
         portable_path_key(existing).is_some_and(|existing_key| {
@@ -1967,6 +1995,108 @@ fn safe_creatable_fragment_new_file_target(
         return None;
     }
     Some(normalized)
+}
+
+fn looks_like_sibling_typo(candidate: &Path, file_set: &BTreeSet<PathBuf>) -> bool {
+    let Some(candidate_name) = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_lowercase)
+    else {
+        return false;
+    };
+    let candidate_stem = candidate
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_lowercase);
+    let candidate_ext = candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_lowercase);
+    let candidate_parent = candidate.parent();
+    let candidate_parent_key = candidate_parent.and_then(portable_path_key);
+
+    file_set.iter().any(|existing| {
+        let existing_parent = existing.parent();
+        let same_parent = existing_parent == candidate_parent
+            || matches!(
+                (
+                    &candidate_parent_key,
+                    existing_parent.and_then(portable_path_key),
+                ),
+                (Some(cand_key), Some(existing_key)) if cand_key == &existing_key
+            );
+        if !same_parent {
+            return false;
+        }
+        let Some(existing_name) = existing
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase)
+        else {
+            return false;
+        };
+        if is_damerau_levenshtein_within_one(&candidate_name, &existing_name) {
+            return true;
+        }
+        let existing_ext = existing
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_lowercase);
+        if candidate_ext.is_some() && candidate_ext == existing_ext {
+            if let (Some(cand_stem), Some(exist_stem)) = (
+                candidate_stem.as_deref(),
+                existing
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(str::to_lowercase)
+                    .as_deref(),
+            ) {
+                return is_damerau_levenshtein_within_one(cand_stem, exist_stem);
+            }
+        }
+        false
+    })
+}
+
+fn is_damerau_levenshtein_within_one(a: &str, b: &str) -> bool {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let len_a = a_chars.len();
+    let len_b = b_chars.len();
+    if len_a.abs_diff(len_b) > 1 {
+        return false;
+    }
+    let common_prefix = a_chars
+        .iter()
+        .zip(&b_chars)
+        .take_while(|(ca, cb)| ca == cb)
+        .count();
+    if common_prefix == len_a && common_prefix == len_b {
+        return true;
+    }
+    if len_a == len_b {
+        if a_chars.get(common_prefix + 1..) == b_chars.get(common_prefix + 1..) {
+            return true;
+        }
+        if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (
+            a_chars.get(common_prefix),
+            a_chars.get(common_prefix + 1),
+            b_chars.get(common_prefix),
+            b_chars.get(common_prefix + 1),
+        ) {
+            return a0 == b1
+                && a1 == b0
+                && a_chars.get(common_prefix + 2..) == b_chars.get(common_prefix + 2..);
+        }
+        return false;
+    }
+    let (longer, shorter) = if len_a > len_b {
+        (&a_chars, &b_chars)
+    } else {
+        (&b_chars, &a_chars)
+    };
+    longer.get(common_prefix + 1..) == shorter.get(common_prefix..)
 }
 
 fn is_ambiguous_bare_filename(token: &str, file_set: &BTreeSet<PathBuf>) -> bool {
@@ -2127,7 +2257,9 @@ fn extract_fragment_creation_targets(
     const MAX_CREATION_SUBJECT_WORDS: usize = 12;
 
     let (sentences, quotes_closed) = goal_sentences(fragment_text);
-    if !quotes_closed || fragment_blocks_creatable_paths(&sentences, extracted_tokens) {
+    if !quotes_closed
+        || fragment_blocks_creatable_paths(fragment_text, &sentences, extracted_tokens)
+    {
         return FragmentCreationTargets::default();
     }
 
@@ -2259,9 +2391,16 @@ fn plain_fragment_words(sentence: &[GoalWord<'_>], extracted_tokens: &BTreeSet<S
 }
 
 fn fragment_blocks_creatable_paths(
+    fragment_text: &str,
     sentences: &[Vec<GoalWord<'_>>],
     extracted_tokens: &BTreeSet<String>,
 ) -> bool {
+    if fragment_text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{0085}')
+    }) {
+        return true;
+    }
     for sentence in sentences {
         if sentence.is_empty() {
             continue;
@@ -2270,7 +2409,9 @@ fn fragment_blocks_creatable_paths(
             let lower = word.raw.to_ascii_lowercase();
             lower.contains('?')
                 || (!is_extracted_path_word(word, extracted_tokens)
-                    && (lower.contains("n't") || lower.contains("n\u{2019}t")))
+                    && (lower.contains("n't")
+                        || lower.contains("n\u{2019}t")
+                        || word.raw.chars().any(|c| c.is_alphabetic() && !c.is_ascii())))
         }) {
             return true;
         }
@@ -13202,12 +13343,74 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 "Add a helper to src/repo_semantic/missing.rs.",
                 "src/repo_semantic/missing.rs",
             ),
+            (
+                "Add error handling in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a null check in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a test for the crash in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a parser in src/repo_semantic/cpp.rs はしないでください。",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Add a parser in src/repo_semantic/cpp.rs\u{2028}Do not create it.",
+                "src/repo_semantic/cpp.rs",
+            ),
         ] {
             let error = decompose_with_test_inventory(repo, "", goal, files.clone())
                 .expect_err(&format!("non-creation intent must fail closed for {goal}"));
             assert!(
                 error.to_string().contains(&format!("'{rejected_target}'")),
                 "{goal}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_new_file_creation_preserves_question_content_dotfiles_and_literal_prefixes(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        fs::create_dir_all(repo.join("docs"))?;
+
+        let files = BTreeSet::new();
+        for (goal, expected_path) in [
+            (
+                "Create a new file named faq.md containing exactly one line: Why?",
+                "faq.md",
+            ),
+            ("Create a new file named .gitignore.", ".gitignore"),
+            ("Then create a new file named x.md.", "x.md"),
+            (
+                "In the docs folder, create a new file named docs/x.md.",
+                "docs/x.md",
+            ),
+        ] {
+            let assignment = authoritative_new_file_creation_assignment(
+                repo,
+                goal,
+                "",
+                &[TaskSpecFragment {
+                    id: "fragment-001".to_string(),
+                    text: goal.to_string(),
+                }],
+                &files,
+                &[],
+            )
+            .unwrap_or_else(|| panic!("expected literal new-file assignment for {goal}"));
+            assert_eq!(
+                assignment.assigned_paths,
+                vec![PathBuf::from(expected_path)],
+                "{goal}"
             );
         }
         Ok(())
