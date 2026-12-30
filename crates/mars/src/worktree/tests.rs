@@ -8059,6 +8059,161 @@ fn inspect_managed_worktree_conflicts_waits_for_transient_registry_lock_and_succ
     holder3.join().expect("join third lock holder");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_managed_worktree_conflicts_distinguishes_live_and_abandoned_pending_operations() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+
+    let manager = WorktreeManager::new(&repo_path);
+
+    // 1. Live/busy pending create operation (lease actively held during checkout gap)
+    //    must be classified as InProgressRegistryOperation.
+    let live_create_observed = Arc::new(Mutex::new(None::<Vec<ManagedWorktreeConflict>>));
+    set_create_checkout_gap_hook({
+        let repo_path = repo_path.clone();
+        let live_create_observed = Arc::clone(&live_create_observed);
+        move || {
+            let conflicts = WorktreeManager::new(&repo_path)
+                .inspect_managed_worktree_conflicts(["live-create"])
+                .expect("inspect live create operation");
+            *live_create_observed
+                .lock()
+                .expect("lock live create observation") = Some(conflicts);
+        }
+    });
+    manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "live-create".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root.clone()),
+        })
+        .expect("complete live-create");
+    assert_eq!(
+        live_create_observed
+            .lock()
+            .expect("lock live create result")
+            .clone()
+            .expect("live create hook must run"),
+        vec![ManagedWorktreeConflict {
+            name: "live-create".to_string(),
+            kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+        }]
+    );
+
+    // 2. Abandoned pending create operation (killed/unwound before checkout, lease released)
+    //    must be classified as AbandonedRegistryOperation without mutating registry state.
+    let repo_path_crash = repo_path.clone();
+    let worktree_root_crash = worktree_root.clone();
+    let create_crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        set_create_checkout_gap_hook(|| {
+            panic!("simulated killed create before checkout");
+        });
+        let _ = WorktreeManager::new(&repo_path_crash).create_for_test(WorktreeCreateOptions {
+            agent_id: "abandoned-create".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root_crash),
+        });
+    }));
+    assert!(
+        create_crashed.is_err(),
+        "simulated create crash must unwind"
+    );
+
+    assert_eq!(
+        manager
+            .inspect_managed_worktree_conflicts(["abandoned-create", "live-create"])
+            .expect("inspect abandoned create alongside existing binding"),
+        vec![
+            ManagedWorktreeConflict {
+                name: "abandoned-create".to_string(),
+                kind: ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+            },
+            ManagedWorktreeConflict {
+                name: "live-create".to_string(),
+                kind: ManagedWorktreeConflictKind::ExistingRegistryBinding,
+            },
+        ]
+    );
+    // Inspection must stay strictly read-only and leave the abandoned operation durable.
+    let pending_after_inspect = manager.pending_operations().expect("pending after inspect");
+    assert_eq!(pending_after_inspect.len(), 1);
+    assert_eq!(pending_after_inspect[0].name, "abandoned-create");
+    assert_eq!(pending_after_inspect[0].kind, "create");
+
+    // 3. Live/busy pending remove operation (lease held during off-lock deletion)
+    //    must be classified as InProgressRegistryOperation, whereas an abandoned
+    //    pending remove operation (lease released) is AbandonedRegistryOperation.
+    let live_remove_observed = Arc::new(Mutex::new(None::<Vec<ManagedWorktreeConflict>>));
+    set_remove_off_lock_gap_hook({
+        let repo_path = repo_path.clone();
+        let live_remove_observed = Arc::clone(&live_remove_observed);
+        move || {
+            let conflicts = WorktreeManager::new(&repo_path)
+                .inspect_managed_worktree_conflicts(["live-create"])
+                .expect("inspect live remove operation");
+            *live_remove_observed
+                .lock()
+                .expect("lock live remove observation") = Some(conflicts);
+        }
+    });
+    manager
+        .remove("live-create", true, true)
+        .expect("complete live-create removal");
+    assert_eq!(
+        live_remove_observed
+            .lock()
+            .expect("lock live remove result")
+            .clone()
+            .expect("live remove hook must run"),
+        vec![ManagedWorktreeConflict {
+            name: "live-create".to_string(),
+            kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
+        }]
+    );
+
+    manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "abandoned-remove".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(worktree_root),
+        })
+        .expect("create abandoned-remove");
+    let repo_path_remove_crash = repo_path.clone();
+    let remove_crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        set_remove_off_lock_gap_hook(|| {
+            panic!("simulated killed remove during off-lock deletion");
+        });
+        let _ =
+            WorktreeManager::new(&repo_path_remove_crash).remove("abandoned-remove", true, true);
+    }));
+    assert!(
+        remove_crashed.is_err(),
+        "simulated remove crash must unwind"
+    );
+
+    assert_eq!(
+        manager
+            .inspect_managed_worktree_conflicts(["abandoned-remove"])
+            .expect("inspect abandoned remove operation"),
+        vec![ManagedWorktreeConflict {
+            name: "abandoned-remove".to_string(),
+            kind: ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+        }]
+    );
+    let pending_remove = manager.pending_operations().expect("pending remove");
+    assert_eq!(pending_remove.len(), 1);
+    assert_eq!(pending_remove[0].name, "abandoned-remove");
+    assert_eq!(pending_remove[0].kind, "remove");
+}
+
 include!("tests_part2.rs");
 include!("tests_part3.rs");
 

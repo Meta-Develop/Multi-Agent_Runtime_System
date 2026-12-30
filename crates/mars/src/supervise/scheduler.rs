@@ -9044,6 +9044,13 @@ fn format_managed_worktree_conflict_error(
                 == crate::worktree::ManagedWorktreeConflictKind::InProgressRegistryOperation
         })
         .collect::<Vec<_>>();
+    let abandoned_ops = conflicts
+        .iter()
+        .filter(|conflict| {
+            conflict.kind
+                == crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation
+        })
+        .collect::<Vec<_>>();
     let mut message = format!(
         "refusing to start supervised run '{}' before dispatch because {} planned managed worktree name(s) already collide with repository registry state: {}. Existing managed worktrees and dirty files were left untouched.",
         run_id.as_str(),
@@ -9070,6 +9077,16 @@ fn format_managed_worktree_conflict_error(
             " For in-progress registry operations ({active_names}), wait for the active run or worktree operation to finish before retrying (inspect with `mars worktree pending` rather than forcing removal).",
         ));
     }
+    if !abandoned_ops.is_empty() {
+        let abandoned_names = abandoned_ops
+            .iter()
+            .map(|conflict| format!("'{}'", conflict.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!(
+            " For abandoned pending operations ({abandoned_names}), inspect with `mars worktree pending` and resolve or clean repository state before retrying.",
+        ));
+    }
     message.push_str(" Alternatively, use distinct assignment/worker IDs in the plan.");
     message
 }
@@ -9091,9 +9108,26 @@ fn refuse_planned_managed_worktree_conflicts(
         worktree_creation,
         preclaim_decisions,
     )?;
-    let observed = manager
+    let mut observed = manager
         .inspect_managed_worktree_conflict_records(candidates.keys())
         .context("failed to inspect existing managed worktree registry state before dispatch")?;
+    if let Some(cleanliness) = worktree_creation.repository_cleanliness() {
+        if observed.iter().any(|(conflict, _)| {
+            conflict.kind
+                == crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation
+        }) {
+            manager
+                .recover_pending_operations_with_repository_cleanliness(cleanliness)
+                .context(
+                    "failed to recover abandoned pending managed worktree operation before dispatch",
+                )?;
+            observed = manager
+                .inspect_managed_worktree_conflict_records(candidates.keys())
+                .context(
+                    "failed to re-inspect managed worktree registry state after pending operation recovery",
+                )?;
+        }
+    }
     if observed.is_empty() {
         return Ok(());
     }
@@ -27529,8 +27563,24 @@ mod selection_policy_tests {
         );
         assert!(in_progress_only.contains("wait for the active run or worktree operation"));
         assert!(in_progress_only.contains("mars worktree pending"));
+        assert!(!in_progress_only.contains("abandoned pending operations"));
         assert!(!in_progress_only.contains("mars worktree remove"));
         assert!(!in_progress_only.contains("--force"));
+
+        let abandoned_only = format_managed_worktree_conflict_error(
+            &run_id,
+            &[crate::worktree::ManagedWorktreeConflict {
+                name: "lane-abandoned".to_string(),
+                kind: crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+            }],
+        );
+        assert!(abandoned_only.contains("'lane-abandoned' (abandoned registry operation)"));
+        assert!(abandoned_only.contains("abandoned pending operations ('lane-abandoned')"));
+        assert!(abandoned_only.contains("mars worktree pending"));
+        assert!(abandoned_only.contains("resolve or clean repository state before retrying"));
+        assert!(!abandoned_only.contains("wait for the active run"));
+        assert!(!abandoned_only.contains("mars worktree remove"));
+        assert!(!abandoned_only.contains("--force"));
 
         let mixed = format_managed_worktree_conflict_error(
             &run_id,
@@ -27543,12 +27593,18 @@ mod selection_policy_tests {
                     name: "lane-inflight".to_string(),
                     kind: crate::worktree::ManagedWorktreeConflictKind::InProgressRegistryOperation,
                 },
+                crate::worktree::ManagedWorktreeConflict {
+                    name: "lane-abandoned".to_string(),
+                    kind: crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+                },
             ],
         );
         assert!(mixed.contains("inspect uncommitted changes first"));
         assert!(mixed.contains("mars worktree remove lane-existing --force"));
         assert!(!mixed.contains("mars worktree remove lane-inflight --force"));
+        assert!(!mixed.contains("mars worktree remove lane-abandoned --force"));
         assert!(mixed.contains("wait for the active run or worktree operation"));
+        assert!(mixed.contains("abandoned pending operations ('lane-abandoned')"));
         Ok(())
     }
 
@@ -27874,6 +27930,204 @@ mod selection_policy_tests {
             !inflight_msg.contains("--force"),
             "in-progress conflict must not suggest --force removal: {inflight_msg}"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abandoned_pending_create_heals_or_refuses_completed_binding_before_dispatch() -> Result<()> {
+        skip_without_containment!(ok);
+
+        // Part 1: A rollback-safe abandoned create (`CreatePrepared`, killed before checkout)
+        // must NOT deadlock a fresh Bound supervised rerun; preflight recovers it and proceeds.
+        {
+            let (temporary, repo) = initialized_repository();
+            let repo_crash = repo.clone();
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                crate::worktree::set_create_checkout_gap_hook(|| {
+                    panic!("simulated killed create before checkout");
+                });
+                let _ = WorktreeManager::new(&repo_crash).create_for_test(
+                    crate::worktree::WorktreeCreateOptions {
+                        agent_id: "worker-beta".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: None,
+                    },
+                );
+            }));
+            assert!(crashed.is_err(), "simulated killed create must unwind");
+
+            let manager = WorktreeManager::new(&repo);
+            assert_eq!(
+                manager.inspect_managed_worktree_conflicts(["worker-beta"])?,
+                vec![crate::worktree::ManagedWorktreeConflict {
+                    name: "worker-beta".to_string(),
+                    kind: crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+                }]
+            );
+
+            let plan =
+                coordinator_with_two_workers_plan("coord-main", "worker-alpha", "worker-beta");
+            let decisions = allowed_preclaim_decisions(&repo, &plan);
+            let metadata = SupervisorPlanMetadata::default();
+            let assignment_metadata = AssignmentMetadata::new();
+
+            // Without a cleanliness capability (e.g. VerifiedTestOnly), preflight refuses
+            // with abandoned pending operation guidance (no wait-for-active, no --force).
+            let without_cap_err = refuse_planned_managed_worktree_conflicts(
+                &manager,
+                &repo,
+                &RunId::new("abandoned-no-cap")?,
+                &plan,
+                &metadata,
+                &assignment_metadata,
+                SupervisorWorktreeCreation::VerifiedTestOnly,
+                &decisions,
+            )
+            .expect_err("abandoned op without cleanliness capability must refuse");
+            let without_cap_msg = format!("{without_cap_err:#}");
+            assert!(
+                without_cap_msg.contains("'worker-beta' (abandoned registry operation)"),
+                "unexpected error: {without_cap_msg}"
+            );
+            assert!(
+                without_cap_msg.contains("mars worktree pending"),
+                "unexpected error: {without_cap_msg}"
+            );
+            assert!(
+                !without_cap_msg.contains("wait for the active run"),
+                "abandoned op must not advise waiting for an active run: {without_cap_msg}"
+            );
+            assert!(
+                !without_cap_msg.contains("--force"),
+                "abandoned op must not suggest --force removal: {without_cap_msg}"
+            );
+            // Read-only refusal left the pending operation untouched.
+            assert_eq!(manager.pending_operations()?.len(), 1);
+
+            // With a Bound cleanliness capability, the fresh supervised run heals the
+            // rollback-safe abandoned create and passes preflight cleanly without deadlock.
+            let cleanliness = manager.acquire_repository_cleanliness()?;
+            let catalog = test_runtime_model_catalog(&plan, SupervisorRuntime::Codex)?;
+            let _cam = install_positive_injected_cam_fixture(&temporary, &catalog)?;
+            let mut bound_metadata = SupervisorPlanMetadata::default();
+            let _routing =
+                crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut bound_metadata)?;
+            let options = predispatch_options(&repo, temporary.path(), "bound-heals-abandoned");
+            let prepared = prepare_supervisor_run(
+                LoadedSupervisorPlan {
+                    plan,
+                    consultant: SupervisorConsultantPlan::default(),
+                    assignment_metadata,
+                    plan_metadata: bound_metadata,
+                },
+                &options,
+                1,
+                SupervisorExecutionRuntime::Verified,
+                SupervisorWorktreeCreation::Bound(&cleanliness),
+                Ok(catalog),
+            )?;
+            assert_eq!(prepared.plan.assignments[0].id, "coord-main");
+            assert!(
+                manager.pending_operations()?.is_empty(),
+                "abandoned CreatePrepared should be rolled back during Bound preflight"
+            );
+            assert!(
+                manager.list()?.is_empty(),
+                "rolled-back create must not leave a worktree binding"
+            );
+        }
+
+        // Part 2: An abandoned create that already finished checkout (`CreateStaged`)
+        // completes into a real registry binding during recovery; the fresh Bound run
+        // must re-inspect and refuse it BEFORE invoking the external runner (0 calls).
+        {
+            let (temporary, repo) = initialized_repository();
+            let repo_crash = repo.clone();
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                crate::worktree::set_create_staged_gap_hook(|| {
+                    panic!("simulated killed create after staged checkout");
+                });
+                let _ = WorktreeManager::new(&repo_crash).create_for_test(
+                    crate::worktree::WorktreeCreateOptions {
+                        agent_id: "worker-beta".to_string(),
+                        branch: None,
+                        base: None,
+                        worktree_root: None,
+                    },
+                );
+            }));
+            assert!(crashed.is_err(), "simulated staged crash must unwind");
+
+            let manager = WorktreeManager::new(&repo);
+            assert_eq!(
+                manager.inspect_managed_worktree_conflicts(["worker-beta"])?,
+                vec![crate::worktree::ManagedWorktreeConflict {
+                    name: "worker-beta".to_string(),
+                    kind: crate::worktree::ManagedWorktreeConflictKind::AbandonedRegistryOperation,
+                }]
+            );
+
+            let plan =
+                coordinator_with_two_workers_plan("coord-main", "worker-alpha", "worker-beta");
+            let catalog = test_runtime_model_catalog(&plan, SupervisorRuntime::Codex)?;
+            let _cam = install_positive_injected_cam_fixture(&temporary, &catalog)?;
+            let mut plan_metadata = SupervisorPlanMetadata::default();
+            let _routing =
+                crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut plan_metadata)?;
+            let options =
+                predispatch_options(&repo, temporary.path(), "bound-refuses-completed-abandoned");
+            let run_id = options.run_id.clone();
+            let cleanliness = manager.acquire_repository_cleanliness()?;
+
+            let calls = AtomicUsize::new(0);
+            let runner =
+                |_command: &ExternalAgentCommand,
+                 _cancellation: &ProcessCancellation,
+                 _review_runtime: Option<ExternalPreActionReviewRuntime<'_>>| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("recovered existing registry binding must prevent any provider turn")
+                };
+
+            let error = run_supervisor_plan_with_runner_and_creation(
+                LoadedSupervisorPlan {
+                    plan,
+                    consultant: SupervisorConsultantPlan::default(),
+                    assignment_metadata: AssignmentMetadata::new(),
+                    plan_metadata,
+                },
+                options,
+                1,
+                SupervisorExecutionRuntime::Verified,
+                SupervisorWorktreeCreation::Bound(&cleanliness),
+                Ok(catalog),
+                &runner,
+            )
+            .expect_err("completed abandoned create must be refused before dispatch");
+            let message = format!("{error:#}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(
+                message.contains("'worker-beta' (existing registry binding)"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                !repo.join(".mars/o2/runs").join(run_id.as_str()).exists(),
+                "run artifacts must not be reserved when post-recovery preflight refuses"
+            );
+            assert!(
+                manager.pending_operations()?.is_empty(),
+                "completed abandoned create should be cleared from pending operations"
+            );
+            assert!(
+                manager
+                    .list()?
+                    .iter()
+                    .any(|record| record.name == "worker-beta"),
+                "completed abandoned create should now be registered in the worktree registry"
+            );
+        }
+
         Ok(())
     }
 }

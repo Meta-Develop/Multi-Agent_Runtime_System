@@ -412,6 +412,7 @@ pub struct PendingWorktreeOperation {
 pub enum ManagedWorktreeConflictKind {
     ExistingRegistryBinding,
     InProgressRegistryOperation,
+    AbandonedRegistryOperation,
 }
 
 impl ManagedWorktreeConflictKind {
@@ -419,6 +420,7 @@ impl ManagedWorktreeConflictKind {
         match self {
             Self::ExistingRegistryBinding => "existing registry binding",
             Self::InProgressRegistryOperation => "in-progress registry operation",
+            Self::AbandonedRegistryOperation => "abandoned registry operation",
         }
     }
 }
@@ -4640,14 +4642,15 @@ impl WorktreeManager {
         }
         let mut conflicts = Vec::new();
         for name in normalized_candidates {
-            if registry.operations.contains_key(&name) {
-                conflicts.push((
-                    ManagedWorktreeConflict {
-                        name,
-                        kind: ManagedWorktreeConflictKind::InProgressRegistryOperation,
-                    },
-                    None,
-                ));
+            if let Some(operation) = registry.operations.get(&name) {
+                let kind = if registry_store
+                    .operation_lease_is_busy_from_incarnations(&incarnations, operation)?
+                {
+                    ManagedWorktreeConflictKind::InProgressRegistryOperation
+                } else {
+                    ManagedWorktreeConflictKind::AbandonedRegistryOperation
+                };
+                conflicts.push((ManagedWorktreeConflict { name, kind }, None));
             } else if let Some(binding) = registry.records.get(&name) {
                 let reusable_record = if resolve_reusable_records {
                     let active_lease = registry_store
@@ -4671,6 +4674,30 @@ impl WorktreeManager {
             }
         }
         Ok(conflicts)
+    }
+
+    /// Recovers abandoned pending durable operations using the caller's
+    /// verified repository cleanliness capability under the managed worktree
+    /// registry lock, delegating verbatim to the existing recovery path.
+    pub(crate) fn recover_pending_operations_with_repository_cleanliness(
+        &self,
+        cleanliness: &RepositoryCleanlinessCapability,
+    ) -> Result<()> {
+        let repo = self.open_repository()?;
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(());
+        };
+        cleanliness.require_clean_for_repository(&registry_store.repository)?;
+        let registry_lock = registry_store.lock()?;
+        let mut registry = registry_store.load(&registry_lock)?;
+        recover_pending_operations_with_creation_cleanliness_and_claims(
+            &repo,
+            &registry_store,
+            &registry_lock,
+            &mut registry,
+            CreationCleanliness::Bound(cleanliness),
+            None,
+        )
     }
 
     pub fn gc(&self, options: WorktreeGcOptions) -> Result<WorktreeGcReport> {

@@ -941,14 +941,11 @@ impl ManagedWorktreeRegistryStore {
         )
     }
 
-    fn worktree_has_active_execution_lease_from_incarnations(
+    fn incarnation_lease_is_busy(
         &self,
-        incarnations: &BTreeMap<String, ManagedIncarnation>,
         name: &str,
+        incarnation: &ManagedIncarnation,
     ) -> Result<bool> {
-        let Some(incarnation) = incarnations.get(name) else {
-            return Ok(false);
-        };
         let lease_name = managed_worktree_lease_name(name, incarnation)?;
         if ManagedProcessLease::is_active(&lease_name) {
             return Ok(true);
@@ -957,7 +954,45 @@ impl ManagedWorktreeRegistryStore {
         {
             ExistingExclusiveLock::Missing => Ok(false),
             ExistingExclusiveLock::Busy => Ok(true),
-            ExistingExclusiveLock::Acquired(_lock) => Ok(false),
+            ExistingExclusiveLock::Acquired(probe_lock) => {
+                drop(probe_lock);
+                Ok(false)
+            }
+        }
+    }
+
+    fn worktree_has_active_execution_lease_from_incarnations(
+        &self,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        name: &str,
+    ) -> Result<bool> {
+        let Some(incarnation) = incarnations
+            .get(name)
+            .filter(|incarnation| incarnation.active)
+        else {
+            return Ok(false);
+        };
+        self.incarnation_lease_is_busy(name, incarnation)
+    }
+
+    fn operation_lease_is_busy_from_incarnations(
+        &self,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        operation: &ManagedWorktreeOperation,
+    ) -> Result<bool> {
+        let Some(incarnation) = incarnations
+            .get(&operation.name)
+            .filter(|incarnation| incarnation.active)
+        else {
+            bail!(
+                "managed worktree operation '{}' has no active signed incarnation",
+                operation.name
+            );
+        };
+        match operation.kind {
+            ManagedWorktreeOperationKind::Create | ManagedWorktreeOperationKind::Remove => {
+                self.incarnation_lease_is_busy(&operation.name, incarnation)
+            }
         }
     }
 
@@ -1852,6 +1887,14 @@ fn set_create_cleanliness_gap_hook(
     hook: impl FnOnce() + 'static,
 ) {
     CREATE_CLEANLINESS_GAP_HOOK.with(|slot| *slot.borrow_mut() = Some((phase, Box::new(hook))));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_create_staged_gap_hook(hook: impl FnOnce() + 'static) {
+    set_create_cleanliness_gap_hook(
+        CreateCleanlinessGapPhase::Operation(ManagedWorktreeOperationPhase::CreateStaged),
+        hook,
+    );
 }
 
 #[cfg(test)]
