@@ -864,10 +864,10 @@ pub enum ReviewLensScopedInformation {
         output_report: String,
     },
     BoundedFullChildTranscript {
-        child_transcript: Box<BoundedReviewTranscript>,
-        bindings: ReviewLensBindingMaterial,
         diff: String,
         output_report: String,
+        bindings: ReviewLensBindingMaterial,
+        child_transcript: Box<BoundedReviewTranscript>,
     },
     DiffOnly {
         diff: String,
@@ -5126,5 +5126,51 @@ mod transcript_compaction_tests {
             child_transcript.truncation_marker,
             REVIEW_TRANSCRIPT_COMPLETE_MARKER
         );
+    }
+
+    #[test]
+    fn bounded_full_transcript_serializes_diff_and_report_before_transcript() -> Result<()> {
+        let lens = ReviewLensConfig {
+            id: "parent-acceptance".to_string(),
+            backend: ReviewLensBackendConfig::Model {
+                backend_id: "local".to_string(),
+                model: "local".to_string(),
+                model_provider: None,
+                reasoning_effort: None,
+            },
+            information_scope: ReviewInformationScope::FullChildTranscript,
+        };
+        let bindings = ReviewLensBindingMaterial {
+            candidate_binding: json!({"diff_oid": "1".repeat(40)}),
+            path_bindings: json!({"assigned_paths": ["src/review.rs"]}),
+            validation_bindings: json!({"orchestrator_validation_results": []}),
+        };
+        let sources = BoundedReviewLensRequestSources {
+            child_transcript: "TRANSCRIPT_PAYLOAD_MARKER\n",
+            authoritative_transcript_path: Path::new("logs/child.jsonl"),
+            diff: "DIFF_PAYLOAD_MARKER",
+            output_report: "OUTPUT_REPORT_PAYLOAD_MARKER",
+            bindings: &bindings,
+        };
+        let request = build_bounded_review_lens_request(&lens, sources)?;
+        let serialized = serde_json::to_string(&request)?;
+        let diff_index = serialized
+            .find("\"diff\":\"DIFF_PAYLOAD_MARKER\"")
+            .context("serialized request omitted diff field")?;
+        let report_index = serialized
+            .find("\"output_report\":\"OUTPUT_REPORT_PAYLOAD_MARKER\"")
+            .context("serialized request omitted output_report field")?;
+        let bindings_index = serialized
+            .find("\"bindings\":{")
+            .context("serialized request omitted bindings field")?;
+        let transcript_index = serialized
+            .find("\"child_transcript\":{")
+            .context("serialized request omitted child_transcript field")?;
+        assert!(diff_index < report_index, "{serialized}");
+        assert!(report_index < bindings_index, "{serialized}");
+        assert!(bindings_index < transcript_index, "{serialized}");
+        let round_trip: ReviewLensRequest = serde_json::from_str(&serialized)?;
+        assert_eq!(round_trip, request);
+        Ok(())
     }
 }

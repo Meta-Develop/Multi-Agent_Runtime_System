@@ -2152,9 +2152,25 @@ pub(super) fn should_dispatch_parent_review(
     containment_verified: bool,
     child_gate_terminal: bool,
 ) -> bool {
+    let has_failed_command = report
+        .commands_run
+        .iter()
+        .any(|cmd| cmd.timed_out || cmd.exit_code.is_some_and(|code| code != 0));
+    let terminal_leaf_mechanical_failure = assignment.phase != AssignmentPhase::Planning
+        && assignment.worker_assignments.is_empty()
+        && matches!(
+            assignment.role,
+            AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor
+        )
+        && report.status == ReviewStatus::Failed
+        && !report.accepted
+        && report.rejected
+        && report.worker_reports.is_empty()
+        && has_failed_command;
     containment_verified
         && candidate.is_some()
         && !child_gate_terminal
+        && !terminal_leaf_mechanical_failure
         && parent_auditor_required(assignment, report)
 }
 
@@ -5091,6 +5107,241 @@ mod antigravity_research_acceptance_tests {
         assert!(!restore_declared_semantic_modules(
             &mut bad_crate,
             &repo_semantic_worker.semantic_modules
+        ));
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod parent_review_dispatch_tests {
+    use super::*;
+
+    fn sample_candidate(id: &str) -> SupervisorCandidateInspection {
+        SupervisorCandidateInspection {
+            binding: CandidateValidationBinding {
+                version: VALIDATION_BINDING_VERSION,
+                agent_id: id.to_string(),
+                primary_head: None,
+                agent_head: None,
+                merge_base: None,
+                diff_oid: "1".repeat(40),
+            },
+            changed_paths: vec![PathBuf::from("README.md")],
+        }
+    }
+
+    fn sample_assignment(role: AgentRole, phase: AssignmentPhase) -> OrchestratorAssignment {
+        OrchestratorAssignment {
+            assignment_shape: None,
+            id: "sample-leaf".to_string(),
+            phase,
+            runtime: None,
+            role,
+            role_category: None,
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("README.md")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("bounded task".to_string()),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }
+    }
+
+    fn sample_command(exit_code: Option<i32>, timed_out: bool) -> Result<CommandRunRecord> {
+        let status = if !timed_out && exit_code == Some(0) {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        Ok(serde_json::from_value(json!({
+            "command": ["codex", "exec"],
+            "cwd": ".",
+            "exit_code": exit_code,
+            "status": status,
+            "timeout_seconds": 30,
+            "duration_ms": 10,
+            "timed_out": timed_out
+        }))?)
+    }
+
+    fn sample_report(
+        role: AgentRole,
+        status: ReviewStatus,
+        accepted: bool,
+        rejected: bool,
+    ) -> Result<OrchestratorReviewReport> {
+        Ok(serde_json::from_value(json!({
+            "id": "sample-leaf",
+            "role": role,
+            "assigned_paths": ["README.md"],
+            "semantic_symbols": [],
+            "semantic_modules": [],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": [],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "worker_reports": [],
+            "audit_reports": [],
+            "decomposition_completions": [],
+            "accepted": accepted,
+            "rejected": rejected,
+            "status": status,
+            "remaining_risk": "none",
+            "next_safe_action": "none"
+        }))?)
+    }
+
+    #[test]
+    fn skips_parent_review_for_mechanically_failed_terminal_leaf() -> Result<()> {
+        let candidate = sample_candidate("sample-leaf");
+        for role in [AgentRole::Worker, AgentRole::Researcher, AgentRole::Auditor] {
+            let assignment = sample_assignment(role, AssignmentPhase::Execution);
+            for cmd in [sample_command(None, true)?, sample_command(Some(1), false)?] {
+                let mut failed = sample_report(role, ReviewStatus::Failed, false, true)?;
+                failed.commands_run.push(cmd);
+                assert!(!should_dispatch_parent_review(
+                    &assignment,
+                    &failed,
+                    Some(&candidate),
+                    true,
+                    false
+                ));
+            }
+
+            let clean_exit_failed = sample_report(role, ReviewStatus::Failed, false, true)?;
+            assert!(should_dispatch_parent_review(
+                &assignment,
+                &clean_exit_failed,
+                Some(&candidate),
+                true,
+                false
+            ));
+
+            let mut zero_exit_failed = sample_report(role, ReviewStatus::Failed, false, true)?;
+            zero_exit_failed
+                .commands_run
+                .push(sample_command(Some(0), false)?);
+            assert!(should_dispatch_parent_review(
+                &assignment,
+                &zero_exit_failed,
+                Some(&candidate),
+                true,
+                false
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_parent_review_for_succeeded_worker_reports_and_coordinators() -> Result<()> {
+        let candidate = sample_candidate("sample-leaf");
+        for role in [AgentRole::Worker, AgentRole::Researcher, AgentRole::Auditor] {
+            let assignment = sample_assignment(role, AssignmentPhase::Execution);
+            let mut succeeded = sample_report(role, ReviewStatus::Succeeded, true, false)?;
+            succeeded.commands_run.push(sample_command(Some(1), false)?);
+            succeeded.commands_run.push(sample_command(Some(0), false)?);
+            assert!(should_dispatch_parent_review(
+                &assignment,
+                &succeeded,
+                Some(&candidate),
+                true,
+                false
+            ));
+        }
+
+        let worker_assignment = sample_assignment(AgentRole::Worker, AssignmentPhase::Execution);
+        let mut with_worker_report =
+            sample_report(AgentRole::Worker, ReviewStatus::Failed, false, true)?;
+        with_worker_report
+            .commands_run
+            .push(sample_command(Some(1), false)?);
+        let nested_worker: WorkerReport = serde_json::from_value(json!({
+            "id": "sample-leaf",
+            "role": "worker",
+            "assigned_paths": ["README.md"],
+            "semantic_symbols": [],
+            "semantic_modules": [],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": [],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "no_further_delegation": true,
+            "accepted": false,
+            "rejected": true,
+            "status": "failed",
+            "remaining_risk": "failed check",
+            "next_safe_action": "repair"
+        }))?;
+        with_worker_report.worker_reports.push(nested_worker);
+        assert!(should_dispatch_parent_review(
+            &worker_assignment,
+            &with_worker_report,
+            Some(&candidate),
+            true,
+            false
+        ));
+
+        let planning_coord =
+            sample_assignment(AgentRole::ChildOrchestrator, AssignmentPhase::Planning);
+        let mut failed_planning = sample_report(
+            AgentRole::ChildOrchestrator,
+            ReviewStatus::Failed,
+            false,
+            true,
+        )?;
+        failed_planning
+            .commands_run
+            .push(sample_command(None, true)?);
+        assert!(should_dispatch_parent_review(
+            &planning_coord,
+            &failed_planning,
+            Some(&candidate),
+            true,
+            false
+        ));
+
+        let planning_researcher =
+            sample_assignment(AgentRole::Researcher, AssignmentPhase::Planning);
+        let mut failed_planning_researcher =
+            sample_report(AgentRole::Researcher, ReviewStatus::Failed, false, true)?;
+        failed_planning_researcher
+            .commands_run
+            .push(sample_command(Some(2), false)?);
+        assert!(should_dispatch_parent_review(
+            &planning_researcher,
+            &failed_planning_researcher,
+            Some(&candidate),
+            true,
+            false
+        ));
+
+        let exec_coord =
+            sample_assignment(AgentRole::ChildOrchestrator, AssignmentPhase::Execution);
+        let mut failed_exec_coord = sample_report(
+            AgentRole::ChildOrchestrator,
+            ReviewStatus::Failed,
+            false,
+            true,
+        )?;
+        failed_exec_coord.files_changed = vec![PathBuf::from("README.md")];
+        failed_exec_coord
+            .commands_run
+            .push(sample_command(Some(1), false)?);
+        assert!(should_dispatch_parent_review(
+            &exec_coord,
+            &failed_exec_coord,
+            Some(&candidate),
+            true,
+            false
         ));
 
         Ok(())

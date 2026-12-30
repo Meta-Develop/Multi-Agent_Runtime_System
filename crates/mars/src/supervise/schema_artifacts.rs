@@ -5374,13 +5374,20 @@ fn write_schema(
     relative: &Path,
     schema: serde_json::Value,
 ) -> Result<()> {
-    write_artifact_json(
-        writer,
-        relative,
-        &schema,
-        MAX_SUPERVISOR_REPORT_BYTES,
-        ArtifactFileDisposition::PrivateEvidence,
-    )
+    (|| -> Result<()> {
+        let mut bytes =
+            serde_json::to_vec(&schema).context("failed to serialize supervise schema JSON")?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
+            bail!(
+                "supervise artifact {} exceeds its configured {} byte limit",
+                relative.display(),
+                MAX_SUPERVISOR_REPORT_BYTES
+            );
+        }
+        writer.write_bytes(relative, &bytes, ArtifactFileDisposition::PrivateEvidence)?;
+        Ok(())
+    })()
     .with_context(|| format!("failed to write schema {}", relative.display()))
 }
 
@@ -7185,5 +7192,64 @@ mod encode_final_report_tests {
                 .contains("normalized supervisor final report exceeds its bounded size"),
             "unexpected error: {error:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod write_schema_tests {
+    use super::*;
+
+    #[test]
+    fn worker_report_schema_artifact_is_compact_and_valid_json() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo_path = temp.path().join("repo");
+        std::fs::create_dir_all(&repo_path)?;
+        git2::Repository::init(&repo_path)?;
+        let run_id = RunId::new("worker-report-schema-compact")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo_path,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "supervise-test",
+        )?;
+        let relative = Path::new("schemas/worker-report.schema.json");
+        write_worker_schema(&mut writer, relative)?;
+        let bytes = writer.read_authenticated(relative, MAX_SUPERVISOR_REPORT_BYTES)?;
+        assert!(
+            bytes.len() < 40_000,
+            "expected compact worker-report schema (< 40_000 bytes), got {} bytes",
+            bytes.len()
+        );
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let newline_count = bytes.iter().filter(|&&b| b == b'\n').count();
+        assert_eq!(
+            newline_count, 1,
+            "compact schema must end with a single trailing newline, got {newline_count}"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(parsed, terminal_worker_output_schema_value());
+
+        let oversized = json!({"padding": "x".repeat(MAX_SUPERVISOR_REPORT_BYTES)});
+        assert!(write_schema(
+            &mut writer,
+            Path::new("schemas/oversized.schema.json"),
+            oversized
+        )
+        .is_err());
+
+        let mut report: SupervisorFinalReport = serde_json::from_str(include_str!(
+            "../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
+        ))?;
+        report.run_id = run_id;
+        write_final_report(&mut writer, &report)?;
+        let finalization = writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+        assert!(finalization.files.iter().any(|record| {
+            record.path == relative
+                && record.disposition == ArtifactFileDisposition::PrivateEvidence
+        }));
+        Ok(())
     }
 }
