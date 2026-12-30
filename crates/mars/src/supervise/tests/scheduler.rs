@@ -206,6 +206,29 @@ fn write_injected_direct_worker_report(
     );
 }
 
+fn concurrent_test_host_overrides() -> SupervisorAdmissionConfig {
+    SupervisorAdmissionConfig {
+        host_memory_available_mib: Some(8_192),
+        host_fd_available: Some(1_024),
+        host_disk_available_mib: Some(4_096),
+        ..SupervisorAdmissionConfig::default()
+    }
+}
+
+#[test]
+fn concurrent_test_host_overrides_resolve_expected_width_without_proc_probes() {
+    let temp = tempfile::tempdir().expect("create temp admission root");
+    let resolved = SupervisorAdmissionPolicyInput::resolve(
+        temp.path(),
+        2,
+        SupervisorAdmissionConfig::default(),
+        concurrent_test_host_overrides(),
+    )
+    .expect("resolve concurrent test host overrides");
+    assert_eq!(resolved.host.resolved_bound, 8);
+    assert_eq!(resolved.resolved_bound, 2);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn contract_first_scheduler_checks_fanout_and_supersedes_lanes_after_approved_revision(
@@ -253,6 +276,7 @@ esac
     let mut loaded = parse_supervisor_plan_with_consultant(&document.to_string())?;
     let mut options = injected_options(&repo, temp.path(), "contract-first-scheduler");
     options.allow_dirty_primary = false;
+    options.admission_overrides = concurrent_test_host_overrides();
     let run_id = options.run_id.clone();
     let manager = WorktreeManager::new(&repo);
     let cleanliness = manager.acquire_repository_cleanliness()?;
@@ -632,7 +656,8 @@ fn concurrent_disjoint_assignments_make_progress_and_finalize_in_plan_order() {
         injected_named_assignment("child-d", "RELEASE_NOTES.md"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-plan-order");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-plan-order");
+    options.admission_overrides = concurrent_test_host_overrides();
     let gate = Arc::new((Mutex::new(GateState::default()), Condvar::new()));
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1017,7 +1042,8 @@ fn semantic_warn_previews_are_plan_ordered_once_at_serial_and_concurrent_bounds(
         let mut plan = injected_multi_plan(assignments.clone(), 0);
         plan.semantic_coordination = SemanticCoordinationMode::Warn;
         let run_id = format!("semantic-warn-plan-order-{max_concurrent_children}");
-        let options = injected_options(&repo_path, temp.path(), &run_id);
+        let mut options = injected_options(&repo_path, temp.path(), &run_id);
+        options.admission_overrides = concurrent_test_host_overrides();
         let runner = move |command: &ExternalAgentCommand| {
             let id = injected_command_assignment_id(command);
             if let Some(assignment) = assignments
@@ -1137,11 +1163,12 @@ fn semantic_resolution_failure_does_not_stop_healthy_assignment_at_any_bound() {
         assignments[1].semantic_symbols = vec!["Shared".to_string()];
         let mut plan = injected_multi_plan(assignments.clone(), 0);
         plan.semantic_coordination = semantic_coordination;
-        let options = injected_options(
+        let mut options = injected_options(
             &repo_path,
             temp.path(),
             &format!("semantic-resolution-isolation-{case}"),
         );
+        options.admission_overrides = concurrent_test_host_overrides();
         let started = Arc::new(Mutex::new(Vec::new()));
         let runner = {
             let assignments = assignments.clone();
@@ -1226,7 +1253,8 @@ fn semantic_block_claims_follow_actual_dispatch_order_with_overlap_scan_ahead() 
     assignments[2].semantic_symbols = vec!["Gamma".to_string()];
     let mut plan = injected_multi_plan(assignments.clone(), 0);
     plan.semantic_coordination = SemanticCoordinationMode::Block;
-    let options = injected_options(&repo_path, temp.path(), "semantic-block-dispatch-order");
+    let mut options = injected_options(&repo_path, temp.path(), "semantic-block-dispatch-order");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(BlockState::default()), Condvar::new()));
     let runner = {
         let assignments = assignments.clone();
@@ -1347,7 +1375,8 @@ fn claim_and_semantic_block_conflicts_fail_only_the_affected_assignment() {
     ];
     let mut plan = injected_multi_plan(assignments.clone(), 0);
     plan.semantic_coordination = SemanticCoordinationMode::Block;
-    let options = injected_options(&repo_path, temp.path(), "claim-conflict-isolation");
+    let mut options = injected_options(&repo_path, temp.path(), "claim-conflict-isolation");
+    options.admission_overrides = concurrent_test_host_overrides();
     let started = Arc::new(Mutex::new(Vec::new()));
     let runner = {
         let assignments = assignments.clone();
@@ -1429,7 +1458,8 @@ fn claim_and_semantic_block_conflicts_fail_only_the_affected_assignment() {
     assignments[2].semantic_symbols = vec!["Gamma".to_string()];
     let mut plan = injected_multi_plan(assignments.clone(), 0);
     plan.semantic_coordination = SemanticCoordinationMode::Block;
-    let options = injected_options(&repo_path, temp.path(), "semantic-block-isolation");
+    let mut options = injected_options(&repo_path, temp.path(), "semantic-block-isolation");
+    options.admission_overrides = concurrent_test_host_overrides();
     let mut metadata = SupervisorPlanMetadata::default();
     let collision = match bind_assessed_injected_plan(&plan, &repo_path, &mut metadata) {
         Ok(_) => panic!("intake must reject the authored Shared overlap"),
@@ -1891,7 +1921,8 @@ fn concurrent_failure_isolated_and_retry_retains_assignment_slot() {
         injected_named_assignment("child-c", "Cargo.toml"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 1);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-retry-slot");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-retry-slot");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(RetryState::default()), Condvar::new()));
     let runner = {
         let state = Arc::clone(&state);
@@ -1993,7 +2024,8 @@ fn concurrent_failure_isolated_and_retry_retains_assignment_slot() {
         injected_named_assignment("healthy-child", "src/lib.rs"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-failure-isolation");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-failure-isolation");
+    options.admission_overrides = concurrent_test_host_overrides();
     let started = Arc::new(Mutex::new(BTreeSet::new()));
     let runner = {
         let started = Arc::clone(&started);
@@ -2300,7 +2332,8 @@ fn assert_scheduler_assignment_runner_cancellation_scopes_isolated(max_concurren
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
     let run_id = format!("assignment-runner-scope-{max_concurrent_children}");
-    let options = injected_options(&_repo_path, temp.path(), run_id.as_str());
+    let mut options = injected_options(&_repo_path, temp.path(), run_id.as_str());
+    options.admission_overrides = concurrent_test_host_overrides();
     let captured = Arc::new(Mutex::new(CapturedRunnerTokens::default()));
     let runner = {
         let assignments = assignments.clone();
@@ -2394,7 +2427,8 @@ fn admission_commit_recv_failure_cancels_and_drains_active_assignments() {
         injected_named_assignment("admit-b", "src/lib.rs"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), RUN_ID);
+    let mut options = injected_options(&repo_path, temp.path(), RUN_ID);
+    options.admission_overrides = concurrent_test_host_overrides();
     let cancelled_active = Arc::new(AtomicUsize::new(0));
     let runner_unwind_release = Arc::new(AtomicBool::new(false));
     let (runner_started_sender, runner_started_receiver) = mpsc::channel();
@@ -2580,7 +2614,8 @@ fn concurrent_assignment_terminal_checkpoint_failure_releases_claims_at_finaliza
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
     let run_id = RunId::new("concurrent-terminal-before-release").expect("valid concurrent run id");
-    let options = injected_options(&repo_path, temp.path(), run_id.as_str());
+    let mut options = injected_options(&repo_path, temp.path(), run_id.as_str());
+    options.admission_overrides = concurrent_test_host_overrides();
     let runner = move |command: &ExternalAgentCommand| {
         let id = injected_command_assignment_id(command);
         if id == "concurrent-terminal-b" {
@@ -2651,7 +2686,8 @@ fn cascade_breaker_stops_admission_drains_active_and_releases_claims() {
         injected_named_assignment("child-e", "SECURITY.md"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), RUN_ID);
+    let mut options = injected_options(&repo_path, temp.path(), RUN_ID);
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(BreakerState::default()), Condvar::new()));
     let release_child_d = Arc::new(AtomicBool::new(false));
     let runner = {
@@ -2883,7 +2919,8 @@ fn contained_nonzero_child_failure_does_not_stop_pending_unrelated_assignment() 
         injected_named_assignment("child-c", "Cargo.toml"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "contained-nonzero-isolation");
+    let mut options = injected_options(&repo_path, temp.path(), "contained-nonzero-isolation");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(FailureState::default()), Condvar::new()));
     let runner = {
         let assignments = assignments.clone();
@@ -2982,7 +3019,8 @@ fn fatal_scheduler_abort_stops_new_starts_and_joins_active_assignment() {
         injected_named_assignment("child-c", "pending-after-fatal.md"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-fatal-join");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-fatal-join");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(AbortState::default()), Condvar::new()));
     let runner = {
         let state = Arc::clone(&state);
@@ -3113,7 +3151,8 @@ fn fatal_scheduler_abort_cancels_active_sibling_without_manual_release() {
         injected_named_assignment("child-c", "pending-after-fatal.md"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-fatal-cancels-active");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-fatal-cancels-active");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(AbortState::default()), Condvar::new()));
     let runner = {
         let state = Arc::clone(&state);
@@ -3206,7 +3245,8 @@ fn concurrent_release_error_stops_new_starts_and_joins_active_assignment() {
         injected_named_assignment("child-c", "pending-after-release-error.md"),
     ];
     let plan = injected_multi_plan(assignments.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "concurrent-release-error-abort");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-release-error-abort");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(ReleaseState::default()), Condvar::new()));
     let runner_repo = repo_path.clone();
     let runner = {
@@ -3361,7 +3401,8 @@ fn panic_after_claim_releases_tokens_stops_pending_and_joins_active_assignment()
     ];
     let mut plan = injected_multi_plan(assignments.clone(), 0);
     plan.semantic_coordination = SemanticCoordinationMode::Block;
-    let options = injected_options(&repo_path, temp.path(), "concurrent-panic-token-release");
+    let mut options = injected_options(&repo_path, temp.path(), "concurrent-panic-token-release");
+    options.admission_overrides = concurrent_test_host_overrides();
     let state = Arc::new((Mutex::new(PanicState::default()), Condvar::new()));
     let runner = {
         let assignments = assignments.clone();

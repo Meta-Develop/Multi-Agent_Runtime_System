@@ -315,15 +315,20 @@ authenticated state integrity, and crash-safe quarantine recovery:
     to `git worktree`.
 - **Measured host-resource `auto` concurrency:**
   - `SupervisorConcurrencyPolicy::Auto` derives its entrypoint concurrency
-    directly from measured host memory, file-descriptor, and disk headroom
+    directly from measured host RAM, file-descriptor, and disk capacity
     (`HostProcessCapacity::supervisor_resources`) with no hardcoded 4/8 ceiling
     and independent of raw CPU core count. If any of host memory, FD, or disk
-    cannot be measured (and is not explicitly overridden), admission fails
-    closed to `fallback_children` (default `1`). Downstream admission preflight
-    composes the host bound via `min(...)` with explicit plan/CLI limits,
-    `provider_inflight_limit` (unbounded by default unless explicitly
-    configured), live quota bounds, and runtime HTTP 429 / budget backoff plus
-    the swarm-health circuit breaker.
+    cannot be measured (and is not explicitly configured), admission fails
+    closed to `host_fallback_children` (default `1`), so hosts without full
+    probing require explicit host capacity inputs or `--host-fallback-children`
+    to exceed `1`. Downstream admission preflight always composes the
+    measured/configured host bound via `min(...)` with explicit
+    `--max-concurrent-children`, plan `concurrency.*`,
+    `--provider-inflight-limit` (unbounded by default unless explicitly
+    configured), and `--quota-config` bounds. During execution, budget-pressure
+    dynamic fan-out reduction narrows active concurrency as remaining budget
+    tightens, and the swarm-health circuit breaker halts new admissions on
+    failure/retry spikes while draining active children.
 - **Verification scope vs. measured Criterion baselines:**
   - Deterministic concurrency stress tests exercise 8, 16, and 32 concurrent
     disjoint managed-worktree admission/materialization/lifecycle threads

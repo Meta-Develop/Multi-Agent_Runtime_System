@@ -4408,7 +4408,9 @@ struct RunSuperviseArgs {
     /// Acknowledge an exact execution_target.kind=primary_worktree plan declaration.
     #[arg(long)]
     allow_primary_worktree: bool,
-    /// Maximum concurrent child assignments: `auto` uses the conservative network-bound default.
+    /// Maximum concurrent child assignments: `auto` scales from measured host RAM, FD, and disk
+    /// capacity (failing closed to 1 when any host dimension is unmeasured) and composes via
+    /// `min(...)` with explicit provider, quota, and host limits.
     #[arg(long, default_value_t = supervise::SupervisorConcurrencyPolicy::Auto)]
     max_concurrent_children: supervise::SupervisorConcurrencyPolicy,
     /// Configured provider quota for simultaneous in-flight child requests (no live probing).
@@ -4444,7 +4446,7 @@ struct RunSuperviseArgs {
     /// Conservative disk reservation per supervised child, in MiB.
     #[arg(long, value_parser = parse_positive_usize)]
     host_disk_per_child_mib: Option<usize>,
-    /// Fallback host bound if memory, file-descriptor, and disk observation all fail.
+    /// Fallback host bound if any of memory, file-descriptor, or disk observation is unavailable.
     #[arg(long, value_parser = parse_positive_usize)]
     host_fallback_children: Option<usize>,
     #[command(flatten)]

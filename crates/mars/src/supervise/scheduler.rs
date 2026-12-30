@@ -50,17 +50,23 @@ pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_sch
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Derive entrypoint concurrency directly from measured host resource
-    /// capacity (`HostProcessCapacity::supervisor_resources`, falling back
-    /// fail-closed to `fallback_children = 1` when unmeasurable) before
-    /// explicit operator, plan, and quota bounds and live runtime 429/budget
-    /// backoff + the swarm-health circuit breaker compose downward via `min(...)`.
+    /// Derive entrypoint concurrency directly from measured host RAM, FD, and
+    /// disk capacity (`HostProcessCapacity::supervisor_resources`, failing
+    /// closed to `fallback_children = 1` when any host dimension is unmeasured
+    /// and not explicitly configured) before composing via `min(...)` with
+    /// explicit `--max-concurrent-children`, plan `concurrency.*`,
+    /// `--provider-inflight-limit`, and `--quota-config` bounds. During
+    /// execution, budget-pressure dynamic fan-out reduction narrows active
+    /// concurrency and the swarm-health circuit breaker halts new admissions on
+    /// failure/retry spikes while draining active children.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
     #[default]
     Auto,
-    /// Run at most this explicit positive number of children.
+    /// Cap entrypoint concurrency at this explicit positive number of children
+    /// (still composed via `min(...)` with measured/configured host, provider,
+    /// and quota bounds).
     Fixed(NonZeroUsize),
 }
 

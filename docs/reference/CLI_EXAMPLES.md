@@ -1765,20 +1765,26 @@ still launches the parent read-only `REVIEW_AUDITOR` and requires it to cover
 the child orchestrator id and changed paths.
 The retained supervisor runner does not apply worker changes to the primary worktree
 automatically. Omitting `--max-concurrent-children` selects `auto`, which
-derives concurrency directly from measured host memory, file-descriptor, and
-disk headroom rather than a hardcoded 4/8 ceiling or the host CPU count. Final
-admission takes the minimum of that measured host bound (or the explicit positive
-flag), the optional plan/CLI maximum, any configured provider in-flight limit
-(unbounded by default unless explicitly configured), and live quota bounds,
-while runtime HTTP 429/budget backoff and the swarm-health circuit breaker
-throttle active dispatch dynamically. There is no live provider probing:
-`provider_inflight_limit` and `--provider-inflight-limit` are operator-supplied
-quota data. Host available/per-child inputs can likewise be specified in a plan's
-`concurrency` object or with the corresponding `--host-*-available-*` and
+derives entrypoint concurrency directly from measured host memory,
+file-descriptor, and disk capacity rather than a hardcoded 4/8 ceiling or the
+host CPU count. Final admission always takes the minimum of the
+measured/configured host bound AND any explicit `--max-concurrent-children`,
+plan `concurrency.*`, `--provider-inflight-limit` (unbounded by default unless
+explicitly configured), and `--quota-config` bounds — an explicit
+`--max-concurrent-children` value never bypasses the host capacity bound. During
+execution, budget-pressure dynamic fan-out reduction narrows concurrency as
+remaining budget tightens, and the swarm-health circuit breaker halts new
+admissions on failure/retry spikes while draining active children. There is no
+live provider probing: `provider_inflight_limit`, `--provider-inflight-limit`,
+and `--quota-config` are operator-supplied quota inputs. Host
+available/per-child inputs can likewise be specified in a plan's `concurrency`
+object or with the corresponding `--host-*-available-*` and
 `--host-*-per-child-*` flags. Whenever any of host memory, file-descriptor, or
-disk headroom cannot be measured (and is not explicitly configured), admission
-fails closed to `host_fallback_children` (default one child). Zero inputs are
-rejected before dispatch.
+disk capacity cannot be measured (and is not explicitly configured), admission
+fails closed to `host_fallback_children` (default one child), so hosts where
+RAM, FD, and disk cannot all be measured require explicit host capacity inputs
+or `--host-fallback-children` to exceed 1. Zero inputs are rejected before
+dispatch.
 Isolated nested Workers inherit the effective concurrency bound, including
 provider in-flight and host limits. At width one, they run in authored order
 through settlement. Observed budget exhaustion records typed admission refusals
