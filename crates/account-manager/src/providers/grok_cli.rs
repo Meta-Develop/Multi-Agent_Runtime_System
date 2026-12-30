@@ -183,6 +183,26 @@ impl GrokCliAdapter {
         Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
+    /// Prepare an existing (or absent) managed `GROK_HOME` for in-place
+    /// re-authentication, always running fresh interactive OAuth.
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        validate_managed_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_write(
+                "cannot re-authenticate a Grok account that is being deleted",
+            ));
+        }
+        let home = self.managed_home(account)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     /// Run `grok login` for a prepared managed `GROK_HOME`.
     pub(crate) async fn run_pending_oauth_login(
         &self,

@@ -67,6 +67,7 @@ fn login_start_request(
     auth_kind: AuthKind,
     idempotency_key: String,
     device_auth: bool,
+    reauthenticate: bool,
 ) -> LoginStartRequest {
     LoginStartRequest {
         provider_id,
@@ -75,6 +76,7 @@ fn login_start_request(
         auth_kind,
         idempotency_key,
         device_auth,
+        reauthenticate,
     }
 }
 
@@ -87,6 +89,7 @@ fn sanitize_login_ipc_status(mut view: LoginIpcStatus) -> LoginIpcStatus {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn login_start(
     state: State<'_, ManagedLoginService>,
     provider_id: String,
@@ -95,6 +98,7 @@ pub(crate) async fn login_start(
     auth_kind: AuthKind,
     idempotency_key: String,
     device_auth: Option<bool>,
+    reauthenticate: Option<bool>,
 ) -> Result<LoginIpcStatus> {
     validate_ipc_login_start(&provider_id, auth_kind)?;
     let request = login_start_request(
@@ -104,6 +108,7 @@ pub(crate) async fn login_start(
         auth_kind,
         idempotency_key,
         device_auth.unwrap_or(false),
+        reauthenticate.unwrap_or(false),
     );
     let service = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || service.start(request))
@@ -420,6 +425,7 @@ mod tests {
                     auth_kind: AuthKind::OAuth,
                     idempotency_key: "ipc-binding-test".to_string(),
                     device_auth: false,
+                    reauthenticate: false,
                 })
                 .expect("start");
             let wrong_binding = LoginAccountBinding {
@@ -511,6 +517,7 @@ mod tests {
             auth_kind: AuthKind::OAuth,
             idempotency_key: "cursor-owner-action".into(),
             device_auth: false,
+            reauthenticate: false,
         };
         let view = managed
             .start(request.clone())

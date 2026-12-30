@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(target_os = "macos")]
+use zeroize::Zeroizing;
 
 use crate::backup::{BackupId, BackupStore};
 use crate::error::{Error, Result};
@@ -77,6 +79,126 @@ pub(super) fn stored_paths(dir: &Path) -> LivePaths {
 
 pub(super) fn journal_path(data_dir: &Path) -> PathBuf {
     data_dir.join("claude-code").join(JOURNAL_FILE)
+}
+
+/// Compute the macOS Keychain service name Claude Code uses for OAuth
+/// credentials: `"Claude Code-credentials"` for the default `~/.claude`
+/// directory, or `"Claude Code-credentials-<first-8-sha256-hex>"` for a
+/// custom `CLAUDE_CONFIG_DIR`.
+pub(crate) fn claude_macos_keychain_service(dir: &Path, is_default_live_dir: bool) -> String {
+    if is_default_live_dir {
+        return "Claude Code-credentials".to_string();
+    }
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(8);
+    for byte in &digest[..4] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("Claude Code-credentials-{hex}")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_username() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("LOGNAME")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Read Claude Code OAuth credentials JSON bytes from macOS Keychain without
+/// forwarding raw keyring errors or logging secret bytes.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_keychain_credentials(
+    dir: &Path,
+    is_default_live_dir: bool,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    use apple_native_keyring_store::keychain::Store as NativeStore;
+    use keyring_core::api::CredentialStoreApi;
+
+    let Some(user) = macos_keychain_username() else {
+        return Ok(None);
+    };
+    let service = claude_macos_keychain_service(dir, is_default_live_dir);
+    let store = NativeStore::new().map_err(|_| {
+        config_read(
+            "claude-code",
+            "macOS Keychain credential store could not be opened",
+        )
+    })?;
+    let entry = store.build(&service, &user, None).map_err(|_| {
+        config_read(
+            "claude-code",
+            "macOS Keychain credential entry could not be addressed",
+        )
+    })?;
+    match entry.get_secret() {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(_) => Err(config_read(
+            "claude-code",
+            "macOS Keychain credentials could not be read",
+        )),
+    }
+}
+
+/// Write Claude Code OAuth credentials JSON object to macOS Keychain.
+#[cfg(target_os = "macos")]
+pub(crate) fn write_macos_keychain_credentials(
+    dir: &Path,
+    is_default_live_dir: bool,
+    object: &Map<String, Value>,
+) -> Result<()> {
+    use apple_native_keyring_store::keychain::Store as NativeStore;
+    use keyring_core::api::CredentialStoreApi;
+
+    let user = macos_keychain_username().ok_or_else(|| {
+        config_write(
+            "claude-code",
+            "macOS Keychain username is unavailable for credential update",
+        )
+    })?;
+    let service = claude_macos_keychain_service(dir, is_default_live_dir);
+    let bytes = Zeroizing::new(serde_json::to_vec(&Value::Object(object.clone())).map_err(
+        |_| {
+            config_write(
+                "claude-code",
+                "macOS Keychain credentials could not be serialized",
+            )
+        },
+    )?);
+    let store = NativeStore::new().map_err(|_| {
+        config_write(
+            "claude-code",
+            "macOS Keychain credential store could not be opened",
+        )
+    })?;
+    let entry = store.build(&service, &user, None).map_err(|_| {
+        config_write(
+            "claude-code",
+            "macOS Keychain credential entry could not be addressed",
+        )
+    })?;
+    entry.set_secret(&bytes).map_err(|_| {
+        config_write(
+            "claude-code",
+            "macOS Keychain credentials could not be written",
+        )
+    })
+}
+
+/// Whether a non-empty Claude Code Keychain credentials entry exists for `dir`.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_keychain_credentials_present(dir: &Path, is_default_live_dir: bool) -> bool {
+    matches!(
+        read_macos_keychain_credentials(dir, is_default_live_dir),
+        Ok(Some(bytes)) if !bytes.is_empty()
+    )
 }
 
 pub(super) fn config_read(provider: &str, reason: impl Into<String>) -> Error {
@@ -333,10 +455,7 @@ pub(super) fn parse_stored_pair_bytes(
     )
 }
 
-/// Load a complete managed pair, refusing symlinks or non-regular paths on the
-/// managed slot directory and both credential/identity files (SECURITY_MODEL T13).
-/// `None` means the slot is missing or incomplete. Unreadable or symlinked files
-/// stay errors so neither switching nor launch follows an unexpected path.
+#[cfg(test)]
 pub(super) fn load_stored_pair(dir: &Path, provider: &str) -> Result<Option<StoredPair>> {
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
@@ -609,5 +728,25 @@ mod tests {
             "{error}"
         );
         assert!(journal.is_file(), "unreadable journal must remain");
+    }
+
+    #[test]
+    fn claude_macos_keychain_service_matches_expected_sha256_prefix() {
+        assert_eq!(
+            claude_macos_keychain_service(Path::new("/tmp/default-claude"), true),
+            "Claude Code-credentials"
+        );
+        // sha256("/tmp/test-claude-dir") = 12369221... (verified via sha2::Sha256)
+        use sha2::{Digest, Sha256};
+        let path = Path::new("/tmp/test-claude-dir");
+        let digest = Sha256::digest(b"/tmp/test-claude-dir");
+        let expected_prefix = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        assert_eq!(
+            claude_macos_keychain_service(path, false),
+            format!("Claude Code-credentials-{expected_prefix}")
+        );
     }
 }

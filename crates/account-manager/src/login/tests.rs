@@ -121,6 +121,7 @@ fn start_request(account_id: &str, key: &str) -> LoginStartRequest {
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
         device_auth: false,
+        reauthenticate: false,
     }
 }
 
@@ -158,6 +159,7 @@ fn codex_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
         device_auth: false,
+        reauthenticate: false,
     }
 }
 
@@ -188,6 +190,7 @@ fn claude_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
         device_auth: false,
+        reauthenticate: false,
     }
 }
 
@@ -235,6 +238,7 @@ fn grok_start_request(account_id: &str, key: &str) -> LoginStartRequest {
         auth_kind: AuthKind::OAuth,
         idempotency_key: key.to_string(),
         device_auth: false,
+        reauthenticate: false,
     }
 }
 
@@ -1799,6 +1803,7 @@ fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "agy-port-ready".into(),
                 device_auth: false,
+                reauthenticate: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -1835,6 +1840,7 @@ fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
             auth_kind: AuthKind::OAuth,
             idempotency_key: "vibe-port-ready".into(),
             device_auth: false,
+            reauthenticate: false,
         })
         .expect("vibe start");
     for _ in 0..200 {
@@ -1980,6 +1986,7 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "copilot-ready-key".into(),
                 device_auth: false,
+                reauthenticate: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -2061,6 +2068,7 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
                 auth_kind: AuthKind::OAuth,
                 idempotency_key: "copilot-cancel-key".into(),
                 device_auth: false,
+                reauthenticate: false,
             },
             LoginBrowserMode::CallerManaged,
         )
@@ -2144,6 +2152,7 @@ fn github_copilot_automatic_mode_is_refused_before_registry_registration() {
         auth_kind: AuthKind::OAuth,
         idempotency_key: "copilot-auto-key".into(),
         device_auth: false,
+        reauthenticate: false,
     };
 
     let err_start = port
@@ -2410,4 +2419,289 @@ async fn codex_adapter_refuses_device_auth_without_handoff() {
         matches!(result, Err(OAuthLoginRunError::Failed(_))),
         "device_auth without handoff must fail closed immediately"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_readd_with_leftover_token_runs_interactive_oauth_and_creates_session_marker() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    RUNS.store(0, Ordering::SeqCst);
+
+    fn write_agy_token(home: &Path) -> std::io::Result<i32> {
+        RUNS.fetch_add(1, Ordering::SeqCst);
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let token = dir.join("antigravity-oauth-token-unified");
+        std::fs::write(&token, b"FAKE-fresh-agy-token\n")?;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+        Ok(0)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let slot_dir = data.join("accounts/antigravity-cli/agy-readd");
+    let session_dir = slot_dir.join(".gemini/antigravity-cli");
+    for d in [
+        &home,
+        &data,
+        &data.join("accounts"),
+        &data.join("accounts/antigravity-cli"),
+        &slot_dir,
+        &slot_dir.join(".gemini"),
+        &session_dir,
+    ] {
+        std::fs::create_dir_all(d).expect("mkdir");
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    // Leftover token from a previously deleted/forgotten account, without `-session`.
+    let old_token = session_dir.join("antigravity-oauth-token-unified");
+    std::fs::write(&old_token, b"FAKE-old-agy-token\n").expect("write old token");
+    std::fs::set_permissions(&old_token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+    let adapter = crate::providers::antigravity_cli::AntigravityCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_login_runner(write_agy_token);
+    let (rt, service) = service(&registry);
+    let started = service
+        .start_pending_oauth(
+            LoginStartRequest {
+                provider_id: "antigravity-cli".into(),
+                account_id: "agy-readd".into(),
+                label: "Antigravity Re-add".into(),
+                auth_kind: AuthKind::OAuth,
+                idempotency_key: "agy-readd-leftover".into(),
+                device_auth: false,
+                reauthenticate: false,
+            },
+            &adapter,
+        )
+        .expect("start");
+    wait_for_state(&rt, &service, &started, LoginState::Ready);
+    assert_eq!(
+        RUNS.load(Ordering::SeqCst),
+        1,
+        "re-adding an Antigravity account with a leftover token must still run interactive OAuth"
+    );
+    assert!(
+        session_dir
+            .join("antigravity-oauth-token-unified-session")
+            .is_file(),
+        "finish_pending_oauth_login must ensure -session companion exists"
+    );
+}
+
+#[test]
+fn reauthenticate_pending_account_transitions_to_complete_including_auth_kind_upgrade() {
+    use crate::model::StoredAccountMaterial;
+    use crate::providers::github_copilot::GithubCopilotAdapter;
+
+    // 1. Pending Claude OAuth slot retries in place and becomes Complete.
+    {
+        let (_dir, adapter, registry) = claude_oauth_adapter(write_claude_oauth_fixture);
+        let initial = registry
+            .begin_add(
+                CLAUDE_PROVIDER_ID,
+                "retry-claude",
+                "Retry Claude",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin pending");
+        let (rt, service) = service(&registry);
+        let mut req = claude_start_request("retry-claude", "reauth-pending-claude");
+        req.reauthenticate = true;
+        let started = service
+            .start_pending_oauth(req, &adapter)
+            .expect("reauth start");
+        assert_ne!(
+            started.binding.account_incarnation,
+            initial.account_incarnation
+        );
+        wait_for_state(&rt, &service, &started, LoginState::Ready);
+        let row = registry
+            .account(CLAUDE_PROVIDER_ID, "retry-claude")
+            .expect("row");
+        assert_eq!(row.state, StoredAccountState::Complete);
+        assert_eq!(row.auth_kind, AuthKind::OAuth);
+    }
+
+    // 2. Pending ApiKey Copilot slot upgrades to OAuth in place via reauthenticate: true.
+    {
+        use crate::storage::{CredentialStore, Secret, SecretRef};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct ReauthMemoryStore(Arc<Mutex<HashMap<SecretRef, Vec<u8>>>>);
+
+        impl CredentialStore for ReauthMemoryStore {
+            fn id(&self) -> &'static str {
+                "memory-reauth-test"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn put(&self, key: &SecretRef, secret: &Secret) -> crate::error::Result<()> {
+                self.0
+                    .lock()
+                    .expect("store lock")
+                    .insert(key.clone(), secret.expose().to_vec());
+                Ok(())
+            }
+            fn get(&self, key: &SecretRef) -> crate::error::Result<Option<Secret>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .expect("store lock")
+                    .get(key)
+                    .map(|bytes| Secret::new(bytes.clone())))
+            }
+            fn delete(&self, key: &SecretRef) -> crate::error::Result<()> {
+                self.0.lock().expect("store lock").remove(key);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+        let store = ReauthMemoryStore::default();
+        let store_factory_store = store.clone();
+        let initial = registry
+            .begin_add(
+                "github-copilot",
+                "copilot-slot",
+                "Copilot Slot",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("begin pending api-key");
+        let adapter = GithubCopilotAdapter::with_home(dir.path().join("home"))
+            .with_data_dir(&data)
+            .with_credential_store_factory(Arc::new(move || {
+                Ok(Box::new(store_factory_store.clone()) as Box<dyn CredentialStore>)
+            }))
+            .with_device_flow_transport(Arc::new(move |url, _fields| {
+                if url.ends_with("/login/device/code") {
+                    Ok(br#"{"device_code":"FAKE-reauth-code","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#.to_vec())
+                } else {
+                    Ok(br#"{"access_token":"gho_FAKEreauth0123456789","token_type":"bearer"}"#.to_vec())
+                }
+            }));
+        let (rt, service) = service(&registry);
+        let started = service
+            .start_pending_oauth_with_browser_mode(
+                LoginStartRequest {
+                    provider_id: "github-copilot".into(),
+                    account_id: "copilot-slot".into(),
+                    label: "Copilot Slot".into(),
+                    auth_kind: AuthKind::OAuth,
+                    idempotency_key: "reauth-copilot-upgrade".into(),
+                    device_auth: false,
+                    reauthenticate: true,
+                },
+                &adapter,
+                LoginBrowserMode::CallerManaged,
+            )
+            .expect("reauth copilot");
+        assert_ne!(
+            started.binding.account_incarnation,
+            initial.account_incarnation
+        );
+        wait_for_state(&rt, &service, &started, LoginState::Ready);
+        let row = registry
+            .account("github-copilot", "copilot-slot")
+            .expect("row");
+        assert_eq!(row.state, StoredAccountState::Complete);
+        assert_eq!(row.auth_kind, AuthKind::OAuth);
+    }
+}
+
+#[test]
+fn reauthenticate_complete_account_preserves_complete_on_cancel_and_updates_on_success() {
+    use crate::model::StoredAccountMaterial;
+
+    // 1. Cancelling re-auth on a Complete + selected account NEVER downgrades it.
+    let (_dir, cancel_adapter, registry) = codex_cancel_driver_adapter();
+    let initial = registry
+        .begin_add(
+            CODEX_PROVIDER_ID,
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .expect("begin");
+    registry
+        .complete_add(CODEX_PROVIDER_ID, "work")
+        .expect("complete");
+    registry
+        .select_complete(CODEX_PROVIDER_ID, "work")
+        .expect("select");
+
+    let (rt, service) = service(&registry);
+    let mut cancel_req = codex_start_request("work", "reauth-cancel-key");
+    cancel_req.reauthenticate = true;
+    let started = service
+        .start_pending_oauth(cancel_req, &cancel_adapter)
+        .expect("start reauth");
+    let _ = service
+        .cancel(&started.handle, &started.binding)
+        .expect("cancel");
+    wait_for_state(&rt, &service, &started, LoginState::Cancelled);
+    let after_cancel = registry.account(CODEX_PROVIDER_ID, "work").expect("row");
+    assert_eq!(after_cancel.state, StoredAccountState::Complete);
+    assert!(
+        after_cancel.is_selected,
+        "cancelling re-auth must preserve selection"
+    );
+
+    // 2. Succeeding re-auth on a Complete + selected account runs fresh OAuth and keeps it Complete + selected.
+    let data = registry
+        .metadata_path()
+        .parent()
+        .expect("data dir")
+        .to_path_buf();
+    let ok_adapter = CodexCliAdapter::with_home(data.parent().expect("root").join("home"))
+        .with_data_dir(&data)
+        .with_login_runner(write_codex_auth_fixture);
+    let mut ok_req = codex_start_request("work", "reauth-ok-key");
+    ok_req.reauthenticate = true;
+    let started_ok = service
+        .start_pending_oauth(ok_req, &ok_adapter)
+        .expect("start ok reauth");
+    assert_ne!(
+        started_ok.binding.account_incarnation,
+        initial.account_incarnation
+    );
+    wait_for_state(&rt, &service, &started_ok, LoginState::Ready);
+    let after_ok = registry.account(CODEX_PROVIDER_ID, "work").expect("row");
+    assert_eq!(after_ok.state, StoredAccountState::Complete);
+    assert!(after_ok.is_selected);
+    assert_eq!(
+        after_ok.account_incarnation,
+        started_ok.binding.account_incarnation
+    );
+}
+
+#[test]
+fn reauthenticate_nonexistent_account_fails_closed_with_unknown_account() {
+    let (_dir, adapter, registry) = codex_oauth_adapter(write_codex_auth_fixture);
+    let (_rt, service) = service(&registry);
+    let mut req = codex_start_request("does-not-exist", "reauth-missing-key");
+    req.reauthenticate = true;
+    let err = service
+        .start_pending_oauth(req, &adapter)
+        .expect_err("nonexistent account must fail closed");
+    assert!(
+        matches!(err, crate::error::Error::UnknownAccount(ref id) if id == "does-not-exist"),
+        "expected UnknownAccount, got {err:?}"
+    );
+    assert!(registry.load().expect("registry").is_empty());
 }

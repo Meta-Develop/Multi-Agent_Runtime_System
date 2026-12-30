@@ -799,7 +799,7 @@ pub fn complete_managed_login_account(
             "stored account metadata does not match the adapter lifecycle",
         ));
     }
-    registry.complete_pending_if_incarnation_matches(
+    registry.complete_login_if_incarnation_matches(
         adapter.id(),
         account_id,
         expected_incarnation,

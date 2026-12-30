@@ -150,36 +150,65 @@ impl AntigravityCliAdapter {
         Ok(())
     }
 
+    fn validate_reauth_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_write(
+                "cannot re-authenticate an Antigravity account that is being deleted",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_oauth_home_inner(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+        validate_token_intermediate_dirs(&home)?;
+        for (path, label) in [
+            (token_path(&home), "managed Antigravity token store"),
+            (session_path(&home), "managed Antigravity session marker"),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(config_write(format!(
+                            "{label} is not a regular non-symlink file"
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(config_write(format!(
+                        "{label} cannot be inspected ({})",
+                        error.kind()
+                    )))
+                }
+            }
+        }
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     pub(crate) fn prepare_pending_oauth_home(
         &self,
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         self.validate_pending_oauth_account(account)?;
-        let home = self.managed_home(account)?;
-        let _operation = HomeOperationGuard::acquire(&home)?;
-        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
-        validate_token_intermediate_dirs(&home)?;
-        let plan = match fs::symlink_metadata(token_path(&home)) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(config_write(
-                        "managed Antigravity token store is not a regular non-symlink file",
-                    ));
-                }
-                gate_managed_home(&home, true)?;
-                PendingOAuthHomePlan::RecoveredExistingMarker
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                PendingOAuthHomePlan::NeedsInteractiveOAuth
-            }
-            Err(error) => {
-                return Err(config_write(format!(
-                    "managed Antigravity token store cannot be inspected ({})",
-                    error.kind()
-                )))
-            }
-        };
-        Ok(PreparedPendingOAuthHome { path: home, plan })
+        self.prepare_oauth_home_inner(account)
+    }
+
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_reauth_oauth_account(account)?;
+        self.prepare_oauth_home_inner(account)
     }
 
     pub(crate) async fn run_pending_oauth_login(
@@ -236,7 +265,8 @@ impl AntigravityCliAdapter {
 
     pub(crate) fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
         let _operation = HomeOperationGuard::acquire(home)?;
-        gate_managed_home(home, true)
+        gate_managed_home(home, true)?;
+        ensure_private_session_marker(home)
     }
 
     fn user_home(&self) -> Option<PathBuf> {
@@ -422,6 +452,63 @@ fn token_path(root: &Path) -> PathBuf {
     root.join(".gemini")
         .join("antigravity-cli")
         .join(TOKEN_FILE)
+}
+
+fn session_path(root: &Path) -> PathBuf {
+    root.join(".gemini")
+        .join("antigravity-cli")
+        .join(SESSION_FILE)
+}
+
+fn ensure_private_session_marker(home: &Path) -> Result<()> {
+    validate_token_intermediate_dirs(home)?;
+    let path = session_path(home);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(config_write(
+                    "managed Antigravity session marker is not a regular non-symlink file",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match options.open(&path) {
+                Ok(_file) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&path).map_err(|err| {
+                        config_write(format!(
+                            "managed Antigravity session marker cannot be inspected ({})",
+                            err.kind()
+                        ))
+                    })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(config_write(
+                            "managed Antigravity session marker is not a regular non-symlink file",
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(config_write(format!(
+                    "managed Antigravity session marker could not be created ({})",
+                    error.kind()
+                ))),
+            }
+        }
+        Err(error) => Err(config_write(format!(
+            "managed Antigravity session marker cannot be inspected ({})",
+            error.kind()
+        ))),
+    }
 }
 
 fn validate_managed_metadata(account: &StoredAccountMetadata) -> Result<()> {
@@ -1628,7 +1715,8 @@ mod tests {
             assert!(adapter.prepare_pending_oauth_home(&account).is_err());
         }
 
-        // 5. Real private directories and regular token file recover cleanly.
+        // 5. Real private directories and regular token file still require
+        // interactive OAuth so re-adding a forgotten account never silently skips `agy login`.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path().join("data");
@@ -1645,8 +1733,18 @@ mod tests {
                 AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
             let prepared = adapter
                 .prepare_pending_oauth_home(&account)
-                .expect("valid recovery");
-            assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
+                .expect("valid interactive OAuth plan");
+            assert_eq!(prepared.plan, PendingOAuthHomePlan::NeedsInteractiveOAuth);
+
+            // finish_pending_oauth_login ensures the private -session companion exists.
+            assert!(!session_path(&home).exists());
+            adapter
+                .finish_pending_oauth_login(&home)
+                .expect("finish login");
+            let session_meta = fs::symlink_metadata(session_path(&home)).expect("session marker");
+            assert!(session_meta.is_file());
+            assert!(!session_meta.file_type().is_symlink());
+            assert_eq!(session_meta.permissions().mode() & 0o777, 0o600);
         }
     }
 

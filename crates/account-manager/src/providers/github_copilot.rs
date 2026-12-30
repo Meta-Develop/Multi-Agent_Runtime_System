@@ -270,6 +270,30 @@ impl GithubCopilotAdapter {
         })
     }
 
+    /// Prepare an existing GitHub Copilot account for in-place OAuth
+    /// re-authentication, always running a fresh device flow.
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        validate_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_write(
+                "cannot re-authenticate a GitHub Copilot account that is being deleted",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth {
+            return Err(config_write(
+                "GitHub Copilot OAuth login requires an OAuth account",
+            ));
+        }
+        let _ = self.open_credential_store()?;
+        Ok(PreparedPendingOAuthHome {
+            path: PathBuf::new(),
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     /// Verify that a valid OAuth token is stored for the pending account.
     pub(crate) fn finish_pending_oauth_login(&self, account: &StoredAccountMetadata) -> Result<()> {
         validate_metadata(account)?;

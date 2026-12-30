@@ -685,6 +685,42 @@ impl CodexCliAdapter {
         Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
+    /// Prepare an existing (or absent) managed `CODEX_HOME` for in-place
+    /// re-authentication, always running fresh interactive OAuth.
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        if account.provider_id != self.id() {
+            return Err(Error::UnknownProvider(account.provider_id.clone()));
+        }
+        if !account_id_is_safe(&account.id) {
+            return Err(
+                self.config_read("stored account metadata does not match the Codex CLI lifecycle")
+            );
+        }
+        if account.id == ON_DISK_ACCOUNT_ID {
+            return Err(
+                self.config_read("account id is reserved for the live on-disk Codex CLI identity")
+            );
+        }
+        if account.state == StoredAccountState::Deleting {
+            return Err(self
+                .config_read("cannot re-authenticate a Codex CLI account that is being deleted"));
+        }
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Err(self.config_read("Codex OAuth login requires an OAuth account"));
+        }
+        let home = self.managed_oauth_home(account)?;
+        self.prepare_managed_dir_for_reauth(&home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     /// Run `codex login` for a prepared managed `CODEX_HOME`.
     pub(crate) async fn run_pending_oauth_login(
         &self,
@@ -1505,6 +1541,41 @@ impl CodexCliAdapter {
             } else {
                 self.config_write(format!("could not create {}: {error}", dir.display()))
             }
+        })
+    }
+
+    fn prepare_managed_dir_for_reauth(&self, dir: &Path) -> Result<()> {
+        match fs::symlink_metadata(dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(self.config_write(format!(
+                        "{} is not a regular managed account directory",
+                        dir.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(self.config_write(format!("{} ({})", dir.display(), error.kind())));
+            }
+        }
+        if let Some(parent) = dir.parent() {
+            fsx::create_dir_all_private(parent).map_err(|error| {
+                self.config_write(format!("could not create {}: {error}", parent.display()))
+            })?;
+        }
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(dir).map_err(|error| {
+            self.config_write(format!("could not create {}: {error}", dir.display()))
         })
     }
 

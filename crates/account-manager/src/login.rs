@@ -34,6 +34,10 @@ pub(crate) trait PendingOAuthLogin: ProviderAdapter + Send + Sync + 'static {
         &self,
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome>;
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome>;
     fn clone_for_login_task(&self) -> Self
     where
         Self: Sized;
@@ -82,6 +86,13 @@ impl PendingOAuthLogin for GeminiCliAdapter {
         GeminiCliAdapter::prepare_pending_oauth_home(self, account)
     }
 
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        GeminiCliAdapter::prepare_reauth_oauth_home(self, account)
+    }
+
     fn clone_for_login_task(&self) -> Self {
         GeminiCliAdapter::clone_for_login_task(self)
     }
@@ -118,6 +129,13 @@ impl PendingOAuthLogin for CodexCliAdapter {
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         CodexCliAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        CodexCliAdapter::prepare_reauth_oauth_home(self, account)
     }
 
     fn clone_for_login_task(&self) -> Self {
@@ -171,6 +189,13 @@ impl PendingOAuthLogin for ClaudeCodeAdapter {
         ClaudeCodeAdapter::prepare_pending_oauth_home(self, account)
     }
 
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        ClaudeCodeAdapter::prepare_reauth_oauth_home(self, account)
+    }
+
     fn clone_for_login_task(&self) -> Self {
         ClaudeCodeAdapter::clone_for_login_task(self)
     }
@@ -193,6 +218,10 @@ impl PendingOAuthLogin for ClaudeCodeAdapter {
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
         ClaudeCodeAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
     }
+
+    fn has_oauth_material(&self, home: &Path, _account: &StoredAccountMetadata) -> bool {
+        ClaudeCodeAdapter::has_oauth_material(self, home)
+    }
 }
 
 impl PendingOAuthLogin for GrokCliAdapter {
@@ -201,6 +230,13 @@ impl PendingOAuthLogin for GrokCliAdapter {
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         GrokCliAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        GrokCliAdapter::prepare_reauth_oauth_home(self, account)
     }
 
     fn clone_for_login_task(&self) -> Self {
@@ -235,6 +271,13 @@ impl PendingOAuthLogin for CursorAdapter {
         CursorAdapter::prepare_pending_oauth_home(self, account)
     }
 
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        CursorAdapter::prepare_reauth_oauth_home(self, account)
+    }
+
     fn clone_for_login_task(&self) -> Self {
         CursorAdapter::clone_for_login_task(self)
     }
@@ -265,6 +308,13 @@ impl PendingOAuthLogin for AntigravityCliAdapter {
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         AntigravityCliAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        AntigravityCliAdapter::prepare_reauth_oauth_home(self, account)
     }
 
     fn clone_for_login_task(&self) -> Self {
@@ -299,6 +349,13 @@ impl PendingOAuthLogin for VibeCliAdapter {
         VibeCliAdapter::prepare_pending_oauth_home(self, account)
     }
 
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        VibeCliAdapter::prepare_reauth_oauth_home(self, account)
+    }
+
     fn clone_for_login_task(&self) -> Self {
         VibeCliAdapter::clone_for_login_task(self)
     }
@@ -329,6 +386,13 @@ impl PendingOAuthLogin for GithubCopilotAdapter {
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         GithubCopilotAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        GithubCopilotAdapter::prepare_reauth_oauth_home(self, account)
     }
 
     fn clone_for_login_task(&self) -> Self {
@@ -1140,6 +1204,8 @@ pub struct LoginStartRequest {
     pub idempotency_key: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_auth: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reauthenticate: bool,
 }
 
 /// Caller-owned login lifecycle service. On drop, active operations receive a
@@ -1172,6 +1238,7 @@ struct RequestFingerprint {
     auth_kind: AuthKind,
     browser_mode: LoginBrowserMode,
     device_auth: bool,
+    reauthenticate: bool,
 }
 
 struct LoginOperation {
@@ -1182,6 +1249,8 @@ struct LoginOperation {
     started_at: Instant,
     browser_mode: LoginBrowserMode,
     device_auth: bool,
+    #[allow(dead_code)]
+    reauthenticate: bool,
 }
 
 struct OperationState {
@@ -1338,45 +1407,64 @@ impl LoginService {
             );
         }
 
-        let account = match self.registry.begin_add(
-            &request.provider_id,
-            &request.account_id,
-            &request.label,
-            plan.auth_kind,
-            plan.material,
-        ) {
-            Ok(account) => account,
-            Err(error) => {
-                self.remove_idempotency_key(&request.idempotency_key);
-                return Err(error);
+        let (account, pending_lease, prepared) = if request.reauthenticate {
+            match self.registry.begin_reauthenticate_with_lease_and_prepare(
+                &request.provider_id,
+                &request.account_id,
+                &request.label,
+                plan.auth_kind,
+                plan.material,
+                |account| adapter.prepare_reauth_oauth_home(account),
+            ) {
+                Ok((account, lease, mut prepared)) => {
+                    prepared.plan = PendingOAuthHomePlan::NeedsInteractiveOAuth;
+                    (account, lease, prepared)
+                }
+                Err(error) => {
+                    self.remove_idempotency_key(&request.idempotency_key);
+                    return Err(error);
+                }
             }
+        } else {
+            let account = match self.registry.begin_add(
+                &request.provider_id,
+                &request.account_id,
+                &request.label,
+                plan.auth_kind,
+                plan.material,
+            ) {
+                Ok(account) => account,
+                Err(error) => {
+                    self.remove_idempotency_key(&request.idempotency_key);
+                    return Err(error);
+                }
+            };
+            let pending_lease = match self.registry.acquire_pending_login_lease(
+                &account.provider_id,
+                &account.id,
+                &account.account_incarnation,
+                account.auth_kind,
+                account.material,
+            ) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    self.remove_idempotency_key(&request.idempotency_key);
+                    return Err(error);
+                }
+            };
+            let prepared = match adapter.prepare_pending_oauth_home(&account) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.remove_idempotency_key(&request.idempotency_key);
+                    return Err(error);
+                }
+            };
+            (account, pending_lease, prepared)
         };
         let binding = LoginAccountBinding {
             provider_id: account.provider_id.clone(),
             account_id: account.id.clone(),
             account_incarnation: account.account_incarnation.clone(),
-        };
-
-        let pending_lease = match self.registry.acquire_pending_login_lease(
-            &account.provider_id,
-            &account.id,
-            &account.account_incarnation,
-            account.auth_kind,
-            account.material,
-        ) {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.remove_idempotency_key(&request.idempotency_key);
-                return Err(error);
-            }
-        };
-
-        let prepared = match adapter.prepare_pending_oauth_home(&account) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.remove_idempotency_key(&request.idempotency_key);
-                return Err(error);
-            }
         };
         let home = prepared.path;
         let oauth_plan = prepared.plan;
@@ -1395,6 +1483,7 @@ impl LoginService {
             started_at: Instant::now(),
             browser_mode,
             device_auth: request.device_auth,
+            reauthenticate: request.reauthenticate,
         });
 
         {
@@ -1716,7 +1805,19 @@ fn oauth_material_present(provider_id: &str, home: &Path) -> bool {
     match provider_id {
         "gemini-cli" => home.join(".gemini/oauth_creds.json").is_file(),
         "codex-cli" => home.join("auth.json").is_file(),
-        "claude-code" => home.join(".credentials.json").is_file(),
+        "claude-code" => {
+            if home.join(".credentials.json").is_file() {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                crate::providers::claude_code::macos_keychain_credentials_present(home, false)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
         "grok-cli" => home.join("auth.json").is_file(),
         "cursor" => home.join(".cursor/auth.json").is_file(),
         "antigravity-cli" => home
@@ -1779,6 +1880,7 @@ impl RequestFingerprint {
             auth_kind: request.auth_kind,
             browser_mode,
             device_auth: request.device_auth,
+            reauthenticate: request.reauthenticate,
         }
     }
 }

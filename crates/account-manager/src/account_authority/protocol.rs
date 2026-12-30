@@ -361,6 +361,7 @@ pub enum DecodedOperation {
         idempotency_key: String,
         browser_mode: LoginBrowserMode,
         device_auth: bool,
+        reauthenticate: bool,
     },
     LoginStatus {
         handle: LoginHandle,
@@ -445,6 +446,8 @@ struct LoginStartParams {
     browser_mode: LoginBrowserMode,
     #[serde(default)]
     device_auth: bool,
+    #[serde(default)]
+    reauthenticate: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -748,6 +751,7 @@ fn decode_operation(
                 idempotency_key: parsed.idempotency_key,
                 browser_mode: parsed.browser_mode,
                 device_auth: parsed.device_auth,
+                reauthenticate: parsed.reauthenticate,
             }
         }
         "login.status" => {
@@ -1003,6 +1007,7 @@ pub(crate) fn dispatch_for_peer_with_deadline(
             idempotency_key,
             browser_mode,
             device_auth,
+            reauthenticate,
         } => login_start(
             ctx,
             &request.request_id,
@@ -1013,6 +1018,7 @@ pub(crate) fn dispatch_for_peer_with_deadline(
                 auth_kind: *auth_kind,
                 idempotency_key: idempotency_key.clone(),
                 device_auth: *device_auth,
+                reauthenticate: *reauthenticate,
             },
             *browser_mode,
         ),

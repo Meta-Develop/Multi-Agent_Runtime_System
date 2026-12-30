@@ -818,12 +818,17 @@ describe('Accounts page', () => {
     )
 
     expect(
-      await screen.findByText(/Signing in to Codex CLI as unfinished/),
+      await screen.findByRole('heading', {
+        name: 'Signing in to Codex CLI as unfinished',
+      }),
     ).toBeInTheDocument()
+    expect(screen.getByTestId('oauth-progress-step')).toBeVisible()
     expect(
-      screen.getByRole('button', { name: 'Sign in to Codex CLI' }),
-    ).toBeDisabled()
-    expect(screen.getByRole('textbox', { name: 'Nickname' })).toBeDisabled()
+      screen.queryByRole('button', { name: 'Sign in to Codex CLI' }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('textbox', { name: 'Nickname' }),
+    ).not.toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Switch to Work' }),
     ).toBeDisabled()
@@ -1270,7 +1275,7 @@ describe('Accounts page', () => {
     expect(panel).toHaveAttribute('data-testid', 'top-add-account-panel')
     expect(panel).toHaveAttribute('aria-modal', 'true')
     expect(
-      within(panel).getByRole('heading', {
+      within(panel).getByRole('button', {
         name: 'Sign in to Antigravity CLI',
       }),
     ).toBeVisible()
@@ -1329,6 +1334,7 @@ describe('Accounts page', () => {
     renderApp()
 
     await user.click(await screen.findByRole('button', { name: 'Add account' }))
+    await user.click(screen.getByText('Other sign-in options'))
     expect(
       screen.getByRole('heading', { name: 'Import API key' }),
     ).toBeInTheDocument()
@@ -2107,7 +2113,7 @@ describe('Accounts page', () => {
     expect(callsOf('login_start')).toHaveLength(0)
   })
 
-  it('shows live OAuth error inside the open Add modal and auto-closes modal on ready', async () => {
+  it('shows live OAuth error with Try again and renders Success state with Done button on ready', async () => {
     let statusCalls = 0
     stubInvoke({
       providers: [claudeProviderDescriptor()],
@@ -2147,6 +2153,10 @@ describe('Accounts page', () => {
       const dialog = screen.getByRole('dialog', {
         name: 'Add Claude Code account',
       })
+      expect(within(dialog).getByTestId('oauth-progress-step')).toBeVisible()
+      expect(
+        within(dialog).queryByRole('textbox', { name: 'Nickname' }),
+      ).toBeNull()
       expect(within(dialog).getByRole('status')).toHaveTextContent(
         /Signing in to Claude Code as work/i,
       )
@@ -2154,22 +2164,41 @@ describe('Accounts page', () => {
         within(dialog).getByRole('button', { name: 'Cancel sign-in' }),
       ).toBeVisible()
 
-      // First poll fails -> modal stays open with red danger alert inside the modal.
+      // First poll fails -> modal stays open on Failure step with red danger alert and Try again.
       await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(within(dialog).getByTestId('oauth-failure-step')).toBeVisible()
       const alert = within(dialog).getByRole('alert')
       expect(alert).toHaveTextContent(/OAuth callback timed out/i)
       expect(alert).toHaveClass('notice-danger')
 
-      // Retry sign-in -> next poll succeeds -> modal auto-closes and success notice is visible.
-      await submitOAuthSignIn(
-        within(dialog).getByRole('textbox', { name: 'Nickname' }),
-        'Claude Code',
+      // Clicking Try again returns to Step 1 with the same nickname pre-filled.
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
+      await flushReactUpdates()
+      const prefilledInput = within(dialog).getByRole('textbox', {
+        name: 'Nickname',
+      })
+      expect(prefilledInput).toHaveValue('work')
+
+      // Retry sign-in -> next poll succeeds -> modal stays open on Success step with Done button.
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Sign in to Claude Code' }),
       )
+      await flushReactUpdates()
       await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
-      expect(screen.queryByRole('dialog')).toBeNull()
-      expect(screen.getByRole('status')).toHaveTextContent(
+      expect(within(dialog).getByTestId('oauth-success-step')).toBeVisible()
+      expect(
+        within(dialog).getByRole('heading', {
+          name: 'Signed in to Claude Code as work',
+        }),
+      ).toBeVisible()
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
         /Added work to Claude Code/i,
       )
+
+      // Clicking Done closes the modal cleanly.
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
+      await flushReactUpdates()
+      expect(screen.queryByRole('dialog')).toBeNull()
     } finally {
       vi.useRealTimers()
     }
@@ -2360,6 +2389,162 @@ describe('Accounts page', () => {
     )
 
     expect(remove).toHaveBeenCalledWith('codex-cli', 'work', 'inc-original-1')
+  })
+
+  it('offers Retry sign-in on an Incomplete row and starts in-place OAuth with reauthenticate: true', async () => {
+    const user = userEvent.setup()
+    const loginStart = vi.fn(async () =>
+      loginStatusFixture('waiting-for-user', {
+        binding: loginBinding({
+          providerId: 'claude-code',
+          accountId: 'unfinished',
+        }),
+        authorization: {
+          authorizationUrl: 'https://claude.ai/oauth/authorize',
+        },
+      }),
+    )
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'unfinished',
+              providerId: 'claude-code',
+              label: 'Unfinished',
+              maskedIdentity: null,
+              authKind: 'unknown',
+              isStored: true,
+              isIncomplete: true,
+            }),
+          ],
+        }),
+      ],
+      loginStart,
+    })
+
+    renderApp()
+
+    const row = await screen.findByRole('row', { name: /Unfinished/ })
+    expect(within(row).getByText('Sign-in not finished')).toBeVisible()
+    const retryButton = within(row).getByRole('button', {
+      name: 'Retry sign-in for Unfinished',
+    })
+    expect(retryButton).toHaveTextContent('Retry sign-in')
+
+    await user.click(retryButton)
+
+    const dialog = screen.getByRole('dialog', {
+      name: 'Finish sign-in: Unfinished',
+    })
+    expect(within(dialog).getByTestId('oauth-progress-step')).toBeVisible()
+    expect(callsOf('login_start')).toHaveLength(1)
+    expect(callsOf('login_start')[0]?.[1]).toEqual({
+      providerId: 'claude-code',
+      accountId: 'unfinished',
+      label: 'unfinished',
+      authKind: 'oauth',
+      idempotencyKey: expect.any(String),
+      reauthenticate: true,
+    })
+    expect(callsOf('delete_account')).toHaveLength(0)
+  })
+
+  it('offers Re-auth on a Complete OAuth row and calls login_start with reauthenticate: true', async () => {
+    const user = userEvent.setup()
+    stubInvoke({
+      providers: [provider()],
+      listings: [
+        listing('codex-cli', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'codex-cli',
+              label: 'Work',
+              authKind: 'oauth',
+              isStored: true,
+              isIncomplete: false,
+            }),
+            account({
+              id: 'api-only',
+              providerId: 'codex-cli',
+              label: 'API Only',
+              authKind: 'api-key',
+              isStored: true,
+              isIncomplete: false,
+            }),
+            account({
+              id: 'codex-cli-on-disk',
+              providerId: 'codex-cli',
+              label: 'Live On Disk',
+              authKind: 'oauth',
+              isStored: false,
+              isIncomplete: false,
+            }),
+          ],
+        }),
+      ],
+      loginStart: async () =>
+        loginStatusFixture('ready', {
+          binding: loginBinding({
+            providerId: 'codex-cli',
+            accountId: 'work',
+          }),
+        }),
+    })
+
+    renderApp()
+
+    const workRow = await screen.findByRole('row', { name: /Work/ })
+    const reauthButton = within(workRow).getByRole('button', {
+      name: 'Re-authenticate Work',
+    })
+    expect(reauthButton).toHaveTextContent('Re-auth')
+
+    // Complete API-key and unstored rows do not show OAuth Re-auth.
+    const apiRow = screen.getByRole('row', { name: /API Only/ })
+    expect(
+      within(apiRow).queryByRole('button', { name: /Re-authenticate|Retry/ }),
+    ).toBeNull()
+    const liveRow = screen.getByRole('row', { name: /Live On Disk/ })
+    expect(
+      within(liveRow).queryByRole('button', { name: /Re-authenticate|Retry/ }),
+    ).toBeNull()
+
+    // For Codex, Re-auth opens Step 1 with locked account and browser/device choices.
+    await user.click(reauthButton)
+    const dialog = screen.getByRole('dialog', {
+      name: 'Re-authenticate: Work',
+    })
+    expect(
+      within(dialog).queryByRole('textbox', { name: 'Nickname' }),
+    ).toBeNull()
+    expect(within(dialog).getByText('work')).toBeVisible()
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Sign in with device code' }),
+    )
+    expect(callsOf('login_start')).toHaveLength(1)
+    expect(callsOf('login_start')[0]?.[1]).toEqual({
+      providerId: 'codex-cli',
+      accountId: 'work',
+      label: 'work',
+      authKind: 'oauth',
+      idempotencyKey: expect.any(String),
+      deviceAuth: true,
+      reauthenticate: true,
+    })
+
+    // Ready response shows Success step inside the modal until Done is clicked.
+    expect(within(dialog).getByTestId('oauth-success-step')).toBeVisible()
+    expect(
+      within(dialog).getByRole('heading', {
+        name: 'Re-authenticated Codex CLI as work',
+      }),
+    ).toBeVisible()
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })
 

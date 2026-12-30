@@ -222,6 +222,30 @@ impl VibeCliAdapter {
         Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        validate_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_write(
+                "cannot re-authenticate a Vibe account that is being deleted",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Err(config_write("Vibe OAuth login requires an OAuth account"));
+        }
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     pub(crate) async fn run_pending_oauth_login(
         &self,
         home: &Path,

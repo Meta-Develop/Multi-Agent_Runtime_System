@@ -408,6 +408,29 @@ impl GeminiCliAdapter {
         Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
+    /// Prepare an existing (or absent) managed home for in-place
+    /// re-authentication, always running fresh interactive OAuth.
+    pub(crate) fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_metadata(account)?;
+        if account.state == StoredAccountState::Deleting {
+            return Err(config_read(
+                "cannot re-authenticate a Gemini account that is being deleted",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth {
+            return Err(config_read("Gemini OAuth login requires an OAuth account"));
+        }
+        let home = self.managed_home(account)?;
+        ensure_private_managed_home(&self.required_data_dir()?, &home)?;
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
+    }
+
     /// Run OAuth for a prepared managed home. Used by the shared login service.
     pub(crate) async fn run_pending_oauth_login(
         &self,

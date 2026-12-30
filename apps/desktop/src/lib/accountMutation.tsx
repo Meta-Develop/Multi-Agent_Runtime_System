@@ -41,6 +41,20 @@ import type {
   ProviderDescriptor,
 } from '@/types'
 
+export interface OAuthLoginOptions {
+  deviceAuth?: boolean
+  reauthenticate?: boolean
+}
+
+export interface CompletedAccountInfo {
+  providerId: string
+  accountId: string
+  displayName: string
+  reauthenticate: boolean
+  authKind: AuthKind
+  completionId: number
+}
+
 export interface OAuthLoginSession {
   providerId: string
   accountId: string
@@ -49,6 +63,7 @@ export interface OAuthLoginSession {
   binding: LoginStatus['binding']
   idempotencyKey: string
   deviceAuth: boolean
+  reauthenticate: boolean
   cancelRequested: boolean
   pollStopped: boolean
   lastState: LoginState
@@ -77,6 +92,8 @@ interface AccountMutationValue {
   notice: Notice | null
   pending: PendingConfirmation | null
   oauth: OAuthLoginSession | null
+  lastCompletedAccount: CompletedAccountInfo | null
+  clearLastCompletedAccount: () => void
   /** Bumped after a successful command so a mounted page re-fetches. */
   listingEpoch: number
   requestPending: (pending: PendingConfirmation) => void
@@ -88,7 +105,7 @@ interface AccountMutationValue {
     accountName: string,
     authKind?: AuthKind,
     expectedIncarnation?: string,
-    options?: { deviceAuth?: boolean },
+    options?: OAuthLoginOptions,
   ) => Promise<boolean>
   runLaunch: (
     provider: ProviderDescriptor,
@@ -124,6 +141,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
   const [notice, setNotice] = useState<Notice | null>(null)
   const [pending, setPending] = useState<PendingConfirmation | null>(null)
   const [oauth, setOAuth] = useState<OAuthLoginSession | null>(null)
+  const [lastCompletedAccount, setLastCompletedAccount] =
+    useState<CompletedAccountInfo | null>(null)
+  const completionIdRef = useRef(0)
   const [listingEpoch, setListingEpoch] = useState(0)
   const [openingAuthorization, setOpeningAuthorization] = useState(false)
   const [suppressGlobalNotice, setSuppressGlobalNotice] = useState(false)
@@ -145,10 +165,24 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const clearLastCompletedAccount = useCallback(() => {
+    setLastCompletedAccount(null)
+  }, [])
+
   const clearIdempotencyKey = useCallback(
-    (providerId: string, accountId: string, deviceAuth?: boolean) => {
+    (
+      providerId: string,
+      accountId: string,
+      deviceAuth?: boolean,
+      reauthenticate?: boolean,
+    ) => {
       idempotencyKeysRef.current.delete(
-        oauthIdempotencyMapKey(providerId, accountId, deviceAuth),
+        oauthIdempotencyMapKey(
+          providerId,
+          accountId,
+          deviceAuth,
+          reauthenticate,
+        ),
       )
     },
     [],
@@ -160,10 +194,11 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       accountId: string,
       handle?: string,
       deviceAuth?: boolean,
+      reauthenticate?: boolean,
     ) => {
       clearPollTimer()
       pollGenerationRef.current += 1
-      clearIdempotencyKey(providerId, accountId, deviceAuth)
+      clearIdempotencyKey(providerId, accountId, deviceAuth, reauthenticate)
       if (handle !== undefined) {
         autoOpenedHandlesRef.current.delete(handle)
       } else {
@@ -277,16 +312,28 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       setOAuth(nextSession)
 
       if (status.state === 'ready') {
+        completionIdRef.current += 1
+        setLastCompletedAccount({
+          providerId: session.providerId,
+          accountId: session.accountId,
+          displayName: session.displayName,
+          reauthenticate: session.reauthenticate,
+          authKind: 'oauth',
+          completionId: completionIdRef.current,
+        })
         setListingEpoch((epoch) => epoch + 1)
         setNotice({
           tone: 'success',
-          message: oauthReadyMessage(session.accountId, session.displayName),
+          message: session.reauthenticate
+            ? `Re-authenticated ${session.accountId} on ${session.displayName}. Nothing was activated automatically.`
+            : oauthReadyMessage(session.accountId, session.displayName),
         })
         finishOAuthSession(
           session.providerId,
           session.accountId,
           session.handle,
           session.deviceAuth,
+          session.reauthenticate,
         )
         return
       }
@@ -304,6 +351,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           session.accountId,
           session.handle,
           session.deviceAuth,
+          session.reauthenticate,
         )
         return
       }
@@ -322,6 +370,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           session.accountId,
           session.handle,
           session.deviceAuth,
+          session.reauthenticate,
         )
         return
       }
@@ -502,9 +551,10 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     async (
       provider: ProviderDescriptor,
       accountId: string,
-      options?: { deviceAuth?: boolean },
+      options?: OAuthLoginOptions,
     ): Promise<boolean> => {
       const deviceAuth = options?.deviceAuth === true
+      const reauthenticate = options?.reauthenticate === true
       const existing = oauthRef.current
       if (existing !== null && isActiveLoginState(existing.lastState)) {
         return false
@@ -521,6 +571,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         provider.id,
         accountId,
         deviceAuth,
+        reauthenticate,
       )
       let idempotencyKey = idempotencyKeysRef.current.get(idempotencyMapKey)
       if (idempotencyKey === undefined) {
@@ -530,6 +581,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
 
       busyRef.current = true
       setPending(null)
+      setLastCompletedAccount(null)
       setBusy(true)
       pollGenerationRef.current += 1
       clearPollTimer()
@@ -551,6 +603,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           authKind: 'oauth',
           idempotencyKey,
           ...(deviceAuth ? { deviceAuth: true } : {}),
+          ...(reauthenticate ? { reauthenticate: true } : {}),
         })
         if (
           status.binding.providerId !== provider.id ||
@@ -570,6 +623,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           binding: status.binding,
           idempotencyKey,
           deviceAuth,
+          reauthenticate,
           cancelRequested: false,
           pollStopped: false,
           lastState: status.state,
@@ -584,7 +638,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         applyOAuthStatus(status, session)
         return status.state === 'ready'
       } catch (cause: unknown) {
-        clearIdempotencyKey(provider.id, accountId, deviceAuth)
+        clearIdempotencyKey(provider.id, accountId, deviceAuth, reauthenticate)
         setNotice({
           tone: 'failure',
           message: oauthFailedMessage(
@@ -618,7 +672,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       accountName: string,
       authKind?: AuthKind,
       expectedIncarnation?: string,
-      options?: { deviceAuth?: boolean },
+      options?: OAuthLoginOptions,
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -632,6 +686,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       }
       busyRef.current = true
       setPending(null)
+      if (kind === 'add') {
+        setLastCompletedAccount(null)
+      }
       setBusy(true)
       setNotice({
         tone: 'progress',
@@ -658,6 +715,17 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
             message: `${failureLead(kind, provider, accountId, accountName, authKind)} ${commandErrorMessage(cause)}`,
           })
           return false
+        }
+        if (kind === 'add') {
+          completionIdRef.current += 1
+          setLastCompletedAccount({
+            providerId: provider.id,
+            accountId,
+            displayName: provider.displayName,
+            reauthenticate: false,
+            authKind: authKind ?? 'api-key',
+            completionId: completionIdRef.current,
+          })
         }
         setListingEpoch((epoch) => epoch + 1)
         setNotice({
@@ -855,6 +923,8 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       notice,
       pending,
       oauth,
+      lastCompletedAccount,
+      clearLastCompletedAccount,
       listingEpoch,
       requestPending,
       cancelPending,
@@ -873,6 +943,8 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       notice,
       pending,
       oauth,
+      lastCompletedAccount,
+      clearLastCompletedAccount,
       listingEpoch,
       requestPending,
       cancelPending,
@@ -1175,8 +1247,9 @@ function oauthIdempotencyMapKey(
   providerId: string,
   accountId: string,
   deviceAuth?: boolean,
+  reauthenticate?: boolean,
 ): string {
-  return `${providerId}:${accountId}:${deviceAuth ? 'device' : 'browser'}`
+  return `${providerId}:${accountId}:${reauthenticate ? 'reauth' : 'add'}:${deviceAuth ? 'device' : 'browser'}`
 }
 
 function normalizeUserCode(value: string | null | undefined): string | null {
