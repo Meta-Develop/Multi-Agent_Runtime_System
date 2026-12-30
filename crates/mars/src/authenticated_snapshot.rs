@@ -20,7 +20,8 @@ use crate::{
         TreeLinkPolicy,
     },
     state_journal::{
-        AuthenticatedStateJournal, JournalIdentity, JournalSpec, VerifiedSnapshotRecordRef,
+        AuthenticatedStateJournal, JournalIdentity, JournalSpec, RacyRecordCheck,
+        VerifiedSnapshotRecordRef,
     },
     state_migration::is_legacy_retirement_metadata_name,
 };
@@ -67,14 +68,75 @@ pub(crate) struct AuthenticatedSnapshot<T> {
 /// Pure in-memory snapshot tail descriptor captured from an already-verified
 /// `AuthenticatedSnapshotStore`. Holds zero file handles or kernel locks so
 /// callers holding an outer serialization lock can safely release inner store
-/// locks across precheck hooks while avoiding redundant 1..N disk replays on
-/// consecutive saves within the same verified outer lock hold.
+/// locks across precheck hooks or sequential lock acquisitions while avoiding
+/// redundant 1..N disk replays when the on-disk locator, record stat metadata
+/// digest, and authenticated head match.
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedSnapshotTail<T> {
     locator: SnapshotLocator,
     record_count: usize,
     record_bytes: u64,
+    records_stat_digest: [u8; 32],
+    captured_at_unix_ns: Option<i128>,
+    racy_records: Vec<RacyRecordCheck>,
     current: AuthenticatedSnapshot<T>,
+}
+
+#[cfg(test)]
+impl<T> VerifiedSnapshotTail<T> {
+    pub(crate) fn record_count(&self) -> usize {
+        self.record_count
+    }
+
+    pub(crate) fn records_stat_digest(&self) -> &[u8; 32] {
+        &self.records_stat_digest
+    }
+
+    pub(crate) fn racy_records(&self) -> &[RacyRecordCheck] {
+        &self.racy_records
+    }
+
+    pub(crate) fn synthetic_for_cache_invalidation_test(value: T) -> Self {
+        let identity = JournalIdentity {
+            version: 3,
+            repository: crate::artifacts::state_auth::RepositoryAuthBinding {
+                version: 1,
+                repository_id: "0".repeat(64),
+                common_dir_path_sha256: "0".repeat(64),
+                common_dir_identity: FileIdentity { device: 1, file: 1 },
+                key_identity: FileIdentity { device: 1, file: 2 },
+            },
+            run_id: "synthetic-tail".to_string(),
+            journal_id: "0".repeat(64),
+            run_directory_identity: FileIdentity { device: 1, file: 3 },
+        };
+        Self {
+            locator: SnapshotLocator {
+                version: 1,
+                logical_id: "synthetic".to_string(),
+                active_identity: identity,
+                active_start_generation: 1,
+                generation: 1,
+                token: 1,
+                prior_token: 0,
+                prior_terminal_mac: AuthenticationTag::zero(),
+                terminal_mac: AuthenticationTag::zero(),
+                retained_instances: Vec::new(),
+                mac: AuthenticationTag::zero(),
+            },
+            record_count: 1,
+            record_bytes: 1,
+            records_stat_digest: [0u8; 32],
+            captured_at_unix_ns: Some(1),
+            racy_records: Vec::new(),
+            current: AuthenticatedSnapshot {
+                version: 1,
+                generation: 1,
+                token: 1,
+                value,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -406,12 +468,15 @@ where
     }
 
     /// Reopens an initialized snapshot store in O(1) using an in-memory tail
-    /// captured earlier during the same unbroken outer lock hold. Still
-    /// acquires `store_lock`, `root_lock`, and `run_lock`, scavenges metadata
-    /// temps, verifies the signed locator and root inventory on disk, verifies
-    /// the journal directory inventory and `.head.json` HMAC on disk, and
-    /// returns `Ok(None)` if anything changed or any recovery/retained-instance
-    /// check is needed so the caller falls back to full 1..N verification.
+    /// captured earlier during the same outer lock hold or across sequential
+    /// outer lock acquisitions. Still acquires `store_lock`, `root_lock`, and
+    /// `run_lock`, scavenges metadata temps, verifies the signed locator and
+    /// root inventory on disk, verifies the journal directory inventory,
+    /// per-record stat metadata digest, content SHA-256 of any racily clean
+    /// records, and `.head.json` HMAC on disk, and returns `Ok(None)` if
+    /// anything changed, the wall clock moved backwards, or any
+    /// recovery/retained-instance check is needed so the caller falls back to
+    /// full 1..N verification.
     pub(crate) fn try_open_verified_tail(
         authenticator: RepositoryAuthenticator,
         logical_id: &str,
@@ -464,6 +529,9 @@ where
             tail.record_count,
             &locator.terminal_mac,
             tail.record_bytes,
+            &tail.records_stat_digest,
+            tail.captured_at_unix_ns,
+            &tail.racy_records,
         )?
         else {
             return Ok(None);
@@ -741,6 +809,9 @@ where
             locator: self.locator.clone(),
             record_count: self.journal.record_count(),
             record_bytes: self.journal.record_bytes(),
+            records_stat_digest: self.journal.records_stat_digest(),
+            captured_at_unix_ns: self.journal.tail_captured_at_unix_ns(),
+            racy_records: self.journal.racy_records().to_vec(),
             current: self.current.clone(),
         }
     }
@@ -3705,6 +3776,106 @@ mod tests {
         assert!(
             parse_raw_snapshot_envelope_header(r#"[1, 2, 3]"#).is_err(),
             "non-object payload must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_open_verified_tail_fast_path_and_detects_same_length_older_record_tamper() {
+        let (_temp, path) = repository();
+        let mut store = AuthenticatedSnapshotStore::<TestSnapshotSpec, String>::create(
+            authenticator(&path),
+            "tail-cache-tamper",
+            1,
+            "payload-001".to_string(),
+        )
+        .expect("create snapshot store");
+        store
+            .commit(2, "payload-002".to_string())
+            .expect("commit gen 2");
+        store
+            .commit(3, "payload-003".to_string())
+            .expect("commit gen 3");
+        let tail = store.verified_tail();
+        assert_eq!(
+            tail.racy_records().len(),
+            3,
+            "freshly written snapshot records must be tracked in racy_records"
+        );
+        let run_dir = store.store_root.path().join(store.instance_id());
+        drop(store);
+
+        // Unchanged store MUST take the verified-tail fast path.
+        let mut reopened =
+            AuthenticatedSnapshotStore::<TestSnapshotSpec, String>::try_open_verified_tail(
+                authenticator(&path),
+                "tail-cache-tamper",
+                &tail,
+            )
+            .expect("verified tail open result")
+            .expect("verified tail fast path must succeed when untouched");
+        assert_eq!(reopened.current().generation, 3);
+        assert_eq!(reopened.current().value, "payload-003");
+        assert_eq!(
+            reopened.verified_tail().records_stat_digest(),
+            tail.records_stat_digest()
+        );
+
+        // Commit on the tail-reopened store and verify the updated tail succeeds too.
+        reopened
+            .commit(4, "payload-004".to_string())
+            .expect("commit gen 4");
+        let tail4 = reopened.verified_tail();
+        assert_eq!(tail4.record_count(), 4);
+        assert_ne!(tail4.records_stat_digest(), tail.records_stat_digest());
+        drop(reopened);
+
+        let reopened4 =
+            AuthenticatedSnapshotStore::<TestSnapshotSpec, String>::try_open_verified_tail(
+                authenticator(&path),
+                "tail-cache-tamper",
+                &tail4,
+            )
+            .expect("verified tail open gen 4")
+            .expect("verified tail fast path must succeed after commit");
+        assert_eq!(reopened4.current().generation, 4);
+        drop(reopened4);
+
+        // IMMEDIATELY (no sleep!) tamper with older record #1 in place with the
+        // EXACT SAME BYTE LENGTH while leaving .head.json, records 2..4, and
+        // signed locator intact.
+        let first_record = run_dir.join("00000000000000000001.json");
+        let original = fs::read(&first_record).expect("read older record 1");
+        let mut tampered = original.clone();
+        let needle = b"payload-001";
+        let pos = tampered
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("locate payload-001 in record 1");
+        tampered[pos..pos + needle.len()].copy_from_slice(b"corrupt-999");
+        assert_eq!(tampered.len(), original.len());
+        fs::write(&first_record, &tampered).expect("write tampered older record");
+
+        // Fast path MUST reject the cached tail and return Ok(None).
+        let fast = AuthenticatedSnapshotStore::<TestSnapshotSpec, String>::try_open_verified_tail(
+            authenticator(&path),
+            "tail-cache-tamper",
+            &tail4,
+        )
+        .expect("try_open_verified_tail returns Ok(None) on stat digest mismatch");
+        assert!(
+            fast.is_none(),
+            "same-length in-place tamper of older record must invalidate try_open_verified_tail"
+        );
+
+        // Fallback full open MUST fail closed.
+        assert!(
+            AuthenticatedSnapshotStore::<TestSnapshotSpec, String>::try_open_initialized(
+                authenticator(&path),
+                "tail-cache-tamper",
+            )
+            .is_err(),
+            "fallback try_open_initialized must fail closed on tampered older record"
         );
     }
 }

@@ -323,6 +323,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 struct ManagedRegistryAdmission {
     state: Mutex<ManagedRegistryAdmissionState>,
     cv: Condvar,
+    verified_tail: Mutex<Option<VerifiedSnapshotTail<AuthenticatedManagedState>>>,
 }
 
 struct ManagedRegistryAdmissionState {
@@ -344,11 +345,34 @@ struct ManagedRegistryAdmissionPermit {
     kind: ManagedRegistryAdmissionKind,
 }
 
-type ManagedRegistryAdmissionMap = BTreeMap<(u64, u64), Weak<ManagedRegistryAdmission>>;
+const RECENT_ADMISSION_CACHE_LIMIT: usize = 16;
 
-fn managed_registry_admission_queues() -> &'static Mutex<ManagedRegistryAdmissionMap> {
-    static QUEUES: OnceLock<Mutex<ManagedRegistryAdmissionMap>> = OnceLock::new();
-    QUEUES.get_or_init(|| Mutex::new(BTreeMap::new()))
+struct ManagedRegistryAdmissionRegistry {
+    queues: BTreeMap<(u64, u64), Weak<ManagedRegistryAdmission>>,
+    recent: VecDeque<Arc<ManagedRegistryAdmission>>,
+}
+
+fn managed_registry_admission_queues() -> &'static Mutex<ManagedRegistryAdmissionRegistry> {
+    static QUEUES: OnceLock<Mutex<ManagedRegistryAdmissionRegistry>> = OnceLock::new();
+    QUEUES.get_or_init(|| {
+        Mutex::new(ManagedRegistryAdmissionRegistry {
+            queues: BTreeMap::new(),
+            recent: VecDeque::new(),
+        })
+    })
+}
+
+fn touch_recent_admission(
+    recent: &mut VecDeque<Arc<ManagedRegistryAdmission>>,
+    queue: &Arc<ManagedRegistryAdmission>,
+) {
+    if let Some(pos) = recent.iter().position(|existing| Arc::ptr_eq(existing, queue)) {
+        recent.remove(pos);
+    }
+    recent.push_back(Arc::clone(queue));
+    while recent.len() > RECENT_ADMISSION_CACHE_LIMIT {
+        recent.pop_front();
+    }
 }
 
 fn managed_registry_admission_queue(
@@ -357,7 +381,7 @@ fn managed_registry_admission_queue(
     let identity = root.identity();
     let key = (identity.device, identity.file);
     let queues = managed_registry_admission_queues();
-    let mut map = match queues.lock() {
+    let mut registry = match queues.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
             let guard = poisoned.into_inner();
@@ -366,8 +390,9 @@ fn managed_registry_admission_queue(
         }
     };
     // Drop dead queues only. An alive queue for this root is never replaced.
-    map.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(alive) = map.get(&key).and_then(Weak::upgrade) {
+    registry.queues.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(alive) = registry.queues.get(&key).and_then(Weak::upgrade) {
+        touch_recent_admission(&mut registry.recent, &alive);
         return Ok(alive);
     }
     let created = Arc::new(ManagedRegistryAdmission {
@@ -377,8 +402,10 @@ fn managed_registry_admission_queue(
             queue: VecDeque::new(),
         }),
         cv: Condvar::new(),
+        verified_tail: Mutex::new(None),
     });
-    map.insert(key, Arc::downgrade(&created));
+    registry.queues.insert(key, Arc::downgrade(&created));
+    touch_recent_admission(&mut registry.recent, &created);
     Ok(created)
 }
 
@@ -485,6 +512,43 @@ impl ManagedRegistryAdmission {
         permit.kind = ManagedRegistryAdmissionKind::Active;
         drop(state);
         Ok(Some(permit))
+    }
+
+    fn cached_verified_tail(&self) -> Option<VerifiedSnapshotTail<AuthenticatedManagedState>> {
+        match self.verified_tail.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                drop(guard);
+                self.verified_tail.clear_poison();
+                None
+            }
+        }
+    }
+
+    fn set_verified_tail(&self, tail: VerifiedSnapshotTail<AuthenticatedManagedState>) {
+        let mut guard = match self.verified_tail.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_tail.clear_poison();
+                guard
+            }
+        };
+        *guard = Some(tail);
+    }
+
+    fn clear_verified_tail(&self) {
+        let mut guard = match self.verified_tail.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.verified_tail.clear_poison();
+                guard
+            }
+        };
+        *guard = None;
     }
 
     #[cfg(test)]
@@ -603,6 +667,18 @@ impl ManagedWorktreeRegistryLock {
 
     fn clear_verified_cache(&self) {
         let _ = self.take_verified_tail_and_clear_cache();
+    }
+
+    fn shared_verified_tail(&self) -> Option<VerifiedSnapshotTail<AuthenticatedManagedState>> {
+        self._admission.queue.cached_verified_tail()
+    }
+
+    fn set_shared_verified_tail(&self, tail: VerifiedSnapshotTail<AuthenticatedManagedState>) {
+        self._admission.queue.set_verified_tail(tail);
+    }
+
+    fn clear_shared_verified_tail(&self) {
+        self._admission.queue.clear_verified_tail();
     }
 
     fn cached_active_incarnation(&self, name: &str) -> Option<Option<ManagedIncarnation>> {
@@ -1026,7 +1102,11 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<(ManagedWorktreeRegistry, BTreeMap<String, ManagedIncarnation>)> {
-        self.verify_lock(lock)?;
+        if let Err(error) = self.verify_lock(lock) {
+            lock.clear_verified_cache();
+            lock.clear_shared_verified_tail();
+            return Err(error);
+        }
         let result = self.ensure_authenticated_state(lock).map(|store| {
             let tail = store.verified_tail();
             let value = &store.current().value;
@@ -1035,11 +1115,13 @@ impl ManagedWorktreeRegistryStore {
         let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
         match result {
             Ok((registry, incarnations, tail)) => {
-                lock.set_verified_cache_with_tail(&registry, &incarnations, Some(tail));
+                lock.set_verified_cache_with_tail(&registry, &incarnations, Some(tail.clone()));
+                lock.set_shared_verified_tail(tail);
                 Ok((registry, incarnations))
             }
             Err(error) => {
                 lock.clear_verified_cache();
+                lock.clear_shared_verified_tail();
                 Err(error)
             }
         }
@@ -1059,7 +1141,10 @@ impl ManagedWorktreeRegistryStore {
         lock: &ManagedWorktreeRegistryLock,
         registry: &mut ManagedWorktreeRegistry,
     ) -> Result<BTreeMap<String, ManagedIncarnation>> {
-        let verified_tail = lock.take_verified_tail_and_clear_cache();
+        let verified_tail = lock
+            .take_verified_tail_and_clear_cache()
+            .or_else(|| lock.shared_verified_tail());
+        lock.clear_shared_verified_tail();
         self.verify_lock(lock)?;
         run_managed_registry_after_precheck_hook();
         let result = (|| -> Result<(
@@ -1111,11 +1196,13 @@ impl ManagedWorktreeRegistryStore {
         let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
         match result {
             Ok((saved_registry, incarnations, tail)) => {
-                lock.set_verified_cache_with_tail(&saved_registry, &incarnations, Some(tail));
+                lock.set_verified_cache_with_tail(&saved_registry, &incarnations, Some(tail.clone()));
+                lock.set_shared_verified_tail(tail);
                 Ok(incarnations)
             }
             Err(error) => {
                 lock.clear_verified_cache();
+                lock.clear_shared_verified_tail();
                 Err(error)
             }
         }
@@ -1146,6 +1233,28 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
+        self.verify_lock(lock)?;
+        if let Some(tail) = lock.shared_verified_tail() {
+            if self
+                .state_root
+                .direct_child_exists(ManagedSnapshotSpec::ROOT_NAME)?
+            {
+                let authenticator = self.open_authenticator()?;
+                if let Some(store) = AuthenticatedSnapshotStore::<
+                    ManagedSnapshotSpec,
+                    AuthenticatedManagedState,
+                >::try_open_verified_tail(
+                    authenticator, MANAGED_LOGICAL_ID, &tail
+                )? {
+                    let store = self.scavenge_retired_leases(store, lock)?;
+                    self.validate_authenticated_state(&store)?;
+                    self.finalize_legacy_retirement(&store, lock)?;
+                    self.verify_lock(lock)?;
+                    return Ok(store);
+                }
+            }
+            lock.clear_shared_verified_tail();
+        }
         self.ensure_authenticated_state_inner(lock, true)
     }
 
@@ -1172,6 +1281,7 @@ impl ManagedWorktreeRegistryStore {
                     return Ok(store);
                 }
             }
+            lock.clear_shared_verified_tail();
         }
         self.ensure_authenticated_state_inner(lock, false)
     }
@@ -1261,17 +1371,37 @@ impl ManagedWorktreeRegistryStore {
         &self,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
-        self.verify_lock(lock)?;
-        let authenticator = self.open_authenticator()?;
-        let store = AuthenticatedSnapshotStore::open_instance(authenticator, MANAGED_LOGICAL_ID)?;
-        let store = self.scavenge_retired_leases(store, lock)?;
-        self.validate_authenticated_state(&store)?;
-        self.finalize_legacy_retirement(&store, lock)?;
-        self.verify_lock(lock)?;
-        let tail = store.verified_tail();
-        let current = &store.current().value;
-        lock.set_verified_cache_with_tail(&current.registry, &current.incarnations, Some(tail));
-        Ok(store)
+        let result = (|| -> Result<
+            AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>,
+        > {
+            self.verify_lock(lock)?;
+            let authenticator = self.open_authenticator()?;
+            let store =
+                AuthenticatedSnapshotStore::open_instance(authenticator, MANAGED_LOGICAL_ID)?;
+            let store = self.scavenge_retired_leases(store, lock)?;
+            self.validate_authenticated_state(&store)?;
+            self.finalize_legacy_retirement(&store, lock)?;
+            self.verify_lock(lock)?;
+            Ok(store)
+        })();
+        match result {
+            Ok(store) => {
+                let tail = store.verified_tail();
+                let current = &store.current().value;
+                lock.set_verified_cache_with_tail(
+                    &current.registry,
+                    &current.incarnations,
+                    Some(tail.clone()),
+                );
+                lock.set_shared_verified_tail(tail);
+                Ok(store)
+            }
+            Err(error) => {
+                lock.clear_verified_cache();
+                lock.clear_shared_verified_tail();
+                Err(error)
+            }
+        }
     }
 
     fn validate_authenticated_state(
@@ -1468,6 +1598,7 @@ impl ManagedWorktreeRegistryStore {
         value.snapshot_revision = revision;
         value.retired_leases = queue;
         self.verify_lock(lock)?;
+        lock.clear_shared_verified_tail();
         if revision % MANAGED_SNAPSHOT_MAX_RECORDS == 0 {
             let authenticator = self.open_authenticator()?;
             store = store.rollover(authenticator, revision, value)?;
