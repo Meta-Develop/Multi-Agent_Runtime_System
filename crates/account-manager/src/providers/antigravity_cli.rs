@@ -599,7 +599,7 @@ pub fn parse_antigravity_models_observation(
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    let cleaned = strip_ansi_sequences(text);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(text));
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
@@ -662,7 +662,7 @@ pub fn parse_antigravity_models_observation(
         }
     } else {
         for raw_line in cleaned.lines() {
-            let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+            let line = raw_line.trim();
             if line.is_empty()
                 || line.starts_with("Available")
                 || line.starts_with("MODEL")
@@ -755,6 +755,20 @@ fn strip_ansi_sequences(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn collapse_cr_overwrites(cleaned: &str) -> String {
+    cleaned
+        .lines()
+        .map(|raw_line| {
+            raw_line
+                .trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn window_seconds(window: &str) -> Option<i64> {
@@ -920,7 +934,7 @@ fn parse_usage_json(trimmed: &str) -> Option<Vec<UsageGroup>> {
 fn parse_usage_text(cleaned: &str) -> Vec<UsageGroup> {
     let mut groups: Vec<UsageGroup> = Vec::new();
     for raw_line in cleaned.lines() {
-        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with("---") || line.starts_with("===") {
             continue;
         }
@@ -992,7 +1006,7 @@ pub fn parse_antigravity_usage_snapshots(
     if bytes.is_empty() || bytes.len() > MAX_USAGE_BYTES {
         return None;
     }
-    let cleaned = strip_ansi_sequences(std::str::from_utf8(bytes).ok()?);
+    let cleaned = collapse_cr_overwrites(&strip_ansi_sequences(std::str::from_utf8(bytes).ok()?));
     let trimmed = cleaned.trim();
     let groups = if trimmed.starts_with('{') || trimmed.starts_with('[') {
         parse_usage_json(trimmed)?

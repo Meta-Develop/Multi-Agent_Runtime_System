@@ -420,10 +420,14 @@ static CATALOG_STAGING_SEQUENCE: std::sync::atomic::AtomicU64 =
 /// Ephemeral parent-owned private staging directory for screened Antigravity
 /// catalog and usage probes (`agy models`, `agy usage --json`).
 ///
-/// Created with mode `0700` below the owner-private runtime root (outside
-/// `/tmp`, `/var/tmp`, and `/home` so `ProtectHome=tmpfs` and `PrivateTmp=yes`
-/// do not hide the staged OAuth session when bound into `TrustedFixedNetwork`),
-/// and cleaned up unconditionally on [`Drop`].
+/// Created with mode `0700` below the owner-private runtime root
+/// (`/run/user/<uid>`, outside `/tmp` and `/var/tmp` so `PrivateTmp=yes` does
+/// not hide it). Systemd's `ProtectHome=tmpfs` covers `/home`, `/root`, and
+/// `/run/user`, and staging under `/run/user/<uid>` remains visible because
+/// `TrustedFixedNetworkProfile::read_write` explicitly bind-mounts the staging
+/// root over `/run/user`'s tmpfs via `BindPaths=` + `ReadWritePaths=`
+/// (matching `runtime_dir` and `ExternalOutputStaging`). Cleaned up
+/// unconditionally on [`Drop`].
 #[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
 pub(crate) struct AntigravityCatalogStaging {
     root_path: PathBuf,

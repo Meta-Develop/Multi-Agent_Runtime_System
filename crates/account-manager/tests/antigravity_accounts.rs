@@ -984,7 +984,7 @@ fn observe_models_for_account_runs_in_isolated_home_and_supports_text_and_json()
 
 #[test]
 fn parsers_handle_carriage_return_spinner_prefixes() {
-    let spinner_models = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\ngemini-4-neon-medium  Gemini Neon (Medium)\n";
+    let spinner_models = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high  Gemini Neon (High)\r\ngemini-4-neon-medium  Gemini Neon (Medium)\r\r\n";
     let observed = parse_antigravity_models_observation(spinner_models.as_bytes(), CAPTURED)
         .expect("spinner-prefixed models");
     let model_ids: Vec<&str> = observed
@@ -1001,11 +1001,37 @@ fn parsers_handle_carriage_return_spinner_prefixes() {
         Some(&["high".to_string()][..])
     );
 
-    let spinner_usage = "\r⠋ Fetching usage...\r⠙ Fetching usage...\rGemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\n";
+    let trailing_cr_model = "gemini-4-neon-high  Gemini Neon (High)\r";
+    let trailing_observed =
+        parse_antigravity_models_observation(trailing_cr_model.as_bytes(), CAPTURED)
+            .expect("trailing CR model line");
+    assert_eq!(trailing_observed.models.len(), 1);
+    assert_eq!(trailing_observed.models[0].model_id, "gemini-4-neon-high");
+
+    let spinner_json_models = "\r⠋ Fetching available models...\r{\"models\":[{\"id\":\"gemini-4-neon-high\",\"thinking_levels\":[\"low\",\"high\"]}]}\r";
+    let json_models =
+        parse_antigravity_models_observation(spinner_json_models.as_bytes(), CAPTURED)
+            .expect("spinner-prefixed JSON models");
+    assert_eq!(json_models.models.len(), 1);
+    assert_eq!(json_models.models[0].model_id, "gemini-4-neon-high");
+    assert_eq!(
+        json_models.models[0].supported_efforts.as_deref(),
+        Some(&["low".to_string(), "high".to_string()][..])
+    );
+
+    let spinner_usage = "\r⠋ Fetching usage...\r⠙ Fetching usage...\rGemini Models\tWeekly Limit Remaining\t36%\t2026-12-27T14:54:52Z\r";
     let snapshots =
         parse_antigravity_usage_snapshots("work", None, spinner_usage.as_bytes(), CAPTURED)
             .expect("spinner-prefixed usage");
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].window_label.as_deref(), Some("weekly"));
     assert!((snapshots[0].utilization - 0.64).abs() < 1e-4);
+
+    let spinner_json_usage = "\r⠋ Fetching usage...\r{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"name\":\"Weekly Limit Remaining\",\"window\":\"weekly\",\"remaining_fraction\":0.36,\"reset_time\":\"2026-12-27T14:54:52Z\"}]}]}}}\r";
+    let json_snapshots =
+        parse_antigravity_usage_snapshots("work", None, spinner_json_usage.as_bytes(), CAPTURED)
+            .expect("spinner-prefixed JSON usage");
+    assert_eq!(json_snapshots.len(), 1);
+    assert_eq!(json_snapshots[0].window_label.as_deref(), Some("weekly"));
+    assert!((json_snapshots[0].utilization - 0.64).abs() < 1e-4);
 }
