@@ -203,13 +203,13 @@ impl VibeCliAdapter {
         self.validate_pending_oauth_account(account)?;
         let home = self.managed_home(account)?;
         let _operation = HomeOperationGuard::acquire(&home)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
         let plan = match fs::symlink_metadata(home.join(TOKENS_FILE)) {
             Ok(_) => {
                 gate_managed_home(&home, true)?;
                 PendingOAuthHomePlan::RecoveredExistingMarker
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
                 PendingOAuthHomePlan::NeedsInteractiveOAuth
             }
             Err(error) => {
@@ -1504,5 +1504,89 @@ mod tests {
                 .expect("envelope json");
         assert_eq!(extract_bearer(&envelope).expect("env").token.as_str(), "t2");
         assert!(extract_bearer(&serde_json::json!({"refresh_token":"r"})).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_pending_oauth_home_rejects_symlinked_or_non_private_ancestors_on_recovery() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        fn pending_account() -> StoredAccountMetadata {
+            StoredAccountMetadata {
+                id: "work".to_string(),
+                provider_id: PROVIDER_ID.to_string(),
+                label: "Work".to_string(),
+                auth_kind: AuthKind::OAuth,
+                state: StoredAccountState::Pending,
+                material: StoredAccountMaterial::VendorHome,
+                is_selected: false,
+                account_incarnation: "inc-1".to_string(),
+            }
+        }
+
+        fn set_private_dir(path: &Path) {
+            fs::create_dir_all(path).expect("mkdir");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+
+        fn write_private_tokens(path: &Path) {
+            fs::write(path, br#"{"access_token":"FAKE-vibe-token"}"#).expect("write tokens");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let account = pending_account();
+
+        // 1. Symlinked managed home directory on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let provider_dir = data.join("accounts").join(PROVIDER_ID);
+            let outside = dir.path().join("outside-home");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&provider_dir);
+            set_private_dir(&outside);
+            write_private_tokens(&outside.join(TOKENS_FILE));
+            symlink(&outside, provider_dir.join("work")).expect("symlink home");
+
+            let adapter = VibeCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 2. Group/world-accessible ancestor directory on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let provider_dir = data.join("accounts").join(PROVIDER_ID);
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&provider_dir);
+            set_private_dir(&home);
+            write_private_tokens(&home.join(TOKENS_FILE));
+            fs::set_permissions(&provider_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+
+            let adapter = VibeCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 3. Real private ancestors and valid token file recover cleanly.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&data.join("accounts").join(PROVIDER_ID));
+            set_private_dir(&home);
+            write_private_tokens(&home.join(TOKENS_FILE));
+
+            let adapter = VibeCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            let prepared = adapter
+                .prepare_pending_oauth_home(&account)
+                .expect("valid recovery");
+            assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
+        }
     }
 }

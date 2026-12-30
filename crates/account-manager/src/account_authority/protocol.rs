@@ -1376,13 +1376,15 @@ fn login_start(
         "grok-cli",
         "cursor",
         "github-copilot",
+        "antigravity-cli",
+        "vibe-cli",
     ]
     .contains(&request.provider_id.as_str())
     {
         return AuthorityResponse::error(
             request_id,
             ErrorCode::UnsupportedOperation,
-            "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, and GitHub Copilot only",
+            "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, and Vibe only",
         );
     }
     let Some(login) = ctx.login.as_ref() else {

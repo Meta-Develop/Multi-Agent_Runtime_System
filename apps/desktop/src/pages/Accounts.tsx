@@ -2,6 +2,7 @@ import { Plus, X } from 'lucide-react'
 import {
   Fragment,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactElement,
@@ -154,7 +155,7 @@ export default function Accounts() {
     (addModalTrackingNotice ||
       (oauth !== null && oauth.providerId === activeAddProvider.id))
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSuppressGlobalNotice(showModalNotice)
     return () => {
       setSuppressGlobalNotice(false)

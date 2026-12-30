@@ -322,6 +322,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       if (
         nextSession.authorizationAvailable &&
         !nextSession.cancelRequested &&
+        !openingAuthorizationRef.current &&
         !autoOpenedHandlesRef.current.has(nextSession.handle)
       ) {
         autoOpenedHandlesRef.current.add(nextSession.handle)
@@ -330,9 +331,21 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       }
 
       if (
+        openingAuthorizationRef.current &&
+        !nextSession.cancelRequested &&
+        isActiveLoginState(status.state)
+      ) {
+        setNotice({
+          tone: 'progress',
+          message: `Opening ${session.displayName} sign-in in your browser…`,
+        })
+        return
+      }
+
+      if (
         nextSession.browserOpened &&
         !nextSession.cancelRequested &&
-        status.state === 'waiting-for-user'
+        isActiveLoginState(status.state)
       ) {
         setNotice({
           tone: 'progress',

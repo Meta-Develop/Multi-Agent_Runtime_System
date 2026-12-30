@@ -1748,6 +1748,100 @@ describe('Accounts page', () => {
       expect(open).toHaveBeenCalledTimes(2)
     })
 
+    it('auto-opens once and preserves browser-opened notice across in-progress polls', async () => {
+      const authorization = {
+        authorizationUrl: 'https://official.invalid/FAKE-in-progress',
+      }
+      let polls = 0
+      const open = vi.fn(async () => undefined)
+      stubInvoke({
+        providers: [launchProviderDescriptor(providerId, displayName)],
+        listings: [listing(providerId)],
+        loginStart: async () => boundStatus('in-progress', { authorization }),
+        loginStatus: async () => {
+          polls += 1
+          return boundStatus('in-progress', { authorization })
+        },
+        loginOpenAuthorization: open,
+      })
+      const nickname = await mountAccountsNicknameField()
+      vi.useFakeTimers()
+      await submitOAuthSignIn(nickname, displayName)
+
+      expect(open).toHaveBeenCalledTimes(1)
+      const dialog = screen.getByRole('dialog', {
+        name: `Add ${displayName} account`,
+      })
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opened ${displayName} sign-in in your browser`, 'i'),
+      )
+
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS * 2)
+      expect(polls).toBe(2)
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opened ${displayName} sign-in in your browser`, 'i'),
+      )
+    })
+
+    it('preserves opening notice and avoids duplicate open calls while login_open_authorization is in-flight', async () => {
+      const authorization = {
+        authorizationUrl: 'https://official.invalid/FAKE-inflight-open',
+      }
+      let polls = 0
+      let resolveOpen: (() => void) | undefined
+      const open = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveOpen = resolve
+          }),
+      )
+      stubInvoke({
+        providers: [launchProviderDescriptor(providerId, displayName)],
+        listings: [listing(providerId)],
+        loginStart: async () => boundStatus('in-progress', { authorization }),
+        loginStatus: async () => {
+          polls += 1
+          return boundStatus('in-progress', { authorization })
+        },
+        loginOpenAuthorization: open,
+      })
+      const nickname = await mountAccountsNicknameField()
+      vi.useFakeTimers()
+      await submitOAuthSignIn(nickname, displayName)
+
+      expect(open).toHaveBeenCalledTimes(1)
+      const dialog = screen.getByRole('dialog', {
+        name: `Add ${displayName} account`,
+      })
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opening ${displayName} sign-in in your browser`, 'i'),
+      )
+
+      // Poll tick while login_open_authorization is still pending.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(polls).toBe(1)
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opening ${displayName} sign-in in your browser`, 'i'),
+      )
+
+      // Completing the in-flight open transitions to the opened notice,
+      // which subsequent in-progress polls also preserve.
+      resolveOpen?.()
+      await flushReactUpdates()
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opened ${displayName} sign-in in your browser`, 'i'),
+      )
+
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(polls).toBe(2)
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opened ${displayName} sign-in in your browser`, 'i'),
+      )
+    })
+
     it('ignores stale status responses for a different binding', async () => {
       stubInvoke({
         providers: [launchProviderDescriptor(providerId, displayName)],

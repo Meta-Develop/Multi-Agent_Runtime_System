@@ -4,6 +4,7 @@
 //! they translate IPC arguments into core calls and translate errors back. No
 //! business logic lives here.
 
+#[cfg(any(target_os = "macos", test))]
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -1725,7 +1726,7 @@ fn macos_gui_standard_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ];
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
         candidates.push(home.join(".local/bin"));
         candidates.push(home.join(".nix-profile/bin"));
     }
@@ -4028,5 +4029,25 @@ mod tests {
         assert!(parts.contains(&nix_bin));
         // Calling again with the augmented PATH is a no-op.
         assert!(augmented_macos_gui_path(Some(updated.as_os_str()), Some(temp.path())).is_none());
+    }
+
+    #[test]
+    fn augmented_macos_gui_path_ignores_empty_and_relative_home() {
+        let baseline = macos_gui_standard_bin_dirs(None);
+        for invalid_home in [Path::new(""), Path::new("."), Path::new("relative/home")] {
+            let candidates = macos_gui_standard_bin_dirs(Some(invalid_home));
+            assert_eq!(candidates, baseline, "home={invalid_home:?}");
+            assert!(
+                candidates.iter().all(|path| path.is_absolute()),
+                "all candidate dirs must be absolute for home={invalid_home:?}"
+            );
+            let updated =
+                augmented_path_with_candidates(None, candidates, |_| true).expect("baseline dirs");
+            let parts: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+            assert!(
+                parts.iter().all(|path| path.is_absolute()),
+                "no relative entry may be appended for home={invalid_home:?}"
+            );
+        }
     }
 }
