@@ -263,6 +263,8 @@ mod tests {
             "grok-cli",
             "claude-code",
             "cursor",
+            "antigravity-cli",
+            "vibe-cli",
         ] {
             validate_ipc_login_start(provider, AuthKind::OAuth)
                 .expect("supported OAuth descriptor");

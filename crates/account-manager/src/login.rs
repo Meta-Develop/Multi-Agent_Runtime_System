@@ -21,8 +21,9 @@ use crate::account_authority::PendingLoginLease;
 use crate::error::{Error, Result};
 use crate::model::{AuthKind, StoredAccountMetadata};
 use crate::providers::{
-    claude_code::ClaudeCodeAdapter, codex_cli::CodexCliAdapter, complete_managed_login_account,
-    cursor::CursorAdapter, gemini_cli::GeminiCliAdapter, grok_cli::GrokCliAdapter,
+    antigravity_cli::AntigravityCliAdapter, claude_code::ClaudeCodeAdapter,
+    codex_cli::CodexCliAdapter, complete_managed_login_account, cursor::CursorAdapter,
+    gemini_cli::GeminiCliAdapter, grok_cli::GrokCliAdapter, vibe_cli::VibeCliAdapter,
     OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
     StoredAccountRegistry, LOGIN_DEADLINE,
 };
@@ -128,9 +129,9 @@ impl PendingOAuthLogin for ClaudeCodeAdapter {
         home: &Path,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
-        _handoff: Option<LoginUrlHandoff>,
+        handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
-        ClaudeCodeAdapter::run_pending_oauth_login(self, home, plan, cancel)
+        ClaudeCodeAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
     }
 }
 
@@ -185,6 +186,60 @@ impl PendingOAuthLogin for CursorAdapter {
         handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
         CursorAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
+    }
+}
+
+impl PendingOAuthLogin for AntigravityCliAdapter {
+    fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        AntigravityCliAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn clone_for_login_task(&self) -> Self {
+        AntigravityCliAdapter::clone_for_login_task(self)
+    }
+
+    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+        AntigravityCliAdapter::finish_pending_oauth_login(self, home)
+    }
+
+    fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        AntigravityCliAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
+    }
+}
+
+impl PendingOAuthLogin for VibeCliAdapter {
+    fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        VibeCliAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn clone_for_login_task(&self) -> Self {
+        VibeCliAdapter::clone_for_login_task(self)
+    }
+
+    fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+        VibeCliAdapter::finish_pending_oauth_login(self, home)
+    }
+
+    fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        VibeCliAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
     }
 }
 
@@ -285,6 +340,9 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     if provider == "cursor" {
         return cursor_authorization_url(line);
     }
+    if provider == "claude-code" {
+        return claude_authorization_url(line);
+    }
     let (host, path, callback_path) = match provider {
         "codex-cli" => ("auth.openai.com", "/oauth/authorize", "/auth/callback"),
         "grok-cli" => ("auth.x.ai", "/oauth2/authorize", "/callback"),
@@ -293,6 +351,7 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
             "/o/oauth2/v2/auth",
             "/oauth2callback",
         ),
+        "antigravity-cli" => ("accounts.google.com", "/o/oauth2/auth", "/auth/callback"),
         _ => return None,
     };
     let text = line.trim();
@@ -310,6 +369,13 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     {
         return None;
     }
+    if !validate_pkce_oauth_query(&url, callback_path) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn validate_pkce_oauth_query(url: &reqwest::Url, callback_path: &str) -> bool {
     let mut parameters = HashMap::new();
     for (key, value) in url.query_pairs() {
         if !matches!(
@@ -339,7 +405,7 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
             .insert(key.into_owned(), value.into_owned())
             .is_some()
         {
-            return None;
+            return false;
         }
     }
     let parameter = |key: &str| parameters.get(key).map(String::as_str);
@@ -354,21 +420,56 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         })
     {
+        return false;
+    }
+    let Some(redirect_raw) = parameter("redirect_uri") else {
+        return false;
+    };
+    let Ok(redirect) = reqwest::Url::parse(redirect_raw) else {
+        return false;
+    };
+    redirect.scheme() == "http"
+        && matches!(redirect.host_str(), Some("localhost" | "127.0.0.1"))
+        && redirect.port().is_some()
+        && redirect.path() == callback_path
+        && redirect.username().is_empty()
+        && redirect.password().is_none()
+        && redirect.query().is_none()
+        && redirect.fragment().is_none()
+}
+
+fn claude_authorization_url(line: &str) -> Option<String> {
+    let text = line.trim();
+    if text.len() > 8192 || text.bytes().any(|byte| byte.is_ascii_control()) {
         return None;
     }
-    let redirect = reqwest::Url::parse(parameter("redirect_uri")?).ok()?;
-    if redirect.scheme() != "http"
-        || !matches!(redirect.host_str(), Some("localhost" | "127.0.0.1"))
-        || redirect.port().is_none()
-        || redirect.path() != callback_path
-        || !redirect.username().is_empty()
-        || redirect.password().is_some()
-        || redirect.query().is_some()
-        || redirect.fragment().is_some()
+    let url = reqwest::Url::parse(text).ok()?;
+    if url.scheme() != "https"
+        || !matches!(url.host_str(), Some("claude.ai" | "console.anthropic.com"))
+        || url.path() != "/oauth/authorize"
+        || url.port().is_some_and(|port| port != 443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
     {
         return None;
     }
-    Some(url.to_string())
+    let query = url.query()?;
+    if !query.contains('=') && !query.contains('&') {
+        if (16..=256).contains(&query.len())
+            && query
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Some(url.to_string());
+        }
+        return None;
+    }
+    if validate_pkce_oauth_query(&url, "/callback") {
+        Some(url.to_string())
+    } else {
+        None
+    }
 }
 
 // Cursor's native login uses a public challenge/UUID poll flow, not a loopback
@@ -471,11 +572,13 @@ pub(crate) async fn run_vendor_oauth_handoff(
         if *cancel.borrow() {
             return Err(OAuthLoginRunError::Cancelled);
         }
+        let captures_stdout = matches!(provider, "cursor" | "claude-code" | "antigravity-cli");
         command
             .stdin(Stdio::null())
-            // Cursor prints its NO_OPEN_BROWSER action to stdout. Keep the
-            // other native flows' existing stdout-discard behavior unchanged.
-            .stdout(if provider == "cursor" {
+            // Cursor, Claude Code, and Antigravity CLI print their
+            // authorization URL to stdout. Keep the other native flows'
+            // existing stdout-discard behavior unchanged.
+            .stdout(if captures_stdout {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -505,7 +608,7 @@ pub(crate) async fn run_vendor_oauth_handoff(
             .take()
             .ok_or_else(|| failed("native login output unavailable"))?;
         let mut pipes = vec![std::fs::File::from(OwnedFd::from(stderr))];
-        if provider == "cursor" {
+        if captures_stdout {
             let stdout = owned
                 .child
                 .stdout
@@ -737,7 +840,12 @@ impl LoginService {
         if browser_mode == LoginBrowserMode::CallerManaged
             && !matches!(
                 request.provider_id.as_str(),
-                "gemini-cli" | "codex-cli" | "grok-cli" | "cursor"
+                "gemini-cli"
+                    | "codex-cli"
+                    | "claude-code"
+                    | "grok-cli"
+                    | "cursor"
+                    | "antigravity-cli"
             )
         {
             return Err(Error::NotImplemented("caller-managed browser login"));
@@ -1184,6 +1292,10 @@ fn oauth_material_present(provider_id: &str, home: &Path) -> bool {
         "claude-code" => home.join(".credentials.json").is_file(),
         "grok-cli" => home.join("auth.json").is_file(),
         "cursor" => home.join(".cursor/auth.json").is_file(),
+        "antigravity-cli" => home
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
+            .is_file(),
+        "vibe-cli" => home.join("oidc_tokens.json").is_file(),
         _ => false,
     }
 }
@@ -1256,6 +1368,8 @@ fn validate_start_request(request: &LoginStartRequest) -> Result<()> {
         "claude-code",
         "grok-cli",
         "cursor",
+        "antigravity-cli",
+        "vibe-cli",
         "github-copilot",
     ]
     .contains(&request.provider_id.as_str())

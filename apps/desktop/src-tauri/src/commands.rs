@@ -4,6 +4,7 @@
 //! they translate IPC arguments into core calls and translate errors back. No
 //! business logic lives here.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1718,9 +1719,70 @@ pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(login_commands::build_lazy_managed_login_service());
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_gui_standard_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = home {
+        candidates.push(home.join(".local/bin"));
+        candidates.push(home.join(".nix-profile/bin"));
+    }
+    candidates.push(PathBuf::from("/run/current-system/sw/bin"));
+    candidates.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
+    candidates
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn augmented_path_with_candidates(
+    current_path: Option<&OsStr>,
+    candidates: impl IntoIterator<Item = PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = current_path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut changed = false;
+    for candidate in candidates {
+        if exists(&candidate) && !entries.iter().any(|existing| existing == &candidate) {
+            entries.push(candidate);
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Augment a minimal macOS LaunchServices `PATH` with standard user, Homebrew,
+/// and Nix binary directories that exist on disk, preserving existing entry
+/// precedence and avoiding duplicates. Returns `None` if no new directories
+/// need to be appended.
+#[cfg(any(target_os = "macos", test))]
+fn augmented_macos_gui_path(current_path: Option<&OsStr>, home: Option<&Path>) -> Option<OsString> {
+    augmented_path_with_candidates(
+        current_path,
+        macos_gui_standard_bin_dirs(home),
+        Path::is_dir,
+    )
+}
+
 /// Start the desktop application. Tauri remains confined to this IPC module.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(updated) =
+            augmented_macos_gui_path(std::env::var_os("PATH").as_deref(), home.as_deref())
+        {
+            std::env::set_var("PATH", updated);
+        }
+    }
     tauri::Builder::default()
         .setup(|app| {
             manage_native_states(app);
@@ -3894,5 +3956,77 @@ mod tests {
 
         // Clean up the test-specific synthetic entry from the process-wide cache.
         global.invalidate_account_incarnation("codex-cli", shared_id, None);
+    }
+
+    #[test]
+    fn augmented_macos_gui_path_preserves_order_and_deduplicates_existing_dirs() {
+        let existing = PathBuf::from("/usr/bin");
+        let sbin = PathBuf::from("/bin");
+        let homebrew = PathBuf::from("/opt/homebrew/bin");
+        let local_bin = PathBuf::from("/Users/fixture/.local/bin");
+        let nix_bin = PathBuf::from("/Users/fixture/.nix-profile/bin");
+        let missing = PathBuf::from("/nonexistent/bin");
+
+        let current = std::env::join_paths([&existing, &homebrew, &sbin]).expect("join");
+        let updated = augmented_path_with_candidates(
+            Some(current.as_os_str()),
+            [
+                homebrew.clone(),
+                local_bin.clone(),
+                missing.clone(),
+                nix_bin.clone(),
+                local_bin.clone(),
+            ],
+            |path| path != missing,
+        )
+        .expect("should append missing existing candidates");
+        let parts: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+        assert_eq!(
+            parts,
+            vec![existing, homebrew.clone(), sbin, local_bin, nix_bin]
+        );
+
+        // When every existing candidate is already present, returns None.
+        let unchanged = augmented_path_with_candidates(
+            Some(updated.as_os_str()),
+            [homebrew, missing],
+            |path| path != Path::new("/nonexistent/bin"),
+        );
+        assert!(unchanged.is_none());
+
+        // When current PATH is absent, builds from existing candidates only.
+        let from_none = augmented_path_with_candidates(
+            None,
+            [
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/missing/dir"),
+            ],
+            |path| path == Path::new("/opt/homebrew/bin"),
+        )
+        .expect("from none");
+        assert_eq!(
+            std::env::split_paths(&from_none).collect::<Vec<_>>(),
+            vec![PathBuf::from("/opt/homebrew/bin")]
+        );
+    }
+
+    #[test]
+    fn augmented_macos_gui_path_appends_existing_home_bin_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local_bin = temp.path().join(".local/bin");
+        let nix_bin = temp.path().join(".nix-profile/bin");
+        fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+        fs::create_dir_all(&nix_bin).expect("mkdir .nix-profile/bin");
+
+        let current = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let updated = augmented_macos_gui_path(Some(current.as_os_str()), Some(temp.path()))
+            .expect("should append home bin dirs");
+        let parts: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+        assert_eq!(parts[0], PathBuf::from("/usr/bin"));
+        assert_eq!(parts[1], PathBuf::from("/bin"));
+        assert!(parts.contains(&local_bin));
+        assert!(parts.contains(&nix_bin));
+        // Calling again with the augmented PATH is a no-op.
+        assert!(augmented_macos_gui_path(Some(updated.as_os_str()), Some(temp.path())).is_none());
     }
 }

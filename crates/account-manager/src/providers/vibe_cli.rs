@@ -38,7 +38,8 @@ use zeroize::Zeroizing;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
-    LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
+    LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter, StoredAccountRegistry,
 };
 use crate::account_authority::{
     validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
@@ -164,6 +165,93 @@ impl VibeCliAdapter {
     pub fn with_billing_probe(mut self, probe: BillingProbe) -> Self {
         self.billing_probe = Some(probe);
         self
+    }
+
+    pub(crate) fn clone_for_login_task(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            data_dir: self.data_dir.clone(),
+            working_directory: self.working_directory.clone(),
+            program: self.program.clone(),
+            login_runner: self.login_runner,
+            api_key: self.api_key.clone(),
+            billing_probe: self.billing_probe.clone(),
+        }
+    }
+
+    fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(config_write(
+                "only an unselected pending Vibe account can begin OAuth login",
+            ));
+        }
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Err(config_write(
+                "Vibe OAuth login requires an OAuth pending account",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_pending_oauth_account(account)?;
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        let plan = match fs::symlink_metadata(home.join(TOKENS_FILE)) {
+            Ok(_) => {
+                gate_managed_home(&home, true)?;
+                PendingOAuthHomePlan::RecoveredExistingMarker
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+                PendingOAuthHomePlan::NeedsInteractiveOAuth
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "managed Vibe OIDC tokens cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        };
+        Ok(PreparedPendingOAuthHome { path: home, plan })
+    }
+
+    pub(crate) async fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        _handoff: Option<crate::login::LoginUrlHandoff>,
+    ) -> std::result::Result<(), super::OAuthLoginRunError> {
+        if *cancel.borrow() {
+            return Err(super::OAuthLoginRunError::Cancelled);
+        }
+        if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
+            return Ok(());
+        }
+        let _operation =
+            HomeOperationGuard::acquire(home).map_err(super::OAuthLoginRunError::Failed)?;
+        let adapter = self.clone_for_login_task();
+        let home = home.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || adapter.run_login(&home)).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(super::OAuthLoginRunError::Failed(error)),
+            Err(_) => Err(super::OAuthLoginRunError::Failed(config_write(
+                "Vibe login task failed",
+            ))),
+        }
+    }
+
+    pub(crate) fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+        let _operation = HomeOperationGuard::acquire(home)?;
+        gate_managed_home(home, true)
     }
 
     fn ambient_home(&self) -> Option<PathBuf> {

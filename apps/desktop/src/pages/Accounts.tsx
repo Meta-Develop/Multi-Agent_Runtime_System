@@ -21,8 +21,9 @@ import NotImplemented from '@/components/NotImplemented'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
-import { Badge, Button, Card, Select } from '@/components/ui'
+import { Badge, Button, Select } from '@/components/ui'
 import {
+  MutationNoticeContent,
   useAccountMutation,
   type PendingConfirmation,
 } from '@/lib/accountMutation'
@@ -56,15 +57,20 @@ export default function Accounts() {
   const [addPanelOpen, setAddPanelOpen] = useState(false)
   const [addProviderId, setAddProviderId] = useState('')
   const [addPanelFocusCount, setAddPanelFocusCount] = useState(0)
+  const [addModalTrackingNotice, setAddModalTrackingNotice] = useState(false)
+  const addStartedEpochRef = useRef(0)
   const addPanelRef = useRef<HTMLDivElement | null>(null)
   const {
     busy,
+    notice,
     pending,
+    oauth,
     listingEpoch,
     requestPending,
     cancelPending,
     runMutation,
     runLaunch,
+    setSuppressGlobalNotice,
   } = useAccountMutation()
 
   // Unconfirmed actions belong to this provider view. Leaving the page or
@@ -142,15 +148,64 @@ export default function Accounts() {
       !hasCapability(provider, 'launch-tool'),
   )
 
+  const showModalNotice =
+    addPanelOpen &&
+    activeAddProvider !== null &&
+    (addModalTrackingNotice ||
+      (oauth !== null && oauth.providerId === activeAddProvider.id))
+
+  useEffect(() => {
+    setSuppressGlobalNotice(showModalNotice)
+    return () => {
+      setSuppressGlobalNotice(false)
+    }
+  }, [showModalNotice, setSuppressGlobalNotice])
+
+  useEffect(() => {
+    if (
+      addPanelOpen &&
+      addModalTrackingNotice &&
+      listingEpoch > addStartedEpochRef.current
+    ) {
+      setAddPanelOpen(false)
+      setAddModalTrackingNotice(false)
+    }
+  }, [addPanelOpen, addModalTrackingNotice, listingEpoch])
+
   useEffect(() => {
     if (!addPanelOpen || addPanelFocusCount === 0) return
     const panel = addPanelRef.current
     if (!panel) return
-    panel.focus({ preventScroll: true })
-    if (typeof panel.scrollIntoView === 'function') {
-      panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    const nameInput = panel.querySelector<HTMLInputElement>(
+      'input[name="accountName"]',
+    )
+    if (nameInput && !nameInput.disabled) {
+      nameInput.focus({ preventScroll: true })
+    } else {
+      panel.focus({ preventScroll: true })
     }
   }, [addPanelOpen, addPanelFocusCount])
+
+  useEffect(() => {
+    if (!addPanelOpen) return
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !busy) {
+        event.preventDefault()
+        setAddPanelOpen(false)
+        setAddModalTrackingNotice(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [addPanelOpen, busy])
+
+  function closeAddPanel() {
+    if (busy) return
+    setAddPanelOpen(false)
+    setAddModalTrackingNotice(false)
+  }
 
   function openAddPanel(preferredProviderId?: string) {
     const preferred =
@@ -164,6 +219,8 @@ export default function Accounts() {
     const target = preferred ?? fallback
     if (target === undefined) return
     setAddProviderId(target.id)
+    addStartedEpochRef.current = listingEpoch
+    setAddModalTrackingNotice(oauth !== null && oauth.providerId === target.id)
     setAddPanelOpen(true)
     setAddPanelFocusCount((count) => count + 1)
   }
@@ -213,63 +270,88 @@ export default function Accounts() {
       />
       <LaunchOperations />
       {addPanelOpen && activeAddProvider !== null && (
-        <Card
-          ref={addPanelRef}
-          tabIndex={-1}
-          role="region"
-          aria-labelledby="add-account-panel-heading"
-          className="mb-6 focus:outline-none"
-          data-testid="top-add-account-panel"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2
-              id="add-account-panel-heading"
-              className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
-            >
-              Add account
-            </h2>
-            <Button
-              variant="ghost"
-              size="xs"
-              disabled={busy}
-              onClick={() => setAddPanelOpen(false)}
-            >
-              <X aria-hidden="true" />
-              Close
-            </Button>
-          </div>
-          {addableProviders.length > 1 && (
-            <label className="mt-3 flex flex-wrap items-center gap-3 text-[13px] font-medium">
-              Provider for new account
-              <Select
-                className="w-auto min-w-48"
-                value={activeAddProvider.id}
-                disabled={busy}
-                onChange={(event) => setAddProviderId(event.target.value)}
-              >
-                {addableProviders.map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.displayName}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          )}
-          <AddAccountForm
-            key={activeAddProvider.id}
-            provider={activeAddProvider}
-            disabled={busy}
-            onAdd={(accountId, authKind) =>
-              runMutation(
-                'add',
-                activeAddProvider,
-                accountId,
-                accountId,
-                authKind,
-              )
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              closeAddPanel()
             }
-          />
-        </Card>
+          }}
+        >
+          <div
+            ref={addPanelRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-account-panel-heading"
+            className="max-h-[min(42rem,90vh)] w-full max-w-xl overflow-y-auto rounded-[10px] border border-border-strong bg-surface-card p-5 text-ink shadow-sheet focus:outline-none"
+            data-testid="top-add-account-panel"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2
+                id="add-account-panel-heading"
+                className="text-[15px] leading-6 font-semibold tracking-[-0.01em]"
+              >
+                Add {activeAddProvider.displayName} account
+              </h2>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                onClick={closeAddPanel}
+              >
+                <X aria-hidden="true" />
+                Close
+              </Button>
+            </div>
+            {addableProviders.length > 1 && (
+              <label className="mt-3 flex flex-wrap items-center gap-3 text-[13px] font-medium">
+                Provider for new account
+                <Select
+                  className="w-auto min-w-48"
+                  value={activeAddProvider.id}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setAddProviderId(event.target.value)
+                    setAddModalTrackingNotice(
+                      oauth !== null && oauth.providerId === event.target.value,
+                    )
+                  }}
+                >
+                  {addableProviders.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.displayName}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            )}
+            <AddAccountForm
+              key={activeAddProvider.id}
+              provider={activeAddProvider}
+              disabled={busy}
+              onAdd={async (accountId, authKind) => {
+                addStartedEpochRef.current = listingEpoch
+                setAddModalTrackingNotice(true)
+                const succeeded = await runMutation(
+                  'add',
+                  activeAddProvider,
+                  accountId,
+                  accountId,
+                  authKind,
+                )
+                if (succeeded) {
+                  setAddPanelOpen(false)
+                  setAddModalTrackingNotice(false)
+                }
+                return succeeded
+              }}
+            />
+            {showModalNotice && notice !== null && (
+              <MutationNoticeContent className="mt-4" />
+            )}
+          </div>
+        </div>
       )}
       {loading && (
         <p className="text-[13px] text-ink-muted" role="status">

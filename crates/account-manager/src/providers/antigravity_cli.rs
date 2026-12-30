@@ -36,7 +36,8 @@ use time::OffsetDateTime;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
-    LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
+    LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter, StoredAccountRegistry,
 };
 use crate::account_authority::{
     validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
@@ -125,6 +126,103 @@ impl AntigravityCliAdapter {
     pub fn with_usage_timeout(mut self, timeout: Duration) -> Self {
         self.usage_timeout = Some(timeout);
         self
+    }
+
+    pub(crate) fn clone_for_login_task(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            data_dir: self.data_dir.clone(),
+            working_directory: self.working_directory.clone(),
+            program: self.program.clone(),
+            login_runner: self.login_runner,
+            usage_timeout: self.usage_timeout,
+        }
+    }
+
+    fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(config_write(
+                "only an unselected pending Antigravity account can begin OAuth login",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_pending_oauth_account(account)?;
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        let plan = match fs::symlink_metadata(token_path(&home)) {
+            Ok(_) => {
+                gate_managed_home(&home, true)?;
+                PendingOAuthHomePlan::RecoveredExistingMarker
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+                PendingOAuthHomePlan::NeedsInteractiveOAuth
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "managed Antigravity token store cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        };
+        Ok(PreparedPendingOAuthHome { path: home, plan })
+    }
+
+    pub(crate) async fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<crate::login::LoginUrlHandoff>,
+    ) -> std::result::Result<(), super::OAuthLoginRunError> {
+        if *cancel.borrow() {
+            return Err(super::OAuthLoginRunError::Cancelled);
+        }
+        if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
+            return Ok(());
+        }
+        let _operation =
+            HomeOperationGuard::acquire(home).map_err(super::OAuthLoginRunError::Failed)?;
+        if let Some(handoff) = handoff {
+            if self.login_runner.is_none() {
+                if self.home.is_some() {
+                    return Err(super::OAuthLoginRunError::Failed(config_write(
+                        "refusing a native authorization handoff against an injected home",
+                    )));
+                }
+                let mut command = Command::new(self.program());
+                command.arg("login").env("HOME", home).current_dir(home);
+                return crate::login::run_vendor_oauth_handoff(
+                    command,
+                    PROVIDER_ID,
+                    cancel,
+                    handoff,
+                )
+                .await;
+            }
+        }
+        let adapter = self.clone_for_login_task();
+        let home = home.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || adapter.run_login(&home)).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(super::OAuthLoginRunError::Failed(error)),
+            Err(_) => Err(super::OAuthLoginRunError::Failed(config_write(
+                "Antigravity login task failed",
+            ))),
+        }
+    }
+
+    pub(crate) fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+        let _operation = HomeOperationGuard::acquire(home)?;
+        gate_managed_home(home, true)
     }
 
     fn user_home(&self) -> Option<PathBuf> {

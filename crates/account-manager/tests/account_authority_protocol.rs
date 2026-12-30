@@ -1398,9 +1398,11 @@ fn production_port_refuses_caller_managed_mode_for_other_providers_before_regist
         .expect("config")
         .with_gemini_login(service, GeminiCliAdapter::default())
         .context;
-    let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":"claude-code","accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":"other-mode","browserMode":"caller-managed"});
-    let response = dispatch_json(&ctx, &body.to_string());
-    assert_eq!(response["error"]["code"], "unsupported-operation");
+    for provider in ["vibe-cli", "github-copilot"] {
+        let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":provider,"accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":format!("other-mode-{provider}"),"browserMode":"caller-managed"});
+        let response = dispatch_json(&ctx, &body.to_string());
+        assert_eq!(response["error"]["code"], "unsupported-operation");
+    }
     assert!(ctx.registry.load().expect("metadata").is_empty());
 }
 

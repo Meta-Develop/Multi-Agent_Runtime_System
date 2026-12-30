@@ -1260,11 +1260,15 @@ describe('Accounts page', () => {
     expect(screen.queryByRole('heading', { name: 'Gemini CLI' })).toBeNull()
     expect(screen.queryByTestId('top-add-account-panel')).toBeNull()
 
-    // Per-provider + Add button opens the top Add account panel pre-selected to that provider.
+    // Per-provider + Add button opens the Add account modal dialog pre-selected to that provider.
     await user.click(
       screen.getByRole('button', { name: 'Add Antigravity CLI account' }),
     )
-    const panel = screen.getByTestId('top-add-account-panel')
+    const panel = screen.getByRole('dialog', {
+      name: 'Add Antigravity CLI account',
+    })
+    expect(panel).toHaveAttribute('data-testid', 'top-add-account-panel')
+    expect(panel).toHaveAttribute('aria-modal', 'true')
     expect(
       within(panel).getByRole('heading', {
         name: 'Sign in to Antigravity CLI',
@@ -1273,21 +1277,29 @@ describe('Accounts page', () => {
     expect(
       within(panel).getByRole('combobox', { name: 'Provider for new account' }),
     ).toHaveValue('antigravity-cli')
+    expect(
+      within(panel).getByRole('textbox', { name: 'Nickname' }),
+    ).toHaveFocus()
     expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument()
 
-    // The top panel sits above the provider sections in document order.
-    const codexSection = screen.getByRole('region', { name: 'Codex CLI' })
-    expect(
-      panel.compareDocumentPosition(codexSection) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
+    // Pressing Escape dismisses the modal when idle, and clicking Add re-opens it.
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await user.click(
+      screen.getByRole('button', { name: 'Add Antigravity CLI account' }),
+    )
+    const reopenedPanel = screen.getByRole('dialog', {
+      name: 'Add Antigravity CLI account',
+    })
 
     await user.type(
-      within(panel).getByRole('textbox', { name: 'Nickname' }),
+      within(reopenedPanel).getByRole('textbox', { name: 'Nickname' }),
       'work',
     )
     await user.click(
-      within(panel).getByRole('button', { name: 'Sign in to Antigravity CLI' }),
+      within(reopenedPanel).getByRole('button', {
+        name: 'Sign in to Antigravity CLI',
+      }),
     )
 
     expect(loginStart).toHaveBeenCalledWith(
@@ -1630,17 +1642,110 @@ describe('Accounts page', () => {
       const nickname = await mountAccountsNicknameField()
       vi.useFakeTimers()
       await submitOAuthSignIn(nickname, displayName)
-      fireEvent.click(
-        screen.getByRole('button', { name: `Open ${displayName} sign-in` }),
-      )
-      await flushReactUpdates()
-      expect(screen.getByRole('alert')).toHaveTextContent('Use Check status')
+      expect(callsOf('login_open_authorization')).toHaveLength(1)
+      const dialog = screen.getByRole('dialog', {
+        name: `Add ${displayName} account`,
+      })
+      const alert = within(dialog).getByRole('alert')
+      expect(alert).toHaveTextContent('Use Check status')
+      expect(alert).toHaveClass('notice-danger')
       expect(document.body.innerHTML).not.toContain('FAKE-private-error')
       expect(
         screen.queryByRole('button', { name: `Open ${displayName} sign-in` }),
       ).not.toBeInTheDocument()
+      expect(
+        within(dialog).getByRole('button', { name: 'Check status' }),
+      ).toBeVisible()
       await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS * 2)
       expect(callsOf('login_status')).toHaveLength(0)
+    })
+
+    it('auto-opens browser once when login_start returns authorization and allows manual re-open', async () => {
+      const authorization = {
+        authorizationUrl: 'https://official.invalid/FAKE-auto-start',
+      }
+      const open = vi.fn(async () => undefined)
+      stubInvoke({
+        providers: [launchProviderDescriptor(providerId, displayName)],
+        listings: [listing(providerId)],
+        loginStart: async () =>
+          boundStatus('waiting-for-user', { authorization }),
+        loginStatus: async () =>
+          boundStatus('waiting-for-user', { authorization }),
+        loginOpenAuthorization: open,
+      })
+      const nickname = await mountAccountsNicknameField()
+      vi.useFakeTimers()
+      await submitOAuthSignIn(nickname, displayName)
+
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(open).toHaveBeenCalledWith({
+        handle: 'login-handle-1',
+        binding: loginBinding({ providerId }),
+      })
+
+      const dialog = screen.getByRole('dialog', {
+        name: `Add ${displayName} account`,
+      })
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        new RegExp(`Opened ${displayName} sign-in in your browser`, 'i'),
+      )
+
+      // Repeated polls returning the same authorization must not auto-open again.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS * 2)
+      expect(open).toHaveBeenCalledTimes(1)
+
+      // Manual re-open button inside the modal still works.
+      fireEvent.click(
+        within(dialog).getByRole('button', {
+          name: `Open ${displayName} sign-in`,
+        }),
+      )
+      await flushReactUpdates()
+      expect(open).toHaveBeenCalledTimes(2)
+    })
+
+    it('auto-opens browser once when authorization arrives on a subsequent login_status poll', async () => {
+      const authorization = {
+        authorizationUrl: 'https://official.invalid/FAKE-auto-poll',
+      }
+      let polls = 0
+      const open = vi.fn(async () => undefined)
+      stubInvoke({
+        providers: [launchProviderDescriptor(providerId, displayName)],
+        listings: [listing(providerId)],
+        loginStart: async () => boundStatus('waiting-for-user'),
+        loginStatus: async () => {
+          polls += 1
+          return boundStatus('waiting-for-user', { authorization })
+        },
+        loginOpenAuthorization: open,
+      })
+      const nickname = await mountAccountsNicknameField()
+      vi.useFakeTimers()
+      await submitOAuthSignIn(nickname, displayName)
+      expect(open).not.toHaveBeenCalled()
+
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(polls).toBe(1)
+      expect(open).toHaveBeenCalledTimes(1)
+
+      // Subsequent poll must not auto-open a second time.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(polls).toBe(2)
+      expect(open).toHaveBeenCalledTimes(1)
+
+      // Manual re-open button inside the modal still works.
+      const dialog = screen.getByRole('dialog', {
+        name: `Add ${displayName} account`,
+      })
+      fireEvent.click(
+        within(dialog).getByRole('button', {
+          name: `Open ${displayName} sign-in`,
+        }),
+      )
+      await flushReactUpdates()
+      expect(open).toHaveBeenCalledTimes(2)
     })
 
     it('ignores stale status responses for a different binding', async () => {
@@ -1789,6 +1894,74 @@ describe('Accounts page', () => {
     )
     expect(add).toHaveBeenCalledWith('vibe-cli', 'work', 'api-key')
     expect(callsOf('login_start')).toHaveLength(0)
+  })
+
+  it('shows live OAuth error inside the open Add modal and auto-closes modal on ready', async () => {
+    let statusCalls = 0
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [listing('claude-code')],
+      loginStart: async () =>
+        loginStatusFixture('waiting-for-user', {
+          binding: loginBinding({
+            providerId: 'claude-code',
+            accountId: 'work',
+          }),
+        }),
+      loginStatus: async () => {
+        statusCalls += 1
+        return loginStatusFixture(
+          statusCalls === 1 ? 'failed' : 'ready',
+          statusCalls === 1
+            ? {
+                binding: loginBinding({
+                  providerId: 'claude-code',
+                  accountId: 'work',
+                }),
+                failureReason: 'OAuth callback timed out.',
+              }
+            : {
+                binding: loginBinding({
+                  providerId: 'claude-code',
+                  accountId: 'work',
+                }),
+              },
+        )
+      },
+    })
+    const nickname = await mountAccountsNicknameField()
+    vi.useFakeTimers()
+    try {
+      await submitOAuthSignIn(nickname, 'Claude Code')
+      const dialog = screen.getByRole('dialog', {
+        name: 'Add Claude Code account',
+      })
+      expect(within(dialog).getByRole('status')).toHaveTextContent(
+        /Signing in to Claude Code as work/i,
+      )
+      expect(
+        within(dialog).getByRole('button', { name: 'Cancel sign-in' }),
+      ).toBeVisible()
+
+      // First poll fails -> modal stays open with red danger alert inside the modal.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      const alert = within(dialog).getByRole('alert')
+      expect(alert).toHaveTextContent(/OAuth callback timed out/i)
+      expect(alert).toHaveClass('notice-danger')
+
+      // Retry sign-in -> next poll succeeds -> modal auto-closes and success notice is visible.
+      await submitOAuthSignIn(
+        within(dialog).getByRole('textbox', { name: 'Nickname' }),
+        'Claude Code',
+      )
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /Added work to Claude Code/i,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('forwards the displayed accountIncarnation when confirming deletion', async () => {

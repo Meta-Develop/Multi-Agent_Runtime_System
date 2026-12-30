@@ -1396,3 +1396,316 @@ async fn authority_login_port_carries_cursor_caller_mode_without_starting_a_prov
         StoredAccountState::Pending
     );
 }
+
+#[test]
+fn claude_code_authorization_url_accepts_opaque_and_pkce_and_rejects_hostile() {
+    let opaque_claude =
+        "https://claude.ai/oauth/authorize?z-JX4IQO4dqCQi_t3SH9574TEjXEkw0J_uAL0eD-rUy-o";
+    let opaque_console =
+        "https://console.anthropic.com/oauth/authorize?z-JX4IQO4dqCQi_t3SH9574TEjXEkw0J_uAL0eD-rUy-o";
+    assert_eq!(
+        vendor_authorization_url("claude-code", &format!("  {opaque_claude}  ")),
+        Some(opaque_claude.to_string())
+    );
+    assert_eq!(
+        vendor_authorization_url("claude-code", opaque_console),
+        Some(opaque_console.to_string())
+    );
+
+    let mut pkce = reqwest::Url::parse("https://claude.ai/oauth/authorize").expect("pkce url");
+    pkce.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", "claude-cli-fixture"),
+        ("redirect_uri", "http://localhost:54321/callback"),
+        ("state", "fixture-state"),
+        ("code_challenge_method", "S256"),
+        (
+            "code_challenge",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    ]);
+    let pkce_str = pkce.to_string();
+    assert_eq!(
+        vendor_authorization_url("claude-code", &pkce_str),
+        Some(pkce_str.clone())
+    );
+    let console_pkce = pkce_str.replace("claude.ai", "console.anthropic.com");
+    assert_eq!(
+        vendor_authorization_url("claude-code", &console_pkce),
+        Some(console_pkce)
+    );
+
+    for rejected in [
+        opaque_claude.replace("https://", "http://"),
+        opaque_claude.replace("claude.ai", "evil.example"),
+        opaque_claude.replace("claude.ai", "claude.ai.evil.example"),
+        opaque_claude.replace("claude.ai", "user@claude.ai"),
+        opaque_claude.replace("claude.ai", "claude.ai:444"),
+        opaque_claude.replace("/oauth/authorize", "/oauth/callback"),
+        format!("{opaque_claude}#fragment"),
+        format!("{opaque_claude}\x1b[0m"),
+        "https://claude.ai/oauth/authorize?short".to_string(),
+        format!("https://claude.ai/oauth/authorize?{}", "a".repeat(257)),
+        "https://claude.ai/oauth/authorize?bad$chars_1234567890".to_string(),
+        "https://claude.ai/oauth/authorize".to_string(),
+        format!("{pkce_str}&code=FAKE-auth-code"),
+        format!("{pkce_str}&access_token=FAKE-token"),
+        pkce_str.replace("S256", "plain"),
+        pkce_str.replace("%2Fcallback", "%2Fother"),
+        pkce_str.replace("localhost%3A54321", "example.invalid%3A54321"),
+    ] {
+        assert!(
+            vendor_authorization_url("claude-code", &rejected).is_none(),
+            "should reject: {rejected}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_authorization_url_accepts_google_oauth_and_rejects_hostile() {
+    let mut url = reqwest::Url::parse("https://accounts.google.com/o/oauth2/auth").expect("url");
+    url.query_pairs_mut().extend_pairs([
+        ("access_type", "offline"),
+        ("client_id", "fixture-agy-client.apps.googleusercontent.com"),
+        (
+            "code_challenge",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        ("code_challenge_method", "S256"),
+        ("prompt", "consent"),
+        ("redirect_uri", "http://localhost:53827/auth/callback"),
+        ("response_type", "code"),
+        ("scope", "https://www.googleapis.com/auth/flexible-api"),
+        ("state", "fixture-agy-state"),
+    ]);
+    let valid = url.to_string();
+    assert_eq!(
+        vendor_authorization_url("antigravity-cli", &format!("  {valid}  ")),
+        Some(valid.clone())
+    );
+    for rejected in [
+        valid.replace("https://", "http://"),
+        valid.replace("accounts.google.com", "accounts.google.com.evil.example"),
+        valid.replace("/o/oauth2/auth", "/o/oauth2/v2/auth"),
+        valid.replace("%2Fauth%2Fcallback", "%2Foauth2callback"),
+        format!("{valid}#fragment"),
+        format!("{valid}&code=FAKE-code"),
+        format!("{valid}&refresh_token=FAKE-refresh"),
+    ] {
+        assert!(
+            vendor_authorization_url("antigravity-cli", &rejected).is_none(),
+            "should reject: {rejected}"
+        );
+    }
+    assert!(vendor_authorization_url("gemini-cli", &valid).is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_and_antigravity_handoff_capture_stdout_and_reap_on_cancel() {
+    let cases = [
+        (
+            "claude-code",
+            "https://claude.ai/oauth/authorize?z-JX4IQO4dqCQi_t3SH9574TEjXEkw0J_uAL0eD-rUy-o"
+                .to_string(),
+        ),
+        (
+            "antigravity-cli",
+            format!(
+                "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fixture&code_challenge={}&code_challenge_method=S256&prompt=consent&redirect_uri=http%3A%2F%2Flocalhost%3A53827%2Fauth%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=fixture-state",
+                "C".repeat(43)
+            ),
+        ),
+    ];
+    for (provider, url) in cases {
+        let (published_tx, mut published_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handoff = LoginUrlHandoff::new(move |authorization| {
+            published_tx
+                .send(authorization.map(|value| value.public.authorization_url))
+                .is_ok()
+        });
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "test \"$BROWSER\" = /bin/true || exit 7; printf 'Opening browser...\\n  %s\\n' \"$1\"; exec sleep 30",
+            "owned-stdout-login-fixture",
+            &url,
+        ]);
+        let task = tokio::spawn(run_vendor_oauth_handoff(
+            command, provider, cancel_rx, handoff,
+        ));
+        let published = tokio::time::timeout(Duration::from_secs(2), published_rx.recv())
+            .await
+            .expect("bounded stdout publication")
+            .expect("publication");
+        assert_eq!(published, Some(url));
+        cancel_tx.send(true).expect("cancel");
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("bounded reap")
+            .expect("task");
+        assert!(matches!(result, Err(OAuthLoginRunError::Cancelled)));
+        assert_eq!(published_rx.recv().await, Some(None));
+    }
+}
+
+#[test]
+fn claude_caller_managed_honors_login_runner_and_refuses_injected_home_without_runner() {
+    let (_dir, adapter, registry) = claude_oauth_adapter(write_claude_oauth_fixture);
+    let (runtime, login_service) = service(&registry);
+    let started = login_service
+        .start_pending_oauth_with_browser_mode(
+            claude_start_request("work", "claude-cm-runner"),
+            &adapter,
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("start caller-managed with login_runner");
+    wait_for_state(&runtime, &login_service, &started, LoginState::Ready);
+    let row = registry.account(CLAUDE_PROVIDER_ID, "work").expect("row");
+    assert_eq!(row.state, StoredAccountState::Complete);
+
+    // Without a login_runner, an injected home refuses spawning real `claude`.
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let home2 = dir2.path().join("home");
+    let data2 = dir2.path().join("data");
+    std::fs::create_dir_all(home2.join(".claude")).expect("mkdir");
+    let hermetic = ClaudeCodeAdapter::with_home(&home2).with_data_dir(&data2);
+    let registry2 = StoredAccountRegistry::new(paths::stored_accounts_path(&data2));
+    let (runtime2, login_service2) = service(&registry2);
+    let started2 = login_service2
+        .start_pending_oauth_with_browser_mode(
+            claude_start_request("hermetic", "claude-cm-refuse"),
+            &hermetic,
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("start");
+    wait_for_state(&runtime2, &login_service2, &started2, LoginState::Failed);
+}
+
+#[test]
+fn antigravity_and_vibe_login_lifecycle_complete_through_service_and_port() {
+    use crate::account_authority::{GeminiLoginPort, LoginPort};
+    use crate::providers::antigravity_cli::AntigravityCliAdapter;
+    use crate::providers::vibe_cli::VibeCliAdapter;
+
+    fn write_antigravity_token(home: &Path) -> std::io::Result<i32> {
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir)?;
+        let token = dir.join("antigravity-oauth-token-unified");
+        std::fs::write(&token, b"{\"access_token\":\"fixture\"}")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(0)
+    }
+
+    fn write_vibe_tokens(home: &Path) -> std::io::Result<i32> {
+        let token = home.join("oidc_tokens.json");
+        std::fs::write(&token, b"{\"access_token\":\"fixture\"}")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(0)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon");
+    let home = root.join("home");
+    let data = root.join("data");
+    std::fs::create_dir_all(&home).expect("home");
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+    let runtime = Runtime::new().expect("runtime");
+    let login_service = LoginService::new(
+        StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
+        runtime.handle().clone(),
+    );
+
+    let agy = AntigravityCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_login_runner(write_antigravity_token);
+    let vibe = VibeCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_login_runner(write_vibe_tokens);
+
+    let port = GeminiLoginPort::new(
+        login_service,
+        GeminiCliAdapter::default(),
+        ClaudeCodeAdapter::default(),
+    )
+    .with_antigravity_adapter(agy)
+    .with_vibe_adapter(vibe);
+
+    // Antigravity CLI via CallerManaged (with login_runner override).
+    let agy_started = port
+        .start_with_browser_mode(
+            LoginStartRequest {
+                provider_id: "antigravity-cli".into(),
+                account_id: "agy-work".into(),
+                label: "Antigravity Work".into(),
+                auth_kind: AuthKind::OAuth,
+                idempotency_key: "agy-port-ready".into(),
+            },
+            LoginBrowserMode::CallerManaged,
+        )
+        .expect("antigravity start");
+    for _ in 0..200 {
+        let current = port
+            .status(&agy_started.handle, &agy_started.binding)
+            .expect("status");
+        if current.state == LoginState::Ready {
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    }
+    assert_eq!(
+        port.status(&agy_started.handle, &agy_started.binding)
+            .expect("final agy status")
+            .state,
+        LoginState::Ready
+    );
+    assert_eq!(
+        registry
+            .account("antigravity-cli", "agy-work")
+            .expect("agy row")
+            .state,
+        StoredAccountState::Complete
+    );
+
+    // Vibe CLI via Automatic mode.
+    let vibe_started = port
+        .start(LoginStartRequest {
+            provider_id: "vibe-cli".into(),
+            account_id: "vibe-work".into(),
+            label: "Vibe Work".into(),
+            auth_kind: AuthKind::OAuth,
+            idempotency_key: "vibe-port-ready".into(),
+        })
+        .expect("vibe start");
+    for _ in 0..200 {
+        let current = port
+            .status(&vibe_started.handle, &vibe_started.binding)
+            .expect("status");
+        if current.state == LoginState::Ready {
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    }
+    assert_eq!(
+        port.status(&vibe_started.handle, &vibe_started.binding)
+            .expect("final vibe status")
+            .state,
+        LoginState::Ready
+    );
+    assert_eq!(
+        registry
+            .account("vibe-cli", "vibe-work")
+            .expect("vibe row")
+            .state,
+        StoredAccountState::Complete
+    );
+}
