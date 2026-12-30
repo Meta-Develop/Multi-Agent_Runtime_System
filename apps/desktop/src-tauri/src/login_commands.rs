@@ -66,6 +66,7 @@ fn login_start_request(
     label: String,
     auth_kind: AuthKind,
     idempotency_key: String,
+    device_auth: bool,
 ) -> LoginStartRequest {
     LoginStartRequest {
         provider_id,
@@ -73,6 +74,7 @@ fn login_start_request(
         label,
         auth_kind,
         idempotency_key,
+        device_auth,
     }
 }
 
@@ -92,9 +94,17 @@ pub(crate) async fn login_start(
     label: String,
     auth_kind: AuthKind,
     idempotency_key: String,
+    device_auth: Option<bool>,
 ) -> Result<LoginIpcStatus> {
     validate_ipc_login_start(&provider_id, auth_kind)?;
-    let request = login_start_request(provider_id, account_id, label, auth_kind, idempotency_key);
+    let request = login_start_request(
+        provider_id,
+        account_id,
+        label,
+        auth_kind,
+        idempotency_key,
+        device_auth.unwrap_or(false),
+    );
     let service = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || service.start(request))
         .await
@@ -409,6 +419,7 @@ mod tests {
                     label: "work".to_string(),
                     auth_kind: AuthKind::OAuth,
                     idempotency_key: "ipc-binding-test".to_string(),
+                    device_auth: false,
                 })
                 .expect("start");
             let wrong_binding = LoginAccountBinding {
@@ -499,6 +510,7 @@ mod tests {
             label: "Work".into(),
             auth_kind: AuthKind::OAuth,
             idempotency_key: "cursor-owner-action".into(),
+            device_auth: false,
         };
         let view = managed
             .start(request.clone())
@@ -595,11 +607,7 @@ mod tests {
             account_id: "work".to_string(),
             account_incarnation: "a".repeat(32),
         };
-        let codex_url = format!(
-            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=FAKE-client&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=FAKE-state&code_challenge_method=S256&code_challenge={}",
-            "A".repeat(43),
-        );
-        let codex_with_user_code = LoginIpcStatus {
+        let codex_device = LoginIpcStatus {
             status: LoginStatus {
                 handle: handle.clone(),
                 binding: codex_binding.clone(),
@@ -607,19 +615,75 @@ mod tests {
                 failure_reason: None,
             },
             authorization: Some(LoginAuthorization {
-                authorization_url: codex_url,
+                authorization_url: "https://auth.openai.com/codex/device".to_string(),
+                user_code: Some("VN73-N2PIQ".to_string()),
+                expires_at_unix_ms: None,
+            }),
+        };
+        let sanitized_codex = sanitize_login_ipc_status(codex_device.clone());
+        assert_eq!(
+            sanitized_codex
+                .authorization
+                .as_ref()
+                .and_then(|auth| auth.user_code.as_deref()),
+            Some("VN73-N2PIQ")
+        );
+        assert_eq!(
+            current_authorization_url(&sanitized_codex, &handle, &codex_binding)
+                .expect("valid codex device authorization"),
+            "https://auth.openai.com/codex/device"
+        );
+        for bad_code in [
+            "gho_secret_token",
+            "ABCD\n1234",
+            "",
+            "AB",
+            oversized.as_str(),
+        ] {
+            let mut malformed = codex_device.clone();
+            malformed.authorization.as_mut().unwrap().user_code = Some(bad_code.to_string());
+            assert!(
+                sanitize_login_ipc_status(malformed.clone())
+                    .authorization
+                    .is_none(),
+                "malformed codex userCode {bad_code:?} must be stripped before webview"
+            );
+            assert!(
+                current_authorization_url(&malformed, &handle, &codex_binding).is_err(),
+                "malformed codex userCode {bad_code:?} must be rejected"
+            );
+        }
+
+        let claude_binding = LoginAccountBinding {
+            provider_id: "claude-code".to_string(),
+            account_id: "work".to_string(),
+            account_incarnation: "a".repeat(32),
+        };
+        let claude_url = format!(
+            "https://claude.com/cai/oauth/authorize?code=true&response_type=code&client_id=FAKE-client&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback&state=FAKE-state&code_challenge_method=S256&code_challenge={}",
+            "A".repeat(43),
+        );
+        let claude_with_user_code = LoginIpcStatus {
+            status: LoginStatus {
+                handle: handle.clone(),
+                binding: claude_binding.clone(),
+                state: LoginState::WaitingForUser,
+                failure_reason: None,
+            },
+            authorization: Some(LoginAuthorization {
+                authorization_url: claude_url,
                 user_code: Some("ABCD-1234".to_string()),
                 expires_at_unix_ms: None,
             }),
         };
         assert!(
-            sanitize_login_ipc_status(codex_with_user_code.clone())
+            sanitize_login_ipc_status(claude_with_user_code.clone())
                 .authorization
                 .is_none(),
             "non-device provider must never forward userCode to webview"
         );
         assert!(
-            current_authorization_url(&codex_with_user_code, &handle, &codex_binding).is_err(),
+            current_authorization_url(&claude_with_user_code, &handle, &claude_binding).is_err(),
             "non-device provider with userCode must be rejected"
         );
     }

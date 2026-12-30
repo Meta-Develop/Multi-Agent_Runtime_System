@@ -13,6 +13,7 @@ import {
 } from '@/lib/onboarding'
 import type { AuthKind, ProviderDescriptor } from '@/types'
 
+const CODEX_PROVIDER_ID = 'codex-cli'
 const COPILOT_PROVIDER_ID = 'github-copilot'
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_ID_MAX_LENGTH = 128
@@ -40,7 +41,11 @@ export default function AddAccountForm({
 }: {
   provider: ProviderDescriptor
   disabled: boolean
-  onAdd: (accountId: string, authKind?: AuthKind) => Promise<boolean>
+  onAdd: (
+    accountId: string,
+    authKind?: AuthKind,
+    options?: { deviceAuth?: boolean },
+  ) => Promise<boolean>
 }) {
   const id = useId()
   const nameId = `${id}-name`
@@ -57,14 +62,17 @@ export default function AddAccountForm({
   const cliLoginCommand =
     providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null
 
-  async function add(authKind?: AuthKind) {
+  async function add(authKind?: AuthKind, options?: { deviceAuth?: boolean }) {
     const accountId = name.trim()
     const problem = accountIdProblem(accountId, provider.id)
     if (problem !== null) {
       setValidation(problem)
       return
     }
-    const added = await onAdd(accountId, authKind)
+    const added =
+      options === undefined
+        ? await onAdd(accountId, authKind)
+        : await onAdd(accountId, authKind, options)
     if (added) {
       setName('')
       setValidation(null)
@@ -129,12 +137,34 @@ export default function AddAccountForm({
           </li>
         ))}
         <li>
-          <Button type="submit" disabled={disabled} variant="primary">
-            {flow.submitLabel}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="submit" disabled={disabled} variant="primary">
+              {flow.submitLabel}
+            </Button>
+            {provider.id === CODEX_PROVIDER_ID && (
+              <Button
+                type="button"
+                disabled={disabled}
+                variant="secondary"
+                onClick={() => {
+                  void add('oauth', { deviceAuth: true })
+                }}
+              >
+                Sign in with device code
+              </Button>
+            )}
+          </div>
           <p id={explanationId} className="mt-1.5 text-ink-muted">
             {flow.submitHint}
           </p>
+          {provider.id === CODEX_PROVIDER_ID && (
+            <p className="mt-1.5 text-ink-muted">
+              Can&apos;t complete browser callback? Sign in with a one-time
+              device code at{' '}
+              <code className="font-mono">auth.openai.com/codex/device</code>{' '}
+              instead.
+            </p>
+          )}
         </li>
       </ol>
       {apiKeyEnv !== null && (

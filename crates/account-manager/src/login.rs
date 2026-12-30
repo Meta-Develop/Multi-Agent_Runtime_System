@@ -50,6 +50,25 @@ pub(crate) trait PendingOAuthLogin: ProviderAdapter + Send + Sync + 'static {
         cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send;
+    fn run_pending_oauth_login_with_device_auth(
+        &self,
+        home: &Path,
+        account: &StoredAccountMetadata,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+        device_auth: bool,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        async move {
+            if device_auth {
+                return Err(OAuthLoginRunError::Failed(Error::NotImplemented(
+                    "device auth login",
+                )));
+            }
+            self.run_pending_oauth_login(home, account, plan, cancel, handoff)
+                .await
+        }
+    }
     fn has_oauth_material(&self, home: &Path, account: &StoredAccountMetadata) -> bool {
         oauth_material_present(&account.provider_id, home)
     }
@@ -122,6 +141,25 @@ impl PendingOAuthLogin for CodexCliAdapter {
         handoff: Option<LoginUrlHandoff>,
     ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
         CodexCliAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
+    }
+
+    fn run_pending_oauth_login_with_device_auth(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+        device_auth: bool,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        CodexCliAdapter::run_pending_oauth_login_with_device_auth(
+            self,
+            home,
+            plan,
+            cancel,
+            handoff,
+            device_auth,
+        )
     }
 }
 
@@ -391,16 +429,47 @@ pub fn valid_device_user_code(code: &str) -> bool {
 /// Validate that a public login authorization's optional `user_code` is
 /// permitted and well-formed for `provider_id`.
 ///
-/// Only `github-copilot` uses device-flow user codes; any `user_code` on
-/// another provider or any malformed code fails closed.
+/// Only `github-copilot` and `codex-cli` (device-code fallback) use
+/// device-flow user codes; any `user_code` on another provider or any
+/// malformed code fails closed.
 pub fn valid_login_authorization_user_code(
     provider_id: &str,
     authorization: &LoginAuthorization,
 ) -> bool {
     match authorization.user_code.as_deref() {
         None => true,
-        Some(code) => provider_id == "github-copilot" && valid_device_user_code(code),
+        Some(code) => {
+            matches!(provider_id, "github-copilot" | "codex-cli") && valid_device_user_code(code)
+        }
     }
+}
+
+/// Extract a standalone uppercase hyphenated Codex device user code (e.g.
+/// `VN73-N2PIQ`) from a single output line.
+///
+/// Matches strictly `^[A-Z0-9]{2,16}(-[A-Z0-9]{2,16})+$` after trimming
+/// surrounding whitespace and verifies [`valid_device_user_code`].
+#[cfg(any(unix, test))]
+pub(crate) fn extract_codex_device_user_code(line: &str) -> Option<String> {
+    let text = line.trim();
+    if !valid_device_user_code(text) {
+        return None;
+    }
+    let mut segment_count = 0_usize;
+    for segment in text.split('-') {
+        if !(2..=16).contains(&segment.len())
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return None;
+        }
+        segment_count += 1;
+    }
+    if segment_count < 2 {
+        return None;
+    }
+    Some(text.to_string())
 }
 
 /// Sanitize a [`LoginAuthorization`] for `provider_id`, failing closed
@@ -461,6 +530,11 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     }
     if provider == "github-copilot" {
         return github_copilot_authorization_url(line);
+    }
+    if provider == "codex-cli" {
+        if let Some(device_url) = codex_device_authorization_url(line) {
+            return Some(device_url);
+        }
     }
     let (host, path, callback_path) = match provider {
         "codex-cli" => ("auth.openai.com", "/oauth/authorize", "/auth/callback"),
@@ -582,6 +656,26 @@ fn github_copilot_authorization_url(line: &str) -> Option<String> {
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
         || url.path() != "/login/device"
+        || url.port().is_some_and(|port| port != 443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn codex_device_authorization_url(line: &str) -> Option<String> {
+    let text = line.trim();
+    if text.len() > 8192 || text.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("auth.openai.com")
+        || url.path() != "/codex/device"
         || url.port().is_some_and(|port| port != 443)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -778,14 +872,34 @@ impl Drop for MacosOpenSuppressionGuard {
 /// Unix is the supported managed authority route. No raw output is logged,
 /// returned, or retained beyond bounded, zeroized in-memory line buffers.
 pub(crate) async fn run_vendor_oauth_handoff(
+    command: std::process::Command,
+    provider: &'static str,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    handoff: LoginUrlHandoff,
+) -> std::result::Result<(), OAuthLoginRunError> {
+    run_vendor_oauth_handoff_inner(command, provider, false, cancel, handoff).await
+}
+
+/// Device-code authorization variant of [`run_vendor_oauth_handoff`].
+pub(crate) async fn run_vendor_oauth_device_handoff(
+    command: std::process::Command,
+    provider: &'static str,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    handoff: LoginUrlHandoff,
+) -> std::result::Result<(), OAuthLoginRunError> {
+    run_vendor_oauth_handoff_inner(command, provider, true, cancel, handoff).await
+}
+
+async fn run_vendor_oauth_handoff_inner(
     mut command: std::process::Command,
     provider: &'static str,
+    device_auth: bool,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     handoff: LoginUrlHandoff,
 ) -> std::result::Result<(), OAuthLoginRunError> {
     #[cfg(not(unix))]
     {
-        let _ = (&mut command, provider, &mut cancel, handoff);
+        let _ = (&mut command, provider, device_auth, &mut cancel, handoff);
         Err(OAuthLoginRunError::Failed(Error::NotImplemented(
             "native authorization handoff on this platform",
         )))
@@ -813,11 +927,13 @@ pub(crate) async fn run_vendor_oauth_handoff(
         if *cancel.borrow() {
             return Err(OAuthLoginRunError::Cancelled);
         }
-        let captures_stdout = matches!(provider, "cursor" | "claude-code" | "antigravity-cli");
+        let is_codex_device_auth = provider == "codex-cli" && device_auth;
+        let captures_stdout = matches!(provider, "cursor" | "claude-code" | "antigravity-cli")
+            || is_codex_device_auth;
         command
             .stdin(Stdio::null())
-            // Cursor, Claude Code, and Antigravity CLI print their
-            // authorization URL to stdout. Keep the other native flows'
+            // Cursor, Claude Code, Antigravity CLI, and Codex device auth print
+            // their authorization details to stdout. Keep the other native flows'
             // existing stdout-discard behavior unchanged.
             .stdout(if captures_stdout {
                 Stdio::piped()
@@ -889,6 +1005,9 @@ pub(crate) async fn run_vendor_oauth_handoff(
             .and_then(|now| u64::try_from((now + LOGIN_DEADLINE).as_millis()).ok());
         let mut bytes = Zeroizing::new([0_u8; 4096]);
         let mut published = false;
+        let mut pending_device_url: Option<String> = None;
+        let mut pending_device_code: Option<String> = None;
+        let mut saw_device_prompt = false;
         let mut total = 0_usize;
         loop {
             if *cancel.borrow() {
@@ -914,21 +1033,63 @@ pub(crate) async fn run_vendor_oauth_handoff(
                     for byte in &bytes[..count] {
                         if *byte == b'\n' {
                             if !output.overflow && !published {
-                                if let Some(url) = std::str::from_utf8(&output.line)
-                                    .ok()
-                                    .and_then(|text| vendor_authorization_url(provider, text))
-                                {
-                                    if !handoff.publish(ActiveLoginAuthorization {
-                                        public: LoginAuthorization {
-                                            authorization_url: url,
-                                            user_code: None,
-                                            expires_at_unix_ms,
-                                        },
-                                        valid_until: deadline,
-                                    }) {
-                                        return Err(OAuthLoginRunError::Cancelled);
+                                if let Ok(text) = std::str::from_utf8(&output.line) {
+                                    if is_codex_device_auth {
+                                        if pending_device_url.is_none() {
+                                            if let Some(url) = vendor_authorization_url(
+                                                provider, text,
+                                            )
+                                            .filter(|url| {
+                                                url == "https://auth.openai.com/codex/device"
+                                            }) {
+                                                pending_device_url = Some(url);
+                                                saw_device_prompt = true;
+                                            }
+                                        }
+                                        if !saw_device_prompt
+                                            && text.to_ascii_lowercase().contains("one-time code")
+                                        {
+                                            saw_device_prompt = true;
+                                        }
+                                        if saw_device_prompt && pending_device_code.is_none() {
+                                            if let Some(code) = extract_codex_device_user_code(text)
+                                            {
+                                                pending_device_code = Some(code);
+                                            }
+                                        }
+                                        if let (Some(url), Some(code)) = (
+                                            pending_device_url.as_ref(),
+                                            pending_device_code.as_ref(),
+                                        ) {
+                                            if !handoff.publish(ActiveLoginAuthorization {
+                                                public: LoginAuthorization {
+                                                    authorization_url: url.clone(),
+                                                    user_code: Some(code.clone()),
+                                                    expires_at_unix_ms,
+                                                },
+                                                valid_until: deadline,
+                                            }) {
+                                                return Err(OAuthLoginRunError::Cancelled);
+                                            }
+                                            published = true;
+                                            pending_device_url = None;
+                                            pending_device_code = None;
+                                        }
+                                    } else if let Some(url) =
+                                        vendor_authorization_url(provider, text)
+                                    {
+                                        if !handoff.publish(ActiveLoginAuthorization {
+                                            public: LoginAuthorization {
+                                                authorization_url: url,
+                                                user_code: None,
+                                                expires_at_unix_ms,
+                                            },
+                                            valid_until: deadline,
+                                        }) {
+                                            return Err(OAuthLoginRunError::Cancelled);
+                                        }
+                                        published = true;
                                     }
-                                    published = true;
                                 }
                             }
                             output.line.zeroize();
@@ -969,13 +1130,16 @@ pub(crate) async fn run_vendor_oauth_handoff(
 }
 
 /// Input for starting a managed-account login.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LoginStartRequest {
     pub provider_id: String,
     pub account_id: String,
     pub label: String,
     pub auth_kind: AuthKind,
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_auth: bool,
 }
 
 /// Caller-owned login lifecycle service. On drop, active operations receive a
@@ -1007,6 +1171,7 @@ struct RequestFingerprint {
     label: String,
     auth_kind: AuthKind,
     browser_mode: LoginBrowserMode,
+    device_auth: bool,
 }
 
 struct LoginOperation {
@@ -1016,6 +1181,7 @@ struct LoginOperation {
     state: Mutex<OperationState>,
     started_at: Instant,
     browser_mode: LoginBrowserMode,
+    device_auth: bool,
 }
 
 struct OperationState {
@@ -1088,6 +1254,9 @@ impl LoginService {
         browser_mode: LoginBrowserMode,
     ) -> Result<LoginStatus> {
         validate_start_request(&request)?;
+        if request.device_auth && request.provider_id != "codex-cli" {
+            return Err(Error::NotImplemented("device auth login"));
+        }
         if browser_mode == LoginBrowserMode::CallerManaged
             && !matches!(
                 request.provider_id.as_str(),
@@ -1105,7 +1274,9 @@ impl LoginService {
         if request.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(request.provider_id));
         }
-        if request.provider_id == "github-copilot" && browser_mode == LoginBrowserMode::Automatic {
+        if (request.provider_id == "github-copilot" || request.device_auth)
+            && browser_mode == LoginBrowserMode::Automatic
+        {
             return Err(Error::NotImplemented(
                 "automatic browser login for device flow",
             ));
@@ -1223,6 +1394,7 @@ impl LoginService {
             }),
             started_at: Instant::now(),
             browser_mode,
+            device_auth: request.device_auth,
         });
 
         {
@@ -1504,7 +1676,14 @@ async fn run_pending_oauth_task<A: PendingOAuthLogin>(
     let handoff = (operation.browser_mode == LoginBrowserMode::CallerManaged)
         .then(|| operation.url_handoff());
     let oauth = adapter
-        .run_pending_oauth_login(&home, &account, oauth_plan, cancel_rx, handoff)
+        .run_pending_oauth_login_with_device_auth(
+            &home,
+            &account,
+            oauth_plan,
+            cancel_rx,
+            handoff,
+            operation.device_auth,
+        )
         .await;
     match oauth {
         Ok(()) => {
@@ -1599,6 +1778,7 @@ impl RequestFingerprint {
             label: request.label.clone(),
             auth_kind: request.auth_kind,
             browser_mode,
+            device_auth: request.device_auth,
         }
     }
 }

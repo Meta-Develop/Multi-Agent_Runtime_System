@@ -1823,3 +1823,70 @@ fn observe_per_account_form_is_closed_and_fail_closed() {
     let denied = dispatch_json(&ctx, &cross.to_string());
     assert_eq!(denied["error"]["code"], "access-denied");
 }
+
+#[test]
+fn login_start_protocol_parses_device_auth_and_rejects_non_boolean() {
+    let (_dir, registry) = isolated_registry();
+    let handoff = Arc::new(HandoffLogin {
+        login: FakeLogin::new(),
+        live: AtomicBool::new(false),
+    });
+    let ctx = AuthorityContext::new(registry)
+        .without_registry_fallback()
+        .with_login(handoff.clone());
+
+    let device_start = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "codex-device-start",
+        "operation": "login.start",
+        "providerId": "codex-cli",
+        "accountId": "work",
+        "label": "Work",
+        "authKind": "oauth",
+        "idempotencyKey": "codex-device-key",
+        "browserMode": "caller-managed",
+        "deviceAuth": true
+    });
+    decode_request(device_start.to_string().as_bytes()).expect("decode deviceAuth");
+    let response = dispatch_json(&ctx, &device_start.to_string());
+    assert!(response["error"].is_null(), "unexpected error: {response}");
+
+    // Omitting deviceAuth defaults to false.
+    let default_start = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "codex-default-start",
+        "operation": "login.start",
+        "providerId": "codex-cli",
+        "accountId": "work-default",
+        "label": "Work Default",
+        "authKind": "oauth",
+        "idempotencyKey": "codex-default-key",
+        "browserMode": "caller-managed"
+    });
+    decode_request(default_start.to_string().as_bytes()).expect("decode default deviceAuth");
+    let default_response = dispatch_json(&ctx, &default_start.to_string());
+    assert!(
+        default_response["error"].is_null(),
+        "unexpected error: {default_response}"
+    );
+
+    let starts = handoff.login.starts.lock().expect("starts");
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].device_auth);
+    assert!(!starts[1].device_auth);
+    drop(starts);
+
+    // Non-boolean deviceAuth values fail closed with InvalidRequest.
+    for invalid in [
+        serde_json::json!("true"),
+        serde_json::json!(1),
+        serde_json::json!(null),
+        serde_json::json!([]),
+    ] {
+        let mut bad = device_start.clone();
+        bad["deviceAuth"] = invalid;
+        let err = decode_request(bad.to_string().as_bytes())
+            .expect_err("non-boolean deviceAuth must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+    }
+}

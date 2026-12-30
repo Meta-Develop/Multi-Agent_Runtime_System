@@ -341,6 +341,7 @@ export function loginStart(input: {
   label: string
   authKind: AuthKind
   idempotencyKey: string
+  deviceAuth?: boolean
 }): Promise<LoginStatus> {
   return invoke<LoginStatus>('login_start', input)
 }

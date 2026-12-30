@@ -717,6 +717,7 @@ mod imp {
                 label: label.to_owned(),
                 auth_kind: AuthKind::OAuth,
                 idempotency_key,
+                device_auth: false,
             })
             .with_context(|| format!("cannot start the {provider} login"))?;
         eprintln!(

@@ -10,6 +10,13 @@ use crate::login::{
 };
 use crate::login_ipc::LoginIpcStatus;
 
+fn browser_mode_for_request(provider_id: &str, device_auth: bool) -> LoginBrowserMode {
+    if device_auth {
+        return LoginBrowserMode::CallerManaged;
+    }
+    browser_mode_for_provider(provider_id)
+}
+
 fn browser_mode_for_provider(provider_id: &str) -> LoginBrowserMode {
     #[cfg(unix)]
     if matches!(
@@ -83,7 +90,7 @@ impl ManagedLoginService {
     pub(crate) fn start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
         match &self.backend()? {
             LoginBackend::InProcess(service) => {
-                let mode = browser_mode_for_provider(&request.provider_id);
+                let mode = browser_mode_for_request(&request.provider_id, request.device_auth);
                 let status = service.start_with_browser_mode(request, mode)?;
                 in_process_status(service.as_ref(), status)
             }
@@ -202,6 +209,7 @@ mod tests {
             label: "Work".into(),
             auth_kind: AuthKind::OAuth,
             idempotency_key: "retained-key".into(),
+            device_auth: false,
         };
         assert!(service.start(request.clone()).is_err());
         assert!(service.start(request.clone()).is_err());
@@ -252,5 +260,13 @@ mod tests {
                 "automatic provider={provider}"
             );
         }
+        assert_eq!(
+            browser_mode_for_request("codex-cli", true),
+            LoginBrowserMode::CallerManaged
+        );
+        assert_eq!(
+            browser_mode_for_request("claude-code", true),
+            LoginBrowserMode::CallerManaged
+        );
     }
 }

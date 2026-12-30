@@ -690,8 +690,21 @@ impl CodexCliAdapter {
         &self,
         home: &Path,
         plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<crate::login::LoginUrlHandoff>,
+    ) -> std::result::Result<(), super::OAuthLoginRunError> {
+        self.run_pending_oauth_login_with_device_auth(home, plan, cancel, handoff, false)
+            .await
+    }
+
+    /// Run `codex login` (or `codex login --device-auth`) for a prepared managed `CODEX_HOME`.
+    pub(crate) async fn run_pending_oauth_login_with_device_auth(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
         mut cancel: tokio::sync::watch::Receiver<bool>,
         handoff: Option<crate::login::LoginUrlHandoff>,
+        device_auth: bool,
     ) -> std::result::Result<(), super::OAuthLoginRunError> {
         if *cancel.borrow() {
             return Err(super::OAuthLoginRunError::Cancelled);
@@ -701,6 +714,30 @@ impl CodexCliAdapter {
         }
         if self.test_oauth_watch_cancel_driver {
             return super::gemini_oauth::run_test_oauth_cancelled_by_watch(&mut cancel).await;
+        }
+        if device_auth {
+            let Some(handoff) = handoff else {
+                return Err(super::OAuthLoginRunError::Failed(self.config_write(
+                    "Codex device-code login requires caller-managed authorization handoff",
+                )));
+            };
+            if self.home.is_some() {
+                return Err(super::OAuthLoginRunError::Failed(self.config_write(
+                    "refusing a native authorization handoff against an injected home",
+                )));
+            }
+            let mut command = Command::new("codex");
+            command
+                .args(["login", "--device-auth"])
+                .env("CODEX_HOME", home)
+                .current_dir(home);
+            return crate::login::run_vendor_oauth_device_handoff(
+                command,
+                "codex-cli",
+                cancel,
+                handoff,
+            )
+            .await;
         }
         if let Some(handoff) = handoff {
             if self.home.is_some() {
