@@ -341,6 +341,91 @@ class MarsMacosRunTests(unittest.TestCase):
             MOD.guest_worker_settings('mars-linux', lambda *_a, **_kw: FakeResult(0, '[false, "", "", ""]'),
                                       {'MARS_WORKER_PATH_APPEND': ':'})
 
+    def test_worker_resource_limits_are_validated_and_forwarded(self):
+        probe_runner = lambda *_a, **_kw: FakeResult(0, '[false, "", "", ""]')
+
+        # Unset and empty values are omitted cleanly.
+        self.assertEqual(MOD.guest_worker_settings('mars-linux', probe_runner, {}), [])
+        self.assertEqual(
+            MOD.guest_worker_settings(
+                'mars-linux',
+                probe_runner,
+                {'MARS_WORKER_MEMORY_MAX_BYTES': '', 'MARS_WORKER_TASKS_MAX': ''},
+            ),
+            [],
+        )
+
+        # Valid boundary and mid-range values are forwarded.
+        for mem_val, tasks_val, expected in (
+            ('16777216', None, ['MARS_WORKER_MEMORY_MAX_BYTES=16777216']),
+            ('4294967296', None, ['MARS_WORKER_MEMORY_MAX_BYTES=4294967296']),
+            ('17179869184', None, ['MARS_WORKER_MEMORY_MAX_BYTES=17179869184']),
+            (None, '1', ['MARS_WORKER_TASKS_MAX=1']),
+            (None, '512', ['MARS_WORKER_TASKS_MAX=512']),
+            (None, '4096', ['MARS_WORKER_TASKS_MAX=4096']),
+            (
+                '8589934592',
+                '1024',
+                ['MARS_WORKER_MEMORY_MAX_BYTES=8589934592', 'MARS_WORKER_TASKS_MAX=1024'],
+            ),
+        ):
+            env = {}
+            if mem_val is not None:
+                env['MARS_WORKER_MEMORY_MAX_BYTES'] = mem_val
+            if tasks_val is not None:
+                env['MARS_WORKER_TASKS_MAX'] = tasks_val
+            with self.subTest(env=env):
+                self.assertEqual(MOD.guest_worker_settings('mars-linux', probe_runner, env), expected)
+
+        # SCOPE_SCRIPT allows exporting both validated resource-limit variables.
+        self.assertIn('MARS_WORKER_MEMORY_MAX_BYTES=*', MOD.SCOPE_SCRIPT)
+        self.assertIn('MARS_WORKER_TASKS_MAX=*', MOD.SCOPE_SCRIPT)
+
+        # Malformed and out-of-range values fail closed with Refusal.
+        for key, bad_values in (
+            (
+                'MARS_WORKER_MEMORY_MAX_BYTES',
+                (
+                    '0',
+                    '16777215',
+                    '17179869185',
+                    '-16777216',
+                    '+16777216',
+                    ' 16777216',
+                    '16777216 ',
+                    '16_777_216',
+                    '4G',
+                    '0x1000000',
+                    '16777216;id',
+                    '\u0661\u0666\u0667\u0667\u0667\u0662\u0661\u0666',
+                    '\u00b2' * 8,
+                    '9' * 5000,
+                ),
+            ),
+            (
+                'MARS_WORKER_TASKS_MAX',
+                (
+                    '0',
+                    '4097',
+                    '-1',
+                    '+1',
+                    ' 64',
+                    '64 ',
+                    '1_024',
+                    'abc',
+                    '0x10',
+                    '64$(id)',
+                    '\u0665',
+                    '\u00b2',
+                    '9' * 5000,
+                ),
+            ),
+        ):
+            for bad in bad_values:
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaisesRegex(MOD.Refusal, key):
+                        MOD.guest_worker_settings('mars-linux', probe_runner, {key: bad})
+
     def test_executable_run_and_reaudit_require_machine_global_and_delegated_scope(self):
         # run --literal-goal (including option-shaped `--help`) without machine-global options must fail closed
         for bad_cmd in (

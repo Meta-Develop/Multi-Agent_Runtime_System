@@ -572,14 +572,74 @@ fn slice_oom_kill_increase_is_reported_for_a_failed_unit() {
         Path::new("/sys/fs/cgroup/app.slice"),
         Some(33),
         Some(34),
+        None,
     )
     .expect("an increased oom_kill counter is reported");
+    assert!(message.contains(OOM_KILL_FAILURE_MARKER), "{message}");
     assert!(message.contains("killed by the OOM killer"), "{message}");
     assert!(message.contains("mars-process-1-2.service"), "{message}");
     assert!(message.contains("from 33 to 34"), "{message}");
+    assert!(!message.contains("MemoryMax"), "{message}");
+    assert!(
+        !message.contains("MARS_WORKER_MEMORY_MAX_BYTES"),
+        "{message}"
+    );
+
+    let gib_message = oom_kill_failure_message(
+        "worker",
+        "mars-process-1-2.service",
+        Path::new("/sys/fs/cgroup/app.slice"),
+        Some(33),
+        Some(34),
+        Some(4 * 1024 * 1024 * 1024),
+    )
+    .expect("an increased oom_kill counter with GiB MemoryMax is reported");
+    assert!(
+        gib_message.contains(OOM_KILL_FAILURE_MARKER),
+        "{gib_message}"
+    );
+    assert!(
+        gib_message.contains("active cgroup MemoryMax=4294967296 bytes (4.0 GiB)"),
+        "{gib_message}"
+    );
+    assert!(
+        gib_message.contains("MARS_WORKER_MEMORY_MAX_BYTES"),
+        "{gib_message}"
+    );
+    assert!(gib_message.contains("16 MiB..=16 GiB"), "{gib_message}");
+
+    let mib_message = oom_kill_failure_message(
+        "worker",
+        "mars-process-1-2.service",
+        Path::new("/sys/fs/cgroup/app.slice"),
+        Some(33),
+        Some(34),
+        Some(16 * 1024 * 1024),
+    )
+    .expect("an increased oom_kill counter with MiB MemoryMax is reported");
+    assert!(
+        mib_message.contains(OOM_KILL_FAILURE_MARKER),
+        "{mib_message}"
+    );
+    assert!(
+        mib_message.contains("active cgroup MemoryMax=16777216 bytes (16.0 MiB)"),
+        "{mib_message}"
+    );
+    assert!(
+        mib_message.contains("MARS_WORKER_MEMORY_MAX_BYTES"),
+        "{mib_message}"
+    );
+
     for (before, after) in [(Some(34), Some(34)), (None, Some(34)), (Some(33), None)] {
         assert_eq!(
-            oom_kill_failure_message("worker", "unit", Path::new("/slice"), before, after),
+            oom_kill_failure_message(
+                "worker",
+                "unit",
+                Path::new("/slice"),
+                before,
+                after,
+                Some(4 * 1024 * 1024 * 1024),
+            ),
             None
         );
     }
@@ -4007,6 +4067,7 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
         observed_owned: false,
         cleaned: false,
         oom_kill_baseline: None,
+        memory_max_bytes: None,
     }
 }
 

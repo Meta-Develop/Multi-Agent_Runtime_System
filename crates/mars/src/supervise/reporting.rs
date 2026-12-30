@@ -1493,9 +1493,8 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
         }],
         EnvironmentFailureCategory::OomKilled => vec![EnvironmentRemediation {
             scope: EnvironmentRemediationScope::CapabilityPolicy,
-            guidance:
-                "relaunch after the concurrent host memory pressure has ended; do not raise memory limits automatically"
-                    .to_string(),
+            guidance: "relaunch after the concurrent host memory pressure has ended; check the active cgroup MemoryMax reported in the OOM failure detail; when running memory-intensive builds (such as Rust compilation) with sufficient host RAM, explicitly set MARS_WORKER_MEMORY_MAX_BYTES within the allowed 16 MiB through 16 GiB range (16777216 through 17179869184 bytes) or reduce concurrency via --max-concurrent-children; never remove MemoryMax and do not raise memory limits automatically"
+                .to_string(),
         }],
         EnvironmentFailureCategory::RuntimeModelCatalogUnavailable => vec![
             EnvironmentRemediation {
@@ -1527,6 +1526,37 @@ fn capacity_diagnostic_survives_repeated_report_normalization() {
         .contains("transient provider capacity rejection"));
     assert!(failure.summary.contains("429"));
     assert!(failure.summary.contains("3505"));
+    assert_eq!(sanitize_environment_failure(failure.clone()), failure);
+}
+
+#[test]
+fn oom_killed_remediation_preserves_non_automatic_raise_and_guides_operators() {
+    let failure = sanitize_environment_failure(EnvironmentFailure {
+        category: EnvironmentFailureCategory::OomKilled,
+        requirement: None,
+        summary: "worker was likely killed by the OOM killer".into(),
+        remediation: Vec::new(),
+        catalog_probe_receipt: None,
+    });
+    assert_eq!(failure.remediation.len(), 1);
+    assert_eq!(
+        failure.remediation[0].scope,
+        EnvironmentRemediationScope::CapabilityPolicy
+    );
+    let guidance = &failure.remediation[0].guidance;
+    assert!(
+        guidance.contains("do not raise memory limits automatically"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("MemoryMax"), "{guidance}");
+    assert!(
+        guidance.contains("MARS_WORKER_MEMORY_MAX_BYTES"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("16777216"), "{guidance}");
+    assert!(guidance.contains("17179869184"), "{guidance}");
+    assert!(guidance.contains("--max-concurrent-children"), "{guidance}");
+    assert!(guidance.contains("never remove MemoryMax"), "{guidance}");
     assert_eq!(sanitize_environment_failure(failure.clone()), failure);
 }
 
