@@ -1213,7 +1213,7 @@ fn supervise_run_refuses_the_live_planner_on_another_runtime_before_a_run_exists
         "refused-live-planner",
     ])?;
     assert!(
-        error.contains("the live planner runs on Codex"),
+        error.contains("the live planner supports ") && error.contains("got 'grok'"),
         "unexpected refusal: {error}"
     );
     assert!(!repo_path

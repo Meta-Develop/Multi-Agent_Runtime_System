@@ -148,6 +148,7 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
     let mut index = 0usize;
     let mut tokens = Vec::new();
     let mut brace_depth = 0usize;
+    let mut type_body_root_brace_depth: Option<usize> = None;
     let mut prev_lexeme = PrevLexeme::RegexAllowed;
     let mut mode_stack: Vec<LexMode> = vec![LexMode::Code];
 
@@ -329,6 +330,20 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
                 prev_lexeme,
                 PrevLexeme::RegexAllowed | PrevLexeme::RegexAllowedKeyword
             )
+            && !is_preceded_by_ts_type_context(
+                source,
+                &tokens,
+                index,
+                type_body_root_brace_depth.is_some()
+                    && !mode_stack.iter().any(|mode| {
+                        matches!(
+                            mode,
+                            LexMode::JsxTag { .. }
+                                | LexMode::JsxChildren { .. }
+                                | LexMode::JsxExpr { .. }
+                        )
+                    }),
+            )
         {
             if let Some((tag_name, after_name, is_fragment)) =
                 try_start_jsx_opening_tag(source, index, true)
@@ -465,9 +480,16 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
         }
         // Braces with template-literal and JSX-expression resumption
         if byte == b'{' {
+            let enters_type_body = is_jsx
+                && type_body_root_brace_depth.is_none()
+                && matches!(mode_stack.last(), Some(LexMode::Code))
+                && is_ts_type_body_open_brace(source, &tokens, index);
             brace_depth = brace_depth.saturating_add(1);
             if brace_depth > MAX_TS_NESTING_DEPTH {
                 return Err((index, "block nesting depth exceeded".to_string()));
+            }
+            if enters_type_body {
+                type_body_root_brace_depth = Some(brace_depth);
             }
             tokens.push(Token {
                 kind: TokenKind::Punct('{'),
@@ -510,6 +532,9 @@ fn tokenize(source: &str, is_jsx: bool) -> Result<Vec<Token>, (usize, String)> {
             }
             if brace_depth == 0 {
                 return Err((index, "unmatched closing brace '}'".to_string()));
+            }
+            if type_body_root_brace_depth == Some(brace_depth) {
+                type_body_root_brace_depth = None;
             }
             brace_depth -= 1;
             tokens.push(Token {
@@ -770,14 +795,469 @@ fn scan_ts_balanced_parens(source: &str, open_paren: usize) -> Option<usize> {
     None
 }
 
-fn has_matching_jsx_closing_tag_in_statement(source: &str, start: usize, tag_name: &str) -> bool {
+fn is_preceded_by_ts_type_context(
+    source: &str,
+    tokens: &[Token],
+    lt_index: usize,
+    in_ts_type_body: bool,
+) -> bool {
+    in_ts_type_body
+        || is_preceded_by_type_alias_eq(source, tokens, lt_index)
+        || is_preceded_by_var_type_annotation(source, tokens, lt_index)
+        || is_preceded_by_param_type_annotation(source, tokens, lt_index)
+        || is_preceded_by_function_return_type_colon(source, tokens, lt_index)
+}
+
+fn is_preceded_by_type_alias_eq(source: &str, tokens: &[Token], target_start: usize) -> bool {
+    let Some(eq_idx) = tokens.len().checked_sub(1) else {
+        return false;
+    };
+    if eq_idx == 0 || !tokens[eq_idx].is_punct('=') {
+        return false;
+    }
+    if skip_ts_ws_and_comments(source, tokens[eq_idx].end) != target_start {
+        return false;
+    }
+    if matches!(
+        tokens[eq_idx - 1].kind,
+        TokenKind::Punct('=' | '!' | '<' | '>')
+    ) {
+        // `>` is allowed only when closing a type alias parameter list `type Name<...> =`.
+        if !tokens[eq_idx - 1].is_punct('>') {
+            return false;
+        }
+    }
+    let mut i = eq_idx;
+    let mut angle_depth = 0usize;
+    let mut brace_depth = 0usize;
+    while i > 0 {
+        i -= 1;
+        let tok = &tokens[i];
+        if tok.is_punct('}') {
+            if angle_depth == 0 && brace_depth == 0 {
+                return false;
+            }
+            brace_depth += 1;
+            continue;
+        }
+        if tok.is_punct('{') {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            continue;
+        }
+        if tok.is_punct('>') {
+            angle_depth += 1;
+            continue;
+        }
+        if tok.is_punct('<') {
+            if angle_depth == 0 {
+                return false;
+            }
+            angle_depth -= 1;
+            continue;
+        }
+        if angle_depth > 0 {
+            continue;
+        }
+        if tok.is_ident("type") {
+            let valid_prev = i == 0
+                || (!tokens[i - 1].is_punct('.')
+                    && !matches!(
+                        tokens[i - 1].as_ident(),
+                        Some(
+                            "const"
+                                | "let"
+                                | "var"
+                                | "function"
+                                | "class"
+                                | "new"
+                                | "return"
+                                | "typeof"
+                                | "case"
+                                | "in"
+                                | "of"
+                        )
+                    ));
+            let has_alias_name = tokens.get(i + 1).and_then(Token::as_ident).is_some();
+            let valid_before_eq = i + 2 == eq_idx
+                || (tokens.get(i + 2).is_some_and(|t| t.is_punct('<'))
+                    && tokens[eq_idx - 1].is_punct('>'));
+            return valid_prev && has_alias_name && valid_before_eq;
+        }
+        if matches!(
+            tok.kind,
+            TokenKind::Punct(';' | '(' | ')' | '[' | ']' | ':' | ',' | '?' | '=')
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_preceded_by_var_type_annotation(source: &str, tokens: &[Token], target_start: usize) -> bool {
+    let Some(colon_idx) = tokens.len().checked_sub(1) else {
+        return false;
+    };
+    if colon_idx < 2 || !tokens[colon_idx].is_punct(':') {
+        return false;
+    }
+    if skip_ts_ws_and_comments(source, tokens[colon_idx].end) != target_start {
+        return false;
+    }
+    let name_tok = &tokens[colon_idx - 1];
+    let decl_tok = &tokens[colon_idx - 2];
+    if name_tok.as_ident().is_none() {
+        return false;
+    }
+    if !matches!(decl_tok.as_ident(), Some("const" | "let" | "var")) {
+        return false;
+    }
+    if colon_idx >= 3 && tokens[colon_idx - 3].is_punct('.') {
+        return false;
+    }
+    // Allow optional definite-assignment `!` between the binding name and `:`.
+    let after_name = skip_ts_ws_and_comments(source, name_tok.end);
+    let after_bang = if source.as_bytes().get(after_name) == Some(&b'!') {
+        skip_ts_ws_and_comments(source, after_name + 1)
+    } else {
+        after_name
+    };
+    after_bang == tokens[colon_idx].start
+}
+
+fn find_enclosing_open_delimiter(tokens: &[Token], mut idx: usize) -> Option<char> {
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while idx > 0 {
+        idx -= 1;
+        match tokens[idx].kind {
+            TokenKind::Punct(')') => paren_depth += 1,
+            TokenKind::Punct('}') => brace_depth += 1,
+            TokenKind::Punct(']') => bracket_depth += 1,
+            TokenKind::Punct('(') => {
+                if paren_depth == 0 {
+                    return Some('(');
+                }
+                paren_depth -= 1;
+            }
+            TokenKind::Punct('{') => {
+                if brace_depth == 0 {
+                    return Some('{');
+                }
+                brace_depth -= 1;
+            }
+            TokenKind::Punct('[') => {
+                if bracket_depth == 0 {
+                    return Some('[');
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_preceded_by_param_type_annotation(
+    source: &str,
+    tokens: &[Token],
+    target_start: usize,
+) -> bool {
+    let Some(colon_idx) = tokens.len().checked_sub(1) else {
+        return false;
+    };
+    if colon_idx < 2 || !tokens[colon_idx].is_punct(':') {
+        return false;
+    }
+    if skip_ts_ws_and_comments(source, tokens[colon_idx].end) != target_start {
+        return false;
+    }
+    // Optional parameter `cb?: <T>...` has `?` immediately before `:`.
+    let name_idx = if tokens[colon_idx - 1].is_punct('?') {
+        if skip_ts_ws_and_comments(source, tokens[colon_idx - 1].end) != tokens[colon_idx].start {
+            return false;
+        }
+        let Some(idx) = colon_idx.checked_sub(2) else {
+            return false;
+        };
+        if skip_ts_ws_and_comments(source, tokens[idx].end) != tokens[colon_idx - 1].start {
+            return false;
+        }
+        idx
+    } else {
+        let idx = colon_idx - 1;
+        if skip_ts_ws_and_comments(source, tokens[idx].end) != tokens[colon_idx].start {
+            return false;
+        }
+        idx
+    };
+    if tokens[name_idx].as_ident().is_none() {
+        return false;
+    }
+    let mut before = name_idx;
+    while before > 0 {
+        let prev = &tokens[before - 1];
+        if prev.is_punct('.')
+            || matches!(
+                prev.as_ident(),
+                Some("public" | "private" | "protected" | "readonly" | "override")
+            )
+        {
+            before -= 1;
+        } else {
+            break;
+        }
+    }
+    if before == 0 {
+        return false;
+    }
+    let delim = &tokens[before - 1];
+    if delim.is_punct('(') {
+        return true;
+    }
+    if !delim.is_punct(',') {
+        return false;
+    }
+    find_enclosing_open_delimiter(tokens, before - 1) == Some('(')
+}
+
+fn is_preceded_by_function_return_type_colon(
+    source: &str,
+    tokens: &[Token],
+    target_start: usize,
+) -> bool {
+    let Some(colon_idx) = tokens.len().checked_sub(1) else {
+        return false;
+    };
+    if colon_idx < 3 || !tokens[colon_idx].is_punct(':') {
+        return false;
+    }
+    if skip_ts_ws_and_comments(source, tokens[colon_idx].end) != target_start {
+        return false;
+    }
+    let close_paren = colon_idx - 1;
+    if !tokens[close_paren].is_punct(')')
+        || skip_ts_ws_and_comments(source, tokens[close_paren].end) != tokens[colon_idx].start
+    {
+        return false;
+    }
+    let mut i = close_paren;
+    let mut paren_depth = 1usize;
+    while i > 0 {
+        i -= 1;
+        if tokens[i].is_punct(')') {
+            paren_depth += 1;
+        } else if tokens[i].is_punct('(') {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                break;
+            }
+        }
+    }
+    if paren_depth != 0 || i == 0 {
+        return false;
+    }
+    let mut before = i;
+    if tokens[before - 1].is_punct('>') {
+        let mut angle_depth = 0usize;
+        let mut j = before;
+        while j > 0 {
+            j -= 1;
+            if tokens[j].is_punct('>') {
+                angle_depth += 1;
+            } else if tokens[j].is_punct('<') {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    before = j;
+                    break;
+                }
+            }
+        }
+    }
+    if before == 0 {
+        return false;
+    }
+    if tokens[before - 1].as_ident().is_some() && !tokens[before - 1].is_ident("function") {
+        before -= 1;
+    }
+    if before > 0 && tokens[before - 1].is_punct('*') {
+        before -= 1;
+    }
+    if before == 0 || !tokens[before - 1].is_ident("function") {
+        return false;
+    }
+    before == 1 || !tokens[before - 2].is_punct('.')
+}
+
+fn is_preceded_by_interface_header(tokens: &[Token]) -> bool {
+    if tokens.len() < 2 {
+        return false;
+    }
+    let mut i = tokens.len();
+    let mut angle_depth = 0usize;
+    let mut brace_depth = 0usize;
+    while i > 0 {
+        i -= 1;
+        let tok = &tokens[i];
+        if tok.is_punct('}') {
+            if angle_depth == 0 && brace_depth == 0 {
+                return false;
+            }
+            brace_depth += 1;
+            continue;
+        }
+        if tok.is_punct('{') {
+            if brace_depth == 0 {
+                return false;
+            }
+            brace_depth -= 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            continue;
+        }
+        if tok.is_punct('>') {
+            angle_depth += 1;
+            continue;
+        }
+        if tok.is_punct('<') {
+            if angle_depth == 0 {
+                return false;
+            }
+            angle_depth -= 1;
+            continue;
+        }
+        if angle_depth > 0 {
+            continue;
+        }
+        if tok.is_ident("interface") {
+            let valid_prev = i == 0
+                || (!tokens[i - 1].is_punct('.')
+                    && !matches!(
+                        tokens[i - 1].as_ident(),
+                        Some(
+                            "const"
+                                | "let"
+                                | "var"
+                                | "function"
+                                | "class"
+                                | "new"
+                                | "return"
+                                | "typeof"
+                                | "case"
+                                | "in"
+                                | "of"
+                        )
+                    ));
+            let has_name = tokens.get(i + 1).and_then(Token::as_ident).is_some();
+            return valid_prev && has_name;
+        }
+        if matches!(
+            tok.kind,
+            TokenKind::Punct(';' | '(' | ')' | '[' | ']' | ':' | '?' | '=')
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_ts_type_body_open_brace(source: &str, tokens: &[Token], brace_start: usize) -> bool {
+    is_preceded_by_interface_header(tokens)
+        || is_preceded_by_type_alias_eq(source, tokens, brace_start)
+        || is_preceded_by_var_type_annotation(source, tokens, brace_start)
+        || is_preceded_by_param_type_annotation(source, tokens, brace_start)
+        || is_preceded_by_function_return_type_colon(source, tokens, brace_start)
+}
+
+fn is_jsx_url_double_slash(bytes: &[u8], idx: usize) -> bool {
+    // Scheme-prefixed URLs such as `https://example.com` or `file:///path`.
+    if idx > 0 && bytes[idx - 1] == b':' {
+        return true;
+    }
+    // Protocol-relative URLs such as `//example.com/path` or `//localhost:3000`,
+    // distinguishing them from comments like `// </T>`, `/// </T>`, or `//TODO: </T>`.
+    let mut i = idx + 2;
+    let start = i;
+    let mut has_dot = false;
+    let mut has_port = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b';' | b'<') {
+            break;
+        }
+        if b == b'.' && i > start && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
+            has_dot = true;
+        } else if b == b':' && i > start && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            has_port = true;
+        } else if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':') {
+            return false;
+        }
+        i += 1;
+    }
+    i > start && (has_dot || has_port)
+}
+
+fn skip_ts_block_comment_non_nested(source: &str, start: usize) -> Option<usize> {
+    let rel_end = source.get(start + 2..)?.find("*/")?;
+    let between = &source[start + 2..start + 2 + rel_end];
+    if between.contains("/*") {
+        return None;
+    }
+    Some(start + 2 + rel_end + 2)
+}
+
+fn skip_ts_quoted_string(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let quote = *bytes.get(start)?;
+    let mut idx = start + 1;
+    while idx < bytes.len() {
+        let current = bytes[idx];
+        if current == b'\\' {
+            idx += 1;
+            if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                idx += ch.len_utf8();
+                continue;
+            }
+            return None;
+        }
+        if current == quote {
+            return Some(idx + 1);
+        }
+        if current == b'\n' || current == b'\r' {
+            return None;
+        }
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn skip_ts_braced_block(source: &str, open_brace: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut idx = start;
-    let mut brace_depth = 0usize;
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut idx = open_brace + 1;
+    let mut brace_depth = 1usize;
+    let mut template_expr_braces: Vec<usize> = Vec::new();
     while idx < len {
         let byte = bytes[idx];
-        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+        if byte == b'/'
+            && idx + 1 < len
+            && bytes[idx + 1] == b'/'
+            && !is_jsx_url_double_slash(bytes, idx)
+        {
             idx += 2;
             while idx < len && bytes[idx] != b'\n' {
                 idx += 1;
@@ -785,41 +1265,515 @@ fn has_matching_jsx_closing_tag_in_statement(source: &str, start: usize, tag_nam
             continue;
         }
         if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            if let Some(next) = skip_ts_block_comment_non_nested(source, idx) {
+                idx = next;
+                continue;
+            }
             idx += 2;
-            while idx + 1 < len {
-                if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
-                    idx += 2;
-                    break;
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            if let Some(next) = skip_ts_quoted_string(source, idx) {
+                idx = next;
+                continue;
+            }
+            // Fall through by one byte so apostrophes inside nested JSX text
+            // (e.g. `{cond ? <p>don't</p> : null}`) do not abort brace matching.
+            idx += 1;
+            continue;
+        }
+        if byte == b'`' {
+            let (next, entered_expr) = scan_template_segment(source, idx + 1, idx).ok()?;
+            idx = next;
+            if entered_expr {
+                brace_depth = brace_depth.saturating_add(1);
+                if brace_depth > MAX_TS_NESTING_DEPTH {
+                    return None;
                 }
-                idx += 1;
+                template_expr_braces.push(brace_depth);
             }
             continue;
         }
         if byte == b'{' {
             brace_depth = brace_depth.saturating_add(1);
+            if brace_depth > MAX_TS_NESTING_DEPTH {
+                return None;
+            }
             idx += 1;
             continue;
         }
         if byte == b'}' {
-            if brace_depth == 0 {
-                return false;
+            if template_expr_braces.last() == Some(&brace_depth) {
+                template_expr_braces.pop();
+                brace_depth -= 1;
+                let (next, entered_expr) = scan_template_segment(source, idx + 1, idx).ok()?;
+                idx = next;
+                if entered_expr {
+                    brace_depth = brace_depth.saturating_add(1);
+                    if brace_depth > MAX_TS_NESTING_DEPTH {
+                        return None;
+                    }
+                    template_expr_braces.push(brace_depth);
+                }
+                continue;
             }
             brace_depth -= 1;
             idx += 1;
+            if brace_depth == 0 {
+                return Some(idx);
+            }
             continue;
         }
-        if byte == b';' && brace_depth == 0 {
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn scan_nested_jsx_tag_end(source: &str, after_name: usize) -> Option<(usize, bool)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut idx = after_name;
+    while idx < len {
+        let byte = bytes[idx];
+        if byte == b'{' {
+            idx = skip_ts_braced_block(source, idx)?;
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
+            idx += 1;
+            let mut closed = false;
+            while idx < len {
+                let current = bytes[idx];
+                if current == b'\\' {
+                    idx += 1;
+                    if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                        idx += ch.len_utf8();
+                        continue;
+                    }
+                    return None;
+                }
+                if current == quote {
+                    idx += 1;
+                    closed = true;
+                    break;
+                }
+                if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+                    idx += ch.len_utf8();
+                } else {
+                    return None;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'>' {
+            return Some((idx + 2, true));
+        }
+        if byte == b'>' {
+            return Some((idx + 1, false));
+        }
+        if let Some(ch) = source.get(idx..).and_then(|rest| rest.chars().next()) {
+            idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn skip_ts_non_prose_quoted_string(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let quote = *bytes.get(start)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        // Avoid skipping English contractions/possessives/unit marks in JSX prose (`don't`, `5"`).
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' || prev >= 0x80 {
+            return None;
+        }
+    }
+    let end = skip_ts_quoted_string(source, start)?;
+    if let Some(&next) = bytes.get(end) {
+        if next.is_ascii_alphanumeric() || next == b'_' || next == b'$' || next >= 0x80 {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+fn skip_ts_template_literal(source: &str, start: usize) -> Option<usize> {
+    if source.as_bytes().get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut depth = 0usize;
+    loop {
+        let (next, entered_expr) = scan_template_segment(source, idx, start).ok()?;
+        idx = next;
+        if !entered_expr {
+            return Some(idx);
+        }
+        depth = depth.saturating_add(1);
+        if depth > MAX_TS_NESTING_DEPTH {
+            return None;
+        }
+        let open_brace = idx.checked_sub(1)?;
+        idx = skip_ts_braced_block(source, open_brace)?;
+    }
+}
+
+fn is_html_entity_semicolon(bytes: &[u8], semi_idx: usize) -> bool {
+    if semi_idx == 0 {
+        return false;
+    }
+    let min_start = semi_idx.saturating_sub(16);
+    let mut i = semi_idx;
+    while i > min_start {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'&' {
+            let entity = &bytes[i + 1..semi_idx];
+            if entity.is_empty() {
+                return false;
+            }
+            if entity[0] == b'#' {
+                if entity.len() >= 3 && matches!(entity[1], b'x' | b'X') {
+                    return entity[2..].iter().all(u8::is_ascii_hexdigit);
+                }
+                return entity.len() >= 2 && entity[1..].iter().all(u8::is_ascii_digit);
+            }
+            return entity.iter().all(u8::is_ascii_alphanumeric);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'#') {
+            return false;
+        }
+    }
+    false
+}
+
+fn scan_ts_ident_at(source: &str, start: usize) -> Option<(&str, usize)> {
+    if !is_ts_ident_start(source, start) {
+        return None;
+    }
+    let mut end = start;
+    while end < source.len() && is_ts_ident_continue(source, end) {
+        let ch = source.get(end..)?.chars().next()?;
+        end += ch.len_utf8();
+    }
+    Some((source.get(start..end)?, end))
+}
+
+fn is_semicolon_followed_by_ts_statement_boundary(source: &str, semi_idx: usize) -> bool {
+    let bytes = source.as_bytes();
+    if is_html_entity_semicolon(bytes, semi_idx) {
+        return false;
+    }
+    let len = bytes.len();
+    let mut idx = semi_idx + 1;
+    let mut saw_newline = false;
+    while idx < len {
+        let byte = bytes[idx];
+        if byte == b' ' || byte == b'\t' {
+            idx += 1;
+            continue;
+        }
+        if byte == b'\n' || byte == b'\r' {
+            saw_newline = true;
+            idx += 1;
+            break;
+        }
+        if byte == b'/'
+            && idx + 1 < len
+            && bytes[idx + 1] == b'/'
+            && !is_jsx_url_double_slash(bytes, idx)
+        {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            if idx < len {
+                saw_newline = true;
+                idx += 1;
+            }
+            break;
+        }
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            if let Some(next) = skip_ts_block_comment_non_nested(source, idx) {
+                if source.get(idx..next).is_some_and(|s| s.contains('\n')) {
+                    saw_newline = true;
+                    idx = next;
+                    break;
+                }
+                idx = next;
+                continue;
+            }
+            return false;
+        }
+        break;
+    }
+    let next = skip_ts_ws_and_comments(source, idx);
+    if next >= len {
+        return true;
+    }
+    if !saw_newline {
+        return false;
+    }
+    let Some((kw, kw_end)) = scan_ts_ident_at(source, next) else {
+        return false;
+    };
+    let after_kw = skip_ts_ws_and_comments(source, kw_end);
+    match kw {
+        "const" | "let" | "var" => {
+            if matches!(bytes.get(after_kw), Some(b'{' | b'[')) {
+                return true;
+            }
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            let after_bang = if bytes.get(after_name) == Some(&b'!') {
+                skip_ts_ws_and_comments(source, after_name + 1)
+            } else {
+                after_name
+            };
+            matches!(bytes.get(after_bang), Some(b'=' | b':' | b';'))
+        }
+        "export" => {
+            if matches!(bytes.get(after_kw), Some(b'{' | b'*')) {
+                return true;
+            }
+            scan_ts_ident_at(source, after_kw).is_some_and(|(next_kw, _)| {
+                matches!(
+                    next_kw,
+                    "const"
+                        | "let"
+                        | "var"
+                        | "function"
+                        | "class"
+                        | "interface"
+                        | "type"
+                        | "enum"
+                        | "default"
+                        | "declare"
+                        | "async"
+                        | "abstract"
+                        | "namespace"
+                )
+            })
+        }
+        "declare" => scan_ts_ident_at(source, after_kw).is_some_and(|(next_kw, _)| {
+            matches!(
+                next_kw,
+                "const"
+                    | "let"
+                    | "var"
+                    | "function"
+                    | "class"
+                    | "interface"
+                    | "type"
+                    | "enum"
+                    | "namespace"
+                    | "module"
+                    | "global"
+                    | "abstract"
+                    | "async"
+            )
+        }),
+        "import" => {
+            if matches!(bytes.get(after_kw), Some(b'"' | b'\'' | b'{' | b'*')) {
+                return true;
+            }
+            if let Some((first, first_end)) = scan_ts_ident_at(source, after_kw) {
+                if first == "type" {
+                    return true;
+                }
+                let after_first = skip_ts_ws_and_comments(source, first_end);
+                if bytes.get(after_first) == Some(&b',') {
+                    return true;
+                }
+                return scan_ts_ident_at(source, after_first)
+                    .is_some_and(|(word, _)| word == "from");
+            }
+            false
+        }
+        "function" => {
+            if matches!(bytes.get(after_kw), Some(b'*' | b'(')) {
+                return true;
+            }
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            matches!(bytes.get(after_name), Some(b'(' | b'<'))
+        }
+        "async" => scan_ts_ident_at(source, after_kw).is_some_and(|(word, _)| word == "function"),
+        "class" => {
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            matches!(bytes.get(after_name), Some(b'{' | b'<'))
+                || scan_ts_ident_at(source, after_name)
+                    .is_some_and(|(word, _)| matches!(word, "extends" | "implements"))
+        }
+        "interface" => {
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            matches!(bytes.get(after_name), Some(b'{' | b'<'))
+                || scan_ts_ident_at(source, after_name).is_some_and(|(word, _)| word == "extends")
+        }
+        "type" => {
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            matches!(bytes.get(after_name), Some(b'=' | b'<'))
+        }
+        "enum" => {
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            bytes.get(after_name) == Some(&b'{')
+        }
+        "namespace" => {
+            let Some((_, name_end)) = scan_ts_ident_at(source, after_kw) else {
+                return false;
+            };
+            let after_name = skip_ts_ws_and_comments(source, name_end);
+            matches!(bytes.get(after_name), Some(b'{' | b'.'))
+        }
+        _ => false,
+    }
+}
+
+fn has_matching_jsx_closing_tag_in_statement(source: &str, start: usize, tag_name: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut idx = start;
+    let mut tag_depth = 1usize;
+    while idx < len {
+        let byte = bytes[idx];
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            if is_jsx_url_double_slash(bytes, idx) {
+                idx += 2;
+                continue;
+            }
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            if let Some(next) = skip_ts_block_comment_non_nested(source, idx) {
+                idx = next;
+                continue;
+            }
+            idx += 2;
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            if let Some(next) = skip_ts_non_prose_quoted_string(source, idx) {
+                idx = next;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if byte == b'`' {
+            if let Some(next) = skip_ts_template_literal(source, idx) {
+                idx = next;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if byte == b';'
+            && tag_depth == 1
+            && is_semicolon_followed_by_ts_statement_boundary(source, idx)
+        {
+            return false;
+        }
+        if byte == b'{' {
+            let Some(next) = skip_ts_braced_block(source, idx) else {
+                return false;
+            };
+            idx = next;
+            continue;
+        }
+        if byte == b'}' {
             return false;
         }
         if byte == b'<' && idx + 1 < len && bytes[idx + 1] == b'/' {
-            let close_name_start = skip_ts_ws_and_comments(source, idx + 2);
+            let mut close_name_start = idx + 2;
+            while close_name_start < len && bytes[close_name_start].is_ascii_whitespace() {
+                close_name_start += 1;
+            }
             if let Some(after_tag) = source
                 .get(close_name_start..)
                 .and_then(|rest| rest.strip_prefix(tag_name))
             {
-                let trimmed = after_tag.trim_start();
+                let trimmed = after_tag.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 if trimmed.starts_with('>') {
-                    return true;
+                    tag_depth -= 1;
+                    if tag_depth == 0 {
+                        return true;
+                    }
+                    let gt_offset = after_tag.len() - trimmed.len();
+                    idx = close_name_start + tag_name.len() + gt_offset + 1;
+                    continue;
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if byte == b'<' {
+            if let Some(after_tag) = source
+                .get(idx + 1..)
+                .and_then(|rest| rest.strip_prefix(tag_name))
+            {
+                let after_name = idx + 1 + tag_name.len();
+                match after_tag.as_bytes().first().copied() {
+                    Some(b'>') => {
+                        tag_depth = tag_depth.saturating_add(1);
+                        if tag_depth > MAX_TS_NESTING_DEPTH {
+                            return false;
+                        }
+                        idx = after_name + 1;
+                        continue;
+                    }
+                    Some(b'/') if after_tag.as_bytes().get(1) == Some(&b'>') => {
+                        idx = after_name + 2;
+                        continue;
+                    }
+                    Some(b) if b.is_ascii_whitespace() => {
+                        let Some((next, is_self_closing)) =
+                            scan_nested_jsx_tag_end(source, after_name)
+                        else {
+                            return false;
+                        };
+                        if !is_self_closing {
+                            tag_depth = tag_depth.saturating_add(1);
+                            if tag_depth > MAX_TS_NESTING_DEPTH {
+                                return false;
+                            }
+                        }
+                        idx = next;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1990,6 +2944,220 @@ mod tests {
             "View",
             "ParenthesizedText",
             "ColonText",
+        ] {
+            assert!(
+                tsx_map.symbols.iter().any(|s| s.name == expected),
+                "expected symbol '{expected}' to be extracted from TSX file; got {:?}",
+                tsx_map
+                    .symbols
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn tsx_jsx_text_with_paren_prefix_semicolons_apostrophes_and_urls_is_not_misread_as_generic() {
+        let tsx_src = concat!(
+            "export function AmpersandAndApostrophe() {\n",
+            "  return <p>(note): a &amp; don't</p>;\n",
+            "}\n",
+            "export function HttpsUrlAndSemicolon() {\n",
+            "  return <p>(note): https://example.com; ok</p>;\n",
+            "}\n",
+            "export function ArrowTextWithUrlAndApostrophe() {\n",
+            "  return <p>(note) => https://example.com; don't</p>;\n",
+            "}\n",
+            "export function ProtocolRelativeUrl() {\n",
+            "  return <p>(note): //example.com/path; ok</p>;\n",
+            "}\n",
+            "export function LiteralBlockCommentAndUnclosed() {\n",
+            "  return <p>(note): /* literal */ don't; /* ok</p>;\n",
+            "}\n",
+            "export function BracedClosingBraceAndUrl() {\n",
+            "  return <p>(note): {\"}\"}; https://example.com</p>;\n",
+            "}\n",
+            "export function BracedNestedJsxApostropheAndUrl(flag: boolean) {\n",
+            "  return <p>(note): {flag ? <p>don't</p> : <p>https://example.com</p>}; ok</p>;\n",
+            "}\n",
+            "export function NestedSameTagAndSelfClosing() {\n",
+            "  return <p>(note): <p>inner</p> <p className=\"x\" /> https://example.com; don't</p>;\n",
+            "}\n",
+            "export function InsideJsxExpression(flag: boolean) {\n",
+            "  return <div>{flag && <p>(note): a &amp; don't; https://example.com</p>}</div>;\n",
+            "}\n",
+            "export function FirstSecondSemicolon() {\n",
+            "  return <p>(note): first; second</p>;\n",
+            "}\n",
+            "export const type = <p>(note): a &amp; don't</p>;\n",
+            "export function TrailingHelper(): number {\n",
+            "  return 1;\n",
+            "}\n",
+        );
+        let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/JsxTextRegression.tsx"),
+            tsx_src.to_string(),
+        )]));
+        assert!(
+            tsx_map.errors.is_empty(),
+            "TSX JSX text starting with (..): or (..) => containing ;, apostrophes, or // URLs must parse cleanly: {:?}",
+            tsx_map.errors
+        );
+        for expected in [
+            "AmpersandAndApostrophe",
+            "HttpsUrlAndSemicolon",
+            "ArrowTextWithUrlAndApostrophe",
+            "ProtocolRelativeUrl",
+            "LiteralBlockCommentAndUnclosed",
+            "BracedClosingBraceAndUrl",
+            "BracedNestedJsxApostropheAndUrl",
+            "NestedSameTagAndSelfClosing",
+            "InsideJsxExpression",
+            "FirstSecondSemicolon",
+            "type",
+            "TrailingHelper",
+        ] {
+            assert!(
+                tsx_map.symbols.iter().any(|s| s.name == expected),
+                "expected symbol '{expected}' to be extracted from TSX file; got {:?}",
+                tsx_map
+                    .symbols
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn tsx_generics_stay_disambiguated_even_with_later_matching_tags_strings_or_comments() {
+        let tsx_src = concat!(
+            "export type Select = <T>(value: T) => void;\n",
+            "const closingLiteral = \"</T>\";\n",
+            "// </T>\n",
+            "export type GenericAlias<A extends { id: string }> = <T>(value: T) => A;\n",
+            "export interface Fn {\n",
+            "  <T>(x: T): T; // </T>\n",
+            "}\n",
+            "export interface Multi {\n",
+            "  <T>(x: T): { a: T; b: string };\n",
+            "}\n",
+            "export const arrowComma = <T,>(x: T) => x;\n",
+            "export const arrowPlain = <T>(x: T) => x; // </T>\n",
+            "export const arrowBlock = <T>(x: T) => { return <T>x</T>; };\n",
+            "export const arrowObj = <T>(x: T) => ({ a: <T>x</T> });\n",
+            "export const arrowLaterSameTag = <T>(x: T) => x;\n",
+            "export const el = <T>hello</T>;\n",
+            "export function AfterGenerics() {\n",
+            "  return <p>(note): https://example.com; don't</p>;\n",
+            "}\n",
+        );
+        let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/GenericsRegression.tsx"),
+            tsx_src.to_string(),
+        )]));
+        assert!(
+            tsx_map.errors.is_empty(),
+            "TSX generic function types, interface call signatures, and generic arrows must continue to parse cleanly: {:?}",
+            tsx_map.errors
+        );
+        for expected in [
+            "Select",
+            "GenericAlias",
+            "Fn",
+            "Multi",
+            "arrowComma",
+            "arrowPlain",
+            "arrowBlock",
+            "arrowObj",
+            "arrowLaterSameTag",
+            "el",
+            "AfterGenerics",
+        ] {
+            assert!(
+                tsx_map.symbols.iter().any(|s| s.name == expected),
+                "expected symbol '{expected}' to be extracted from TSX file; got {:?}",
+                tsx_map
+                    .symbols
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn tsx_generic_function_type_annotations_do_not_match_later_string_or_template_closing_tags() {
+        let tsx_src = concat!(
+            "declare const declaredFn: <T>(x: T) => T;\n",
+            "const closingDouble = \"</T>\";\n",
+            "export const annotatedFn: <T>(x: T) => T = (x) => x;\n",
+            "const closingAfterAnnotated = \"</T>\";\n",
+            "export const annotatedReturnsClosingTag: <T>(x: T) => T = (x) => \"</T>\" as unknown as T;\n",
+            "export interface Mapper {\n",
+            "  fn: <T>(x: T) => T;\n",
+            "  tag: \"</T>\";\n",
+            "}\n",
+            "const closingAfterInterface = \"</T>\";\n",
+            "export function run(cb: <T>(x: T) => T) {\n",
+            "  return \"</T>\";\n",
+            "}\n",
+            "export function runWithDefault(cb: <T>(x: T) => T, label = \"</T>\") {\n",
+            "  return cb(label);\n",
+            "}\n",
+            "export function makeMapper(): <T>(x: T) => T {\n",
+            "  return (x) => x;\n",
+            "}\n",
+            "const closingAfterReturnType = \"</T>\";\n",
+            "declare const unionGeneric: null | <T>(x: T) => T;\n",
+            "const closingTemplate = `</T>`;\n",
+            "export const arrowFollowedBySingleQuote = <T>(x: T) => x;\n",
+            "const closingSingle = '</T>';\n",
+            "export function MultilineSemicolonJsx() {\n",
+            "  return <p>(note): foo;\n",
+            "bar</p>;\n",
+            "}\n",
+            "export function AmpersandAndSemicolonJsx() {\n",
+            "  return <p>(note): a &amp; don't; ok</p>;\n",
+            "}\n",
+            "export function UrlAndSemicolonJsx() {\n",
+            "  return <p>(note): https://example.com; ok</p>;\n",
+            "}\n",
+            "export function ObjectAndTernaryJsx(cond: boolean, fn: (n: number) => number) {\n",
+            "  const obj = { a: 1, view: <p>(note): a &amp; don't; ok</p> };\n",
+            "  return cond ? fn(1) : <p>(note): a &amp; don't; ok</p>;\n",
+            "}\n",
+            "interface Props { name: string }\n",
+            "export class Greeting extends React.Component<Props> {\n",
+            "  render() {\n",
+            "    return <p>Don't stop</p>;\n",
+            "  }\n",
+            "}\n",
+        );
+        let tsx_map = crate::repo_semantic::scan_snapshot_sources(&BTreeMap::from([(
+            PathBuf::from("web/src/GenericAnnotationsRegression.tsx"),
+            tsx_src.to_string(),
+        )]));
+        assert!(
+            tsx_map.errors.is_empty(),
+            "TSX generic function type annotations and multiline/semicolon JSX must parse cleanly: {:?}",
+            tsx_map.errors
+        );
+        for expected in [
+            "annotatedFn",
+            "annotatedReturnsClosingTag",
+            "Mapper",
+            "run",
+            "runWithDefault",
+            "makeMapper",
+            "arrowFollowedBySingleQuote",
+            "MultilineSemicolonJsx",
+            "AmpersandAndSemicolonJsx",
+            "UrlAndSemicolonJsx",
+            "ObjectAndTernaryJsx",
+            "Props",
+            "Greeting",
         ] {
             assert!(
                 tsx_map.symbols.iter().any(|s| s.name == expected),

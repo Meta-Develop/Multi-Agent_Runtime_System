@@ -2,13 +2,16 @@
 use crate::safe_state::scavenge_private_random_directories;
 use crate::{
     artifacts::{
-        prune_artifacts_with_policy, repository_authenticator_key_only,
+        prune_artifacts_with_policy,
         state_auth::{
             random_identifier, AuthenticationDomain, BoundStateLock, RepositoryAuthBinding,
+            RepositoryAuthenticator,
         },
         ArtifactRetentionFamily, ArtifactRetentionPolicy, RunArtifactPruneReport,
     },
-    authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
+    authenticated_snapshot::{
+        AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec, VerifiedSnapshotTail,
+    },
     gate_denial::GateDenial,
     machine_global::{
         DestructiveTargetInput, GateOutcome, MachineGlobalRetentionBinding, MachineGlobalStore,
@@ -29,7 +32,7 @@ use crate::{
     },
     state_journal::JournalSpec,
     state_migration::{
-        finalize_legacy_retirement, prepare_legacy_retirement, LegacyAdoption,
+        finalize_legacy_retirement_with_authenticator, prepare_legacy_retirement, LegacyAdoption,
         LEGACY_RETIREMENT_DOMAIN,
     },
     sync_store::{LockedClaimsSnapshot, SyncStore},
@@ -1796,6 +1799,7 @@ struct ManagedWorktreeRegistryStore {
 struct VerifiedManagedSnapshotCache {
     registry: ManagedWorktreeRegistry,
     incarnations: BTreeMap<String, ManagedIncarnation>,
+    tail: Option<VerifiedSnapshotTail<AuthenticatedManagedState>>,
 }
 
 /// Kernel registry lock plus the same-process FIFO admission permit.
