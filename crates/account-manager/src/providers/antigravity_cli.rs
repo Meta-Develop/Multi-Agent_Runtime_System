@@ -36,7 +36,8 @@ use time::OffsetDateTime;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
-    LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
+    LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter, StoredAccountRegistry,
 };
 use crate::account_authority::{
     validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
@@ -125,6 +126,109 @@ impl AntigravityCliAdapter {
     pub fn with_usage_timeout(mut self, timeout: Duration) -> Self {
         self.usage_timeout = Some(timeout);
         self
+    }
+
+    pub(crate) fn clone_for_login_task(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            data_dir: self.data_dir.clone(),
+            working_directory: self.working_directory.clone(),
+            program: self.program.clone(),
+            login_runner: self.login_runner,
+            usage_timeout: self.usage_timeout,
+        }
+    }
+
+    fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(config_write(
+                "only an unselected pending Antigravity account can begin OAuth login",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        self.validate_pending_oauth_account(account)?;
+        let home = self.managed_home(account)?;
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
+        validate_token_intermediate_dirs(&home)?;
+        let plan = match fs::symlink_metadata(token_path(&home)) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(config_write(
+                        "managed Antigravity token store is not a regular non-symlink file",
+                    ));
+                }
+                gate_managed_home(&home, true)?;
+                PendingOAuthHomePlan::RecoveredExistingMarker
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                PendingOAuthHomePlan::NeedsInteractiveOAuth
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "managed Antigravity token store cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        };
+        Ok(PreparedPendingOAuthHome { path: home, plan })
+    }
+
+    pub(crate) async fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<crate::login::LoginUrlHandoff>,
+    ) -> std::result::Result<(), super::OAuthLoginRunError> {
+        if *cancel.borrow() {
+            return Err(super::OAuthLoginRunError::Cancelled);
+        }
+        if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
+            return Ok(());
+        }
+        let _operation =
+            HomeOperationGuard::acquire(home).map_err(super::OAuthLoginRunError::Failed)?;
+        if let Some(handoff) = handoff {
+            if self.login_runner.is_none() {
+                if self.home.is_some() {
+                    return Err(super::OAuthLoginRunError::Failed(config_write(
+                        "refusing a native authorization handoff against an injected home",
+                    )));
+                }
+                let mut command = Command::new(self.program());
+                command.arg("login").env("HOME", home).current_dir(home);
+                return crate::login::run_vendor_oauth_handoff(
+                    command,
+                    PROVIDER_ID,
+                    cancel,
+                    handoff,
+                )
+                .await;
+            }
+        }
+        let adapter = self.clone_for_login_task();
+        let home = home.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || adapter.run_login(&home)).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(super::OAuthLoginRunError::Failed(error)),
+            Err(_) => Err(super::OAuthLoginRunError::Failed(config_write(
+                "Antigravity login task failed",
+            ))),
+        }
+    }
+
+    pub(crate) fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
+        let _operation = HomeOperationGuard::acquire(home)?;
+        gate_managed_home(home, true)
     }
 
     fn user_home(&self) -> Option<PathBuf> {
@@ -370,8 +474,42 @@ fn ensure_private_managed_home(data_dir: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_token_intermediate_dirs(home: &Path) -> Result<()> {
+    let gemini_dir = home.join(".gemini");
+    let session_dir = gemini_dir.join("antigravity-cli");
+    for (directory, label) in [
+        (
+            gemini_dir.as_path(),
+            "managed Antigravity .gemini directory",
+        ),
+        (
+            session_dir.as_path(),
+            "managed Antigravity session directory",
+        ),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(config_write(format!(
+                        "{label} is not a non-symlink directory"
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(config_write(format!(
+                    "{label} cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Structure and permissions only: token bytes are never read.
 fn validate_token_file(home: &Path) -> Result<()> {
+    validate_token_intermediate_dirs(home)?;
     let path = token_path(home);
     let metadata = fs::symlink_metadata(&path).map_err(|error| {
         config_write(format!(
@@ -1364,5 +1502,135 @@ mod tests {
         assert!(snapshots(br#"{"groups":[{"name":"G","buckets":[{"id":"a"}]}]}"#).is_none());
         assert!(snapshots(&vec![b' '; MAX_USAGE_BYTES + 1]).is_none());
         assert!(snapshots(b"no table here").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_pending_oauth_home_rejects_symlinked_ancestors_and_intermediates_on_recovery() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        fn pending_account() -> StoredAccountMetadata {
+            StoredAccountMetadata {
+                id: "work".to_string(),
+                provider_id: PROVIDER_ID.to_string(),
+                label: "Work".to_string(),
+                auth_kind: AuthKind::OAuth,
+                state: StoredAccountState::Pending,
+                material: StoredAccountMaterial::VendorHome,
+                is_selected: false,
+                account_incarnation: "inc-1".to_string(),
+            }
+        }
+
+        fn set_private_dir(path: &Path) {
+            fs::create_dir_all(path).expect("mkdir");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+
+        fn write_private_token(path: &Path) {
+            fs::write(path, b"FAKE-antigravity-token\n").expect("write token");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let account = pending_account();
+
+        // 1. Symlinked managed home directory on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let provider_dir = data.join("accounts").join(PROVIDER_ID);
+            let outside = dir.path().join("outside-home");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&provider_dir);
+            set_private_dir(&outside.join(".gemini/antigravity-cli"));
+            write_private_token(&token_path(&outside));
+            symlink(&outside, provider_dir.join("work")).expect("symlink home");
+
+            let adapter =
+                AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 2. Symlinked home/.gemini intermediate directory on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            let outside_gemini = dir.path().join("outside-gemini");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&data.join("accounts").join(PROVIDER_ID));
+            set_private_dir(&home);
+            set_private_dir(&outside_gemini.join("antigravity-cli"));
+            write_private_token(&outside_gemini.join("antigravity-cli").join(TOKEN_FILE));
+            symlink(&outside_gemini, home.join(".gemini")).expect("symlink .gemini");
+
+            let adapter =
+                AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 3. Symlinked home/.gemini/antigravity-cli intermediate directory on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            let outside_session = dir.path().join("outside-session");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&data.join("accounts").join(PROVIDER_ID));
+            set_private_dir(&home);
+            set_private_dir(&home.join(".gemini"));
+            set_private_dir(&outside_session);
+            write_private_token(&outside_session.join(TOKEN_FILE));
+            symlink(&outside_session, home.join(".gemini/antigravity-cli"))
+                .expect("symlink antigravity-cli");
+
+            let adapter =
+                AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 4. Symlinked token file on recovery must be rejected.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            let outside_token = dir.path().join("outside-token");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&data.join("accounts").join(PROVIDER_ID));
+            set_private_dir(&home);
+            set_private_dir(&home.join(".gemini"));
+            set_private_dir(&home.join(".gemini/antigravity-cli"));
+            write_private_token(&outside_token);
+            symlink(&outside_token, token_path(&home)).expect("symlink token");
+
+            let adapter =
+                AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            assert!(adapter.prepare_pending_oauth_home(&account).is_err());
+        }
+
+        // 5. Real private directories and regular token file recover cleanly.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = managed_account_dir(&data, PROVIDER_ID, "work");
+            set_private_dir(&data);
+            set_private_dir(&data.join("accounts"));
+            set_private_dir(&data.join("accounts").join(PROVIDER_ID));
+            set_private_dir(&home);
+            set_private_dir(&home.join(".gemini"));
+            set_private_dir(&home.join(".gemini/antigravity-cli"));
+            write_private_token(&token_path(&home));
+
+            let adapter =
+                AntigravityCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+            let prepared = adapter
+                .prepare_pending_oauth_home(&account)
+                .expect("valid recovery");
+            assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
+        }
     }
 }

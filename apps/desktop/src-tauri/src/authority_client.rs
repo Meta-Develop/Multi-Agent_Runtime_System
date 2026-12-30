@@ -551,7 +551,7 @@ impl AuthorityClient {
     pub(crate) fn login_start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
         let caller_managed = matches!(
             request.provider_id.as_str(),
-            "gemini-cli" | "codex-cli" | "grok-cli" | "cursor"
+            "gemini-cli" | "codex-cli" | "claude-code" | "grok-cli" | "cursor" | "antigravity-cli"
         );
         let mut payload = json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -2153,16 +2153,25 @@ mod tests {
 
         #[test]
         fn remote_login_requests_owner_browser_and_preserves_bound_authorization() {
-            for provider in ["codex-cli", "cursor"] {
+            for provider in ["codex-cli", "cursor", "claude-code", "antigravity-cli"] {
                 let (_guard, root) = private_tempdir();
                 let socket = root.join("authority.sock");
                 let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
                 let client = AuthorityClient::connect(&socket).unwrap();
                 let binding = json!({"providerId":provider,"accountId":"work","accountIncarnation":"a".repeat(32)});
-                let url = if provider == "cursor" {
-                    format!("https://cursor.com/loginDeepControl?challenge={}&uuid=01234567-89ab-4cde-8fab-0123456789ab&mode=login&redirectTarget=cli", "A".repeat(43))
-                } else {
-                    "https://auth.openai.com/authorize?state=test-sentinel".to_string()
+                let url = match provider {
+                    "cursor" => format!(
+                        "https://cursor.com/loginDeepControl?challenge={}&uuid=01234567-89ab-4cde-8fab-0123456789ab&mode=login&redirectTarget=cli",
+                        "A".repeat(43)
+                    ),
+                    "claude-code" => {
+                        "https://claude.ai/oauth/authorize?state=test-sentinel".to_string()
+                    }
+                    "antigravity-cli" => {
+                        "https://accounts.google.com/o/oauth2/v2/auth?state=test-sentinel"
+                            .to_string()
+                    }
+                    _ => "https://auth.openai.com/authorize?state=test-sentinel".to_string(),
                 };
                 let authorization = json!({"authorizationUrl":url});
                 let expected_binding = binding.clone();

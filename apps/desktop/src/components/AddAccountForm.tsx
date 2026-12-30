@@ -208,9 +208,10 @@ function addFlow(provider: ProviderDescriptor): {
       heading: `Sign in to ${provider.displayName}`,
       steps: [
         <>
-          Complete <code className="font-mono">agy login</code> in the browser
-          or terminal that opens. Each nickname gets its own isolated
-          Antigravity home, so you can register several Google accounts.
+          Your browser opens automatically to complete{' '}
+          <code className="font-mono">agy login</code>. Each nickname gets its
+          own isolated Antigravity home, so you can register several Google
+          accounts.
         </>,
       ],
       submitLabel: `Sign in to ${provider.displayName}`,
@@ -267,7 +268,7 @@ function addFlow(provider: ProviderDescriptor): {
     steps: [],
     submitLabel: `Sign in to ${provider.displayName}`,
     submitHint:
-      'Complete the provider’s sign-in when its authorization instructions are available. This window tracks progress and never takes a password or token.',
+      'Opens your browser automatically to complete sign-in with the provider. This window tracks progress and never takes a password or token.',
   }
 }
 

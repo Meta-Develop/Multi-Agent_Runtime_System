@@ -52,6 +52,7 @@ export interface OAuthLoginSession {
   pollStopped: boolean
   lastState: LoginState
   authorizationAvailable: boolean
+  browserOpened: boolean
 }
 
 export interface PendingConfirmation {
@@ -95,6 +96,7 @@ interface AccountMutationValue {
   checkOAuthLoginStatus: () => void
   openOAuthAuthorization: () => void
   openingAuthorization: boolean
+  setSuppressGlobalNotice: (suppressed: boolean) => void
 }
 
 const AccountMutationContext = createContext<AccountMutationValue | null>(null)
@@ -121,7 +123,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
   const [oauth, setOAuth] = useState<OAuthLoginSession | null>(null)
   const [listingEpoch, setListingEpoch] = useState(0)
   const [openingAuthorization, setOpeningAuthorization] = useState(false)
+  const [suppressGlobalNotice, setSuppressGlobalNotice] = useState(false)
   const openingAuthorizationRef = useRef(false)
+  const autoOpenedHandlesRef = useRef<Set<string>>(new Set())
   const busyRef = useRef(false)
   const oauthRef = useRef<OAuthLoginSession | null>(null)
   const idempotencyKeysRef = useRef<Map<string, string>>(new Map())
@@ -146,15 +150,95 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
   )
 
   const finishOAuthSession = useCallback(
-    (providerId: string, accountId: string) => {
+    (providerId: string, accountId: string, handle?: string) => {
       clearPollTimer()
       pollGenerationRef.current += 1
       clearIdempotencyKey(providerId, accountId)
+      if (handle !== undefined) {
+        autoOpenedHandlesRef.current.delete(handle)
+      } else {
+        autoOpenedHandlesRef.current.clear()
+      }
+      oauthRef.current = null
       setOAuth(null)
       busyRef.current = false
       setBusy(false)
     },
     [clearIdempotencyKey, clearPollTimer],
+  )
+
+  const openAuthorizationForSession = useCallback(
+    (session: OAuthLoginSession) => {
+      if (
+        session.cancelRequested ||
+        !session.authorizationAvailable ||
+        !isActiveLoginState(session.lastState) ||
+        openingAuthorizationRef.current
+      ) {
+        return
+      }
+      const generation = pollGenerationRef.current
+      const handle = session.handle
+      openingAuthorizationRef.current = true
+      setOpeningAuthorization(true)
+      setNotice({
+        tone: 'progress',
+        message: `Opening ${session.displayName} sign-in in your browser…`,
+      })
+      void loginOpenAuthorization({
+        handle: session.handle,
+        binding: session.binding,
+      })
+        .then(() => {
+          if (generation !== pollGenerationRef.current) return
+          const current = oauthRef.current
+          if (
+            current === null ||
+            current.handle !== handle ||
+            current.cancelRequested ||
+            !isActiveLoginState(current.lastState)
+          )
+            return
+          const opened: OAuthLoginSession = {
+            ...current,
+            browserOpened: true,
+          }
+          oauthRef.current = opened
+          setOAuth(opened)
+          setNotice({
+            tone: 'progress',
+            message: `Opened ${current.displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`,
+          })
+        })
+        .catch(() => {
+          if (generation !== pollGenerationRef.current) return
+          const current = oauthRef.current
+          if (
+            current === null ||
+            current.handle !== handle ||
+            current.cancelRequested ||
+            !isActiveLoginState(current.lastState)
+          )
+            return
+          const failedOpen: OAuthLoginSession = {
+            ...current,
+            authorizationAvailable: false,
+            pollStopped: true,
+          }
+          oauthRef.current = failedOpen
+          setOAuth(failedOpen)
+          clearPollTimer()
+          setNotice({
+            tone: 'failure',
+            message: `Could not open current sign-in instructions for ${current.displayName}. Use Check status to retrieve the current login action.`,
+          })
+        })
+        .finally(() => {
+          openingAuthorizationRef.current = false
+          setOpeningAuthorization(false)
+        })
+    },
+    [clearPollTimer],
   )
 
   const applyOAuthStatus = useCallback(
@@ -169,6 +253,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         authorizationAvailable:
           !session.cancelRequested && hasLiveAuthorization(status),
       }
+      oauthRef.current = nextSession
       setOAuth(nextSession)
 
       if (status.state === 'ready') {
@@ -177,7 +262,11 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           tone: 'success',
           message: oauthReadyMessage(session.accountId, session.displayName),
         })
-        finishOAuthSession(session.providerId, session.accountId)
+        finishOAuthSession(
+          session.providerId,
+          session.accountId,
+          session.handle,
+        )
         return
       }
 
@@ -189,7 +278,11 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
             session.displayName,
           ),
         })
-        finishOAuthSession(session.providerId, session.accountId)
+        finishOAuthSession(
+          session.providerId,
+          session.accountId,
+          session.handle,
+        )
         return
       }
 
@@ -202,17 +295,61 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
             status.failureReason,
           ),
         })
-        finishOAuthSession(session.providerId, session.accountId)
+        finishOAuthSession(
+          session.providerId,
+          session.accountId,
+          session.handle,
+        )
         return
       }
 
       if (status.state === 'unknown') {
-        setOAuth({ ...nextSession, pollStopped: true })
+        const stoppedSession: OAuthLoginSession = {
+          ...nextSession,
+          pollStopped: true,
+        }
+        oauthRef.current = stoppedSession
+        setOAuth(stoppedSession)
         busyRef.current = false
         setBusy(false)
         setNotice({
           tone: 'failure',
           message: oauthUnknownMessage(session.accountId, session.displayName),
+        })
+        return
+      }
+
+      if (
+        nextSession.authorizationAvailable &&
+        !nextSession.cancelRequested &&
+        !openingAuthorizationRef.current &&
+        !autoOpenedHandlesRef.current.has(nextSession.handle)
+      ) {
+        autoOpenedHandlesRef.current.add(nextSession.handle)
+        openAuthorizationForSession(nextSession)
+        return
+      }
+
+      if (
+        openingAuthorizationRef.current &&
+        !nextSession.cancelRequested &&
+        isActiveLoginState(status.state)
+      ) {
+        setNotice({
+          tone: 'progress',
+          message: `Opening ${session.displayName} sign-in in your browser…`,
+        })
+        return
+      }
+
+      if (
+        nextSession.browserOpened &&
+        !nextSession.cancelRequested &&
+        isActiveLoginState(status.state)
+      ) {
+        setNotice({
+          tone: 'progress',
+          message: `Opened ${session.displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`,
         })
         return
       }
@@ -227,7 +364,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         ),
       })
     },
-    [finishOAuthSession],
+    [finishOAuthSession, openAuthorizationForSession],
   )
 
   const runPollTick = useCallback(
@@ -347,6 +484,8 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       if (existing !== null) {
         clearPollTimer()
         pollGenerationRef.current += 1
+        autoOpenedHandlesRef.current.delete(existing.handle)
+        oauthRef.current = null
         setOAuth(null)
       }
 
@@ -401,7 +540,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           pollStopped: false,
           lastState: status.state,
           authorizationAvailable: hasLiveAuthorization(status),
+          browserOpened: false,
         }
+        oauthRef.current = session
         setOAuth(session)
         applyOAuthStatus(status, session)
         return status.state === 'ready'
@@ -609,61 +750,11 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
 
   const openOAuthAuthorization = useCallback(() => {
     const session = oauthRef.current
-    if (
-      session === null ||
-      session.cancelRequested ||
-      !session.authorizationAvailable ||
-      !isActiveLoginState(session.lastState) ||
-      openingAuthorizationRef.current
-    ) {
+    if (session === null) {
       return
     }
-    const generation = pollGenerationRef.current
-    openingAuthorizationRef.current = true
-    setOpeningAuthorization(true)
-    void loginOpenAuthorization({
-      handle: session.handle,
-      binding: session.binding,
-    })
-      .then(() => {
-        if (generation !== pollGenerationRef.current) return
-        const current = oauthRef.current
-        if (
-          current === null ||
-          current.cancelRequested ||
-          !isActiveLoginState(current.lastState)
-        )
-          return
-        setNotice({
-          tone: 'progress',
-          message: `Opened ${current.displayName} sign-in in your browser. Complete the provider's sign-in there; this application is waiting for its login result.`,
-        })
-      })
-      .catch(() => {
-        if (generation !== pollGenerationRef.current) return
-        const current = oauthRef.current
-        if (
-          current === null ||
-          current.cancelRequested ||
-          !isActiveLoginState(current.lastState)
-        )
-          return
-        setOAuth({
-          ...current,
-          authorizationAvailable: false,
-          pollStopped: true,
-        })
-        clearPollTimer()
-        setNotice({
-          tone: 'failure',
-          message: `Could not open current sign-in instructions for ${current.displayName}. Use Check status to retrieve the current login action.`,
-        })
-      })
-      .finally(() => {
-        openingAuthorizationRef.current = false
-        setOpeningAuthorization(false)
-      })
-  }, [clearPollTimer])
+    openAuthorizationForSession(session)
+  }, [openAuthorizationForSession])
 
   const runLaunch = useCallback(
     async (
@@ -734,6 +825,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       checkOAuthLoginStatus,
       openOAuthAuthorization,
       openingAuthorization,
+      setSuppressGlobalNotice,
     }),
     [
       remoteLaunches,
@@ -756,10 +848,14 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
 
   return (
     <AccountMutationContext.Provider value={value}>
-      {children}
+      <SuppressGlobalNoticeContext.Provider value={suppressGlobalNotice}>
+        {children}
+      </SuppressGlobalNoticeContext.Provider>
     </AccountMutationContext.Provider>
   )
 }
+
+const SuppressGlobalNoticeContext = createContext(false)
 
 export function useAccountMutation(): AccountMutationValue {
   const value = useContext(AccountMutationContext)
@@ -771,8 +867,8 @@ export function useAccountMutation(): AccountMutationValue {
   return value
 }
 
-/** Visible from every page so a running mutation is not an Accounts-only fact. */
-export function MutationNotice() {
+/** Renders the active mutation status/error banner and OAuth controls. */
+export function MutationNoticeContent({ className }: { className?: string }) {
   const {
     notice,
     oauth,
@@ -790,7 +886,7 @@ export function MutationNotice() {
       oauth.pollStopped ||
       oauth.lastState === 'unknown')
   return (
-    <div className="mb-4">
+    <div className={className}>
       <p
         key={notice.message}
         role={notice.tone === 'failure' ? 'alert' : 'status'}
@@ -832,12 +928,21 @@ export function MutationNotice() {
   )
 }
 
+/** Visible from every page so a running mutation is not an Accounts-only fact. */
+export function MutationNotice() {
+  const suppressed = useContext(SuppressGlobalNoticeContext)
+  if (suppressed) {
+    return null
+  }
+  return <MutationNoticeContent className="mb-4" />
+}
+
 function noticeClass(tone: Notice['tone']): string {
   if (tone === 'failure') {
-    return 'rounded-md border border-border-subtle p-3 text-sm'
+    return 'notice notice-danger text-danger'
   }
   if (tone === 'progress') {
-    return 'rounded-md border border-border-subtle bg-surface-raised p-3 text-sm'
+    return 'notice bg-surface-raised'
   }
   return 'text-sm text-ink-muted'
 }

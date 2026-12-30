@@ -271,12 +271,35 @@ impl ClaudeCodeAdapter {
         home: &Path,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<crate::login::LoginUrlHandoff>,
     ) -> std::result::Result<(), super::OAuthLoginRunError> {
         if *cancel.borrow() {
             return Err(super::OAuthLoginRunError::Cancelled);
         }
         if plan == PendingOAuthHomePlan::RecoveredExistingMarker {
             return Ok(());
+        }
+        if let Some(handoff) = handoff {
+            if self.login_runner.is_none() {
+                if self.home.is_some() {
+                    return Err(super::OAuthLoginRunError::Failed(self.config_write(
+                        "refusing a native authorization handoff against an injected home",
+                    )));
+                }
+                let mut command = Command::new("claude");
+                command
+                    .args(["auth", "login"])
+                    .env("CLAUDE_CONFIG_DIR", home)
+                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
+                    .current_dir(home);
+                return crate::login::run_vendor_oauth_handoff(
+                    command,
+                    "claude-code",
+                    cancel,
+                    handoff,
+                )
+                .await;
+            }
         }
         let adapter = self.clone_for_login_task();
         let home = home.to_path_buf();

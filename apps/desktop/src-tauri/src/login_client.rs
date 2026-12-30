@@ -10,6 +10,24 @@ use crate::login::{
 };
 use crate::login_ipc::LoginIpcStatus;
 
+fn browser_mode_for_provider(provider_id: &str) -> LoginBrowserMode {
+    #[cfg(unix)]
+    if matches!(
+        provider_id,
+        "gemini-cli" | "codex-cli" | "claude-code" | "grok-cli" | "cursor" | "antigravity-cli"
+    ) {
+        return LoginBrowserMode::CallerManaged;
+    }
+    #[cfg(not(unix))]
+    if matches!(
+        provider_id,
+        "gemini-cli" | "codex-cli" | "grok-cli" | "cursor"
+    ) {
+        return LoginBrowserMode::CallerManaged;
+    }
+    LoginBrowserMode::Automatic
+}
+
 fn in_process_status(service: &dyn LoginPort, status: LoginStatus) -> Result<LoginIpcStatus> {
     let authorization = service.authorization(&status.handle, &status.binding)?;
     Ok(LoginIpcStatus {
@@ -65,14 +83,7 @@ impl ManagedLoginService {
     pub(crate) fn start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
         match &self.backend()? {
             LoginBackend::InProcess(service) => {
-                let mode = if matches!(
-                    request.provider_id.as_str(),
-                    "gemini-cli" | "codex-cli" | "grok-cli" | "cursor"
-                ) {
-                    LoginBrowserMode::CallerManaged
-                } else {
-                    LoginBrowserMode::Automatic
-                };
+                let mode = browser_mode_for_provider(&request.provider_id);
                 let status = service.start_with_browser_mode(request, mode)?;
                 in_process_status(service.as_ref(), status)
             }
@@ -205,5 +216,39 @@ mod tests {
             *port.calls.lock().unwrap(),
             vec!["start", "start", "status", "status"]
         );
+    }
+
+    #[test]
+    fn browser_mode_selects_caller_managed_for_supported_oauth_providers() {
+        for provider in ["gemini-cli", "codex-cli", "grok-cli", "cursor"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::CallerManaged,
+                "provider={provider}"
+            );
+        }
+        #[cfg(unix)]
+        for provider in ["claude-code", "antigravity-cli"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::CallerManaged,
+                "unix provider={provider}"
+            );
+        }
+        #[cfg(not(unix))]
+        for provider in ["claude-code", "antigravity-cli"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::Automatic,
+                "non-unix provider={provider}"
+            );
+        }
+        for provider in ["vibe-cli", "github-copilot", "unknown-provider"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::Automatic,
+                "automatic provider={provider}"
+            );
+        }
     }
 }

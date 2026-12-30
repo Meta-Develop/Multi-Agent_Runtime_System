@@ -23,8 +23,8 @@ use coding_agent_manager_lib::model::{
 };
 use coding_agent_manager_lib::paths::stored_accounts_path;
 use coding_agent_manager_lib::providers::{
-    claude_code::ClaudeCodeAdapter, cursor::CursorAdapter, gemini_cli::GeminiCliAdapter,
-    ProviderAdapter,
+    antigravity_cli::AntigravityCliAdapter, claude_code::ClaudeCodeAdapter, cursor::CursorAdapter,
+    gemini_cli::GeminiCliAdapter, vibe_cli::VibeCliAdapter, ProviderAdapter,
 };
 
 struct ActivateProbeAdapter {
@@ -386,7 +386,7 @@ fn dispatch_refuses_unknown_login_start() {
     assert_eq!(response["error"]["code"], "unsupported-operation");
     assert_eq!(
         response["error"]["message"],
-        "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, and GitHub Copilot only"
+        "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, and Vibe only"
     );
     assert!(login.starts.lock().expect("starts").is_empty());
 }
@@ -473,6 +473,146 @@ fn production_login_port_starts_claude_code() {
     assert!(response["error"].is_null(), "{response}");
     assert_eq!(response["result"]["state"], "waiting-for-user");
     assert_eq!(response["result"]["binding"]["providerId"], "claude-code");
+}
+
+#[test]
+fn production_login_port_supports_antigravity_vibe_and_claude_browser_modes() {
+    fn fake_antigravity_login(home: &std::path::Path) -> std::io::Result<i32> {
+        use std::io::Write;
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut token = options.open(dir.join("antigravity-oauth-token-unified"))?;
+        token.write_all(b"FAKE-antigravity-token\n")?;
+        Ok(0)
+    }
+
+    fn fake_vibe_login(home: &std::path::Path) -> std::io::Result<i32> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut token = options.open(home.join("oidc_tokens.json"))?;
+        token.write_all(br#"{"access_token":"FAKE-vibe-token"}"#)?;
+        Ok(0)
+    }
+
+    let (dir, registry) = isolated_registry();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(home.join(".claude")).expect("home");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&home, &data, &cwd] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("private fixture directory");
+        }
+    }
+    let claude = ClaudeCodeAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_login_runner(write_claude_managed_oauth);
+    let antigravity = AntigravityCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_working_directory(&cwd)
+        .with_login_runner(fake_antigravity_login);
+    let vibe = VibeCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_working_directory(&cwd)
+        .with_login_runner(fake_vibe_login);
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let service = LoginService::new(
+        StoredAccountRegistry::new(registry.metadata_path().to_path_buf()),
+        runtime.handle().clone(),
+    );
+    let ctx = AuthorityContext::new(registry).without_registry_fallback();
+    let config = AuthorityServerConfig::new(ctx)
+        .expect("config")
+        .with_login_port(Arc::new(
+            GeminiLoginPort::new(service, GeminiCliAdapter::default(), claude)
+                .with_antigravity_adapter(antigravity)
+                .with_vibe_adapter(vibe),
+        ));
+
+    // Vibe reaches GeminiLoginPort over protocol and refuses caller-managed browser mode.
+    let vibe_caller_managed = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "requestId": "login-vibe-cm",
+        "operation": "login.start",
+        "providerId": "vibe-cli",
+        "accountId": "work",
+        "label": "Work",
+        "authKind": "oauth",
+        "idempotencyKey": "key-vibe-cm",
+        "browserMode": "caller-managed"
+    });
+    let refused = dispatch_json(&config.context, &vibe_caller_managed.to_string());
+    assert_eq!(refused["error"]["code"], "unsupported-operation");
+    assert_eq!(refused["error"]["message"], "operation is not implemented");
+    assert!(config.context.registry.load().expect("metadata").is_empty());
+
+    // Vibe succeeds in automatic mode, and Antigravity + Claude accept caller-managed mode.
+    for (provider_id, browser_mode, key) in [
+        ("vibe-cli", None, "key-vibe-auto"),
+        ("antigravity-cli", Some("caller-managed"), "key-agy-cm"),
+        ("claude-code", Some("caller-managed"), "key-claude-cm"),
+    ] {
+        let mut body = serde_json::json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "requestId": format!("login-{provider_id}"),
+            "operation": "login.start",
+            "providerId": provider_id,
+            "accountId": "work",
+            "label": "Work",
+            "authKind": "oauth",
+            "idempotencyKey": key
+        });
+        if let Some(mode) = browser_mode {
+            body.as_object_mut()
+                .expect("object")
+                .insert("browserMode".to_string(), serde_json::json!(mode));
+        }
+        let started = dispatch_json(&config.context, &body.to_string());
+        assert!(started["error"].is_null(), "{provider_id}: {started}");
+        assert_eq!(started["result"]["state"], "waiting-for-user");
+        assert_eq!(started["result"]["binding"]["providerId"], provider_id);
+
+        let status_body = serde_json::json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "requestId": format!("status-{provider_id}"),
+            "operation": "login.status",
+            "handle": started["result"]["handle"],
+            "binding": started["result"]["binding"]
+        });
+        let mut ready = false;
+        for _ in 0..200 {
+            let status = dispatch_json(&config.context, &status_body.to_string());
+            assert!(status["error"].is_null(), "{provider_id}: {status}");
+            if status["result"]["state"] == "ready" {
+                ready = true;
+                break;
+            }
+            runtime.block_on(async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            });
+        }
+        assert!(
+            ready,
+            "{provider_id} login did not complete within 200 polls"
+        );
+    }
 }
 
 #[test]
@@ -1398,9 +1538,11 @@ fn production_port_refuses_caller_managed_mode_for_other_providers_before_regist
         .expect("config")
         .with_gemini_login(service, GeminiCliAdapter::default())
         .context;
-    let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":"claude-code","accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":"other-mode","browserMode":"caller-managed"});
-    let response = dispatch_json(&ctx, &body.to_string());
-    assert_eq!(response["error"]["code"], "unsupported-operation");
+    for provider in ["vibe-cli", "github-copilot"] {
+        let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":provider,"accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":format!("other-mode-{provider}"),"browserMode":"caller-managed"});
+        let response = dispatch_json(&ctx, &body.to_string());
+        assert_eq!(response["error"]["code"], "unsupported-operation");
+    }
     assert!(ctx.registry.load().expect("metadata").is_empty());
 }
 

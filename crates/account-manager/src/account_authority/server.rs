@@ -18,11 +18,13 @@ use crate::account_authority::protocol::{AuthorityContext, LoginPort};
 use crate::account_authority::{SafeSocketPath, SocketPathError};
 use crate::error::Error;
 use crate::login::LoginService;
+use crate::providers::antigravity_cli::AntigravityCliAdapter;
 use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::codex_cli::CodexCliAdapter;
 use crate::providers::cursor::CursorAdapter;
 use crate::providers::gemini_cli::GeminiCliAdapter;
 use crate::providers::grok_cli::GrokCliAdapter;
+use crate::providers::vibe_cli::VibeCliAdapter;
 
 #[cfg(unix)]
 const MAX_ACTIVE_CONNECTIONS: usize = 16;
@@ -147,6 +149,8 @@ pub struct GeminiLoginPort {
     adapter: GeminiCliAdapter,
     claude: ClaudeCodeAdapter,
     cursor: CursorAdapter,
+    antigravity: AntigravityCliAdapter,
+    vibe: VibeCliAdapter,
 }
 
 impl GeminiLoginPort {
@@ -161,12 +165,26 @@ impl GeminiLoginPort {
             adapter,
             claude,
             cursor: CursorAdapter::default(),
+            antigravity: AntigravityCliAdapter::default(),
+            vibe: VibeCliAdapter::default(),
         }
     }
 
     /// Use an explicitly configured Cursor adapter for managed login.
     pub fn with_cursor_adapter(mut self, cursor: CursorAdapter) -> Self {
         self.cursor = cursor;
+        self
+    }
+
+    /// Use an explicitly configured Antigravity CLI adapter for managed login.
+    pub fn with_antigravity_adapter(mut self, antigravity: AntigravityCliAdapter) -> Self {
+        self.antigravity = antigravity;
+        self
+    }
+
+    /// Use an explicitly configured Vibe CLI adapter for managed login.
+    pub fn with_vibe_adapter(mut self, vibe: VibeCliAdapter) -> Self {
+        self.vibe = vibe;
         self
     }
 }
@@ -190,6 +208,11 @@ impl LoginPort for GeminiLoginPort {
                 &CodexCliAdapter::default(),
                 browser_mode,
             ),
+            "claude-code" => self.service.start_pending_oauth_with_browser_mode(
+                request,
+                &self.claude,
+                browser_mode,
+            ),
             "grok-cli" => self.service.start_pending_oauth_with_browser_mode(
                 request,
                 &GrokCliAdapter::default(),
@@ -198,6 +221,11 @@ impl LoginPort for GeminiLoginPort {
             "cursor" => self.service.start_pending_oauth_with_browser_mode(
                 request,
                 &self.cursor,
+                browser_mode,
+            ),
+            "antigravity-cli" => self.service.start_pending_oauth_with_browser_mode(
+                request,
+                &self.antigravity,
                 browser_mode,
             ),
             _ => Err(crate::error::Error::NotImplemented(
@@ -228,6 +256,8 @@ impl LoginPort for GeminiLoginPort {
                 .service
                 .start_pending_oauth(request, &GrokCliAdapter::default()),
             "cursor" => self.service.start_pending_oauth(request, &self.cursor),
+            "antigravity-cli" => self.service.start_pending_oauth(request, &self.antigravity),
+            "vibe-cli" => self.service.start_pending_oauth(request, &self.vibe),
             // github-copilot is allow-listed; PendingOAuthLogin is not implemented.
             _ => Err(Error::NotImplemented("login.start")),
         }
