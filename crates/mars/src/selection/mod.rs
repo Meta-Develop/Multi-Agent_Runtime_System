@@ -33,7 +33,7 @@ pub use selector::{
 pub use types::*;
 
 #[cfg(test)]
-pub(crate) use selector::expiring_quota_burndown_bp;
+pub(crate) use selector::{expiring_quota_burndown_bp, production_built_in_prior_dataset};
 
 #[cfg(test)]
 mod tests;
