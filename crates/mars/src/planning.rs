@@ -1035,10 +1035,10 @@ fn propose_task_decomposition_from_inventory(
         .iter()
         .map(|target| match_named_paths_in_text(target, &file_set))
         .collect::<Vec<_>>();
-    for (target, named) in targets.iter().zip(&mut named_scopes) {
+    for (fragment, named) in fragments.iter().zip(&mut named_scopes) {
         promote_explicit_creatable_fragment_paths(
             repo,
-            target,
+            &fragment.text,
             named,
             &file_set,
             &inventory.nested_repository_boundaries,
@@ -1626,6 +1626,10 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
         "add new file",
     ];
 
+    if text.contains('?') {
+        return None;
+    }
+
     let mut parsed_target = None;
     let mut directive_count = 0_usize;
     for line in text.lines() {
@@ -1639,7 +1643,7 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
                 if !has_phrase_boundaries(&lowered, index, directive_end) {
                     continue;
                 }
-                if has_negated_or_conditional_prefix(line.get(..index)?) {
+                if !has_allowed_new_file_directive_prefix(line.get(..index)?) {
                     return None;
                 }
                 directive_count = directive_count.checked_add(1)?;
@@ -1667,66 +1671,46 @@ fn explicit_new_file_creation_target(text: &str) -> Option<String> {
     Some(target)
 }
 
-fn has_negated_or_conditional_prefix(prefix: &str) -> bool {
-    for raw in prefix.split_whitespace().rev() {
-        if raw.ends_with([',', ';', ':', '.', '!', '?']) {
-            break;
-        }
-        let plain = raw
-            .trim_matches(['*', '_', '`', '"', '\''])
-            .to_ascii_lowercase();
-        if matches!(
-            plain.as_str(),
-            "not"
-                | "never"
-                | "no"
-                | "without"
-                | "avoid"
-                | "avoiding"
-                | "don't"
-                | "don\u{2019}t"
-                | "dont"
-                | "mustn't"
-                | "mustn\u{2019}t"
-                | "mustnt"
-                | "cannot"
-                | "can't"
-                | "can\u{2019}t"
-                | "cant"
-                | "shouldn't"
-                | "shouldn\u{2019}t"
-                | "shouldnt"
-                | "won't"
-                | "won\u{2019}t"
-                | "wont"
-                | "if"
-                | "whether"
-                | "unless"
-        ) {
-            return true;
-        }
-        if !matches!(
-            plain.as_str(),
-            "please"
-                | "also"
-                | "then"
-                | "to"
-                | "will"
-                | "would"
-                | "should"
-                | "must"
-                | "can"
-                | "could"
-                | "do"
-                | "does"
-                | "did"
-                | "just"
-                | "only"
-        ) {
-            break;
-        }
+fn has_allowed_new_file_directive_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    false
+    let (without_marker, _) = strip_markdown_fragment_marker(trimmed);
+    let body = without_marker.trim();
+    if body.is_empty() {
+        return true;
+    }
+    // Allow an explicit `Scope: <path> only.` sentence immediately preceding the directive.
+    let current_sentence = if let Some(last_end) = body.rfind(['.', '!']) {
+        let preceding = body.get(..=last_end).unwrap_or_default().trim();
+        let rest = body
+            .get(last_end.saturating_add(1)..)
+            .unwrap_or_default()
+            .trim();
+        if !preceding.is_empty()
+            && !scope_sentences(preceding).all(|sentence| {
+                let sentence = sentence.trim();
+                sentence.is_empty() || explicit_scope_declarations(sentence).next().is_some()
+            })
+        {
+            return false;
+        }
+        rest
+    } else {
+        body
+    };
+    let (current_sentence, _) = strip_markdown_fragment_marker(current_sentence);
+    let words: Vec<String> = current_sentence
+        .split_whitespace()
+        .map(|raw| {
+            raw.trim_matches(['*', '_'])
+                .trim_end_matches(',')
+                .to_ascii_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.is_empty() || matches!(words.as_slice(), [word] if word == "please")
 }
 
 fn has_phrase_boundaries(text: &str, start: usize, end: usize) -> bool {
@@ -1924,7 +1908,7 @@ fn has_hidden_path_component(path: &Path) -> bool {
 
 fn promote_explicit_creatable_fragment_paths(
     repo: &Path,
-    target: &str,
+    fragment_text: &str,
     named: &mut NamedPathMatch,
     file_set: &BTreeSet<PathBuf>,
     nested_repository_boundaries: &[PathBuf],
@@ -1932,11 +1916,11 @@ fn promote_explicit_creatable_fragment_paths(
     if named.unresolved.is_empty() {
         return;
     }
-    let mut extracted_tokens: BTreeSet<String> = extract_path_tokens(target, Some(file_set))
+    let mut extracted_tokens: BTreeSet<String> = extract_path_tokens(fragment_text, Some(file_set))
         .into_iter()
         .collect();
     extracted_tokens.extend(named.unresolved.iter().cloned());
-    let creation_targets = extract_fragment_creation_targets(target, &extracted_tokens);
+    let creation_targets = extract_fragment_creation_targets(fragment_text, &extracted_tokens);
     if creation_targets.is_empty() {
         return;
     }
@@ -2013,24 +1997,143 @@ impl FragmentCreationTargets {
     }
 }
 
+/// Additional fragment-wide blockers for deterministic new-file promotion:
+/// conditional, hypothetical, alternative, interrogative, and refusal words
+/// beyond `NAMED_FILE_GOAL_BLOCKERS`, `READ_ONLY_REQUESTS`, and `SOURCE_WORDS`.
+const CREATABLE_FRAGMENT_EXTRA_BLOCKERS: &[&str] = &[
+    "assuming",
+    "could",
+    "denied",
+    "deny",
+    "disallow",
+    "how",
+    "if",
+    "maybe",
+    "might",
+    "or",
+    "perhaps",
+    "possibly",
+    "potentially",
+    "prevent",
+    "preventing",
+    "refuse",
+    "refusing",
+    "reject",
+    "rejecting",
+    "should",
+    "suppose",
+    "unless",
+    "what",
+    "whether",
+    "who",
+    "whose",
+    "why",
+    "would",
+];
+
+/// Sentence-leading verbs that indicate read-only or exploratory requests
+/// (beyond `READ_ONLY_REQUESTS`), even without a trailing `?`.
+const CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS: &[&str] = &[
+    "ask",
+    "assess",
+    "check",
+    "checking",
+    "confirm",
+    "consider",
+    "determine",
+    "evaluate",
+    "explore",
+    "find",
+    "list",
+    "look",
+    "print",
+    "read",
+    "search",
+    "see",
+    "show",
+    "verify",
+    "view",
+    "wonder",
+];
+
+/// Comparison, citation, or reference words disallowed inside the `<subject>`
+/// phrase of `add|create|implement <subject> in|at <path>` (in addition to
+/// `SOURCE_WORDS`, `NAMED_FILE_GOAL_BLOCKERS`, `FILE_RELATIONS`,
+/// `READ_ONLY_REQUESTS`, and `QUESTION_OBJECTS`).
+const CREATION_SUBJECT_CITATION_OR_REFERENCE_WORDS: &[&str] = &[
+    "another",
+    "as",
+    "at",
+    "caused",
+    "cited",
+    "clone",
+    "cloned",
+    "copied",
+    "copies",
+    "copy",
+    "current",
+    "declared",
+    "defined",
+    "described",
+    "documented",
+    "duplicate",
+    "existing",
+    "filed",
+    "former",
+    "found",
+    "from",
+    "implemented",
+    "in",
+    "latter",
+    "like",
+    "listed",
+    "located",
+    "matched",
+    "matching",
+    "mentioned",
+    "mirrored",
+    "modeled",
+    "modelled",
+    "noted",
+    "observed",
+    "occurring",
+    "one",
+    "ones",
+    "original",
+    "other",
+    "present",
+    "previous",
+    "prior",
+    "quoted",
+    "raised",
+    "referenced",
+    "referencing",
+    "reported",
+    "reproduced",
+    "same",
+    "seen",
+    "shown",
+    "similar",
+    "stored",
+    "tracked",
+    "triggered",
+    "used",
+];
+
 fn extract_fragment_creation_targets(
-    target: &str,
+    fragment_text: &str,
     extracted_tokens: &BTreeSet<String>,
 ) -> FragmentCreationTargets {
     const MAX_CREATION_SUBJECT_WORDS: usize = 12;
 
+    let (sentences, quotes_closed) = goal_sentences(fragment_text);
+    if !quotes_closed || fragment_blocks_creatable_paths(&sentences, extracted_tokens) {
+        return FragmentCreationTargets::default();
+    }
+
     let mut result = FragmentCreationTargets::default();
-    for sentence in target.lines().flat_map(|line| goal_sentences(line).0) {
-        if sentence.is_empty()
-            || sentence
-                .iter()
-                .any(|word| !word.quoted && word.raw.contains('?'))
-        {
-            continue;
-        }
-        if plain_unquoted_word(&sentence, 0)
-            .is_some_and(|first| READ_ONLY_REQUESTS.contains(&first.as_str()))
-        {
+    for sentence in &sentences {
+        if sentence.is_empty() {
             continue;
         }
         for index in 0..sentence.len() {
@@ -2045,7 +2148,7 @@ fn extract_fragment_creation_targets(
             if !matches!(verb, "create" | "add" | "implement") {
                 continue;
             }
-            if is_negated_or_conditional_creation_clause(&sentence, index) {
+            if !has_allowed_creation_verb_prefix(sentence, index, extracted_tokens) {
                 continue;
             }
 
@@ -2053,12 +2156,12 @@ fn extract_fragment_creation_targets(
             // `create|add [a|an|the] [new] file|files [named|called|at|in] <path> ...`
             if matches!(verb, "create" | "add") {
                 let mut cursor = index.saturating_add(1);
-                if plain_unquoted_word(&sentence, cursor)
+                if plain_unquoted_word(sentence, cursor)
                     .is_some_and(|word| matches!(word.as_str(), "a" | "an" | "the"))
                 {
                     cursor = cursor.saturating_add(1);
                 }
-                if plain_unquoted_word(&sentence, cursor).is_some_and(|word| word == "new") {
+                if plain_unquoted_word(sentence, cursor).is_some_and(|word| word == "new") {
                     cursor = cursor.saturating_add(1);
                 }
                 if sentence.get(cursor).is_some_and(|word| {
@@ -2067,12 +2170,12 @@ fn extract_fragment_creation_targets(
                         && matches!(word.plain().trim_matches(['*', '_']), "file" | "files")
                 }) {
                     cursor = cursor.saturating_add(1);
-                    if plain_unquoted_word(&sentence, cursor).is_some_and(|word| {
+                    if plain_unquoted_word(sentence, cursor).is_some_and(|word| {
                         matches!(word.as_str(), "named" | "called" | "at" | "in")
                     }) {
                         cursor = cursor.saturating_add(1);
                     }
-                    let targets = collect_creation_target_list(&sentence, cursor, extracted_tokens);
+                    let targets = collect_creation_target_list(sentence, cursor, extracted_tokens);
                     if !targets.is_empty() {
                         result.file_directive_targets.extend(targets);
                         continue;
@@ -2083,11 +2186,12 @@ fn extract_fragment_creation_targets(
             // Form (b): explicit subject creation in/at a path
             // `add|create|implement [a|an|the] <subject> in|at <path> ...`
             let mut cursor = index.saturating_add(1);
-            if plain_unquoted_word(&sentence, cursor)
+            if plain_unquoted_word(sentence, cursor)
                 .is_some_and(|word| matches!(word.as_str(), "a" | "an" | "the"))
             {
                 cursor = cursor.saturating_add(1);
             }
+            let subject_start = cursor;
             let mut subject_words = 0_usize;
             while let Some(word) = sentence.get(cursor) {
                 if subject_words > MAX_CREATION_SUBJECT_WORDS || word.quoted {
@@ -2098,9 +2202,14 @@ fn extract_fragment_creation_targets(
                 if !word.raw.ends_with([',', ';', ':', '.', '!', '?'])
                     && matches!(plain_trimmed, "in" | "at")
                 {
-                    if subject_words > 0 {
+                    if subject_words > 0
+                        && is_valid_creation_subject_phrase(
+                            sentence.get(subject_start..cursor).unwrap_or_default(),
+                            extracted_tokens,
+                        )
+                    {
                         let targets = collect_creation_target_list(
-                            &sentence,
+                            sentence,
                             cursor.saturating_add(1),
                             extracted_tokens,
                         );
@@ -2111,8 +2220,7 @@ fn extract_fragment_creation_targets(
                 if word.raw.ends_with([',', ';', ':', '.', '!', '?'])
                     || plain_trimmed.is_empty()
                     || is_creation_subject_clause_breaker(plain_trimmed)
-                    || extract_creation_target_from_word(word)
-                        .is_some_and(|token| extracted_tokens.contains(&token))
+                    || is_extracted_path_word(word, extracted_tokens)
                 {
                     break;
                 }
@@ -2122,6 +2230,78 @@ fn extract_fragment_creation_targets(
         }
     }
     result
+}
+
+fn is_extracted_path_word(word: &GoalWord<'_>, extracted_tokens: &BTreeSet<String>) -> bool {
+    extract_creation_target_from_word(word).is_some_and(|token| extracted_tokens.contains(&token))
+        || normalize_path_token(word.raw.trim_end_matches('?'))
+            .is_some_and(|token| extracted_tokens.contains(&token))
+}
+
+fn plain_fragment_words(sentence: &[GoalWord<'_>], extracted_tokens: &BTreeSet<String>) -> String {
+    let mut plain = String::from(" ");
+    for word in sentence
+        .iter()
+        .filter(|word| !is_extracted_path_word(word, extracted_tokens))
+    {
+        let lower = word
+            .raw
+            .to_ascii_lowercase()
+            .replace(['\'', '\u{2018}', '\u{2019}'], "");
+        for part in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if !part.is_empty() {
+                plain.push_str(part);
+                plain.push(' ');
+            }
+        }
+    }
+    plain
+}
+
+fn fragment_blocks_creatable_paths(
+    sentences: &[Vec<GoalWord<'_>>],
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    for sentence in sentences {
+        if sentence.is_empty() {
+            continue;
+        }
+        if sentence.iter().any(|word| {
+            let lower = word.raw.to_ascii_lowercase();
+            lower.contains('?')
+                || (!is_extracted_path_word(word, extracted_tokens)
+                    && (lower.contains("n't") || lower.contains("n\u{2019}t")))
+        }) {
+            return true;
+        }
+        let plain = plain_fragment_words(sentence, extracted_tokens);
+        if NAMED_FILE_GOAL_BLOCKERS
+            .iter()
+            .any(|blocker| plain.contains(&format!(" {blocker} ")))
+        {
+            return true;
+        }
+        if plain.split_whitespace().any(|word| {
+            READ_ONLY_REQUESTS.contains(&word)
+                || SOURCE_WORDS.contains(&word)
+                || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+        }) {
+            return true;
+        }
+        let mut lead_words = plain.split_whitespace();
+        let first_non_polite = loop {
+            match lead_words.next() {
+                Some("please" | "also" | "then") => continue,
+                other => break other,
+            }
+        };
+        if first_non_polite
+            .is_some_and(|word| CREATABLE_FRAGMENT_LEADING_READ_ONLY_VERBS.contains(&word))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn plain_unquoted_word(sentence: &[GoalWord<'_>], index: usize) -> Option<String> {
@@ -2134,90 +2314,197 @@ fn plain_unquoted_word(sentence: &[GoalWord<'_>], index: usize) -> Option<String
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn is_negated_or_conditional_creation_clause(sentence: &[GoalWord<'_>], verb_index: usize) -> bool {
-    let mut cursor = verb_index;
-    while let Some(prev_index) = cursor.checked_sub(1) {
-        let Some(word) = sentence.get(prev_index) else {
+fn has_allowed_creation_verb_prefix(
+    sentence: &[GoalWord<'_>],
+    verb_index: usize,
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    let Some(prefix) = sentence.get(..verb_index) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.iter().any(|word| word.raw.ends_with([':', '?'])) {
+        return false;
+    }
+
+    // Peel optional polite/sequence modifiers immediately preceding the verb.
+    let mut end = prefix.len();
+    let mut saw_then = false;
+    let mut peeled_modifiers = 0_usize;
+    while end > 0 && peeled_modifiers < 2 {
+        let Some(word) = prefix.get(end - 1) else {
             break;
         };
-        if word.quoted || word.raw.ends_with([',', ';', ':']) {
+        if word.quoted || word.raw.ends_with([';', ':', '.', '!', '?']) {
             break;
         }
         let plain = word.plain();
         let plain_trimmed = plain.trim_matches(['*', '_']);
-        if matches!(
-            plain_trimmed,
-            "not"
-                | "never"
-                | "no"
-                | "without"
-                | "avoid"
-                | "avoiding"
-                | "don't"
-                | "don\u{2019}t"
-                | "dont"
-                | "mustn't"
-                | "mustn\u{2019}t"
-                | "mustnt"
-                | "cannot"
-                | "can't"
-                | "can\u{2019}t"
-                | "cant"
-                | "shouldn't"
-                | "shouldn\u{2019}t"
-                | "shouldnt"
-                | "won't"
-                | "won\u{2019}t"
-                | "wont"
-                | "refrain"
-                | "forbid"
-                | "forbidden"
-                | "prohibit"
-                | "prohibited"
-                | "skip"
-                | "skipping"
-                | "omit"
-                | "omitting"
-                | "instead"
-                | "rather"
-                | "if"
-                | "whether"
-                | "unless"
-        ) {
-            return true;
+        if matches!(plain_trimmed, "please" | "also" | "then") {
+            if plain_trimmed == "then" {
+                saw_then = true;
+            }
+            end -= 1;
+            peeled_modifiers += 1;
+        } else {
+            break;
         }
-        if matches!(
-            plain_trimmed,
-            "please"
-                | "also"
-                | "then"
-                | "to"
-                | "will"
-                | "would"
-                | "should"
-                | "must"
-                | "can"
-                | "could"
-                | "do"
-                | "does"
-                | "did"
-                | "just"
-                | "only"
-                | "try"
-                | "attempt"
-                | "we"
-                | "you"
-                | "it"
-                | "explicitly"
-                | "directly"
-                | "automatically"
-        ) {
-            cursor = prev_index;
-            continue;
-        }
-        break;
     }
-    false
+
+    // Start of fragment/sentence with optional polite/sequence lead-in.
+    if end == 0 {
+        return true;
+    }
+
+    // Clause boundary (`and`, `&`, `then`, `,`, or `;`) after preceding
+    // non-blocked imperative clause(s).
+    let mut has_clause_boundary = saw_then;
+    if let Some(last) = prefix.get(end - 1) {
+        if !last.quoted && !last.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+            let plain = last.plain();
+            let plain_trimmed = plain.trim_matches(['*', '_']);
+            if matches!(plain_trimmed, "and" | "&") {
+                has_clause_boundary = true;
+                end -= 1;
+            }
+        }
+    }
+    if end > 0
+        && prefix
+            .get(end - 1)
+            .is_some_and(|last| !last.quoted && last.raw.ends_with([',', ';']))
+    {
+        has_clause_boundary = true;
+    }
+    if !has_clause_boundary || end == 0 {
+        return false;
+    }
+
+    let Some(preceding) = prefix.get(..end) else {
+        return false;
+    };
+    let mut clause_start = 0_usize;
+    let mut first_clause = true;
+    for (idx, word) in preceding.iter().enumerate() {
+        let is_last = idx + 1 == preceding.len();
+        let ends_subclause = !word.quoted && word.raw.ends_with([',', ';']);
+        if ends_subclause || is_last {
+            let Some(clause) = preceding.get(clause_start..=idx) else {
+                return false;
+            };
+            if !is_allowed_preceding_imperative_clause(clause, first_clause, extracted_tokens) {
+                return false;
+            }
+            clause_start = idx + 1;
+            first_clause = false;
+        }
+    }
+    true
+}
+
+fn is_allowed_preceding_imperative_clause(
+    clause: &[GoalWord<'_>],
+    is_first_clause: bool,
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    let mut index = 0_usize;
+    if !is_first_clause {
+        if let Some(word) = clause.get(index) {
+            if !word.quoted && matches!(word.plain().trim_matches(['*', '_']), "and" | "&") {
+                index += 1;
+            }
+        }
+    }
+    let mut skipped_polite = 0_usize;
+    while skipped_polite < 2 {
+        let Some(word) = clause.get(index) else {
+            break;
+        };
+        if !word.quoted
+            && matches!(
+                word.plain().trim_matches(['*', '_']),
+                "please" | "also" | "then"
+            )
+        {
+            index += 1;
+            skipped_polite += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(head) = clause.get(index) else {
+        return false;
+    };
+    if head.quoted {
+        return false;
+    }
+    if !is_first_clause
+        && index + 1 == clause.len()
+        && is_extracted_path_word(head, extracted_tokens)
+    {
+        return true;
+    }
+    if head.raw.ends_with([',', ';', ':', '.', '!', '?']) {
+        return false;
+    }
+    let head_plain = head.plain();
+    let head_trimmed = head_plain.trim_matches(['*', '_']);
+    is_allowed_imperative_clause_verb(head_trimmed)
+}
+
+fn is_allowed_imperative_clause_verb(verb: &str) -> bool {
+    is_edit_verb(verb)
+        || matches!(
+            verb,
+            "create"
+                | "register"
+                | "wire"
+                | "export"
+                | "expose"
+                | "move"
+                | "rename"
+                | "extract"
+                | "split"
+                | "merge"
+                | "enable"
+                | "configure"
+                | "integrate"
+                | "connect"
+                | "hook"
+                | "port"
+                | "migrate"
+                | "write"
+                | "generate"
+                | "build"
+                | "make"
+                | "use"
+        )
+}
+
+fn is_valid_creation_subject_phrase(
+    subject: &[GoalWord<'_>],
+    extracted_tokens: &BTreeSet<String>,
+) -> bool {
+    if subject.is_empty() {
+        return false;
+    }
+    let plain = plain_fragment_words(subject, extracted_tokens);
+    if NAMED_FILE_GOAL_BLOCKERS
+        .iter()
+        .any(|blocker| plain.contains(&format!(" {blocker} ")))
+    {
+        return false;
+    }
+    !plain.split_whitespace().any(|word| {
+        SOURCE_WORDS.contains(&word)
+            || FILE_RELATIONS.contains(&word)
+            || READ_ONLY_REQUESTS.contains(&word)
+            || QUESTION_OBJECTS.contains(&word)
+            || CREATABLE_FRAGMENT_EXTRA_BLOCKERS.contains(&word)
+            || CREATION_SUBJECT_CITATION_OR_REFERENCE_WORDS.contains(&word)
+    })
 }
 
 fn collect_creation_target_list(
@@ -12858,6 +13145,50 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             (
                 "Do not create a new file at src/repo_semantic/cpp.rs.",
                 "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not update src/repo_semantic.rs or add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "You are not allowed to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "You are not allowed to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not under any circumstances add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Do not under any circumstances create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Please inspect how to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Please inspect how to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Check how to add a parser in src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Check how to create a new file at src/repo_semantic/cpp.rs.",
+                "src/repo_semantic/cpp.rs",
+            ),
+            (
+                "Add a parser like the one in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
+            ),
+            (
+                "Add a test for the bug reported in src/repo_semantc.rs.",
+                "src/repo_semantc.rs",
             ),
             (
                 "Add a C/C++ adapter in src/repo_semantic/cpp.rs and register it in src/repo_semantic/typo.rs.",
