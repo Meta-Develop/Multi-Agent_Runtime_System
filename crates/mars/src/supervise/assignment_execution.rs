@@ -27401,7 +27401,6 @@ mod run_dispatch_gate_production_wiring_tests {
             );
         }
 
-        let active_coordinators = Arc::new(AtomicUsize::new(3));
         let active_isolated = Arc::new(AtomicUsize::new(0));
         let peak_isolated = Arc::new(AtomicUsize::new(0));
         let peak_combined = Arc::new(AtomicUsize::new(3));
@@ -27409,7 +27408,7 @@ mod run_dispatch_gate_production_wiring_tests {
         let first_worker_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let release_all_workers = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
 
-        let hook_active_coordinators = Arc::clone(&active_coordinators);
+        let hook_gate = shared_gate.clone();
         let hook_active_isolated = Arc::clone(&active_isolated);
         let hook_peak_isolated = Arc::clone(&peak_isolated);
         let hook_peak_combined = Arc::clone(&peak_combined);
@@ -27425,7 +27424,7 @@ mod run_dispatch_gate_production_wiring_tests {
                 }
                 let now_isolated = hook_active_isolated.fetch_add(1, Ordering::SeqCst) + 1;
                 hook_peak_isolated.fetch_max(now_isolated, Ordering::SeqCst);
-                let now_combined = hook_active_coordinators.load(Ordering::SeqCst) + now_isolated;
+                let now_combined = hook_gate.active_count();
                 hook_peak_combined.fetch_max(now_combined, Ordering::SeqCst);
                 let entered = hook_entered_isolated.fetch_add(1, Ordering::SeqCst) + 1;
                 if entered == 1 {
@@ -27548,7 +27547,6 @@ mod run_dispatch_gate_production_wiring_tests {
                     1,
                     prepared,
                 )?;
-                active_coordinators.fetch_sub(1, Ordering::SeqCst);
                 drop(captured);
             }
 
