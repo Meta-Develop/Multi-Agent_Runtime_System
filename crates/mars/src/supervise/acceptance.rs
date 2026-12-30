@@ -418,19 +418,77 @@ enum ChildReportSource {
     ManagedParentParsed(Box<Result<ParsedReport<OrchestratorReviewReport>>>),
 }
 
+pub(super) struct CollectedChildReport {
+    pub(super) report: OrchestratorReviewReport,
+    pub(super) report_shape_problems: Vec<String>,
+    pub(super) valid_report_parsed: bool,
+}
+
+/// Parent-observed execution outcome for a child attempt.
+/// Populated strictly from supervisor-observed process/parse state, never from
+/// self-reported child JSON (`commands_run`, `worker_reports`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParentObservedChildExecution {
+    pub(super) process_timed_out: bool,
+    pub(super) process_exit_code: Option<i32>,
+    pub(super) valid_report_parsed: bool,
+}
+
+impl ParentObservedChildExecution {
+    pub(super) fn from_external_run(
+        external_run: &ExternalAgentRun,
+        valid_report_parsed: bool,
+    ) -> Self {
+        Self {
+            process_timed_out: external_run.timed_out,
+            process_exit_code: external_run.exit_code,
+            valid_report_parsed,
+        }
+    }
+
+    pub(super) fn process_mechanically_failed(self) -> bool {
+        self.process_timed_out || self.process_exit_code.is_some_and(|code| code != 0)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn collect_child_report_for_runtime(
     context: ChildReportCollectionContext<'_>,
     runtime: SupervisorRuntime,
 ) -> (OrchestratorReviewReport, Vec<String>) {
+    let collected = collect_child_report_for_runtime_with_parse_status(context, runtime);
+    (collected.report, collected.report_shape_problems)
+}
+
+pub(super) fn collect_child_report_for_runtime_with_parse_status(
+    context: ChildReportCollectionContext<'_>,
+    runtime: SupervisorRuntime,
+) -> CollectedChildReport {
     collect_child_report_from_source(context, runtime, ChildReportSource::CapturedBytes, None)
 }
 
+#[cfg(test)]
 pub(super) fn collect_managed_parent_report_for_runtime(
     context: ChildReportCollectionContext<'_>,
     runtime: SupervisorRuntime,
     parsed: Result<ParsedReport<OrchestratorReviewReport>>,
     worker_worktree_bindings: Option<&WorkerJournalWorktreeBindings>,
 ) -> (OrchestratorReviewReport, Vec<String>) {
+    let collected = collect_managed_parent_report_for_runtime_with_parse_status(
+        context,
+        runtime,
+        parsed,
+        worker_worktree_bindings,
+    );
+    (collected.report, collected.report_shape_problems)
+}
+
+pub(super) fn collect_managed_parent_report_for_runtime_with_parse_status(
+    context: ChildReportCollectionContext<'_>,
+    runtime: SupervisorRuntime,
+    parsed: Result<ParsedReport<OrchestratorReviewReport>>,
+    worker_worktree_bindings: Option<&WorkerJournalWorktreeBindings>,
+) -> CollectedChildReport {
     collect_child_report_from_source(
         context,
         runtime,
@@ -458,7 +516,7 @@ fn collect_child_report_from_source(
     runtime: SupervisorRuntime,
     source: ChildReportSource,
     worker_worktree_bindings: Option<&WorkerJournalWorktreeBindings>,
-) -> (OrchestratorReviewReport, Vec<String>) {
+) -> CollectedChildReport {
     let ChildReportCollectionContext {
         assignment,
         assignment_metadata,
@@ -472,8 +530,8 @@ fn collect_child_report_from_source(
         observed_changed_paths,
     } = context;
     if external_run.environment_blocked() {
-        return (
-            environment_blocked_child_report(
+        return CollectedChildReport {
+            report: environment_blocked_child_report(
                 assignment,
                 assignment_metadata,
                 report_path,
@@ -481,8 +539,9 @@ fn collect_child_report_from_source(
                 external_command,
                 runtime,
             ),
-            Vec::new(),
-        );
+            report_shape_problems: Vec::new(),
+            valid_report_parsed: false,
+        };
     }
     let report_role =
         assignment_attempt_report_role(assignment.role, evidence_only_source.is_some());
@@ -552,6 +611,7 @@ fn collect_child_report_from_source(
         }
         Ok(parsed)
     });
+    let valid_report_parsed = parsed_report.is_ok();
     let mut report = match parsed_report {
         Ok(parsed) => {
             let mut report = parsed.report;
@@ -1012,7 +1072,11 @@ fn collect_child_report_from_source(
         );
     }
     enforce_orchestrator_environment_failure_outcome(&mut report);
-    (report, report_shape_problems)
+    CollectedChildReport {
+        report,
+        report_shape_problems,
+        valid_report_parsed,
+    }
 }
 
 fn read_direct_worker_report(
@@ -1921,11 +1985,30 @@ fn auditor_accepted_licensed_breakage(
     }
 }
 
+#[cfg(test)]
 pub(super) fn validate_auditor_reports(
     assignment: &OrchestratorAssignment,
     report_path: &Path,
     report: &mut OrchestratorReviewReport,
 ) {
+    validate_auditor_reports_with_skip(assignment, report_path, report, false);
+}
+
+pub(super) fn validate_auditor_reports_with_skip(
+    assignment: &OrchestratorAssignment,
+    report_path: &Path,
+    report: &mut OrchestratorReviewReport,
+    parent_review_skipped_for_mechanical_failure: bool,
+) {
+    if parent_review_skipped_for_mechanical_failure
+        && report_failed(report)
+        && report.audit_reports.is_empty()
+    {
+        report.status = ReviewStatus::Failed;
+        report.accepted = false;
+        report.rejected = true;
+        return;
+    }
     let required_review_subject_ids = required_auditor_review_subject_ids(assignment, report);
     if required_review_subject_ids.is_empty() {
         return;
@@ -2145,16 +2228,37 @@ pub(super) fn parent_auditor_required(
         || report_has_field_guide_suggestions(report)
 }
 
+pub(super) fn is_parent_observed_mechanically_failed_incomplete_leaf(
+    assignment: &OrchestratorAssignment,
+    report: &OrchestratorReviewReport,
+    observed: ParentObservedChildExecution,
+) -> bool {
+    assignment.phase != AssignmentPhase::Planning
+        && assignment.worker_assignments.is_empty()
+        && matches!(
+            assignment.role,
+            AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor
+        )
+        && report_failed(report)
+        && !observed.valid_report_parsed
+        && observed.process_mechanically_failed()
+}
+
 pub(super) fn should_dispatch_parent_review(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
     candidate: Option<&SupervisorCandidateInspection>,
     containment_verified: bool,
     child_gate_terminal: bool,
+    observed_execution: Option<ParentObservedChildExecution>,
 ) -> bool {
+    let terminal_leaf_mechanical_failure = observed_execution.is_some_and(|observed| {
+        is_parent_observed_mechanically_failed_incomplete_leaf(assignment, report, observed)
+    });
     containment_verified
         && candidate.is_some()
         && !child_gate_terminal
+        && !terminal_leaf_mechanical_failure
         && parent_auditor_required(assignment, report)
 }
 
@@ -5091,6 +5195,293 @@ mod antigravity_research_acceptance_tests {
         assert!(!restore_declared_semantic_modules(
             &mut bad_crate,
             &repo_semantic_worker.semantic_modules
+        ));
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod parent_review_dispatch_tests {
+    use super::*;
+
+    fn sample_candidate(id: &str) -> SupervisorCandidateInspection {
+        SupervisorCandidateInspection {
+            binding: CandidateValidationBinding {
+                version: VALIDATION_BINDING_VERSION,
+                agent_id: id.to_string(),
+                primary_head: None,
+                agent_head: None,
+                merge_base: None,
+                diff_oid: "1".repeat(40),
+            },
+            changed_paths: vec![PathBuf::from("README.md")],
+        }
+    }
+
+    fn sample_assignment(role: AgentRole, phase: AssignmentPhase) -> OrchestratorAssignment {
+        OrchestratorAssignment {
+            assignment_shape: None,
+            id: "sample-leaf".to_string(),
+            phase,
+            runtime: None,
+            role,
+            role_category: None,
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("README.md")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("bounded task".to_string()),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        }
+    }
+
+    fn sample_command(exit_code: Option<i32>, timed_out: bool) -> Result<CommandRunRecord> {
+        let status = if !timed_out && exit_code == Some(0) {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        Ok(serde_json::from_value(json!({
+            "command": ["codex", "exec"],
+            "cwd": ".",
+            "exit_code": exit_code,
+            "status": status,
+            "timeout_seconds": 30,
+            "duration_ms": 10,
+            "timed_out": timed_out
+        }))?)
+    }
+
+    fn sample_report(
+        role: AgentRole,
+        status: ReviewStatus,
+        accepted: bool,
+        rejected: bool,
+    ) -> Result<OrchestratorReviewReport> {
+        Ok(serde_json::from_value(json!({
+            "id": "sample-leaf",
+            "role": role,
+            "assigned_paths": ["README.md"],
+            "semantic_symbols": [],
+            "semantic_modules": [],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": [],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "worker_reports": [],
+            "audit_reports": [],
+            "decomposition_completions": [],
+            "accepted": accepted,
+            "rejected": rejected,
+            "status": status,
+            "remaining_risk": "none",
+            "next_safe_action": "none"
+        }))?)
+    }
+
+    #[test]
+    fn skips_parent_review_for_mechanically_failed_incomplete_terminal_leaf() -> Result<()> {
+        let candidate = sample_candidate("sample-leaf");
+        for role in [AgentRole::Worker, AgentRole::Researcher, AgentRole::Auditor] {
+            let assignment = sample_assignment(role, AssignmentPhase::Execution);
+            for observed in [
+                ParentObservedChildExecution {
+                    process_timed_out: true,
+                    process_exit_code: None,
+                    valid_report_parsed: false,
+                },
+                ParentObservedChildExecution {
+                    process_timed_out: false,
+                    process_exit_code: Some(1),
+                    valid_report_parsed: false,
+                },
+            ] {
+                for status in [ReviewStatus::Failed, ReviewStatus::Missing] {
+                    let mut failed = sample_report(role, status, false, true)?;
+                    failed.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: "external child process timed out".to_string(),
+                        paths: vec![PathBuf::from("reports/sample-leaf.json")],
+                    });
+                    failed.remaining_risk = "child timed out before finishing".to_string();
+                    failed.next_safe_action = "retry with narrowed scope".to_string();
+                    assert!(is_parent_observed_mechanically_failed_incomplete_leaf(
+                        &assignment,
+                        &failed,
+                        observed
+                    ));
+                    assert!(!should_dispatch_parent_review(
+                        &assignment,
+                        &failed,
+                        Some(&candidate),
+                        true,
+                        false,
+                        Some(observed),
+                    ));
+                    validate_auditor_reports_with_skip(
+                        &assignment,
+                        Path::new("reports/sample-leaf.json"),
+                        &mut failed,
+                        true,
+                    );
+                    assert_eq!(failed.status, ReviewStatus::Failed);
+                    assert!(!failed.accepted);
+                    assert!(failed.rejected);
+                    assert_eq!(failed.findings.len(), 1);
+                    assert_eq!(failed.remaining_risk, "child timed out before finishing");
+                    assert_eq!(failed.next_safe_action, "retry with narrowed scope");
+                }
+            }
+
+            // Clean process exit without a valid parsed report still requires parent review.
+            let clean_exit_unparsed = ParentObservedChildExecution {
+                process_timed_out: false,
+                process_exit_code: Some(0),
+                valid_report_parsed: false,
+            };
+            let failed = sample_report(role, ReviewStatus::Failed, false, true)?;
+            assert!(!is_parent_observed_mechanically_failed_incomplete_leaf(
+                &assignment,
+                &failed,
+                clean_exit_unparsed
+            ));
+            assert!(should_dispatch_parent_review(
+                &assignment,
+                &failed,
+                Some(&candidate),
+                true,
+                false,
+                Some(clean_exit_unparsed),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_parent_review_for_parsed_failed_researcher_with_nonzero_commands_run() -> Result<()>
+    {
+        let candidate = sample_candidate("sample-leaf");
+        for role in [AgentRole::Researcher, AgentRole::Auditor, AgentRole::Worker] {
+            let assignment = sample_assignment(role, AssignmentPhase::Execution);
+            // Completed parsed Failed report that honestly reports a non-zero command
+            // (such as `grep` returning 1) and has empty `worker_reports`.
+            let mut parsed_failed = sample_report(role, ReviewStatus::Failed, false, true)?;
+            parsed_failed
+                .commands_run
+                .push(sample_command(Some(1), false)?);
+            assert!(parsed_failed.worker_reports.is_empty());
+
+            for observed in [
+                ParentObservedChildExecution {
+                    process_timed_out: false,
+                    process_exit_code: Some(0),
+                    valid_report_parsed: true,
+                },
+                ParentObservedChildExecution {
+                    process_timed_out: false,
+                    process_exit_code: Some(1),
+                    valid_report_parsed: true,
+                },
+                ParentObservedChildExecution {
+                    process_timed_out: true,
+                    process_exit_code: None,
+                    valid_report_parsed: true,
+                },
+            ] {
+                assert!(!is_parent_observed_mechanically_failed_incomplete_leaf(
+                    &assignment,
+                    &parsed_failed,
+                    observed
+                ));
+                assert!(should_dispatch_parent_review(
+                    &assignment,
+                    &parsed_failed,
+                    Some(&candidate),
+                    true,
+                    false,
+                    Some(observed),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_parent_review_for_succeeded_planning_and_coordinators() -> Result<()> {
+        let candidate = sample_candidate("sample-leaf");
+        let timed_out_unparsed = ParentObservedChildExecution {
+            process_timed_out: true,
+            process_exit_code: None,
+            valid_report_parsed: false,
+        };
+        for role in [AgentRole::Worker, AgentRole::Researcher, AgentRole::Auditor] {
+            let assignment = sample_assignment(role, AssignmentPhase::Execution);
+            let mut succeeded = sample_report(role, ReviewStatus::Succeeded, true, false)?;
+            succeeded.commands_run.push(sample_command(Some(1), false)?);
+            succeeded.commands_run.push(sample_command(Some(0), false)?);
+            assert!(should_dispatch_parent_review(
+                &assignment,
+                &succeeded,
+                Some(&candidate),
+                true,
+                false,
+                Some(timed_out_unparsed),
+            ));
+        }
+
+        let planning_coord =
+            sample_assignment(AgentRole::ChildOrchestrator, AssignmentPhase::Planning);
+        let failed_planning = sample_report(
+            AgentRole::ChildOrchestrator,
+            ReviewStatus::Failed,
+            false,
+            true,
+        )?;
+        assert!(should_dispatch_parent_review(
+            &planning_coord,
+            &failed_planning,
+            Some(&candidate),
+            true,
+            false,
+            Some(timed_out_unparsed),
+        ));
+
+        let planning_researcher =
+            sample_assignment(AgentRole::Researcher, AssignmentPhase::Planning);
+        let failed_planning_researcher =
+            sample_report(AgentRole::Researcher, ReviewStatus::Failed, false, true)?;
+        assert!(should_dispatch_parent_review(
+            &planning_researcher,
+            &failed_planning_researcher,
+            Some(&candidate),
+            true,
+            false,
+            Some(timed_out_unparsed),
+        ));
+
+        let exec_coord =
+            sample_assignment(AgentRole::ChildOrchestrator, AssignmentPhase::Execution);
+        let mut failed_exec_coord = sample_report(
+            AgentRole::ChildOrchestrator,
+            ReviewStatus::Failed,
+            false,
+            true,
+        )?;
+        failed_exec_coord.files_changed = vec![PathBuf::from("README.md")];
+        assert!(should_dispatch_parent_review(
+            &exec_coord,
+            &failed_exec_coord,
+            Some(&candidate),
+            true,
+            false,
+            Some(timed_out_unparsed),
         ));
 
         Ok(())

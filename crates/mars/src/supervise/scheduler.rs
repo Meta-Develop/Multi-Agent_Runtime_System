@@ -19349,28 +19349,32 @@ mod selection_policy_tests {
             &unreviewed,
             candidate,
             true,
-            false
+            false,
+            None,
         ));
         assert!(!should_dispatch_parent_review(
             planning,
             &unreviewed,
             None,
             true,
-            false
+            false,
+            None,
         ));
         assert!(!should_dispatch_parent_review(
             planning,
             &unreviewed,
             candidate,
             false,
-            false
+            false,
+            None,
         ));
         assert!(!should_dispatch_parent_review(
             planning,
             &unreviewed,
             candidate,
             true,
-            true
+            true,
+            None,
         ));
 
         let pending = BTreeSet::from([1, 2]);
