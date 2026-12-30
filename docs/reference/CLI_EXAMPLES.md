@@ -1767,8 +1767,9 @@ The retained supervisor runner does not apply worker changes to the primary work
 automatically. Omitting `--max-concurrent-children` selects `auto`, which
 derives entrypoint concurrency directly from measured host memory,
 file-descriptor, and disk capacity — bounded on Linux by the host's ordinary
-systemd containment execution slots (`available_parallelism`) so admission
-never saturates containment slot acquisition — rather than a hardcoded 4/8
+systemd containment execution slots (`available_parallelism`) so each run stays
+within its measured containment slot bound (containment slots remain shared
+with other concurrent runs by the same user) — rather than a hardcoded 4/8
 ceiling. Final admission always takes the minimum of the measured/configured
 host bound (including Linux containment slots when applicable) AND any explicit
 `--max-concurrent-children`, plan `concurrency.*`, `--provider-inflight-limit`
@@ -1787,10 +1788,15 @@ fails closed to `host_fallback_children` (default one child), so hosts where
 RAM, FD, and disk cannot all be measured require explicit host capacity inputs
 or `--host-fallback-children` to exceed 1. Zero inputs are rejected before
 dispatch.
-Isolated nested Workers inherit the effective concurrency bound, including
-provider in-flight and host limits. At width one, they run in authored order
-through settlement. Observed budget exhaustion records typed admission refusals
-for queued Workers without another provider invocation.
+A run-wide Worker dispatch gate bounds total concurrent Workers across the run
+— including direct top-level Workers and nested isolated Workers across
+concurrent coordinators — within the run's resolved concurrency bound
+(including the measured Linux containment slot bound when applicable) and
+narrows dynamically under budget-pressure fan-out reduction; note that Linux
+containment slots remain shared with other concurrent runs by the same user. At
+width one, isolated nested Workers run in authored order through settlement.
+Observed budget exhaustion records typed admission refusals for queued
+Workers without another provider invocation.
 `max_child_assignments` separately bounds plan fan-out; it is not the concurrency
 limit.
 

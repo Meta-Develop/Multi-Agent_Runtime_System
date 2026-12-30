@@ -253,7 +253,23 @@ impl<'inbox, 'parent> BoundParentTurnYield<'inbox, 'parent> {
                 let usage_start = driver.outcome.usage_samples.len();
                 #[cfg(test)]
                 mutate_candidate_at_handoff(true, &preflight.worktree.path)?;
+                let worker_dispatch_permit = match policy.worker_dispatch_gate.as_ref() {
+                    Some(gate) => Some(
+                        gate.acquire_while(
+                            preflight.managed_process_cancellation().cancellation(),
+                            || context.budget_ledger.dispatch_stopped(),
+                        )
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "serial nested Worker '{}' cancelled before acquiring run-wide worker dispatch permit",
+                                worker_id
+                            )
+                        })?,
+                    ),
+                    None => None,
+                };
                 let evidence = driver.execute_worker(&worker_id, policy)?;
+                drop(worker_dispatch_permit);
                 let handoff = (|| -> Result<()> {
                     #[cfg(test)]
                     mutate_candidate_at_handoff(false, &preflight.worktree.path)?;

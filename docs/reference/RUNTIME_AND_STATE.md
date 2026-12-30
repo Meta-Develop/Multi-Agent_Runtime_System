@@ -163,8 +163,13 @@ The current implementation covers a local-first command-line slice:
   configured), and `--quota-config` bounds, and launches hierarchy-ready
   assignments concurrently only while their normalized claim scopes are
   disjoint; `--max-concurrent-children 1` is the explicit serial opt-out.
-  Overlapping scopes are never admitted together. During execution,
-  budget-pressure dynamic fan-out reduction narrows concurrency as remaining
+  Overlapping scopes are never admitted together. A run-wide Worker dispatch
+  gate bounds total concurrent Workers (including direct top-level Workers and
+  nested isolated Workers across concurrent coordinators) within the run's
+  resolved bound / measured Linux containment slot bound, noting that
+  containment slots remain shared with other concurrent runs by the same user.
+  During execution, budget-pressure dynamic fan-out reduction narrows
+  concurrency (including the shared Worker dispatch gate limit) as remaining
   budget tightens, and the swarm-health cascade circuit breaker from Issue #24
   is the admission safety backstop: a trip stops pending admissions and drains
   active assignments without weakening the resource or claim gates. Each child

@@ -1556,7 +1556,8 @@ fn dispatch_isolated_parent_workers_inner(
         subjects.push((index, subject));
     }
     let group_cancellation = context.cancellation.child_scope();
-    let width = policy.worker_dispatch_limit.max(1);
+    let local_width = policy.worker_dispatch_limit.max(1);
+    let run_worker_gate = policy.worker_dispatch_gate.as_ref();
     let owner = parent_preflight.assignment.id.as_str();
     let depth_scoped = context.budget_ledger.has_depth_budget()?;
     let mut results = std::thread::scope(|scope| -> Result<_> {
@@ -1565,6 +1566,8 @@ fn dispatch_isolated_parent_workers_inner(
         // Join each bounded batch before admitting another. In particular, width
         // one preserves authored order through settlement, not merely launch.
         loop {
+            let width =
+                run_worker_gate.map_or(local_width, |gate| local_width.min(gate.limit()).max(1));
             let batch = pending.by_ref().take(width).collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
@@ -1619,6 +1622,75 @@ fn dispatch_isolated_parent_workers_inner(
                     handles.push(Err(std::io::Error::other(
                         "injected isolated thread creation refusal before runner entry",
                     )));
+                    continue;
+                }
+                // Acquire a run-wide Worker dispatch permit before spawning so total
+                // active Workers across all concurrent coordinators stay within the
+                // run's resolved concurrency / Linux containment slot bound.
+                // Coordinators hold zero permits while waiting; the spawned Worker
+                // owns the permit and drops it on completion, error, or panic.
+                let worker_dispatch_permit = match run_worker_gate {
+                    Some(gate) => match gate.acquire_while(&group_cancellation, || {
+                        context.budget_ledger.dispatch_stopped()
+                    }) {
+                        Ok(permit) => Some(permit),
+                        Err(RunWorkerDispatchAcquireError::Cancelled) => {
+                            if context.budget_ledger.dispatch_stopped() {
+                                let mut child = AssignmentExecutionOutcome {
+                                    gate_tracker: Some(GateCorrectionTracker::new(
+                                        plan.max_gate_corrections,
+                                    )),
+                                    ..Default::default()
+                                };
+                                let result = refuse_stopped_isolated_worker(
+                                    context,
+                                    parent_preflight,
+                                    subject,
+                                    &mut child,
+                                )
+                                .and_then(|()| {
+                                    Err(anyhow!(
+                                        "isolated Worker budget admission refused before dispatch"
+                                    ))
+                                });
+                                results.push((result, child));
+                            } else {
+                                results.push((
+                                    Err(anyhow!("isolated Worker cancelled before dispatch")),
+                                    AssignmentExecutionOutcome::default(),
+                                ));
+                            }
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                if context.budget_ledger.dispatch_stopped() {
+                    drop(worker_dispatch_permit);
+                    let mut child = AssignmentExecutionOutcome {
+                        gate_tracker: Some(GateCorrectionTracker::new(plan.max_gate_corrections)),
+                        ..Default::default()
+                    };
+                    let result = refuse_stopped_isolated_worker(
+                        context,
+                        parent_preflight,
+                        subject,
+                        &mut child,
+                    )
+                    .and_then(|()| {
+                        Err(anyhow!(
+                            "isolated Worker budget admission refused before dispatch"
+                        ))
+                    });
+                    results.push((result, child));
+                    continue;
+                }
+                if group_cancellation.is_cancelled() {
+                    drop(worker_dispatch_permit);
+                    results.push((
+                        Err(anyhow!("isolated Worker cancelled before dispatch")),
+                        AssignmentExecutionOutcome::default(),
+                    ));
                     continue;
                 }
                 let release_state = release_states[ordinal].1.clone();
@@ -1705,6 +1777,7 @@ fn dispatch_isolated_parent_workers_inner(
                     (result, child_outcome)
                 };
                 let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _worker_dispatch_permit = worker_dispatch_permit;
                     let result =
                         run_isolated_worker_in_batch(context.budget_ledger, &cancellation, execute);
                     #[cfg(all(test, target_os = "linux"))]
@@ -11559,6 +11632,41 @@ fn execute_supervisor_assignment_inner(
                     )?;
                     outcome.selection_decisions.extend(decisions);
                 }
+                // Direct top-level Workers share the run-wide Worker dispatch gate
+                // with nested Workers so combined active Workers never exceed the
+                // run's resolved concurrency bound. Coordinators never hold this permit.
+                let direct_worker_dispatch_permit = if !managed_parent_cycle
+                    && assignment.role == AgentRole::Worker
+                {
+                    match active_budget_policy.worker_dispatch_gate.as_ref() {
+                        Some(gate) => match gate.acquire_while(
+                            preflight.managed_process_cancellation().cancellation(),
+                            || context.budget_ledger.dispatch_stopped(),
+                        ) {
+                            Ok(permit) => Some(permit),
+                            Err(RunWorkerDispatchAcquireError::Cancelled)
+                                if context.budget_ledger.dispatch_stopped()
+                                    && !preflight
+                                        .managed_process_cancellation()
+                                        .cancellation()
+                                        .is_cancelled() =>
+                            {
+                                // Fall through to `prepare_child_attempt` so it records the
+                                // typed budget refusal and returns `Complete` without launching.
+                                None
+                            }
+                            Err(RunWorkerDispatchAcquireError::Cancelled) => {
+                                bail!(
+                                    "direct Worker '{}' cancelled before acquiring run-wide worker dispatch permit",
+                                    assignment.id
+                                );
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let prepared = match if managed_parent_cycle {
                     prepare_managed_parent_initial_attempt(
                         context,
@@ -11592,6 +11700,16 @@ fn execute_supervisor_assignment_inner(
                     AssignmentExecutionDisposition::Continue(prepared) => prepared,
                     AssignmentExecutionDisposition::Complete => return Ok(()),
                 };
+                if !managed_parent_cycle
+                    && assignment.role == AgentRole::Worker
+                    && active_budget_policy.worker_dispatch_gate.is_some()
+                    && direct_worker_dispatch_permit.is_none()
+                {
+                    bail!(
+                        "direct Worker '{}' cannot launch without an active run-wide worker dispatch permit",
+                        assignment.id
+                    );
+                }
                 let attempted_launch_model_provenance = prepared.model_provenance.clone();
                 let attempt_settlement = (
                     prepared.budget_reservation.ledger,
@@ -11626,14 +11744,16 @@ fn execute_supervisor_assignment_inner(
                     }
                     dispatched
                 } else {
-                    dispatch_and_collect_child_attempt(
+                    let result = dispatch_and_collect_child_attempt(
                         context,
                         outcome,
                         &preflight,
                         journal_parent_id,
                         attempt,
                         prepared,
-                    )
+                    );
+                    drop(direct_worker_dispatch_permit);
+                    result
                 } {
                     Ok(collected) => collected,
                     Err(error) => {
