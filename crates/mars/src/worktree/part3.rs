@@ -557,10 +557,20 @@ impl ManagedWorktreeRegistryLock {
         }
     }
 
+    #[cfg(test)]
     fn set_verified_cache(
         &self,
         registry: &ManagedWorktreeRegistry,
         incarnations: &BTreeMap<String, ManagedIncarnation>,
+    ) {
+        self.set_verified_cache_with_tail(registry, incarnations, None);
+    }
+
+    fn set_verified_cache_with_tail(
+        &self,
+        registry: &ManagedWorktreeRegistry,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        tail: Option<VerifiedSnapshotTail<AuthenticatedManagedState>>,
     ) {
         let mut guard = match self.verified_cache.lock() {
             Ok(guard) => guard,
@@ -573,10 +583,13 @@ impl ManagedWorktreeRegistryLock {
         *guard = Some(VerifiedManagedSnapshotCache {
             registry: registry.clone(),
             incarnations: incarnations.clone(),
+            tail,
         });
     }
 
-    fn clear_verified_cache(&self) {
+    fn take_verified_tail_and_clear_cache(
+        &self,
+    ) -> Option<VerifiedSnapshotTail<AuthenticatedManagedState>> {
         let mut guard = match self.verified_cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -585,7 +598,11 @@ impl ManagedWorktreeRegistryLock {
                 guard
             }
         };
-        *guard = None;
+        guard.take().and_then(|cache| cache.tail)
+    }
+
+    fn clear_verified_cache(&self) {
+        let _ = self.take_verified_tail_and_clear_cache();
     }
 
     fn cached_active_incarnation(&self, name: &str) -> Option<Option<ManagedIncarnation>> {
@@ -760,14 +777,14 @@ impl ManagedWorktreeRegistryStore {
             return Ok(None);
         }
         let lock = self.lock_existing()?;
-        let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+        let authenticator = self.open_authenticator()?;
         let auth_binding = authenticator.binding().clone();
         let snapshot = AuthenticatedSnapshotStore::<
             ManagedSnapshotSpec,
             AuthenticatedManagedState,
         >::read_existing_current(authenticator, MANAGED_LOGICAL_ID)?;
         self.validate_authenticated_snapshot(&snapshot, &auth_binding)?;
-        let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+        let authenticator = self.open_authenticator()?;
         crate::state_migration::verify_legacy_retirement_existing::<ManagedSnapshotSpec>(
             &authenticator,
             "managed_worktrees",
@@ -776,6 +793,13 @@ impl ManagedWorktreeRegistryStore {
         )?;
         self.verify_lock(&lock)?;
         Ok(Some((snapshot.value.registry, snapshot.value.incarnations)))
+    }
+
+    fn open_authenticator(&self) -> Result<RepositoryAuthenticator> {
+        RepositoryAuthenticator::open_existing_for_bound_common_dir(
+            &self.repository.common_dir,
+            &self.repository.common_dir_identity,
+        )
     }
 
     fn worktree_has_active_execution_lease_from_incarnations(
@@ -1004,15 +1028,21 @@ impl ManagedWorktreeRegistryStore {
     ) -> Result<(ManagedWorktreeRegistry, BTreeMap<String, ManagedIncarnation>)> {
         self.verify_lock(lock)?;
         let result = self.ensure_authenticated_state(lock).map(|store| {
+            let tail = store.verified_tail();
             let value = &store.current().value;
-            (value.registry.clone(), value.incarnations.clone())
+            (value.registry.clone(), value.incarnations.clone(), tail)
         });
         let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
-        match &result {
-            Ok((registry, incarnations)) => lock.set_verified_cache(registry, incarnations),
-            Err(_) => lock.clear_verified_cache(),
+        match result {
+            Ok((registry, incarnations, tail)) => {
+                lock.set_verified_cache_with_tail(&registry, &incarnations, Some(tail));
+                Ok((registry, incarnations))
+            }
+            Err(error) => {
+                lock.clear_verified_cache();
+                Err(error)
+            }
         }
-        result
     }
 
     fn save(
@@ -1029,13 +1059,17 @@ impl ManagedWorktreeRegistryStore {
         lock: &ManagedWorktreeRegistryLock,
         registry: &mut ManagedWorktreeRegistry,
     ) -> Result<BTreeMap<String, ManagedIncarnation>> {
-        lock.clear_verified_cache();
+        let verified_tail = lock.take_verified_tail_and_clear_cache();
         self.verify_lock(lock)?;
         run_managed_registry_after_precheck_hook();
-        let result = (|| -> Result<(ManagedWorktreeRegistry, BTreeMap<String, ManagedIncarnation>)> {
+        let result = (|| -> Result<(
+            ManagedWorktreeRegistry,
+            BTreeMap<String, ManagedIncarnation>,
+            VerifiedSnapshotTail<AuthenticatedManagedState>,
+        )> {
             self.verify_lock(lock)?;
             normalize_managed_registry(registry, &self.repository)?;
-            let mut store = self.ensure_authenticated_state_inner(lock, false)?;
+            let mut store = self.ensure_authenticated_state_for_save(lock, verified_tail.as_ref())?;
             let mut incarnations = store.current().value.incarnations.clone();
             let mut retired_leases = store.current().value.retired_leases.clone();
             // Scavenge any already-released retired leases in the same commit
@@ -1059,22 +1093,25 @@ impl ManagedWorktreeRegistryStore {
             };
             self.verify_lock(lock)?;
             if revision % MANAGED_SNAPSHOT_MAX_RECORDS == 0 {
-                let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+                let authenticator = self.open_authenticator()?;
                 store = store.rollover(authenticator, revision, value)?;
             } else {
                 store.commit(revision, value)?;
             }
-            store = self.scavenge_retired_leases(store, lock)?;
+            if !retired_incarnations.is_empty() {
+                store = self.scavenge_retired_leases(store, lock)?;
+            }
             self.validate_authenticated_state(&store)?;
             self.finalize_legacy_retirement(&store, lock)?;
             self.verify_lock(lock)?;
+            let tail = store.verified_tail();
             let current = &store.current().value;
-            Ok((current.registry.clone(), current.incarnations.clone()))
+            Ok((current.registry.clone(), current.incarnations.clone(), tail))
         })();
         let result = finish_with_registry_lock_verification(result, self.verify_lock(lock));
         match result {
-            Ok((saved_registry, incarnations)) => {
-                lock.set_verified_cache(&saved_registry, &incarnations);
+            Ok((saved_registry, incarnations, tail)) => {
+                lock.set_verified_cache_with_tail(&saved_registry, &incarnations, Some(tail));
                 Ok(incarnations)
             }
             Err(error) => {
@@ -1112,6 +1149,33 @@ impl ManagedWorktreeRegistryStore {
         self.ensure_authenticated_state_inner(lock, true)
     }
 
+    fn ensure_authenticated_state_for_save(
+        &self,
+        lock: &ManagedWorktreeRegistryLock,
+        verified_tail: Option<&VerifiedSnapshotTail<AuthenticatedManagedState>>,
+    ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
+        self.verify_lock(lock)?;
+        if let Some(tail) = verified_tail {
+            if self
+                .state_root
+                .direct_child_exists(ManagedSnapshotSpec::ROOT_NAME)?
+            {
+                let authenticator = self.open_authenticator()?;
+                if let Some(store) = AuthenticatedSnapshotStore::<
+                    ManagedSnapshotSpec,
+                    AuthenticatedManagedState,
+                >::try_open_verified_tail(
+                    authenticator, MANAGED_LOGICAL_ID, tail
+                )? {
+                    self.validate_authenticated_state(&store)?;
+                    self.verify_lock(lock)?;
+                    return Ok(store);
+                }
+            }
+        }
+        self.ensure_authenticated_state_inner(lock, false)
+    }
+
     fn ensure_authenticated_state_inner(
         &self,
         lock: &ManagedWorktreeRegistryLock,
@@ -1122,7 +1186,7 @@ impl ManagedWorktreeRegistryStore {
             .state_root
             .direct_child_exists(ManagedSnapshotSpec::ROOT_NAME)?
         {
-            let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+            let authenticator = self.open_authenticator()?;
             if let Some(store) = AuthenticatedSnapshotStore::<
                 ManagedSnapshotSpec,
                 AuthenticatedManagedState,
@@ -1198,14 +1262,15 @@ impl ManagedWorktreeRegistryStore {
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>> {
         self.verify_lock(lock)?;
-        let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+        let authenticator = self.open_authenticator()?;
         let store = AuthenticatedSnapshotStore::open_instance(authenticator, MANAGED_LOGICAL_ID)?;
         let store = self.scavenge_retired_leases(store, lock)?;
         self.validate_authenticated_state(&store)?;
         self.finalize_legacy_retirement(&store, lock)?;
         self.verify_lock(lock)?;
+        let tail = store.verified_tail();
         let current = &store.current().value;
-        lock.set_verified_cache(&current.registry, &current.incarnations);
+        lock.set_verified_cache_with_tail(&current.registry, &current.incarnations, Some(tail));
         Ok(store)
     }
 
@@ -1249,8 +1314,8 @@ impl ManagedWorktreeRegistryStore {
         store: &AuthenticatedSnapshotStore<ManagedSnapshotSpec, AuthenticatedManagedState>,
         lock: &ManagedWorktreeRegistryLock,
     ) -> Result<()> {
-        finalize_legacy_retirement::<ManagedSnapshotSpec>(
-            &self.repo_path,
+        finalize_legacy_retirement_with_authenticator::<ManagedSnapshotSpec>(
+            store.authenticator(),
             "managed_worktrees",
             "managed_worktrees.json",
             LEGACY_RETIREMENT_DOMAIN,
@@ -1295,7 +1360,7 @@ impl ManagedWorktreeRegistryStore {
             if !matches {
                 bail!("managed worktree registry changed since its authenticated destructive precheck");
             }
-            return self.verify_lock(lock);
+            return Ok(());
         }
         let store = self.open_authenticated_state(lock)?;
         if &store.current().value.registry != registry {
@@ -1404,7 +1469,7 @@ impl ManagedWorktreeRegistryStore {
         value.retired_leases = queue;
         self.verify_lock(lock)?;
         if revision % MANAGED_SNAPSHOT_MAX_RECORDS == 0 {
-            let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+            let authenticator = self.open_authenticator()?;
             store = store.rollover(authenticator, revision, value)?;
         } else {
             store.commit(revision, value)?;
@@ -7516,21 +7581,16 @@ fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> 
     Ok(())
 }
 
-fn head_ref_chain_targets_branch(
+fn symref_chain_targets_branch(
     repo: &Repository,
-    head: &git2::Reference<'_>,
+    initial_target: Option<String>,
     target_ref: &str,
     checkout_label: &str,
     action: &str,
 ) -> Result<bool> {
     const MAX_SYMREF_HOPS: usize = 16;
     let mut visited = BTreeSet::new();
-    let mut current_target = head
-        .symbolic_target()
-        .with_context(|| {
-            format!("failed to decode HEAD symbolic target for {checkout_label} before {action}")
-        })?
-        .map(str::to_string);
+    let mut current_target = initial_target;
     for _ in 0..MAX_SYMREF_HOPS {
         let Some(ref_name) = current_target else {
             return Ok(false);
@@ -7580,10 +7640,202 @@ fn head_ref_chain_targets_branch(
     )
 }
 
+fn head_ref_chain_targets_branch(
+    repo: &Repository,
+    head: &git2::Reference<'_>,
+    target_ref: &str,
+    checkout_label: &str,
+    action: &str,
+) -> Result<bool> {
+    let initial_target = head
+        .symbolic_target()
+        .with_context(|| {
+            format!("failed to decode HEAD symbolic target for {checkout_label} before {action}")
+        })?
+        .map(str::to_string);
+    symref_chain_targets_branch(repo, initial_target, target_ref, checkout_label, action)
+}
+
 fn is_mars_remove_quarantine_worktree_entry(name: &str) -> bool {
     name.starts_with(".mars-remove-")
         || name.starts_with(".mars-delete-")
         || name.starts_with(".maco-delete-")
+}
+
+enum DirectLooseHead<'a> {
+    Symbolic(&'a str),
+    DirectOid,
+    IncompleteOrUnrecognized,
+}
+
+fn parse_complete_loose_head(bytes: &[u8], object_format: git2::ObjectFormat) -> DirectLooseHead<'_> {
+    // Require a trailing newline so a concurrent non-atomic write (such as
+    // libgit2's `git_worktree_add` creating an empty or partially flushed
+    // `.git/worktrees/<name>/HEAD`) is never mistaken for a complete HEAD.
+    if !bytes.ends_with(b"\n") {
+        return DirectLooseHead::IncompleteOrUnrecognized;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return DirectLooseHead::IncompleteOrUnrecognized;
+    };
+    let line = text.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.contains('\n') || line.contains('\r') {
+        return DirectLooseHead::IncompleteOrUnrecognized;
+    }
+    if let Some(rest) = line.strip_prefix("ref:") {
+        let target = rest.trim_start_matches([' ', '\t']);
+        if target.is_empty() || target.chars().any(char::is_whitespace) {
+            return DirectLooseHead::IncompleteOrUnrecognized;
+        }
+        return DirectLooseHead::Symbolic(target);
+    }
+    let expected_hex_len = match object_format {
+        git2::ObjectFormat::Sha1 => 40,
+        git2::ObjectFormat::Sha256 => 64,
+        _ => return DirectLooseHead::IncompleteOrUnrecognized,
+    };
+    if line.len() == expected_hex_len && line.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return DirectLooseHead::DirectOid;
+    }
+    DirectLooseHead::IncompleteOrUnrecognized
+}
+
+enum DirectHeadRead {
+    Bytes(Vec<u8>),
+    Missing,
+    FallbackToGit2,
+}
+
+fn read_linked_worktree_head_nofollow(head_path: &Path) -> Result<DirectHeadRead> {
+    let meta = match fs::symlink_metadata(head_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(DirectHeadRead::Missing),
+        Err(_) => return Ok(DirectHeadRead::FallbackToGit2),
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_WORKTREE_HEAD_BYTES
+    {
+        return Ok(DirectHeadRead::FallbackToGit2);
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = match open_opts.open(head_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(DirectHeadRead::Missing),
+        Err(_) => return Ok(DirectHeadRead::FallbackToGit2),
+    };
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    match std::io::Read::take(&mut file, MAX_WORKTREE_HEAD_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) if bytes.len() as u64 <= MAX_WORKTREE_HEAD_BYTES => Ok(DirectHeadRead::Bytes(bytes)),
+        Ok(_) | Err(_) => Ok(DirectHeadRead::FallbackToGit2),
+    }
+}
+
+fn inspect_linked_worktree_targets_branch(
+    repo: &Repository,
+    wt_name: &str,
+    target_ref: &str,
+    action: &str,
+) -> Result<bool> {
+    // Sibling worktree materialization (`git_worktree_add` in libgit2) creates
+    // `.git/worktrees/<name>/` and writes `gitdir`/`commondir`/`HEAD`
+    // non-atomically, momentarily exposing a missing or 0-byte `HEAD`.
+    // Retry briefly for transient mid-write windows; genuinely corrupted
+    // permanent `HEAD` files still fall through and fail closed.
+    const TRANSIENT_HEAD_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+    let wt_metadata_dir = repo.commondir().join("worktrees").join(wt_name);
+    let wt_head_path = wt_metadata_dir.join("HEAD");
+    let label = format!("linked worktree '{wt_name}'");
+    let object_format = repo.object_format();
+    let deadline = Instant::now() + TRANSIENT_HEAD_RETRY_TIMEOUT;
+    let mut backoff = Duration::from_millis(1);
+
+    loop {
+        match read_linked_worktree_head_nofollow(&wt_head_path)? {
+            DirectHeadRead::Missing => {
+                if !path_entry_exists(&wt_metadata_dir)? {
+                    return Ok(false);
+                }
+                if Instant::now() < deadline {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(25));
+                    continue;
+                }
+                break;
+            }
+            DirectHeadRead::Bytes(bytes) => match parse_complete_loose_head(&bytes, object_format) {
+                DirectLooseHead::Symbolic(sym_target) => {
+                    if sym_target == target_ref {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                DirectLooseHead::DirectOid => return Ok(false),
+                DirectLooseHead::IncompleteOrUnrecognized => {
+                    if !path_entry_exists(&wt_metadata_dir)? {
+                        return Ok(false);
+                    }
+                    if Instant::now() < deadline {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(25));
+                        continue;
+                    }
+                    break;
+                }
+            },
+            DirectHeadRead::FallbackToGit2 => break,
+        }
+    }
+
+    let wt = match repo.find_worktree(wt_name) {
+        Ok(wt) => wt,
+        Err(error)
+            if error.code() == ErrorCode::NotFound && !path_entry_exists(&wt_metadata_dir)? =>
+        {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to open linked worktree '{wt_name}' before {action}")
+            });
+        }
+    };
+    let wt_repo = match Repository::open_from_worktree(&wt) {
+        Ok(wt_repo) => wt_repo,
+        Err(error)
+            if error.code() == ErrorCode::NotFound && !path_entry_exists(&wt_metadata_dir)? =>
+        {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to open repository for linked worktree '{wt_name}' before {action}")
+            });
+        }
+    };
+    let wt_head = match wt_repo.find_reference("HEAD") {
+        Ok(wt_head) => wt_head,
+        Err(error)
+            if error.code() == ErrorCode::NotFound && !path_entry_exists(&wt_metadata_dir)? =>
+        {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
+            });
+        }
+    };
+    head_ref_chain_targets_branch(&wt_repo, &wt_head, target_ref, &label, action)
 }
 
 fn ensure_branch_not_checked_out_elsewhere(
@@ -7618,52 +7870,7 @@ fn ensure_branch_not_checked_out_elsewhere(
         {
             continue;
         }
-        let wt = match repo.find_worktree(wt_name) {
-            Ok(wt) => wt,
-            Err(error)
-                if error.code() == ErrorCode::NotFound
-                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
-            {
-                continue;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to open linked worktree '{wt_name}' before {action}")
-                });
-            }
-        };
-        let wt_repo = match Repository::open_from_worktree(&wt) {
-            Ok(wt_repo) => wt_repo,
-            Err(error)
-                if error.code() == ErrorCode::NotFound
-                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
-            {
-                continue;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to open repository for linked worktree '{wt_name}' before {action}"
-                    )
-                });
-            }
-        };
-        let wt_head = match wt_repo.find_reference("HEAD") {
-            Ok(wt_head) => wt_head,
-            Err(error)
-                if error.code() == ErrorCode::NotFound
-                    && !path_entry_exists(&repo.commondir().join("worktrees").join(wt_name))? =>
-            {
-                continue;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
-                });
-            }
-        };
-        let label = format!("linked worktree '{wt_name}'");
-        if head_ref_chain_targets_branch(&wt_repo, &wt_head, &target_ref, &label, action)? {
+        if inspect_linked_worktree_targets_branch(repo, wt_name, &target_ref, action)? {
             bail!(
                 "branch '{branch}' is currently checked out in linked worktree '{wt_name}' before {action}; preserving it"
             );

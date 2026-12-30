@@ -6226,7 +6226,7 @@ fn account_selection_catalogs(
     }
 }
 
-fn live_operational_observations(input: &SelectionInput) -> LiveOperationalObservations {
+pub(super) fn live_operational_observations(input: &SelectionInput) -> LiveOperationalObservations {
     let quota = input
         .quota_source
         .as_ref()
@@ -9785,7 +9785,7 @@ enum ExecutableChoiceResolution<'a> {
     PreflightFailure(SupervisorSelectionPreflightFailure),
 }
 
-fn selection_refusal_message(decision: &SelectionProvenance, role: AgentRole) -> String {
+pub(super) fn selection_refusal_message(decision: &SelectionProvenance, role: AgentRole) -> String {
     let mut message = format!(
         "selector failed closed for role '{}': {}",
         role.as_str(),

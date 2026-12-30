@@ -80,6 +80,45 @@ pub fn vm_binding_sha256(authority_id: &str, binding: &SelectedAccountBinding) -
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn authority_context_for_registry(
+    registry: &StoredAccountRegistry,
+    provider_id: &str,
+) -> AuthorityContext {
+    let mut context = AuthorityContext::new(StoredAccountRegistry::new(registry.metadata_path()));
+    if let Some(data_dir) = registry.metadata_path().parent() {
+        let adapter: Option<Arc<dyn crate::providers::ProviderAdapter>> = match provider_id {
+            "claude-code" => Some(Arc::new(
+                crate::providers::claude_code::ClaudeCodeAdapter::default().with_data_dir(data_dir),
+            )),
+            "codex-cli" => Some(Arc::new(
+                crate::providers::codex_cli::CodexCliAdapter::default().with_data_dir(data_dir),
+            )),
+            "grok-cli" => Some(Arc::new(
+                crate::providers::grok_cli::GrokCliAdapter::default().with_data_dir(data_dir),
+            )),
+            "cursor" => Some(Arc::new(
+                crate::providers::cursor::CursorAdapter::default().with_data_dir(data_dir),
+            )),
+            "antigravity-cli" => Some(Arc::new(
+                crate::providers::antigravity_cli::AntigravityCliAdapter::default()
+                    .with_data_dir(data_dir),
+            )),
+            "vibe-cli" => Some(Arc::new(
+                crate::providers::vibe_cli::VibeCliAdapter::default().with_data_dir(data_dir),
+            )),
+            "github-copilot" => Some(Arc::new(
+                crate::providers::github_copilot::GithubCopilotAdapter::default()
+                    .with_data_dir(data_dir),
+            )),
+            _ => None,
+        };
+        if let Some(adapter) = adapter {
+            context = context.with_adapter(adapter);
+        }
+    }
+    context
+}
+
 /// Open the selected account's host session over a Desktop-managed local store.
 /// The network profile check precedes every registry operation.
 pub fn open_host_session(
@@ -101,9 +140,7 @@ pub fn open_host_session(
         .ok_or(VmCamError::AuthorityUnavailable)?;
     let session = prepare_session(
         network_profile,
-        Arc::new(AuthorityContext::new(StoredAccountRegistry::new(
-            registry.metadata_path(),
-        ))),
+        Arc::new(authority_context_for_registry(registry, provider_id)),
         binding.clone(),
     )?;
     Ok((Arc::new(session), binding))
@@ -397,6 +434,25 @@ pub fn assess_host_broker(
     provider_id: &str,
     network_profile: &str,
 ) -> VmHostBrokerAssessment {
+    // Must precede every registry/adapter/provider check so offline profiles
+    // always fail closed uniformly.
+    match network_profile {
+        "none" => {
+            return VmHostBrokerAssessment::new(
+                provider_id,
+                VmHostBrokerState::Offline,
+                VmCamError::Offline,
+            )
+        }
+        "apple_nat" | "egress" => {}
+        _ => {
+            return VmHostBrokerAssessment::new(
+                provider_id,
+                VmHostBrokerState::Offline,
+                VmCamError::NetworkProfile,
+            )
+        }
+    }
     match execution_support(provider_id) {
         VmCamExecutionSupport::UnsupportedProvider => {
             return VmHostBrokerAssessment::new(
@@ -445,10 +501,18 @@ pub fn assess_session(
     );
     assessment.selection_revision = Some(binding.selection_revision);
     assessment.binding_sha256 = Some(vm_binding_sha256(&authority_id, binding));
-    if assessment.execution_support != VmCamExecutionSupport::HostBrokerRequired {
-        assessment.state = VmHostBrokerState::GuestLoginRequired;
-        assessment.reason = "This provider is not brokered from the host.".into();
-        return assessment;
+    match assessment.execution_support {
+        VmCamExecutionSupport::GuestLoginRequired => {
+            assessment.state = VmHostBrokerState::GuestLoginRequired;
+            assessment.reason = "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account.".into();
+            return assessment;
+        }
+        VmCamExecutionSupport::UnsupportedProvider => {
+            assessment.state = VmHostBrokerState::Unsupported;
+            assessment.reason = "VM execution is unsupported for this provider.".into();
+            return assessment;
+        }
+        VmCamExecutionSupport::HostBrokerRequired => {}
     }
     // Sign-in custody is checked before the catalog so a missing login is never
     // reported as a catalog problem.

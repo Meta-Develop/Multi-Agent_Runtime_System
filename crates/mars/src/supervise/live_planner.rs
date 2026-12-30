@@ -360,6 +360,9 @@ fn select_executable_researcher_for_adapter_runtime(
         debug_override: None,
         operational_observations: None,
     };
+    input.operational_observations = Some(super::selection_bridge::live_operational_observations(
+        &input,
+    ));
     crate::selection::runtime_model_policy::constrain(&mut input);
     let receipt = RoutingPolicyReceipt {
         frozen: routing_policy.clone(),
@@ -385,8 +388,9 @@ fn select_executable_researcher_for_adapter_runtime(
         )?;
     if provenance.status != DecisionStatus::Selected {
         bail!(
-            "{runtime_id} Researcher selector failed closed: {:?}",
-            provenance.status
+            "{runtime_id} Researcher selector failed closed ({:?}): {}",
+            provenance.status,
+            super::selection_bridge::selection_refusal_message(&provenance, role)
         );
     }
     let candidate = &provenance
@@ -2924,6 +2928,53 @@ mod recursive_planning_tests {
             .map(|assignment| assignment.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["parent-stage", "leaf-a", "leaf-b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_for_adapter_runtime_selects_valid_models() -> Result<()> {
+        let (_temp, repo) = init_repo(&[("README.md", "# test\n")], &[]);
+        let policy = load_routing_policy(&repo)?;
+        for runtime in [
+            SupervisorRuntime::Antigravity,
+            SupervisorRuntime::ClaudeCode,
+        ] {
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let selected = select_executable_researcher_for_adapter_runtime(runtime, &policy)?;
+            assert!(
+                !selected.model.is_empty(),
+                "{} selected empty model",
+                runtime_name(runtime)
+            );
+            assert!(
+                matches!(
+                    selected.effort.as_str(),
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                ),
+                "{} selected unknown effort '{}'",
+                runtime_name(runtime),
+                selected.effort
+            );
+            let capability = trusted_model_capability(&selected.model).with_context(|| {
+                format!(
+                    "{} selected model '{}' without trusted capability evidence",
+                    runtime_name(runtime),
+                    selected.model
+                )
+            })?;
+            validate_phase_model_binding(
+                AgentRole::Researcher,
+                OrchestrationPhase::Planning,
+                None,
+                capability,
+            )?;
+            validate_selected_launch(
+                AgentRole::Researcher.as_str(),
+                runtime_name(runtime),
+                &selected.model,
+                &selected.effort,
+            )?;
+        }
         Ok(())
     }
 }

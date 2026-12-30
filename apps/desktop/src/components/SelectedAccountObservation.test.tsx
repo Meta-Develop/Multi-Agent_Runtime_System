@@ -121,7 +121,34 @@ describe('selected account observation', () => {
 
   it.each([
     ['claude-code', 'check VM readiness to verify the selected account'],
-    ['github-copilot', 'unsupported for this provider'],
+    [
+      'codex-cli',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'gemini-cli',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'grok-cli',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'cursor',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'antigravity-cli',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'vibe-cli',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
+    [
+      'github-copilot',
+      'a separately authenticated, CAM-managed guest account is required',
+    ],
     ['future-runtime', 'unsupported for this provider'],
   ])(
     'shows the actual VM execution requirement for %s without probing',

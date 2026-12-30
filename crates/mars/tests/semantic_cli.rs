@@ -323,11 +323,7 @@ fn cli_semantic_risk_maps_python_and_marks_unknown_language_paths() -> Result<()
     fs::write(repo_path.join("src/lib.rs"), "pub fn rust_entry() {}\n").context("write rust")?;
     fs::write(repo_path.join("pkg/util.py"), "def util():\n    return 1\n")
         .context("write python")?;
-    fs::write(
-        repo_path.join("web/app.ts"),
-        "export function hidden() { return 1; }\n",
-    )
-    .context("write typescript")?;
+    fs::write(repo_path.join("web/app.rb"), "def hidden\n  1\nend\n").context("write ruby")?;
     let repo = repo_path.to_str().context("repo path utf8")?;
 
     let report = run_success_json([
@@ -339,7 +335,7 @@ fn cli_semantic_risk_maps_python_and_marks_unknown_language_paths() -> Result<()
         "--path",
         "pkg/util.py",
         "--path",
-        "web/app.ts",
+        "web/app.rb",
         "--repo",
         repo,
         "--json",
@@ -364,7 +360,7 @@ fn cli_semantic_risk_maps_python_and_marks_unknown_language_paths() -> Result<()
         .as_array()
         .context("errors")?
         .iter()
-        .any(|error| { error["file"] == "web/app.ts" && error["kind"] == "unsupported" }));
+        .any(|error| { error["file"] == "web/app.rb" && error["kind"] == "unsupported" }));
 
     Ok(())
 }

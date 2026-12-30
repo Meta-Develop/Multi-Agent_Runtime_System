@@ -1359,3 +1359,126 @@
         assert!(lock.cached_registry_matches(&empty).is_none());
         assert!(lock.cached_active_incarnation("lane-a").is_none());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_branch_not_checked_out_elsewhere_tolerates_transient_empty_head_and_rejects_persistent_corruption()
+    {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        let wt_root = temp.path().join("worktrees");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        let base_oid = commit_readme(&repo).expect("initial commit");
+        let commit = repo.find_commit(base_oid).expect("find commit");
+        repo.branch("mars/transient-lane", &commit, false)
+            .expect("create transient branch");
+        repo.branch("mars/other-lane", &commit, false)
+            .expect("create other branch");
+
+        let wt_path = wt_root.join("transient-lane");
+        fs::create_dir_all(&wt_root).expect("create wt root");
+        let branch_ref = repo
+            .find_branch("mars/transient-lane", BranchType::Local)
+            .expect("find branch")
+            .into_reference();
+        let mut add_opts = git2::WorktreeAddOptions::new();
+        add_opts.reference(Some(&branch_ref));
+        repo.worktree("transient-lane", &wt_path, Some(&add_opts))
+            .expect("add linked worktree");
+
+        let head_path = repo
+            .commondir()
+            .join("worktrees")
+            .join("transient-lane")
+            .join("HEAD");
+
+        // 1. Simulate libgit2 `git_worktree_add` momentarily leaving a 0-byte
+        //    `HEAD` file before flushing its symbolic target.
+        fs::write(&head_path, b"").expect("truncate HEAD to simulate mid-write");
+        let writer_head = head_path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            fs::write(&writer_head, b"ref: refs/heads/mars/transient-lane\n")
+                .expect("flush HEAD content");
+        });
+        ensure_branch_not_checked_out_elsewhere(
+            &repo,
+            "mars/other-lane",
+            None,
+            "worktree materialization",
+        )
+        .expect("transient 0-byte HEAD must retry cleanly for unrelated branch");
+        writer.join().expect("writer thread");
+
+        // 2. Once populated, checking the branch actually checked out in that
+        //    linked worktree must still reject it.
+        let checked_out_err = ensure_branch_not_checked_out_elsewhere(
+            &repo,
+            "mars/transient-lane",
+            None,
+            "worktree materialization",
+        )
+        .expect_err("must still reject branch checked out in linked worktree");
+        assert!(
+            checked_out_err
+                .to_string()
+                .contains("linked worktree 'transient-lane'"),
+            "unexpected checked-out error: {checked_out_err:#}"
+        );
+
+        // 3. A persistently empty/corrupted HEAD must still fail closed after
+        //    the bounded transient retry window expires.
+        fs::write(&head_path, b"").expect("persistently corrupt HEAD");
+        let corrupt_err = ensure_branch_not_checked_out_elsewhere(
+            &repo,
+            "mars/other-lane",
+            None,
+            "worktree materialization",
+        )
+        .expect_err("persistently empty HEAD must fail closed");
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("failed to inspect HEAD of linked worktree 'transient-lane'"),
+            "unexpected persistent corruption error: {corrupt_err:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_snapshot_tail_fast_path_supports_multi_save_and_fails_closed_on_tamper() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        let repo = crate::git_repository::open(&repo_path).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+
+        let store = ManagedWorktreeRegistryStore::open(&repo).expect("open store");
+        let lock = store.lock().expect("acquire registry lock");
+        let mut registry = store.load(&lock).expect("initial load");
+        // Perform multiple consecutive saves inside a single unbroken lock hold
+        // exercising `try_open_verified_tail`.
+        for _ in 0..3 {
+            store.save(&lock, &mut registry).expect("consecutive save");
+        }
+        // Corrupt `.head.json` on disk while still holding the lock; the next
+        // save must fall back from verified-tail and fail closed on tamper.
+        let snapshot_root = store.state_root.path().join(ManagedSnapshotSpec::ROOT_NAME);
+        let mut corrupted_head = false;
+        for entry in fs::read_dir(&snapshot_root).expect("read snapshot root") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                let head_file = entry.path().join(ManagedSnapshotSpec::HEAD_FILE_NAME);
+                if head_file.is_file() {
+                    fs::write(&head_file, b"{\"corrupted\":true}\n")
+                        .expect("tamper journal head");
+                    corrupted_head = true;
+                }
+            }
+        }
+        assert!(corrupted_head, "expected to locate journal .head.json");
+        store
+            .save(&lock, &mut registry)
+            .expect_err("tampered journal head must fail closed despite cached verified tail");
+    }

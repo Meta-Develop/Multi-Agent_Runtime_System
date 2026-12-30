@@ -225,7 +225,8 @@ pub enum VmCamExecutionSupport {
     /// Claude runs only through a host-owned relay (`vm_relay`) attached to one
     /// fresh guest run; this metadata session alone never grants execution.
     HostBrokerRequired,
-    /// These CLIs currently require local managed session material.
+    /// These CLIs are not host-brokered and require separately authenticated,
+    /// CAM-managed guest session material.
     GuestLoginRequired,
     UnsupportedProvider,
 }
@@ -233,9 +234,8 @@ pub enum VmCamExecutionSupport {
 pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
     match provider_id {
         "claude-code" => VmCamExecutionSupport::HostBrokerRequired,
-        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" => {
-            VmCamExecutionSupport::GuestLoginRequired
-        }
+        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli" | "vibe-cli"
+        | "github-copilot" => VmCamExecutionSupport::GuestLoginRequired,
         _ => VmCamExecutionSupport::UnsupportedProvider,
     }
 }

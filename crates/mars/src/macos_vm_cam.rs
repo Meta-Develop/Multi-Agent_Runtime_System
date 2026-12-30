@@ -12,8 +12,9 @@ pub use coding_agent_manager_lib::account_authority::vm_bridge::{
 mod route;
 #[cfg(target_os = "macos")]
 pub(crate) use route::prepare_bridge_observation;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use route::DoctorObservation;
 #[cfg(target_os = "linux")]
 pub(crate) use route::{
-    active_catalog, active_relay, bind_run_from_stdin, read_doctor_observation, DoctorObservation,
-    GuestRelay,
+    active_catalog, active_relay, bind_run_from_stdin, read_doctor_observation, GuestRelay,
 };

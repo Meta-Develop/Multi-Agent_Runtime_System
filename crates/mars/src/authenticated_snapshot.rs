@@ -64,6 +64,19 @@ pub(crate) struct AuthenticatedSnapshot<T> {
     pub value: T,
 }
 
+/// Pure in-memory snapshot tail descriptor captured from an already-verified
+/// `AuthenticatedSnapshotStore`. Holds zero file handles or kernel locks so
+/// callers holding an outer serialization lock can safely release inner store
+/// locks across precheck hooks while avoiding redundant 1..N disk replays on
+/// consecutive saves within the same verified outer lock hold.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedSnapshotTail<T> {
+    locator: SnapshotLocator,
+    record_count: usize,
+    record_bytes: u64,
+    current: AuthenticatedSnapshot<T>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotLocator {
@@ -392,6 +405,81 @@ where
         Ok(Some(store))
     }
 
+    /// Reopens an initialized snapshot store in O(1) using an in-memory tail
+    /// captured earlier during the same unbroken outer lock hold. Still
+    /// acquires `store_lock`, `root_lock`, and `run_lock`, scavenges metadata
+    /// temps, verifies the signed locator and root inventory on disk, verifies
+    /// the journal directory inventory and `.head.json` HMAC on disk, and
+    /// returns `Ok(None)` if anything changed or any recovery/retained-instance
+    /// check is needed so the caller falls back to full 1..N verification.
+    pub(crate) fn try_open_verified_tail(
+        authenticator: RepositoryAuthenticator,
+        logical_id: &str,
+        tail: &VerifiedSnapshotTail<T>,
+    ) -> Result<Option<Self>>
+    where
+        T: Clone,
+    {
+        if !tail.locator.retained_instances.is_empty()
+            || tail.locator.logical_id != logical_id
+            || tail.record_count == 0
+        {
+            return Ok(None);
+        }
+        validate_logical_id::<S>(logical_id)?;
+        if !authenticator
+            .state_root()
+            .direct_child_exists(S::ROOT_NAME)?
+        {
+            return Ok(None);
+        }
+        let store_root = AuthenticatedStateJournal::<S>::existing_root(&authenticator)?;
+        let Some(store_lock) = BoundStateLock::try_acquire_optional_existing_exclusive(
+            &store_root,
+            &snapshot_lock_name(logical_id),
+        )
+        .context("authenticated snapshot store is active elsewhere or incomplete")?
+        else {
+            return Ok(None);
+        };
+        let root_lock = BoundStateLock::acquire(&store_root, S::ROOT_LOCK_NAME)?;
+        scavenge_snapshot_metadata_temps::<S>(&store_root, logical_id)?;
+        if !store_root.direct_child_exists(snapshot_locator_name(logical_id))?
+            || store_root.direct_child_exists(snapshot_init_name(logical_id))?
+            || store_root.direct_child_exists(snapshot_rollover_name(logical_id))?
+        {
+            return Ok(None);
+        }
+        let locator = read_locator::<S>(&authenticator, &store_root, logical_id)?;
+        if locator != tail.locator {
+            return Ok(None);
+        }
+        verify_root_inventory::<S>(&authenticator, &store_root, &root_lock)?;
+        root_lock.verify(&store_root)?;
+        drop(root_lock);
+
+        let Some(journal) = AuthenticatedStateJournal::<S>::open_verified_tail_for_snapshot(
+            authenticator,
+            &locator.active_identity,
+            tail.record_count,
+            &locator.terminal_mac,
+            tail.record_bytes,
+        )?
+        else {
+            return Ok(None);
+        };
+        store_lock.verify(&store_root)?;
+        Ok(Some(Self {
+            journal,
+            store_root,
+            store_lock,
+            logical_id: logical_id.to_string(),
+            locator,
+            current: tail.current.clone(),
+            spec: PhantomData,
+        }))
+    }
+
     fn open_with_store_lock(
         authenticator: RepositoryAuthenticator,
         store_root: SafeRoot,
@@ -643,6 +731,18 @@ where
 
     pub(crate) fn current(&self) -> &AuthenticatedSnapshot<T> {
         &self.current
+    }
+
+    pub(crate) fn verified_tail(&self) -> VerifiedSnapshotTail<T>
+    where
+        T: Clone,
+    {
+        VerifiedSnapshotTail {
+            locator: self.locator.clone(),
+            record_count: self.journal.record_count(),
+            record_bytes: self.journal.record_bytes(),
+            current: self.current.clone(),
+        }
     }
 
     pub(crate) fn commit(&mut self, token: u64, value: T) -> Result<&AuthenticatedSnapshot<T>> {

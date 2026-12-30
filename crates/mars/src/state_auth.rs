@@ -744,6 +744,20 @@ impl RepositoryAuthenticator {
         Self::load(common_root, state_root, context)
     }
 
+    pub(crate) fn open_existing_for_bound_common_dir(
+        common_dir: &Path,
+        expected_common_dir_identity: &FileIdentity,
+    ) -> Result<Self> {
+        let common_root = SafeRoot::open_existing(common_dir)
+            .context("Git common directory is not safely reachable for authentication")?;
+        if common_root.identity() != expected_common_dir_identity {
+            bail!("Git common directory identity changed before authentication access");
+        }
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(common_root.path(), false)?;
+        Self::load(common_root, state_root, context)
+    }
+
     pub(crate) fn open_existing_for_repository(repo: &git2::Repository) -> Result<Self> {
         let common_root = SafeRoot::open_existing(repo.commondir())?;
         let (state_root, context) = crate::repository_state::open_shared_control_for(repo, false)?;

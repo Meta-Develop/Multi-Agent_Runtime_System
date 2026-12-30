@@ -464,20 +464,37 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         execution_support("claude-code"),
         VmCamExecutionSupport::HostBrokerRequired
     );
-    for provider in ["codex-cli", "gemini-cli", "grok-cli", "cursor"] {
+    for provider in [
+        "codex-cli",
+        "gemini-cli",
+        "grok-cli",
+        "cursor",
+        "antigravity-cli",
+        "vibe-cli",
+        "github-copilot",
+    ] {
         assert_eq!(
             execution_support(provider),
-            VmCamExecutionSupport::GuestLoginRequired
+            VmCamExecutionSupport::GuestLoginRequired,
+            "{provider}"
         );
     }
-    assert_eq!(
-        execution_support("future-runtime"),
-        VmCamExecutionSupport::UnsupportedProvider
-    );
-    assert_eq!(
-        execution_support("github-copilot"),
-        VmCamExecutionSupport::UnsupportedProvider
-    );
+    for unknown in ["future-runtime", "unknown-provider", ""] {
+        assert_eq!(
+            execution_support(unknown),
+            VmCamExecutionSupport::UnsupportedProvider,
+            "{unknown}"
+        );
+    }
+    // Every registered CAM provider adapter must have an explicit VM contract.
+    for adapter in coding_agent_manager_lib::providers::registry() {
+        assert_ne!(
+            execution_support(adapter.id()),
+            VmCamExecutionSupport::UnsupportedProvider,
+            "registered provider {} must not fall through to UnsupportedProvider",
+            adapter.id()
+        );
+    }
 }
 
 #[test]

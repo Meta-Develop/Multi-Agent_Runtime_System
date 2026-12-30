@@ -2998,7 +2998,16 @@ impl BoundedRegularReader {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    pub(crate) fn read_direct_pinned(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        Self::read_direct_validated_pinned(root, file_name, max_bytes, |_| Ok(()))
+    }
+
+    #[cfg(unix)]
     pub(crate) fn read_direct_validated_pinned<F>(
         root: &SafeRoot,
         file_name: impl AsRef<OsStr>,
