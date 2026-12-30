@@ -281,6 +281,8 @@ struct SystemdUnit {
     cleaned: bool,
     // app.slice memory.events oom_kill counter read when the unit was prepared (#1000).
     oom_kill_baseline: Option<u64>,
+    // Active systemd cgroup MemoryMax configured for this unit, if any (#1313).
+    memory_max_bytes: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -621,6 +623,7 @@ impl SystemdUnit {
             observed_owned: false,
             cleaned: false,
             oom_kill_baseline,
+            memory_max_bytes: None,
         })
     }
 
@@ -835,6 +838,9 @@ impl SystemdUnit {
                     false,
                 ));
         }
+        self.memory_max_bytes = sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.resource_limits.memory_max_bytes);
         self.sandbox = sandbox;
         command
             .arg("--unit")
@@ -1641,7 +1647,14 @@ impl SystemdUnit {
             let before = self.oom_kill_baseline.take();
             self.cgroup_path.parent().and_then(|slice| {
                 let after = cgroup_oom_kill_count(slice);
-                oom_kill_failure_message(label, &self.name, slice, before, after)
+                oom_kill_failure_message(
+                    label,
+                    &self.name,
+                    slice,
+                    before,
+                    after,
+                    self.memory_max_bytes,
+                )
             })
         } else {
             None
@@ -2292,6 +2305,25 @@ fn cgroup_oom_kill_count(path: &Path) -> Option<u64> {
 /// records a typed `oom_killed` environment failure (#1000).
 pub(crate) const OOM_KILL_FAILURE_MARKER: &str = "was likely killed by the OOM killer";
 
+#[cfg(target_os = "linux")]
+fn format_memory_limit_human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        let tenths = (u128::from(bytes) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    } else if bytes >= MIB {
+        let tenths = (u128::from(bytes) * 10 + u128::from(MIB / 2)) / u128::from(MIB);
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        let tenths = (u128::from(bytes) * 10 + u128::from(KIB / 2)) / u128::from(KIB);
+        format!("{}.{} KiB", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 // memory.events is hierarchical in cgroup v2, so a slice counter also counts kills in sibling
 // units; the message therefore says "likely" instead of naming this unit as the victim (#1000).
 #[cfg(target_os = "linux")]
@@ -2301,15 +2333,27 @@ fn oom_kill_failure_message(
     slice: &Path,
     before: Option<u64>,
     after: Option<u64>,
+    memory_max_bytes: Option<u64>,
 ) -> Option<String> {
     let (before, after) = (before?, after?);
-    (after > before).then(|| {
-        format!(
+    (after > before).then(|| match memory_max_bytes {
+        Some(bytes) => {
+            let human = format_memory_limit_human(bytes);
+            format!(
+                "{label} {OOM_KILL_FAILURE_MARKER}: memory.events oom_kill of {} rose \
+                 from {before} to {after} while systemd containment unit {unit} ran (the slice \
+                 counter also counts other units; active cgroup MemoryMax={bytes} bytes ({human}); \
+                 operators can adjust worker memory within 16 MiB..=16 GiB via \
+                 MARS_WORKER_MEMORY_MAX_BYTES when appropriate)",
+                slice.display()
+            )
+        }
+        None => format!(
             "{label} {OOM_KILL_FAILURE_MARKER}: memory.events oom_kill of {} rose \
              from {before} to {after} while systemd containment unit {unit} ran (the slice \
              counter also counts other units)",
             slice.display()
-        )
+        ),
     })
 }
 

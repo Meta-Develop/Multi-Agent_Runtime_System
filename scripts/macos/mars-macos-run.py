@@ -45,6 +45,12 @@ GUEST_RUST_BIN = '/opt/rust/bin'
 WORKER_PATH_APPEND = 'MARS_WORKER_PATH_APPEND'
 WORKER_READ_ONLY_ROOTS = 'MARS_WORKER_READ_ONLY_ROOTS'
 WORKER_CARGO_HOME = 'MARS_WORKER_CARGO_HOME'
+WORKER_MEMORY_MAX_BYTES = 'MARS_WORKER_MEMORY_MAX_BYTES'
+WORKER_MEMORY_MAX_BYTES_MIN = 16 * 1024 * 1024
+WORKER_MEMORY_MAX_BYTES_MAX = 16 * 1024 * 1024 * 1024
+WORKER_TASKS_MAX = 'MARS_WORKER_TASKS_MAX'
+WORKER_TASKS_MAX_MIN = 1
+WORKER_TASKS_MAX_MAX = 4096
 
 
 class Refusal(ValueError):
@@ -617,7 +623,7 @@ repo=$2
 shift 2
 while :; do
     case ${1-} in
-        MARS_WORKER_PATH_APPEND=*|MARS_WORKER_READ_ONLY_ROOTS=*|MARS_WORKER_CARGO_HOME=*) export "$1"; shift ;;
+        MARS_WORKER_PATH_APPEND=*|MARS_WORKER_READ_ONLY_ROOTS=*|MARS_WORKER_CARGO_HOME=*|MARS_WORKER_MEMORY_MAX_BYTES=*|MARS_WORKER_TASKS_MAX=*) export "$1"; shift ;;
         *) break ;;
     esac
 done
@@ -807,6 +813,33 @@ def guest_worker_settings(vm, run, env):
             assignments.append(f'{key}=' + ':'.join(entries))
     if cargo or WORKER_CARGO_HOME in env:
         assignments.append(f'{WORKER_CARGO_HOME}={cargo}')
+    for key, minimum, maximum, description in (
+        (
+            WORKER_MEMORY_MAX_BYTES,
+            WORKER_MEMORY_MAX_BYTES_MIN,
+            WORKER_MEMORY_MAX_BYTES_MAX,
+            'decimal byte count',
+        ),
+        (
+            WORKER_TASKS_MAX,
+            WORKER_TASKS_MAX_MIN,
+            WORKER_TASKS_MAX_MAX,
+            'decimal task count',
+        ),
+    ):
+        raw = env.get(key)
+        if raw is None or raw == '':
+            continue
+        require(
+            isinstance(raw, str) and len(raw) <= 64 and raw.isascii() and raw.isdigit(),
+            f'{key} must be a {description} from {minimum} through {maximum}',
+        )
+        parsed = int(raw)
+        require(
+            minimum <= parsed <= maximum,
+            f'{key} must be a {description} from {minimum} through {maximum}',
+        )
+        assignments.append(f'{key}={parsed}')
     return assignments
 
 
