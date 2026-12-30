@@ -8631,7 +8631,7 @@ fn primary_pool_for_selection(
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 fn account_observation_has_paid_overage(plan_label: Option<&str>) -> bool {
     plan_label.is_some_and(|label| label.contains("(extra usage)") || label.contains("(PAYG)"))
 }

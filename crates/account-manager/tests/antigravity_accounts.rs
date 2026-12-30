@@ -21,8 +21,10 @@ use coding_agent_manager_lib::model::{
 #[cfg(unix)]
 use coding_agent_manager_lib::model::{QuotaSnapshot, QuotaSource};
 use coding_agent_manager_lib::paths::stored_accounts_path;
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::antigravity_cli::parse_antigravity_models_observation;
 use coding_agent_manager_lib::providers::antigravity_cli::{
-    parse_antigravity_models_observation, parse_antigravity_usage_snapshots, AntigravityCliAdapter,
+    parse_antigravity_usage_snapshots, AntigravityCliAdapter,
 };
 #[cfg(unix)]
 use coding_agent_manager_lib::providers::observe::observe_account_with_deadline;
