@@ -990,19 +990,20 @@ pub fn compute_empirical_economics_kpis_with_effective_budget(
         Some(budget) if !runs.is_empty() => {
             let mut any_unevaluated_ceiling = false;
             if let Some(max_cost) = budget.max_total_cost_usd {
-                if overall_cost_complete {
-                    if overall_cost_usd > max_cost {
-                        budget_violations.push(format!(
-                            "observed total cost (${overall_cost_usd:.4}) exceeded budget (${max_cost:.4})"
-                        ));
+                if overall_cost_usd > max_cost {
+                    budget_violations.push(format!(
+                        "observed total cost (${overall_cost_usd:.4}) exceeded budget (${max_cost:.4})"
+                    ));
+                }
+                if !overall_cost_complete {
+                    if any_real_provider_run {
+                        budget_violations.push(
+                            "real-provider run lacks complete observed cost to verify spend against budget"
+                                .to_string(),
+                        );
+                    } else if overall_cost_usd <= max_cost {
+                        any_unevaluated_ceiling = true;
                     }
-                } else if any_real_provider_run {
-                    budget_violations.push(
-                        "real-provider run lacks complete observed cost to verify spend against budget"
-                            .to_string(),
-                    );
-                } else {
-                    any_unevaluated_ceiling = true;
                 }
             }
             if let Some(max_dispatches) = budget.max_total_dispatches {
@@ -1883,6 +1884,144 @@ mod tests {
                 check.id
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_observed_spend_exceeding_cost_ceiling_records_violation_on_non_real_run(
+    ) -> Result<()> {
+        let spec = default_multi_workstream_benchmark_spec();
+        let manifest = build_phase_b_experiment_manifest(&spec)?;
+
+        // Single-cell partial spend ($5.25) already exceeds max_total_cost_usd ($5.00), while the
+        // second profile lacks observed cost (`overall_cost_complete == false`) on a non-real run.
+        let single_cell_overrun_runs = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(5.25),
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 2,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: None,
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+        ];
+        let overrun_kpis = compute_empirical_economics_kpis(
+            &manifest,
+            &single_cell_overrun_runs,
+            &[],
+            Some(&spec.budget),
+        )?;
+        assert!(
+            overrun_kpis.overall_cost_per_accepted_task_usd.is_none(),
+            "incomplete cost must still keep overall_cost_per_accepted_task_usd None"
+        );
+        assert_eq!(overrun_kpis.budget_compliant, Some(false));
+        assert!(
+            overrun_kpis.budget_violations.iter().any(|violation| {
+                violation.contains("observed total cost ($5.2500) exceeded budget ($5.0000)")
+            }),
+            "expected cost overrun budget violation, got {:?}",
+            overrun_kpis.budget_violations
+        );
+
+        // Multi-cell partial spend ($3.00 + $2.50 = $5.50 > $5.00) with a third incomplete cell
+        // also records a budget violation and returns Some(false).
+        let mut two_rep_manifest = manifest.clone();
+        two_rep_manifest.repetitions = 2;
+        let multi_cell_overrun_runs = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(3.00),
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 1,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(2.50),
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: None,
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+        ];
+        let multi_overrun_kpis = compute_empirical_economics_kpis(
+            &two_rep_manifest,
+            &multi_cell_overrun_runs,
+            &[],
+            Some(&spec.budget),
+        )?;
+        assert_eq!(multi_overrun_kpis.budget_compliant, Some(false));
+        assert!(
+            multi_overrun_kpis
+                .budget_violations
+                .iter()
+                .any(|violation| {
+                    violation.contains("observed total cost ($5.5000) exceeded budget ($5.0000)")
+                }),
+            "expected cumulative partial cost overrun violation, got {:?}",
+            multi_overrun_kpis.budget_violations
+        );
+
+        // Partial spend equal to the ceiling ($5.00 <= $5.00) with another cell missing cost on a
+        // non-real run remains unevaluated (None) without recording a false violation.
+        let at_ceiling_incomplete_runs = vec![
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "balanced-low-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: Some(5.00),
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+            sample_observed_run(SampleObservedRunSpec {
+                profile_id: "high-planner-medium-worker",
+                repetition: 0,
+                passed: true,
+                accepted: true,
+                cost_usd: None,
+                planner_tokens: 1_000,
+                worker_tokens: 2_000,
+                dispatches: 1,
+            }),
+        ];
+        let at_ceiling_kpis = compute_empirical_economics_kpis(
+            &manifest,
+            &at_ceiling_incomplete_runs,
+            &[],
+            Some(&spec.budget),
+        )?;
+        assert!(at_ceiling_kpis.budget_violations.is_empty());
+        assert_eq!(at_ceiling_kpis.budget_compliant, None);
         Ok(())
     }
 }
