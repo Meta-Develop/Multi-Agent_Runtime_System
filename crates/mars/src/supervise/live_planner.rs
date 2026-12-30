@@ -323,7 +323,7 @@ impl<'a> std::ops::Deref for LivePlannerLaunchView<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl<'a> LivePlannerLaunchView<'a> {
     pub(crate) fn prior_data_relative_path(&self) -> Option<&Path> {
         match self.prior_data {
@@ -3145,6 +3145,7 @@ mod recursive_planning_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn operator_live_planner_prior_snapshot_json() -> Result<String> {
         let models = [
             ("codex", "operator-empty-baseline-codex"),
@@ -3233,6 +3234,7 @@ mod recursive_planning_tests {
         }))?)
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_planner_selects_models_from_operator_prior_snapshot_against_empty_baseline_and_restores_scope(
     ) -> Result<()> {
@@ -3416,7 +3418,7 @@ mod recursive_planning_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn with_production_empty_baseline_priors_for_cli_test<T>(f: impl FnOnce() -> T) -> T {
     super::selection_bridge::with_production_empty_baseline_priors_for_test(f)
 }

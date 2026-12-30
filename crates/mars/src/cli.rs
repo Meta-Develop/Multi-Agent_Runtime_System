@@ -10152,6 +10152,7 @@ mod peer_capacity_cli_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn cli_live_planner_operator_prior_snapshot_json() -> Result<String> {
         let models = [
             ("codex", "cli-operator-empty-baseline-codex"),
@@ -10280,6 +10281,7 @@ mod peer_capacity_cli_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn plan_and_run_live_planner_thread_prior_data_against_empty_baseline_and_fail_closed_on_invalid_paths(
     ) -> Result<()> {
