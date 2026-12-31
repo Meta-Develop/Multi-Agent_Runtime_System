@@ -16,12 +16,14 @@ import type { AuthKind, ProviderDescriptor } from '@/types'
 
 const CODEX_PROVIDER_ID = 'codex-cli'
 const COPILOT_PROVIDER_ID = 'github-copilot'
+const DEEPSEEK_PROVIDER_ID = 'deepseek-cli'
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_ID_MAX_LENGTH = 128
 
 /** Providers that can import an API key from a native parent-process variable. */
 const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
   'vibe-cli': 'MISTRAL_API_KEY',
+  'deepseek-cli': 'DEEPSEEK_API_KEY',
 }
 
 /** The GitHub token variables the native process imports, in precedence order. */
@@ -61,17 +63,21 @@ export default function AddAccountForm({
   const [name, setName] = useState(initialAccountId)
   const [validation, setValidation] = useState<string | null>(null)
   const flow = addFlow(provider)
+  const hasOAuth = provider.authKinds.includes('oauth')
   const apiKeyEnv =
     !isReauth && Object.hasOwn(PARENT_API_KEY_ENV, provider.id)
       ? (PARENT_API_KEY_ENV[provider.id] ?? null)
       : null
+  const secondaryApiKeyEnv = hasOAuth ? apiKeyEnv : null
   const showCopilotTokenImport =
     !isReauth && provider.id === COPILOT_PROVIDER_ID
   const cliLoginCommand = !isReauth
     ? (providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null)
     : null
   const hasOtherOptions =
-    apiKeyEnv !== null || showCopilotTokenImport || cliLoginCommand !== null
+    secondaryApiKeyEnv !== null ||
+    showCopilotTokenImport ||
+    cliLoginCommand !== null
 
   async function add(authKind?: AuthKind, options?: OAuthLoginOptions) {
     const accountId = isReauth ? initialAccountId.trim() : name.trim()
@@ -95,7 +101,13 @@ export default function AddAccountForm({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    await add(provider.authKinds.includes('oauth') ? 'oauth' : undefined)
+    await add(
+      hasOAuth
+        ? 'oauth'
+        : provider.authKinds.includes('api-key')
+          ? 'api-key'
+          : undefined,
+    )
   }
 
   const describedBy = [rulesId, validation !== null ? errorId : null]
@@ -165,7 +177,11 @@ export default function AddAccountForm({
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button type="submit" disabled={disabled} variant="primary">
-          {isReauth ? 'Sign in in browser' : flow.submitLabel}
+          {isReauth
+            ? hasOAuth
+              ? 'Sign in in browser'
+              : `Import API key for ${provider.displayName}`
+            : flow.submitLabel}
         </Button>
         {provider.id === CODEX_PROVIDER_ID && (
           <Button
@@ -194,14 +210,14 @@ export default function AddAccountForm({
             Other sign-in options
           </summary>
           <div className="mt-3 space-y-4 border-t border-border-subtle pt-3">
-            {apiKeyEnv !== null && (
+            {secondaryApiKeyEnv !== null && (
               <div className="space-y-2">
                 <h3 className="text-[13px] font-semibold">Import API key</h3>
                 <p className="text-xs text-ink-muted">
                   Start or restart this application with{' '}
-                  <code className="font-mono">{apiKeyEnv}</code> set in the
-                  native parent process. Restart again with a different source
-                  key before importing another account.
+                  <code className="font-mono">{secondaryApiKeyEnv}</code> set in
+                  the native parent process. Restart again with a different
+                  source key before importing another account.
                 </p>
                 <Button
                   type="button"
@@ -310,6 +326,20 @@ function addFlow(provider: ProviderDescriptor): {
       summary:
         'Opens your browser to sign in with Mistral in an isolated Vibe home so you can register multiple Mistral accounts.',
       submitLabel: `Sign in to ${provider.displayName}`,
+    }
+  }
+  if (provider.id === DEEPSEEK_PROVIDER_ID) {
+    return {
+      summary: (
+        <>
+          Start or restart this application with{' '}
+          <code className="font-mono">DEEPSEEK_API_KEY</code> set in the native
+          parent process. Copies the key into an isolated{' '}
+          <code className="font-mono">0600</code> file (never stored in Keychain
+          or returned to this window).
+        </>
+      ),
+      submitLabel: `Import API key for ${provider.displayName}`,
     }
   }
 

@@ -597,7 +597,7 @@ describe('Dashboard quota visibility', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('shows the app-launch chip only on selected accounts', async () => {
+  it('omits the Selected for app launch chip on all quota cards', async () => {
     const launchProvider = provider('grok-cli', 'Grok CLI', 'experimental', [
       'launch-tool',
     ])
@@ -630,11 +630,9 @@ describe('Dashboard quota visibility', () => {
     const selectedCard = await screen.findByRole('article', {
       name: 'Grok selected quota',
     })
-    const selectedChip = within(selectedCard).getByText(
-      'Selected for app launch',
-    )
-    expect(selectedChip).toBeVisible()
-    expect(selectedChip).toHaveClass('chip', 'chip-accent')
+    expect(
+      within(selectedCard).queryByText('Selected for app launch'),
+    ).not.toBeInTheDocument()
 
     const notSelectedCard = screen.getByRole('article', {
       name: 'Grok other quota',

@@ -1277,6 +1277,166 @@ describe('Accounts page', () => {
     expect(remove).toHaveBeenCalledWith('grok-cli', 'work')
   })
 
+  it('warns that forgetting DeepSeek metadata retains the isolated file and uses Forget copy', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn(async () => undefined)
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'deepseek-cli',
+          displayName: 'DeepSeek CLI',
+          vendor: 'DeepSeek',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [
+        listing('deepseek-cli', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'deepseek-cli',
+              label: 'Work',
+              authKind: 'api-key',
+            }),
+          ],
+        }),
+      ],
+      remove,
+    })
+    renderApp()
+
+    expect(
+      await screen.findByRole('button', { name: 'Add DeepSeek CLI account' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Delete Work' }),
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Forget Work' }))
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /credential deliberately remain on disk/i,
+    )
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /does not sign out DeepSeek CLI or destroy its credential/i,
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+    )
+    expect(remove).toHaveBeenCalledWith('deepseek-cli', 'work')
+    expect(
+      await screen.findByText(
+        /Forgot Work from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+      ),
+    ).toBeVisible()
+  })
+
+  it('shows isolated 0600 local file API-key import notices for DeepSeek without OAuth or CredentialStore copy', async () => {
+    const user = userEvent.setup()
+    let resolveAdd: (() => void) | undefined
+    const add = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAdd = resolve
+        }),
+    )
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'deepseek-cli',
+          displayName: 'DeepSeek CLI',
+          vendor: 'DeepSeek',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [listing('deepseek-cli')],
+      add,
+    })
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Add DeepSeek CLI account' }),
+    )
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    await user.click(
+      screen.getByRole('button', { name: 'Import API key for DeepSeek CLI' }),
+    )
+
+    const progressNotice = await screen.findByText(
+      /Importing DEEPSEEK_API_KEY for work/i,
+    )
+    expect(progressNotice).toHaveTextContent(/isolated local file \(0600\)/i)
+    expect(progressNotice).toHaveTextContent(/without touching OS Keychain/i)
+    expect(progressNotice.textContent).not.toMatch(
+      /OAuth|Signing in|CredentialStore/i,
+    )
+
+    await act(async () => {
+      resolveAdd?.()
+    })
+
+    const successNotice = await screen.findByText(
+      /Imported DEEPSEEK_API_KEY for work/i,
+    )
+    expect(successNotice).toHaveTextContent(/isolated local file \(0600\)/i)
+    expect(successNotice).toHaveTextContent(/without touching OS Keychain/i)
+    expect(successNotice.textContent).not.toMatch(
+      /OAuth|Signed in|CredentialStore/i,
+    )
+    expect(add).toHaveBeenCalledWith('deepseek-cli', 'work', 'api-key')
+  })
+
+  it('shows API-key import failure copy for DeepSeek without OAuth or CredentialStore copy', async () => {
+    const user = userEvent.setup()
+    const add = vi.fn(async () => {
+      throw new Error('DEEPSEEK_API_KEY is not set')
+    })
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'deepseek-cli',
+          displayName: 'DeepSeek CLI',
+          vendor: 'DeepSeek',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [listing('deepseek-cli')],
+      add,
+    })
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Add DeepSeek CLI account' }),
+    )
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    await user.click(
+      screen.getByRole('button', { name: 'Import API key for DeepSeek CLI' }),
+    )
+
+    const failureNotice = await screen.findByText(
+      /Could not import DEEPSEEK_API_KEY for work: DEEPSEEK_API_KEY is not set/i,
+    )
+    expect(failureNotice.textContent).not.toMatch(
+      /OAuth|sign in|CredentialStore/i,
+    )
+  })
+
   it('tucks a live Antigravity OAuth on-disk row inside the collapsed Local CLI session disclosure', async () => {
     stubInvoke({
       providers: [

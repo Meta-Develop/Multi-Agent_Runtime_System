@@ -1317,3 +1317,46 @@ fn observe_models_for_account_reads_managed_cache_and_refuses_symlinks() {
         ObservationOutcome::Failed { .. }
     ));
 }
+
+#[test]
+fn vibe_323_tenant_envelope_and_real_edu_budget_map_cleanly() {
+    let real_budget = br#"{"vibe_budget":{"usage_percentage":96.900384444,"initial_budget":150.0,"reset_at":"2027-01-01T00:00:00Z","payg_enabled":false}}"#;
+    let real_sub = br#"{"plan_name":"EDU","vibe_payg_enabled":false}"#;
+    let quota = QuotaFixture::new(move |_| Some((real_budget.to_vec(), Some(real_sub.to_vec()))));
+    let adapter = quota.adapter();
+    quota.fixture.add_oauth(&adapter, "edu");
+    quota.fixture.write_tokens(
+        "edu",
+        &serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": serde_json::json!({
+                    "access_token": "FAKE-vibe-edu-token",
+                    "expires_at": 4_102_444_800.0,
+                    "tenant": {
+                        "selection": "default",
+                        "organization_id": "org-edu-0001",
+                        "workspace_id": "ws-edu-0001"
+                    }
+                }).to_string()
+            }
+        })
+        .to_string(),
+    );
+
+    let (snapshots, plan) = adapter
+        .quota_and_plan_for_account_with_deadline(&quota.fixture.account("edu"), None)
+        .expect("edu quota");
+    assert_eq!(snapshots.len(), 1);
+    assert!((snapshots[0].utilization - 0.969).abs() < 1e-3);
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("monthly"));
+    assert_eq!(
+        snapshots[0].resets_at.as_deref(),
+        Some("2027-01-01T00:00:00Z")
+    );
+    assert_eq!(plan.as_deref(), Some("EDU"));
+    assert_eq!(
+        quota.calls.lock().expect("calls lock")[0].1,
+        "FAKE-vibe-edu-token"
+    );
+}

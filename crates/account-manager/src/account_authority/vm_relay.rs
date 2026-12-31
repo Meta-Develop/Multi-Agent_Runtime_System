@@ -106,6 +106,10 @@ fn authority_context_for_registry(
             "vibe-cli" => Some(Arc::new(
                 crate::providers::vibe_cli::VibeCliAdapter::default().with_data_dir(data_dir),
             )),
+            "deepseek-cli" => Some(Arc::new(
+                crate::providers::deepseek_cli::DeepSeekCliAdapter::default()
+                    .with_data_dir(data_dir),
+            )),
             "github-copilot" => Some(Arc::new(
                 crate::providers::github_copilot::GithubCopilotAdapter::default()
                     .with_data_dir(data_dir),

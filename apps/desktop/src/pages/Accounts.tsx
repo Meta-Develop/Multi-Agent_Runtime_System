@@ -43,6 +43,7 @@ import {
   type PendingConfirmation,
 } from '@/lib/accountMutation'
 import { isActiveLoginState } from '@/lib/oauthLoginLifecycle'
+import { sortProvidersForAccounts } from '@/lib/providerOrdering'
 import { listAccounts, listProviders } from '@/lib/tauri'
 import type {
   Account,
@@ -202,8 +203,12 @@ export default function Accounts() {
     }
   }, [refreshListings])
 
-  const selected = providers.find((p) => p.id === providerFilter)
-  const visibleProviders = selected ? [selected] : providers
+  const sortedProviders = useMemo(
+    () => sortProvidersForAccounts(providers, listings),
+    [providers, listings],
+  )
+  const selected = sortedProviders.find((p) => p.id === providerFilter)
+  const visibleProviders = selected ? [selected] : sortedProviders
   const providerNames = useMemo(
     () =>
       Object.fromEntries(
@@ -572,7 +577,7 @@ export default function Accounts() {
                 )}
                 {modalAttempted &&
                   notice !== null &&
-                  notice.tone === 'success' && (
+                  (notice.tone === 'progress' || notice.tone === 'success') && (
                     <p
                       role="status"
                       className="notice mt-4 bg-surface-raised text-ink-muted"
@@ -682,7 +687,7 @@ export default function Accounts() {
                   }}
                 >
                   <option value="">All providers</option>
-                  {providers.map((provider) => (
+                  {sortedProviders.map((provider) => (
                     <option key={provider.id} value={provider.id}>
                       {provider.displayName}
                     </option>
@@ -1736,6 +1741,7 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
+    provider.id === 'deepseek-cli' ||
     (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
     (provider.id === 'github-copilot' && account.authKind === 'oauth')
   )

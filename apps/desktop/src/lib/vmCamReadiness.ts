@@ -133,6 +133,7 @@ export const GUEST_LOGIN_PROVIDERS = [
   'antigravity-cli',
   'vibe-cli',
   'github-copilot',
+  'deepseek-cli',
 ] as const
 
 /** Before an explicit check, state only the provider's execution contract. */

@@ -40,6 +40,7 @@ pub(crate) mod catalog_refresh;
 pub mod claude_code;
 pub mod codex_cli;
 pub mod cursor;
+pub mod deepseek_cli;
 pub mod gemini_cli;
 pub(crate) mod gemini_oauth;
 pub mod github_copilot;
@@ -1324,6 +1325,7 @@ pub fn registry() -> Vec<Box<dyn ProviderAdapter>> {
         Box::new(github_copilot::GithubCopilotAdapter::default()),
         Box::new(antigravity_cli::AntigravityCliAdapter::default()),
         Box::new(vibe_cli::VibeCliAdapter::default()),
+        Box::new(deepseek_cli::DeepSeekCliAdapter::default()),
     ]
 }
 

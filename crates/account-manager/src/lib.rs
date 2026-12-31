@@ -54,6 +54,7 @@ mod tests {
                 "github-copilot",
                 "antigravity-cli",
                 "vibe-cli",
+                "deepseek-cli",
             ]
         );
     }

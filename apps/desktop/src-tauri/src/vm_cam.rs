@@ -443,6 +443,7 @@ mod tests {
             "antigravity-cli",
             "vibe-cli",
             "github-copilot",
+            "deepseek-cli",
         ] {
             let view = readiness(provider, None, &state, no_store, |_| {
                 panic!("no guest probe")
