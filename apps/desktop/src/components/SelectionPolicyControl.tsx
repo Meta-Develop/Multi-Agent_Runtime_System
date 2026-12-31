@@ -1,14 +1,13 @@
-import { useId, useState } from 'react'
 import type { AccountSelectionMode, ProviderAccountUsage } from '@/types'
 
-/** Visible label of the default mode; shared with page copy and tests. */
-export const AUTO_MODE_LABEL = 'Auto (Usage + Reset)'
-export const PIN_MODE_LABEL = 'Pin account'
+const AUTO_VALUE = '__auto__'
+const PIN_PREFIX = 'pin:'
 
 /**
  * Per-provider account selection mode: `Auto` ranks every registered account
  * by verified usage and reset timing (the default), `Pin` uses exactly one
- * account. Switching back to Auto is a single click.
+ * account. Rendered as a single fixed-width selector only when there are at
+ * least 2 accounts (or a recovery alert when a pinned account was removed).
  */
 export default function SelectionPolicyControl({
   usage,
@@ -24,117 +23,78 @@ export default function SelectionPolicyControl({
     pinnedAccountId?: string,
   ) => void | Promise<void>
 }) {
-  const id = useId()
-  const selectId = `${id}-pin-account`
   const pinned = usage.selectionMode === 'pinned'
-  const [choosing, setChoosing] = useState(false)
-  const [choice, setChoice] = useState('')
-  const hasAccounts = usage.accounts.length > 0
-  const pinnedMissing =
+  const hasPinnedAccount =
     pinned &&
     usage.pinnedAccountId !== null &&
-    !usage.accounts.some(
+    usage.accounts.some(
       (account) => account.accountId === usage.pinnedAccountId,
     )
-  const showPicker = hasAccounts && choosing
-  const defaultChoice =
-    usage.accounts.find((account) => account.isPinned)?.accountId ??
-    usage.accounts[0]?.accountId ??
-    ''
-  const selectedChoice = usage.accounts.some(
-    (account) => account.accountId === choice,
-  )
-    ? choice
-    : defaultChoice
+  const pinnedMissing =
+    pinned && usage.pinnedAccountId !== null && !hasPinnedAccount
+  const showSelect = usage.accounts.length >= 2
+
+  if (!showSelect && !pinnedMissing) {
+    return null
+  }
+
+  const value = hasPinnedAccount
+    ? `${PIN_PREFIX}${usage.pinnedAccountId}`
+    : AUTO_VALUE
 
   return (
     <div
-      className="space-y-2 text-sm"
+      className="flex flex-wrap items-center gap-2 text-sm"
       data-testid={`policy-${usage.providerId}`}
     >
-      <div
-        role="radiogroup"
-        aria-label={`${providerName} account selection`}
-        className="inline-flex rounded-md border border-border-subtle bg-surface p-0.5 text-xs"
-      >
-        <button
-          type="button"
-          role="radio"
-          aria-checked={!pinned}
+      {pinnedMissing && (
+        <div
+          className="notice notice-warn flex items-center gap-2 py-1 text-xs"
+          role="alert"
+        >
+          <span>The pinned account is no longer registered.</span>
+          <button
+            type="button"
+            className="btn text-xs"
+            disabled={disabled}
+            onClick={() => void onChange('auto')}
+          >
+            Switch to Auto
+          </button>
+        </div>
+      )}
+      {showSelect && (
+        <select
+          aria-label={`Account selection for ${providerName}`}
+          className="w-44 truncate rounded-md border border-border-subtle bg-surface-raised px-2.5 py-1 text-xs font-medium text-ink disabled:opacity-50"
+          value={value}
           disabled={disabled}
-          className={
-            !pinned
-              ? 'rounded px-2.5 py-1 font-medium bg-surface-raised text-ink shadow-xs'
-              : 'rounded px-2.5 py-1 text-ink-muted hover:text-ink'
-          }
-          onClick={() => {
-            setChoosing(false)
-            if (pinned) {
-              void onChange('auto')
+          onChange={(event) => {
+            const next = event.target.value
+            if (next === AUTO_VALUE) {
+              if (pinned) {
+                void onChange('auto')
+              }
+              return
+            }
+            if (next.startsWith(PIN_PREFIX)) {
+              const accountId = next.slice(PIN_PREFIX.length)
+              if (accountId !== '') {
+                void onChange('pinned', accountId)
+              }
             }
           }}
         >
-          {AUTO_MODE_LABEL}
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={pinned}
-          disabled={disabled || !hasAccounts}
-          className={
-            pinned
-              ? 'rounded px-2.5 py-1 font-medium bg-surface-raised text-ink shadow-xs'
-              : 'rounded px-2.5 py-1 text-ink-muted hover:text-ink'
-          }
-          onClick={() => setChoosing(true)}
-        >
-          {PIN_MODE_LABEL}
-        </button>
-      </div>
-      {pinnedMissing && (
-        <p className="notice notice-warn" role="alert">
-          The pinned account is no longer registered. Pick another account or
-          switch back to Auto.
-        </p>
-      )}
-      {showPicker && (
-        <div className="flex flex-wrap items-center gap-2">
-          <label htmlFor={selectId} className="text-xs font-medium">
-            Account to pin
-          </label>
-          <select
-            id={selectId}
-            className="rounded border border-border-subtle bg-surface-raised px-2 py-1 text-xs"
-            value={selectedChoice}
-            disabled={disabled}
-            onChange={(event) => setChoice(event.target.value)}
-          >
-            {usage.accounts.map((account) => (
-              <option key={account.accountId} value={account.accountId}>
-                {account.label || account.accountId}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn text-xs"
-            disabled={disabled || selectedChoice === ''}
-            onClick={() => {
-              setChoosing(false)
-              void onChange('pinned', selectedChoice)
-            }}
-          >
-            Pin selected account
-          </button>
-          <button
-            type="button"
-            className="btn text-xs"
-            disabled={disabled}
-            onClick={() => setChoosing(false)}
-          >
-            Cancel
-          </button>
-        </div>
+          <option value={AUTO_VALUE}>Auto</option>
+          {usage.accounts.map((account) => (
+            <option
+              key={account.accountId}
+              value={`${PIN_PREFIX}${account.accountId}`}
+            >
+              Pin: {account.label || account.accountId}
+            </option>
+          ))}
+        </select>
       )}
     </div>
   )

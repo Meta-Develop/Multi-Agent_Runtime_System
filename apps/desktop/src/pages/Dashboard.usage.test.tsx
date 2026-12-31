@@ -106,8 +106,10 @@ describe('Dashboard multi-account usage', () => {
     // Duplicate second quota section is gone
     expect(screen.queryByRole('heading', { name: 'Account quota' })).toBeNull()
     expect(
-      within(panel).getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    ).toBeChecked()
+      within(panel).getByRole('combobox', {
+        name: 'Account selection for Mistral Vibe',
+      }),
+    ).toHaveValue('__auto__')
     // Reset override is collapsed by default and available for non-Codex providers
     expect(
       within(panel).queryByRole('combobox', { name: 'Reset scope' }),
@@ -127,7 +129,9 @@ describe('Dashboard multi-account usage', () => {
       'b',
       'a',
     ])
-    expect(within(rows[0]!).getByText('Auto-selected')).toBeVisible()
+    expect(within(rows[0]!).getByText('Active')).toBeVisible()
+    expect(within(rows[0]!).queryByRole('button')).toBeNull()
+    expect(within(rows[1]!).queryByRole('button')).toBeNull()
     expect(tauri.listAccountUsage).toHaveBeenCalledWith(undefined)
   })
 
@@ -153,7 +157,7 @@ describe('Dashboard multi-account usage', () => {
       }),
     ).getAllByRole('listitem')
     expect(updatedRows[0]).toHaveAttribute('data-account', 'a')
-    expect(within(updatedRows[0]!).getByText('Auto-selected')).toBeVisible()
+    expect(within(updatedRows[0]!).getByText('Active')).toBeVisible()
   })
 
   it('reports an empty registry without inventing accounts', async () => {
@@ -276,6 +280,12 @@ describe('Dashboard multi-account usage', () => {
     const panel = await screen.findByRole('region', {
       name: 'Antigravity CLI',
     })
+    expect(
+      within(panel).queryByRole('combobox', {
+        name: 'Account selection for Antigravity CLI',
+      }),
+    ).toBeNull()
+    expect(within(panel).queryByText('Active')).toBeNull()
     const panelGroups = within(panel).getAllByRole('group')
     expect(panelGroups.map((g) => g.getAttribute('aria-label'))).toEqual([
       'Gemini Models',

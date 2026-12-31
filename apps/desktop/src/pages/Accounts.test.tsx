@@ -299,7 +299,7 @@ describe('Accounts page', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('offers Claude sign-in, keeps on-disk session in a collapsed disclosure, and omits Select/Launch buttons', async () => {
+  it('offers Claude sign-in, omits unstored on-disk sessions, and omits Select/Launch buttons', async () => {
     const user = userEvent.setup()
     const loginStart = vi.fn(async () =>
       loginStatusFixture('ready', {
@@ -348,16 +348,14 @@ describe('Accounts page', () => {
       screen.queryByText(/current identity is not stored here/i),
     ).not.toBeInTheDocument()
 
-    // Unmanaged local CLI row is NOT in the primary table; it lives inside the collapsed disclosure.
+    // Unmanaged local CLI row is NOT rendered on Accounts at all.
     expect(
       screen.queryByRole('row', { name: /Live Claude/ }),
     ).not.toBeInTheDocument()
-    const disclosureSummary = screen.getByText('Local CLI session (read-only)')
-    const disclosure = disclosureSummary.closest('details')
-    expect(disclosure).not.toBeNull()
-    expect(disclosure).not.toHaveAttribute('open')
-    expect(within(disclosure!).getByText('Live Claude')).toBeInTheDocument()
-    expect(within(disclosure!).queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByText('Live Claude')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Local CLI session (read-only)'),
+    ).not.toBeInTheDocument()
 
     // Summary badge counts only managed stored accounts (1 ready, not 2).
     const section = screen.getByRole('region', { name: 'Claude Code' })
@@ -883,7 +881,7 @@ describe('Accounts page', () => {
     expect(callsOf('add_account')).toHaveLength(0)
   })
 
-  it('omits Selected for app launch and Select/Launch buttons while keeping crisp Ready/Active/Incomplete status and Auto/Pin controls on the Usage tab', async () => {
+  it('omits Selected for app launch and Select/Launch buttons while keeping crisp Ready/Active/Incomplete status and usage details on the Usage tab', async () => {
     const user = userEvent.setup()
     stubInvoke({
       providers: [
@@ -1022,17 +1020,16 @@ describe('Accounts page', () => {
     expect(callsOf('observe_account')).toHaveLength(0)
     expect(callsOf('selected_account_binding')).toHaveLength(0)
 
-    // MultiAccountUsage is NOT rendered on the Credentials tab; switching to Usage reveals Auto / Pin controls.
+    // MultiAccountUsage is NOT rendered on the Credentials tab; switching to Usage reveals ranked account usage.
+    expect(screen.queryByText('25%')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Usage' }))
+    expect(await screen.findByText('25%')).toBeVisible()
     expect(
       screen.queryByRole('radio', { name: 'Auto (Usage + Reset)' }),
     ).not.toBeInTheDocument()
-    await user.click(screen.getByRole('tab', { name: 'Usage' }))
     expect(
-      await screen.findByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('radio', { name: 'Pin account' }),
-    ).toBeInTheDocument()
+      screen.queryByRole('radio', { name: 'Pin account' }),
+    ).not.toBeInTheDocument()
   })
 
   it('forwards the confirmed accountIncarnation when activating a legacy config-switch account', async () => {
@@ -1635,7 +1632,7 @@ describe('Accounts page', () => {
     )
   })
 
-  it('tucks a live Antigravity OAuth on-disk row inside the collapsed Local CLI session disclosure', async () => {
+  it('does not render an unstored Antigravity OAuth on-disk row on Accounts', async () => {
     stubInvoke({
       providers: [
         launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
@@ -1667,17 +1664,12 @@ describe('Accounts page', () => {
     expect(
       screen.queryByRole('row', { name: /On-disk Antigravity OAuth/ }),
     ).not.toBeInTheDocument()
-
-    const disclosure = screen
-      .getByText('Local CLI session (read-only)')
-      .closest('details')
-    expect(disclosure).not.toBeNull()
-    expect(disclosure).not.toHaveAttribute('open')
     expect(
-      within(disclosure!).getByText('On-disk Antigravity OAuth'),
-    ).toBeInTheDocument()
-    expect(within(disclosure!).getByText('oauth')).toBeInTheDocument()
-    expect(within(disclosure!).queryByRole('button')).not.toBeInTheDocument()
+      screen.queryByText('On-disk Antigravity OAuth'),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Local CLI session (read-only)'),
+    ).not.toBeInTheDocument()
 
     expect(
       within(storedRow).getByRole('button', { name: 'Re-authenticate Work' }),
@@ -2826,7 +2818,7 @@ describe('Accounts page', () => {
     })
     expect(reauthButton).toHaveTextContent('Re-auth')
 
-    // Complete API-key rows do not show OAuth Re-auth, and unstored rows are tucked inside the disclosure.
+    // Complete API-key rows do not show OAuth Re-auth, and unstored rows are not rendered.
     const apiRow = screen.getByRole('row', { name: /API Only/ })
     expect(
       within(apiRow).queryByRole('button', { name: /Re-authenticate|Retry/ }),
@@ -2834,12 +2826,10 @@ describe('Accounts page', () => {
     expect(
       screen.queryByRole('row', { name: /Live On Disk/ }),
     ).not.toBeInTheDocument()
-    const disclosure = screen
-      .getByText('Local CLI session (read-only)')
-      .closest('details')
-    expect(disclosure).not.toBeNull()
-    expect(within(disclosure!).getByText('Live On Disk')).toBeInTheDocument()
-    expect(within(disclosure!).queryByRole('button')).toBeNull()
+    expect(screen.queryByText('Live On Disk')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Local CLI session (read-only)'),
+    ).not.toBeInTheDocument()
 
     // For Codex, Re-auth opens Step 1 with locked account and browser/device choices.
     await user.click(reauthButton)
@@ -2876,19 +2866,32 @@ describe('Accounts page', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('shows clean empty state and Not connected badge when only unmanaged on-disk rows exist', async () => {
+  it('groups a provider with only an unstored local session into Available providers (N) and omits Local CLI session disclosure', async () => {
     stubInvoke({
-      providers: [claudeProviderDescriptor()],
+      providers: [
+        launchProviderDescriptor('grok-cli', 'Grok Build'),
+        claudeProviderDescriptor(),
+      ],
       listings: [
-        listing('claude-code', {
+        listing('grok-cli', {
           accounts: [
             account({
-              id: 'claude-code-on-disk',
-              providerId: 'claude-code',
-              label: 'Ambient CLI',
+              id: 'grok-cli-on-disk',
+              providerId: 'grok-cli',
+              label: 'Ambient Grok CLI',
               maskedIdentity: null,
               isActive: true,
               isStored: false,
+            }),
+          ],
+        }),
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'claude-code',
+              label: 'Work',
+              isStored: true,
             }),
           ],
         }),
@@ -2896,20 +2899,82 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    const section = await screen.findByRole('region', { name: 'Claude Code' })
-    expect(within(section).getByText('Not connected')).toBeVisible()
-    expect(within(section).getByText('No accounts added yet.')).toBeVisible()
-    expect(within(section).queryByRole('table')).not.toBeInTheDocument()
     expect(
-      within(section).queryByText(/current identity is not stored here/i),
+      await screen.findByRole('region', { name: 'Claude Code' }),
+    ).toBeVisible()
+    // Grok Build has 0 stored accounts (only an ambient on-disk session), so it is grouped into Available providers (1).
+    const availableCard = screen.getByRole('region', {
+      name: 'Available providers (1)',
+    })
+    expect(within(availableCard).getByText('Grok Build')).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Grok Build' })).toBeNull()
+    expect(screen.queryByText('Ambient Grok CLI')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Local CLI session (read-only)'),
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/current identity is not stored here/i),
+    ).not.toBeInTheDocument()
+  })
 
-    const disclosure = within(section)
-      .getByText('Local CLI session (read-only)')
-      .closest('details')
-    expect(disclosure).not.toBeNull()
-    expect(disclosure).not.toHaveAttribute('open')
-    expect(within(disclosure!).getByText('Ambient CLI')).toBeInTheDocument()
+  it('orders providers deterministically A-Z by displayName within connected, installed, and not-installed tiers', async () => {
+    stubInvoke({
+      providers: [
+        launchProviderDescriptor('vibe-cli', 'Mistral Vibe'),
+        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+        {
+          ...launchProviderDescriptor('opencode-cli', 'OpenCode'),
+          installState: 'not-installed',
+        },
+        {
+          ...launchProviderDescriptor('deepseek-cli', 'DeepSeek CLI'),
+          installState: 'not-installed',
+        },
+        provider(),
+        claudeProviderDescriptor(),
+      ],
+      listings: [
+        listing('vibe-cli', {
+          accounts: [
+            account({ id: 'v1', providerId: 'vibe-cli', isStored: true }),
+          ],
+        }),
+        listing('antigravity-cli', {
+          accounts: [
+            account({
+              id: 'a1',
+              providerId: 'antigravity-cli',
+              isStored: true,
+            }),
+          ],
+        }),
+        listing('codex-cli', { accounts: [] }),
+        listing('claude-code', { accounts: [] }),
+        listing('opencode-cli', { accounts: [] }),
+        listing('deepseek-cli', { accounts: [] }),
+      ],
+    })
+    renderApp()
+
+    const availableCard = await screen.findByRole('region', {
+      name: 'Available providers (4)',
+    })
+    const fullCards = Array.from(
+      document.querySelectorAll('section[data-provider]'),
+    ).map((el) => el.getAttribute('data-provider'))
+    expect(fullCards).toEqual(['antigravity-cli', 'vibe-cli'])
+
+    const availableItems = Array.from(
+      availableCard.querySelectorAll('li[data-provider]'),
+    ).map((el) => el.getAttribute('data-provider'))
+    expect(availableItems).toEqual([
+      // Installed & unconnected A-Z: Claude Code, Codex CLI
+      'claude-code',
+      'codex-cli',
+      // Not-installed & unconnected A-Z: DeepSeek CLI, OpenCode
+      'deepseek-cli',
+      'opencode-cli',
+    ])
   })
 
   it('groups unconnected healthy providers into Available providers (N) on All providers view and renders full card when filtered', async () => {
@@ -3280,8 +3345,11 @@ describe('Accounts page', () => {
     ).toBeVisible()
     expect(within(usagePanel).getByText('42%')).toBeVisible()
     expect(
-      within(usagePanel).getByRole('radio', { name: 'Auto (Usage + Reset)' }),
+      within(usagePanel).getByRole('button', { name: 'Adjust reset…' }),
     ).toBeInTheDocument()
+    expect(
+      within(usagePanel).queryByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).not.toBeInTheDocument()
 
     // Header Refresh button reloads account usage while on the Usage tab.
     const usageCallsBefore = callsOf('list_account_usage').length

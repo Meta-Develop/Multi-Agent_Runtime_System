@@ -1064,8 +1064,6 @@ function ProviderAccounts({
   const canOAuthReauth = canAdd && provider.authKinds.includes('oauth')
   const storedAccounts =
     listing?.accounts.filter((account) => account.isStored) ?? []
-  const unstoredAccounts =
-    listing?.accounts.filter((account) => !account.isStored) ?? []
   const selectedAccount = storedAccounts.find(
     (account) => account.isSelectedForLaunch && !account.isIncomplete,
   )
@@ -1124,40 +1122,6 @@ function ProviderAccounts({
         onCancelPending,
         onConfirmPending,
       })}
-      {unstoredAccounts.length > 0 &&
-        listing !== undefined &&
-        listing.outcome.kind !== 'failed' &&
-        listing.outcome.kind !== 'not-implemented' && (
-          <details className="mt-3 rounded-inner border border-border-subtle bg-surface-raised/50 px-3 py-2">
-            <summary className="cursor-pointer text-xs font-medium text-ink-muted select-none">
-              Local CLI session (read-only)
-            </summary>
-            <ul className="mt-2 space-y-1.5 text-xs text-ink-muted">
-              {unstoredAccounts.map((account) => (
-                <li
-                  key={account.id}
-                  className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-1.5 first:border-t-0 first:pt-0"
-                >
-                  <span className="font-medium text-ink">
-                    {presentOrAbsent(account.label, 'No label')}
-                  </span>
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span>
-                      {presentOrAbsent(
-                        account.maskedIdentity,
-                        'Not established',
-                      )}
-                    </span>
-                    <span>{account.authKind}</span>
-                    {account.isActive && (
-                      <span className="chip chip-muted">Active in CLI</span>
-                    )}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
       {selectedAccount !== undefined && (
         <details className="mt-3 rounded-inner border border-border-subtle bg-surface-raised/50 px-3 py-2">
           <summary className="cursor-pointer text-xs font-medium text-ink-muted select-none">
@@ -1610,7 +1574,7 @@ function isCompactAvailableProvider(
   if (listing === undefined || listing.outcome.kind !== 'listed') {
     return false
   }
-  return listing.accounts.length === 0
+  return listing.accounts.every((account) => !account.isStored)
 }
 
 function AvailableProvidersCard({

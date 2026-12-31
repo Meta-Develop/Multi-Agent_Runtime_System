@@ -673,10 +673,28 @@ describe('ProviderUsagePanel', () => {
     expect(accounts.queryByText('Selected for app launch')).toBeNull()
   })
 
-  it('lets users pin or unpin accounts directly from row selection buttons', async () => {
-    const user = userEvent.setup()
-    const onPolicyChange = vi.fn()
+  it('renders read-only Active/Pinned chips on account rows only when >= 2 accounts and omits Pin control for 1 account', () => {
     const { rerender } = render(
+      <ProviderUsagePanel
+        usage={usage([
+          row('only', 1, {
+            isAutoSelected: true,
+            quota: [snapshot('only', 0.2)],
+          }),
+        ])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.queryByText('Active')).toBeNull()
+    expect(screen.queryByText('Auto-selected')).toBeNull()
+    expect(screen.queryByText('Pinned')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Pin|Auto/i })).toBeNull()
+
+    rerender(
       <ProviderUsagePanel
         usage={usage([
           row('best', 1, {
@@ -687,19 +705,19 @@ describe('ProviderUsagePanel', () => {
         ])}
         providerName="Codex CLI"
         busy={false}
-        onPolicyChange={onPolicyChange}
+        onPolicyChange={vi.fn()}
       />,
     )
 
-    const autoBtn = screen.getByRole('button', { name: 'Auto-selected' })
-    expect(autoBtn).toHaveAttribute('aria-pressed', 'false')
-    await user.click(autoBtn)
-    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'best')
-
-    const pinOtherBtn = screen.getByRole('button', { name: 'Pin OTHER' })
-    expect(pinOtherBtn).toHaveAttribute('aria-pressed', 'false')
-    await user.click(pinOtherBtn)
-    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'other')
+    const list = screen.getByRole('list', {
+      name: 'Codex CLI accounts by rank',
+    })
+    const items = within(list).getAllByRole('listitem')
+    expect(within(items[0]!).getByText('Active')).toBeVisible()
+    expect(within(items[0]!).queryByRole('button')).toBeNull()
+    expect(within(items[1]!).queryByRole('button')).toBeNull()
+    expect(within(items[1]!).queryByText('Active')).toBeNull()
+    expect(within(items[1]!).queryByText('Pin')).toBeNull()
 
     rerender(
       <ProviderUsagePanel
@@ -719,18 +737,17 @@ describe('ProviderUsagePanel', () => {
         )}
         providerName="Codex CLI"
         busy={false}
-        onPolicyChange={onPolicyChange}
+        onPolicyChange={vi.fn()}
       />,
     )
 
-    const pinnedBtn = screen.getByRole('button', { name: 'Pinned' })
-    expect(pinnedBtn).toHaveAttribute('aria-pressed', 'true')
-    await user.click(pinnedBtn)
-    expect(onPolicyChange).toHaveBeenLastCalledWith('auto')
-
-    const pinBestBtn = screen.getByRole('button', { name: 'Pin BEST' })
-    await user.click(pinBestBtn)
-    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'best')
+    const pinnedItems = within(
+      screen.getByRole('list', { name: 'Codex CLI accounts by rank' }),
+    ).getAllByRole('listitem')
+    expect(within(pinnedItems[0]!).queryByText('Active')).toBeNull()
+    expect(within(pinnedItems[0]!).queryByRole('button')).toBeNull()
+    expect(within(pinnedItems[1]!).getByText('Pinned')).toBeVisible()
+    expect(within(pinnedItems[1]!).queryByRole('button')).toBeNull()
   })
 
   it('shows every account side by side with rank, utilization, reset and eligibility', () => {
@@ -759,7 +776,7 @@ describe('ProviderUsagePanel', () => {
     const best = items[0]!
     expect(within(best).getByLabelText('Rank 1')).toBeVisible()
     expect(within(best).getByText('Eligible')).toBeVisible()
-    expect(within(best).getByText('Auto-selected')).toBeVisible()
+    expect(within(best).getByText('Active')).toBeVisible()
     expect(within(best).getByText('20%')).toBeVisible()
     expect(within(best).getByRole('progressbar')).toHaveAttribute(
       'aria-valuenow',
@@ -776,11 +793,11 @@ describe('ProviderUsagePanel', () => {
     expect(within(items[3]!).getByText('Throttled')).toBeVisible()
     expect(within(items[3]!).getByText(/Cooldown ends in/)).toBeVisible()
     expect(within(items[4]!).getByText('Exhausted')).toBeVisible()
-    expect(screen.getAllByText('Auto-selected')).toHaveLength(1)
+    expect(screen.getAllByText('Active')).toHaveLength(1)
     expect(screen.queryByText(/Used when higher-ranked accounts/)).toBeNull()
   })
 
-  it('summarizes eligible accounts and the earliest next reset', () => {
+  it('summarizes eligible accounts and the earliest next reset without a shifting auto-selected suffix', () => {
     render(
       <ProviderUsagePanel
         usage={MIXED}
@@ -793,10 +810,10 @@ describe('ProviderUsagePanel', () => {
     expect(summary).toHaveTextContent('3 of 5 accounts eligible')
     // The 30 minute reset on the near-limit account is the earliest.
     expect(summary).toHaveTextContent(/next reset in (29|30)m/)
-    expect(summary).toHaveTextContent('auto-selected: BEST')
+    expect(summary).not.toHaveTextContent(/auto-selected/i)
   })
 
-  it('never shows an auto-selected account while pinned and marks the pin', () => {
+  it('never shows an active auto chip while pinned and marks the pin', () => {
     const pinned = usage(
       [
         row('best', 1, { quota: [snapshot('best', 0.2)] }),
@@ -812,9 +829,13 @@ describe('ProviderUsagePanel', () => {
         onPolicyChange={vi.fn()}
       />,
     )
-    expect(screen.queryByText('Auto-selected')).toBeNull()
-    expect(screen.getByText('Pinned', { selector: '.chip' })).toBeVisible()
-    expect(screen.getByRole('radio', { name: 'Pin account' })).toBeChecked()
+    expect(screen.queryByText('Active')).toBeNull()
+    expect(screen.getByText('Pinned', { selector: 'span.chip' })).toBeVisible()
+    expect(
+      screen.getByRole('combobox', {
+        name: 'Account selection for Codex CLI',
+      }),
+    ).toHaveValue('pin:mine')
   })
 
   it('flags a failed refresh for one account without hiding the others', () => {
@@ -1145,7 +1166,7 @@ describe('MultiAccountUsage', () => {
     )
   })
 
-  it('pins an account and returns to Auto in one click, then reloads usage', async () => {
+  it('pins an account and returns to Auto in one step, then reloads usage', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listAccountUsage).mockResolvedValueOnce([MIXED])
     vi.mocked(tauri.setSelectionPolicy).mockResolvedValue({
@@ -1163,41 +1184,29 @@ describe('MultiAccountUsage', () => {
         autoSelectedAccountId: null,
       }),
     ])
-    await user.click(screen.getByRole('radio', { name: 'Pin account' }))
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Account to pin' }),
-      'edge',
-    )
-    await user.click(
-      screen.getByRole('button', { name: 'Pin selected account' }),
-    )
+    const select = screen.getByRole('combobox', {
+      name: 'Account selection for Codex CLI',
+    })
+    await user.selectOptions(select, 'pin:edge')
     expect(tauri.setSelectionPolicy).toHaveBeenCalledWith(
       'codex-cli',
       'pinned',
       'edge',
     )
-    await waitFor(() =>
-      expect(screen.getByRole('radio', { name: 'Pin account' })).toBeChecked(),
-    )
+    await waitFor(() => expect(select).toHaveValue('pin:edge'))
 
     vi.mocked(tauri.setSelectionPolicy).mockResolvedValue({
       providerId: 'codex-cli',
       mode: 'auto',
     })
     vi.mocked(tauri.listAccountUsage).mockResolvedValueOnce([MIXED])
-    await user.click(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    )
+    await user.selectOptions(select, '__auto__')
     expect(tauri.setSelectionPolicy).toHaveBeenLastCalledWith(
       'codex-cli',
       'auto',
       undefined,
     )
-    await waitFor(() =>
-      expect(
-        screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-      ).toBeChecked(),
-    )
+    await waitFor(() => expect(select).toHaveValue('__auto__'))
   })
 
   it('reports a failed policy change instead of pretending it applied', async () => {
@@ -1208,16 +1217,36 @@ describe('MultiAccountUsage', () => {
     )
     render(<MultiAccountUsage providerNames={{ 'codex-cli': 'Codex CLI' }} />)
     await screen.findByRole('region', { name: 'Codex CLI' })
-    await user.click(screen.getByRole('radio', { name: 'Pin account' }))
-    await user.click(
-      screen.getByRole('button', { name: 'Pin selected account' }),
-    )
+    const select = screen.getByRole('combobox', {
+      name: 'Account selection for Codex CLI',
+    })
+    await user.selectOptions(select, 'pin:best')
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'pinned account is in use',
     )
+    expect(select).toHaveValue('__auto__')
+  })
+
+  it('orders provider panels alphabetically by display name within equal usage tiers', async () => {
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([
+      usage([row('z1', 1)], { providerId: 'vibe-cli' }),
+      usage([row('a1', 1)], { providerId: 'antigravity-cli' }),
+      usage([row('c1', 1)], { providerId: 'claude-code' }),
+    ])
+    render(
+      <MultiAccountUsage
+        providerNames={{
+          'vibe-cli': 'Mistral Vibe',
+          'antigravity-cli': 'Antigravity CLI',
+          'claude-code': 'Claude Code',
+        }}
+      />,
+    )
+    await screen.findByRole('region', { name: 'Antigravity CLI' })
+    const panels = document.querySelectorAll('[data-provider-usage]')
     expect(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    ).toBeChecked()
+      Array.from(panels).map((el) => el.getAttribute('data-provider-usage')),
+    ).toEqual(['antigravity-cli', 'claude-code', 'vibe-cli'])
   })
 
   it('stays quiet while the account authority is unavailable', async () => {
