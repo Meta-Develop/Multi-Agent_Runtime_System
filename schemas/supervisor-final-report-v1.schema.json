@@ -18108,6 +18108,13 @@
                         ],
                         "type": "object"
                       },
+                      "quota_group": {
+                        "minLength": 1,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "reset_remaining_basis_points": {
                         "maximum": 10000,
                         "minimum": 0,
@@ -22538,6 +22545,17 @@
                                     }
                                   ]
                                 },
+                                "quota_group": {
+                                  "oneOf": [
+                                    {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "reset_remaining_basis_points": {
                                   "oneOf": [
                                     {
@@ -26210,6 +26228,17 @@
                                     "window"
                                   ],
                                   "type": "object"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "quota_group": {
+                              "oneOf": [
+                                {
+                                  "minLength": 1,
+                                  "type": "string"
                                 },
                                 {
                                   "type": "null"
