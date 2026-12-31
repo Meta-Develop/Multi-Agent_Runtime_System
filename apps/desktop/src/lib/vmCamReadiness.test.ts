@@ -124,6 +124,7 @@ describe('provider VM execution contracts', () => {
       'antigravity-cli',
       'vibe-cli',
       'github-copilot',
+      'deepseek-cli',
     ])
     for (const provider of GUEST_LOGIN_PROVIDERS) {
       expect(vmExecutionRequirement(provider)).toContain(

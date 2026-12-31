@@ -9,9 +9,11 @@ use coding_agent_manager_lib::model::{
 use coding_agent_manager_lib::providers::deepseek_cli::{
     DeepSeekCliAdapter, API_KEY_ENV, PROVIDER_ID,
 };
+#[cfg(unix)]
+use coding_agent_manager_lib::providers::spawn_launch;
 use coding_agent_manager_lib::providers::{
     add_managed_account, delete_managed_account, launch_spec_for, managed_account_dir,
-    select_launch_account, spawn_launch, ActivationMechanism, ProviderAdapter,
+    select_launch_account, ActivationMechanism, ProviderAdapter,
 };
 
 const FAKE_KEY: &str = "sk-FAKE-deepseek-test-key-0123456789";

@@ -577,7 +577,7 @@ export default function Accounts() {
                 )}
                 {modalAttempted &&
                   notice !== null &&
-                  notice.tone === 'success' && (
+                  (notice.tone === 'progress' || notice.tone === 'success') && (
                     <p
                       role="status"
                       className="notice mt-4 bg-surface-raised text-ink-muted"
@@ -1741,6 +1741,7 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
+    provider.id === 'deepseek-cli' ||
     (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
     (provider.id === 'github-copilot' && account.authKind === 'oauth')
   )

@@ -1159,6 +1159,9 @@ function progressMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
+      if (provider.id === 'deepseek-cli') {
+        return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into an isolated local file (0600) without touching OS Keychain…`
+      }
       return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into CredentialStore…`
     }
     if (provider.id === 'grok-cli') {
@@ -1190,6 +1193,9 @@ function successMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
+      if (provider.id === 'deepseek-cli') {
+        return `Imported ${importedSecretNoun(provider)} for ${accountId} into an isolated local file (0600) without touching OS Keychain.`
+      }
       return `Imported ${importedSecretNoun(provider)} for ${accountId}.`
     }
     return `Signed in to ${provider.displayName} as ${accountId}.`
@@ -1233,7 +1239,13 @@ function failureLead(
 
 /** What a parent-process import is called for this provider. */
 function importedSecretNoun(provider: ProviderDescriptor): string {
-  return provider.id === 'github-copilot' ? 'GitHub token' : 'API key'
+  if (provider.id === 'github-copilot') {
+    return 'GitHub token'
+  }
+  if (provider.id === 'deepseek-cli') {
+    return 'DEEPSEEK_API_KEY'
+  }
+  return 'API key'
 }
 
 /** Providers whose API key is imported from the native parent process environment. */
@@ -1241,6 +1253,9 @@ function importsParentApiKey(
   provider: ProviderDescriptor,
   authKind?: AuthKind,
 ): boolean {
+  if (provider.id === 'deepseek-cli') {
+    return authKind === undefined || authKind === 'api-key'
+  }
   return (
     authKind === 'api-key' &&
     (provider.id === 'vibe-cli' || provider.id === 'github-copilot')
@@ -1254,6 +1269,7 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
+    provider.id === 'deepseek-cli' ||
     (provider.id === 'vibe-cli' && authKind === 'oauth') ||
     (provider.id === 'github-copilot' && authKind === 'oauth')
   )

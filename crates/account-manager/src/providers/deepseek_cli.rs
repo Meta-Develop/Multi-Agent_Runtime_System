@@ -472,6 +472,29 @@ fn read_private_api_key(data_dir: &Path, home: &Path) -> Result<Option<Zeroizing
             return Err(config_read("managed DeepSeek API key is not owner-only"));
         }
     }
+    #[cfg(windows)]
+    {
+        let file_identity = file
+            .try_clone()
+            .and_then(same_file::Handle::from_file)
+            .map_err(|error| {
+                config_read(format!(
+                    "managed DeepSeek API key identity cannot be verified ({})",
+                    error.kind()
+                ))
+            })?;
+        let path_identity = same_file::Handle::from_path(&path).map_err(|error| {
+            config_read(format!(
+                "managed DeepSeek API key identity cannot be rechecked ({})",
+                error.kind()
+            ))
+        })?;
+        if file_identity != path_identity {
+            return Err(config_read(
+                "managed DeepSeek API key changed while opening",
+            ));
+        }
+    }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_API_KEY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
