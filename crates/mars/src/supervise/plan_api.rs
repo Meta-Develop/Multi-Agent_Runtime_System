@@ -1207,8 +1207,8 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         MIN_SUPERVISOR_DEPTH.saturating_add(1)
     };
     if let Some(frozen) = &resolved_routing_policy {
-        if workstream_count > frozen.policy.tree.max_workers
-            || usize::from(planned_depth) > frozen.policy.tree.max_depth
+        if workstream_count > frozen.policy.tree.effective_max_workers()
+            || usize::from(planned_depth) > frozen.policy.tree.effective_max_depth()
         {
             bail!("validated workstreams exceed the frozen routing tree limits");
         }
@@ -1456,8 +1456,8 @@ fn lower_coordinated_execution_proposal(
     let depth = MIN_SUPERVISOR_DEPTH
         .checked_add(1)
         .context("coordinated depth overflow")?;
-    if worker_count > frozen.policy.tree.max_workers
-        || usize::from(depth) > frozen.policy.tree.max_depth
+    if worker_count > frozen.policy.tree.effective_max_workers()
+        || usize::from(depth) > frozen.policy.tree.effective_max_depth()
     {
         bail!("coordinated Execution tree exceeds the frozen routing limits");
     }
@@ -1583,7 +1583,7 @@ fn goal_spec_depth_decision(
         max_child_assignments: u32::try_from(tree.authored_workers_per_coordinator())
             .unwrap_or(u32::MAX),
         depth_ceiling: u8::try_from(
-            tree.max_depth
+            tree.effective_max_depth()
                 .saturating_sub(1)
                 .min(usize::from(MAX_GOAL_SPEC_COORDINATION_DEPTH)),
         )
@@ -1655,7 +1655,9 @@ fn lower_nested_coordinated_execution_proposal(
     max_workers_per_coordinator: usize,
 ) -> Result<LoadedSupervisorPlan> {
     let worker_count = proposal.assignments.len();
-    if worker_count > frozen.policy.tree.max_workers || 4 > frozen.policy.tree.max_depth {
+    if worker_count > frozen.policy.tree.effective_max_workers()
+        || 4 > frozen.policy.tree.effective_max_depth()
+    {
         bail!("coordinated Execution tree exceeds the frozen routing limits");
     }
     let coordinator_count = worker_count.div_ceil(max_workers_per_coordinator);
@@ -2562,7 +2564,7 @@ mod task_routing_lowering_tests {
         let mut policy = load_routing_policy(repo).unwrap().policy;
         policy.tree.max_workers_per_coordinator = Some(2);
         policy.tree.min_independent_groups = min_independent_groups;
-        policy.tree.max_depth = max_depth;
+        policy.tree.max_depth = Some(max_depth);
         std::fs::write(
             repo.join(ROUTING_POLICY_FILE),
             serde_json::to_vec(&policy).unwrap(),
@@ -2578,7 +2580,7 @@ mod task_routing_lowering_tests {
             .policy
             .tree;
         tree.max_workers_per_coordinator = Some(2);
-        tree.max_depth = 4;
+        tree.max_depth = Some(4);
         let direct = goal_spec_depth_decision(1, &tree).unwrap();
         validate_direct_worker_depth(&direct).unwrap();
         for workstreams in [2, 3] {
@@ -2886,7 +2888,7 @@ mod task_routing_lowering_tests {
         let mut policy = crate::selection::routing_policy::load_routing_policy(repo.path())
             .unwrap()
             .policy;
-        policy.tree.max_workers = 2;
+        policy.tree.max_workers = Some(2);
         std::fs::write(
             repo.path()
                 .join(crate::selection::routing_policy::ROUTING_POLICY_FILE),
@@ -3975,7 +3977,7 @@ mod task_routing_lowering_tests {
         let mut frozen =
             crate::selection::routing_policy::load_routing_policy(repo.path()).unwrap();
         let (assignments, depth) = lowered_provider_tree();
-        frozen.policy.tree.max_workers = 1;
+        frozen.policy.tree.max_workers = Some(1);
         assert!(
             validate_provider_routing_limits(&assignments, depth, &frozen)
                 .unwrap_err()
@@ -3990,8 +3992,8 @@ mod task_routing_lowering_tests {
         let mut frozen =
             crate::selection::routing_policy::load_routing_policy(repo.path()).unwrap();
         let (assignments, depth) = lowered_provider_tree();
-        frozen.policy.tree.max_workers = 2;
-        frozen.policy.tree.max_depth = usize::from(depth - 1);
+        frozen.policy.tree.max_workers = Some(2);
+        frozen.policy.tree.max_depth = Some(usize::from(depth - 1));
         assert!(
             validate_provider_routing_limits(&assignments, depth, &frozen)
                 .unwrap_err()
@@ -4006,8 +4008,8 @@ mod task_routing_lowering_tests {
         let mut frozen =
             crate::selection::routing_policy::load_routing_policy(repo.path()).unwrap();
         let (assignments, depth) = lowered_provider_tree();
-        frozen.policy.tree.max_workers = 2;
-        frozen.policy.tree.max_depth = usize::from(depth);
+        frozen.policy.tree.max_workers = Some(2);
+        frozen.policy.tree.max_depth = Some(usize::from(depth));
         validate_provider_routing_limits(&assignments, depth, &frozen).unwrap();
         assert_eq!(assignments[0].role, AgentRole::ChildOrchestrator);
         assert_eq!(assignments[0].phase, AssignmentPhase::Planning);
@@ -4935,10 +4937,10 @@ fn validate_provider_routing_limits(
         .iter()
         .filter(|assignment| assignment.role == AgentRole::Worker)
         .count();
-    if workers > frozen.policy.tree.max_workers {
+    if workers > frozen.policy.tree.effective_max_workers() {
         bail!("provider Worker count exceeds the frozen routing policy max_workers");
     }
-    if usize::from(actual_max_depth) > frozen.policy.tree.max_depth {
+    if usize::from(actual_max_depth) > frozen.policy.tree.effective_max_depth() {
         bail!("provider assignment depth exceeds the frozen routing policy max_depth");
     }
     Ok(())
@@ -7936,8 +7938,12 @@ pub fn run_supervisor_plan_file_with_concurrency_policy(
     options: SupervisorRunOptions,
     concurrency_policy: SupervisorConcurrencyPolicy,
 ) -> Result<SupervisorFinalReport> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    run_supervisor_plan_file_with_max_concurrent_children(options, max_concurrent_children)
+    let external_runner = run_external_agent_cancellable_reviewed;
+    run_supervisor_plan_file_with_runner_and_concurrency_policy(
+        options,
+        concurrency_policy,
+        &external_runner,
+    )
 }
 
 pub fn run_supervisor_goal_spec_with_concurrency_policy(
@@ -7946,13 +7952,7 @@ pub fn run_supervisor_goal_spec_with_concurrency_policy(
     spec: &str,
     concurrency_policy: SupervisorConcurrencyPolicy,
 ) -> Result<SupervisorFinalReport> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    run_supervisor_goal_spec_with_max_concurrent_children(
-        options,
-        goal,
-        spec,
-        max_concurrent_children,
-    )
+    run_supervisor_goal_spec_with_concurrency_policy_inner(options, goal, spec, concurrency_policy)
 }
 
 pub fn run_supervisor_plan_file_cascade_with_concurrency_policy(
@@ -8045,8 +8045,6 @@ pub fn run_supervisor_goal_spec_cascade_with_concurrency_policy_and_primary_work
     allow_primary_worktree: bool,
     objective_profile_override: Option<String>,
 ) -> Result<SupervisorCascadeOutcome> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
     run_loaded_supervisor_normal_cascade(
@@ -8054,7 +8052,6 @@ pub fn run_supervisor_goal_spec_cascade_with_concurrency_policy_and_primary_work
         loaded,
         &repo,
         concurrency_policy,
-        max_concurrent_children,
         allow_primary_worktree,
         objective_profile_override.as_deref(),
     )
@@ -8070,8 +8067,6 @@ pub(crate) fn run_supervisor_normal_document_cascade(
     allow_primary_worktree: bool,
     objective_profile_override: Option<String>,
 ) -> Result<SupervisorCascadeOutcome> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     let loaded = document.load_normal_intake(&repo)?;
     run_loaded_supervisor_normal_cascade(
@@ -8079,7 +8074,6 @@ pub(crate) fn run_supervisor_normal_document_cascade(
         loaded,
         &repo,
         concurrency_policy,
-        max_concurrent_children,
         allow_primary_worktree,
         objective_profile_override.as_deref(),
     )
@@ -8105,7 +8099,6 @@ fn run_loaded_supervisor_normal_cascade(
     mut loaded: LoadedSupervisorPlan,
     repo: &Path,
     concurrency_policy: SupervisorConcurrencyPolicy,
-    max_concurrent_children: usize,
     allow_primary_worktree: bool,
     objective_profile_override: Option<&str>,
 ) -> Result<SupervisorCascadeOutcome> {
@@ -8151,10 +8144,10 @@ fn run_loaded_supervisor_normal_cascade(
          -> ExternalAgentRun {
             panic!("nonpublishable Fake cascade must not launch an external process")
         };
-        run_supervisor_plan_with_runner_and_creation(
+        run_supervisor_plan_with_policy_runner_and_creation(
             loaded,
             options,
-            max_concurrent_children,
+            concurrency_policy,
             SupervisorExecutionRuntime::NonpublishableSimulation,
             SupervisorWorktreeCreation::NonpublishableSimulation,
             runtime_model_catalog,
@@ -8162,10 +8155,10 @@ fn run_loaded_supervisor_normal_cascade(
         )?
     } else {
         run_with_supervisor_managed_base(repo, &outer_run_id, None, |creation| {
-            run_supervisor_plan_with_runner_and_creation(
+            run_supervisor_plan_with_policy_runner_and_creation(
                 loaded,
                 options,
-                max_concurrent_children,
+                concurrency_policy,
                 SupervisorExecutionRuntime::Verified,
                 creation,
                 runtime_model_catalog,
@@ -8419,8 +8412,6 @@ fn run_supervisor_plan_file_cascade_with_gate(
     before_dispatch: &mut dyn FnMut(&SupervisorPlan) -> Result<Option<GateDenial>>,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorCascadeOutcome> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     let loaded = match generated_document {
         Some(document) => document.load_autopilot_dispatch(&options.plan_file, &repo)?,
@@ -8464,8 +8455,6 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     };
     let _caller_scope = caller_cancellation
         .map(|caller| bind_worker_coordinator(current_worker_coordinator(), caller));
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     apply_objective_profile_override(&mut loaded, objective_profile_override);
     validate_execution_target_pre_dispatch(&loaded, allow_primary_worktree)?;
@@ -8513,10 +8502,10 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
          -> ExternalAgentRun {
             panic!("nonpublishable Fake cascade must not launch an external process")
         };
-        run_supervisor_plan_with_runner_and_creation(
+        run_supervisor_plan_with_policy_runner_and_creation(
             loaded,
             options,
-            max_concurrent_children,
+            concurrency_policy,
             SupervisorExecutionRuntime::NonpublishableSimulation,
             SupervisorWorktreeCreation::NonpublishableSimulation,
             runtime_model_catalog,
@@ -8526,10 +8515,10 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
         if expected_source_head.is_some() {
             bail!("source-head execution binding cannot use primary-worktree execution");
         }
-        run_supervisor_plan_with_runner_and_creation(
+        run_supervisor_plan_with_policy_runner_and_creation(
             loaded,
             options,
-            max_concurrent_children,
+            concurrency_policy,
             SupervisorExecutionRuntime::Verified,
             SupervisorWorktreeCreation::PrimaryWorktree,
             runtime_model_catalog,
@@ -8538,10 +8527,10 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     } else {
         let run_id = options.run_id.clone();
         run_with_supervisor_managed_base(&repo, &run_id, expected_source_head, |creation| {
-            run_supervisor_plan_with_runner_and_creation(
+            run_supervisor_plan_with_policy_runner_and_creation(
                 loaded,
                 options,
-                max_concurrent_children,
+                concurrency_policy,
                 SupervisorExecutionRuntime::Verified,
                 creation,
                 runtime_model_catalog,
@@ -8567,13 +8556,12 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     )
 }
 
-fn run_supervisor_goal_spec_with_max_concurrent_children(
+fn run_supervisor_goal_spec_with_concurrency_policy_inner(
     options: SupervisorRunOptions,
     goal: &str,
     spec: &str,
-    max_concurrent_children: usize,
+    concurrency_policy: SupervisorConcurrencyPolicy,
 ) -> Result<SupervisorFinalReport> {
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
     validate_execution_target_pre_dispatch(&loaded, false)?;
@@ -8584,10 +8572,10 @@ fn run_supervisor_goal_spec_with_max_concurrent_children(
         let runtime_model_catalog =
             admit_production_supervisor_catalog_preflight_grant(&options, &repo)
                 .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
-        run_supervisor_plan_with_runner_and_creation(
+        run_supervisor_plan_with_policy_runner_and_creation(
             loaded,
             options,
-            max_concurrent_children,
+            concurrency_policy,
             SupervisorExecutionRuntime::Verified,
             creation,
             runtime_model_catalog,
@@ -8990,7 +8978,20 @@ fn run_supervisor_plan_file_with_runner_and_max_concurrent_children(
     max_concurrent_children: usize,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
-    validate_max_concurrent_children(max_concurrent_children)?;
+    let concurrency_policy =
+        SupervisorConcurrencyPolicy::from_explicit_limit(max_concurrent_children)?;
+    run_supervisor_plan_file_with_runner_and_concurrency_policy(
+        options,
+        concurrency_policy,
+        external_runner,
+    )
+}
+
+fn run_supervisor_plan_file_with_runner_and_concurrency_policy(
+    options: SupervisorRunOptions,
+    concurrency_policy: SupervisorConcurrencyPolicy,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
     let repo = discover_repo_root(&options.repo)?;
     let run_id = options.run_id.clone();
     run_with_supervisor_managed_base(&repo, &run_id, None, |creation| {
@@ -9001,10 +9002,10 @@ fn run_supervisor_plan_file_with_runner_and_max_concurrent_children(
         let runtime_model_catalog =
             admit_production_supervisor_catalog_preflight_grant(&options, &repo)
                 .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
-        run_supervisor_plan_with_runner_and_creation(
+        run_supervisor_plan_with_policy_runner_and_creation(
             loaded,
             options,
-            max_concurrent_children,
+            concurrency_policy,
             SupervisorExecutionRuntime::Verified,
             creation,
             runtime_model_catalog,

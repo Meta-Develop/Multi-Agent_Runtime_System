@@ -56,8 +56,6 @@ const MAX_ASSIGNMENT_PATHS: usize = 16;
 /// Path ceiling for aggregated internal `Planning` nodes whose paths cover
 /// their children's scopes.
 const MAX_PLANNING_NODE_PATHS: usize = post_work_verification::MAX_PLANNING_NODE_PATHS;
-/// Policy-bounded ceiling for planner assignments/workers.
-const MAX_WORKERS: usize = 32;
 /// Maximum provider tree depth admitted by the live planner (1..=4).
 const MAX_PLANNER_DEPTH: usize = 4;
 /// Strict hard ceiling on multi-step recursive subtree refinement rounds.
@@ -873,7 +871,7 @@ fn planner_max_depth(policy: &FrozenRoutingPolicy) -> usize {
     policy
         .policy
         .tree
-        .max_depth
+        .effective_max_depth()
         .saturating_sub(usize::from(MIN_SUPERVISOR_DEPTH).saturating_sub(1))
         .clamp(1, MAX_PLANNER_DEPTH)
 }
@@ -1079,7 +1077,11 @@ fn lower_provider_plan_for_live_planner_with_refinement(
         max_refinement_rounds <= MAX_REFINEMENT_ROUNDS,
         "live planner max_refinement_rounds {max_refinement_rounds} exceeds ceiling {MAX_REFINEMENT_ROUNDS}"
     );
-    let max_child_assignments = MAX_WORKERS.min(policy.policy.tree.max_workers);
+    let max_child_assignments = policy
+        .policy
+        .tree
+        .effective_max_workers()
+        .min(crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS);
     let max_depth = planner_max_depth(policy);
     let config =
         ProviderPlanningConfig::new(format!("{}-planner", run_id.as_str()), CONFIGURED_MODEL)
@@ -1883,8 +1885,8 @@ mod recursive_planning_tests {
 
     fn policy_with_tree(repo: &Path, max_depth: usize, max_workers: usize) -> FrozenRoutingPolicy {
         let mut frozen = load_routing_policy(repo).expect("routing policy");
-        frozen.policy.tree.max_depth = max_depth;
-        frozen.policy.tree.max_workers = max_workers;
+        frozen.policy.tree.max_depth = Some(max_depth);
+        frozen.policy.tree.max_workers = Some(max_workers);
         frozen.policy.tree.max_workers_per_coordinator = None;
         frozen.sha256 = sha256_hex(&serde_json::to_vec(&frozen.policy).expect("encode policy"));
         frozen
@@ -1901,12 +1903,95 @@ mod recursive_planning_tests {
     #[test]
     fn planner_max_depth_clamps_policy_depth_safely() {
         let (_temp, repo) = init_repo(&[("README.md", "# empty\n")], &[]);
+        let bundled = load_routing_policy(&repo).expect("bundled routing policy");
+        assert_eq!(bundled.policy.tree.max_workers, None);
+        assert_eq!(bundled.policy.tree.max_depth, None);
+        assert_eq!(
+            bundled.policy.tree.effective_max_workers(),
+            crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS
+        );
+        assert_eq!(planner_max_depth(&bundled), MAX_PLANNER_DEPTH);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 1, 8)), 1);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 2, 8)), 1);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 3, 8)), 2);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 4, 8)), 3);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 5, 8)), 4);
         assert_eq!(planner_max_depth(&policy_with_tree(&repo, 12, 8)), 4);
+    }
+
+    #[test]
+    fn bundled_policy_admits_more_than_thirty_two_workers_while_repo_override_caps() -> Result<()> {
+        let files = (0..36)
+            .map(|index| (format!("src/mod_{index:02}.py"), "X = 1\n"))
+            .collect::<Vec<_>>();
+        let file_refs = files
+            .iter()
+            .map(|(path, content)| (path.as_str(), *content))
+            .collect::<Vec<_>>();
+        let (_temp, repo) = init_repo(&file_refs, &[]);
+        let bundled = load_routing_policy(&repo)?;
+        let run_id = RunId::new(RUN)?;
+        let goal = (0..36)
+            .map(|index| format!("- Update src/mod_{index:02}.py."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let assignments = (0..36)
+            .map(|index| {
+                json!({
+                    "id": format!("worker-{index:02}"),
+                    "task": format!("Update src/mod_{index:02}.py."),
+                    "fragment_ids": [format!("fragment-{:03}", index + 1)],
+                    "assigned_paths": [format!("src/mod_{index:02}.py")],
+                    "new_files": []
+                })
+            })
+            .collect::<Vec<_>>();
+        let reply = json!({"assignments": assignments});
+
+        let mut provider = scripted(&reply);
+        let lowered = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                &goal,
+                &bundled,
+                &mut provider,
+                0,
+            )
+        })?;
+        assert_eq!(lowered.0.plan.assignments.len(), 36);
+
+        // Explicit repo-local cap (max_workers: 2, max_depth: 3) is strictly enforced.
+        let mut override_policy = bundled.policy.clone();
+        override_policy.tree.max_workers = Some(2);
+        override_policy.tree.max_depth = Some(3);
+        fs::write(
+            repo.join(crate::selection::routing_policy::ROUTING_POLICY_FILE),
+            serde_json::to_vec(&override_policy)?,
+        )?;
+        let capped = load_routing_policy(&repo)?;
+        assert_eq!(capped.policy.tree.effective_max_workers(), 2);
+        assert_eq!(capped.policy.tree.effective_max_depth(), 3);
+        assert_eq!(planner_max_depth(&capped), 2);
+        let mut capped_provider = scripted(&reply);
+        let error = with_index_inventory_for_test(|| {
+            lower_provider_plan_for_live_planner_with_refinement(
+                &repo,
+                &run_id,
+                "",
+                &goal,
+                &capped,
+                &mut capped_provider,
+                0,
+            )
+        })
+        .expect_err("explicit repo-local max_workers cap must refuse 36 workers");
+        assert!(
+            error.to_string().contains("at most 2 are allowed"),
+            "unexpected error: {error:#}"
+        );
+        Ok(())
     }
 
     #[test]

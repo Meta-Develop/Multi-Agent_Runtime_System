@@ -33,7 +33,8 @@ const REPOSITORY_INVENTORY_MAX_REPORTED_NESTED_BOUNDARIES: usize = 3;
 const TASK_SPEC_MAX_FRAGMENTS: usize = 128;
 const TASK_SPEC_MAX_FRAGMENT_BYTES: usize = 16 * 1024;
 const TASK_SPEC_MAX_TOTAL_BYTES: usize = 256 * 1024;
-const TASK_PROPOSAL_MAX_ASSIGNMENTS: usize = 128;
+const TASK_PROPOSAL_MAX_ASSIGNMENTS: usize =
+    crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS;
 const TASK_PROPOSAL_MAX_SCOPE_ITEMS_PER_ASSIGNMENT: usize = 4096;
 const TASK_PROPOSAL_MAX_TOTAL_SCOPE_ITEMS: usize = 16_384;
 const TASK_PROPOSAL_MAX_REPORTED_CONFLICTS: usize = 4096;
@@ -41,7 +42,8 @@ const MAX_NAMED_PATH_EXPANSION: usize = 128;
 const PROVIDER_PLANNING_MAX_FEEDBACK_ITEMS: usize = 128;
 const PROVIDER_PLANNING_MAX_FEEDBACK_ITEM_BYTES: usize = 16 * 1024;
 const PROVIDER_PLANNING_MAX_TOTAL_FEEDBACK_BYTES: usize = 256 * 1024;
-const DEFAULT_PROVIDER_MAX_CHILD_ASSIGNMENTS: usize = 8;
+const DEFAULT_PROVIDER_MAX_CHILD_ASSIGNMENTS: usize =
+    crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS;
 const DEFAULT_PROVIDER_MAX_DEPTH: usize = 4;
 pub const MAX_PROVIDER_REPLANS: usize = 2;
 #[cfg(not(test))]
@@ -13606,5 +13608,29 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn default_provider_planning_config_uses_protocol_backstop_and_honors_explicit_caps() {
+        let default_config = ProviderPlanningConfig::new("protocol-default", "planner-model");
+        assert_eq!(
+            default_config.max_child_assignments,
+            crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS
+        );
+        assert!(
+            validate_provider_planning_config(&default_config).is_ok(),
+            "protocol backstop default must pass provider planning config validation"
+        );
+
+        let explicit = default_config.clone().with_max_child_assignments(2);
+        assert_eq!(explicit.max_child_assignments, 2);
+        assert!(validate_provider_planning_config(&explicit).is_ok());
+
+        let zero = default_config.clone().with_max_child_assignments(0);
+        assert!(validate_provider_planning_config(&zero).is_err());
+
+        let above_backstop = default_config
+            .with_max_child_assignments(TASK_PROPOSAL_MAX_ASSIGNMENTS.saturating_add(1));
+        assert!(validate_provider_planning_config(&above_backstop).is_err());
     }
 }

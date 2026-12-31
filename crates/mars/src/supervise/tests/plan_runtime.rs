@@ -2605,7 +2605,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
         &document,
         super::super::scheduler::NormalIntakeConfig {
             admission_overrides: SupervisorAdmissionConfig::default(),
-            max_concurrent_children: 1,
+            concurrency_policy: SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN),
             objective_profile: None,
             codex_bin: Path::new("codex"),
             explicit_additional_runtime_bins: None,

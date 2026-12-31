@@ -267,13 +267,11 @@
         "coordinated_horizon_min": 5000,
         "coordinated_risk_min": 5000,
         "coordinated_scope_paths_min": 2,
-        "max_depth": 4,
-        "max_workers": 8,
         "min_independent_groups": 2
       },
       "unknown_access_policy": "unknown_access_for_productive_attempt"
     },
-    "sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
+    "sha256": "945cfda8fc5c588b97c6d0c3c21db285cab5d86c9346e66e0eb46b09192cc8be",
     "source": "bundled-routing-policy"
   },
   "task_routing_assessment": {
@@ -321,7 +319,7 @@
       "scope_modules": 0,
       "scope_paths": 1
     },
-    "policy_sha256": "34156e015352632859c8828c780f9bf481bcdaf2a986e9dbe1291201e33c55f8",
+    "policy_sha256": "945cfda8fc5c588b97c6d0c3c21db285cab5d86c9346e66e0eb46b09192cc8be",
     "provenance": "policy_heuristic"
   }
 }

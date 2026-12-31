@@ -3125,9 +3125,7 @@ fn run_supervise_command(
                         &document,
                         supervise::NormalIntakeConfig {
                             admission_overrides,
-                            max_concurrent_children: args
-                                .max_concurrent_children
-                                .resolve(crate::process_runner::HostProcessCapacity::measured()),
+                            concurrency_policy: args.max_concurrent_children,
                             objective_profile: args.objective_profile.as_deref(),
                             codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
                             explicit_additional_runtime_bins: (!additional_runtime_bins.is_empty())
@@ -4410,7 +4408,10 @@ struct RunSuperviseArgs {
     /// Acknowledge an exact execution_target.kind=primary_worktree plan declaration.
     #[arg(long)]
     allow_primary_worktree: bool,
-    /// Maximum concurrent child assignments: `auto` uses the conservative network-bound default.
+    /// Maximum concurrent child assignments: `auto` scales from measured host RAM, FD, and disk
+    /// capacity plus Linux containment slots (failing closed to 1 when any host dimension is
+    /// unmeasured unless `--host-fallback-children` or explicit host inputs are supplied) and
+    /// composes via `min(...)` with explicit provider, quota, and host limits.
     #[arg(long, default_value_t = supervise::SupervisorConcurrencyPolicy::Auto)]
     max_concurrent_children: supervise::SupervisorConcurrencyPolicy,
     /// Configured provider quota for simultaneous in-flight child requests (no live probing).
@@ -4446,7 +4447,8 @@ struct RunSuperviseArgs {
     /// Conservative disk reservation per supervised child, in MiB.
     #[arg(long, value_parser = parse_positive_usize)]
     host_disk_per_child_mib: Option<usize>,
-    /// Fallback host bound if memory, file-descriptor, and disk observation all fail.
+    /// Fallback host bound (default 1) if any of memory, file-descriptor, or disk observation is
+    /// unavailable.
     #[arg(long, value_parser = parse_positive_usize)]
     host_fallback_children: Option<usize>,
     #[command(flatten)]

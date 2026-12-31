@@ -36,13 +36,14 @@ pub(crate) fn maybe_run_claude_helper_from_args() -> io::Result<bool> {
 use std::collections::BTreeSet;
 #[cfg(any(target_os = "linux", test))]
 use std::env;
+#[cfg(any(target_os = "linux", test))]
+use std::num::NonZeroUsize;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
@@ -85,7 +86,6 @@ const PIPE_CHANNEL_CAPACITY: usize = 8;
 const MAX_PIPE_EVENTS_PER_POLL: usize = PIPE_CHANNEL_CAPACITY * 2;
 const DEFAULT_MAX_STDIN_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_TEE_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_NETWORK_BOUND_CHILDREN: usize = 4;
 const MAX_REQUIRED_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROCESS_ARGUMENTS: usize = 2048;
 const MAX_PROCESS_ARGUMENT_BYTES: usize = 64 * 1024;
@@ -143,21 +143,23 @@ const SYSTEMD_RUNTIME_OVERHEAD: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const SYSTEMD_ORPHAN_SAFETY_FUSE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// CPU-aware process capacity used by strict containment, plus a separate conservative default
-/// for the network-bound supervise scheduler.
+/// CPU-aware process capacity used by strict containment, plus measured host-resource
+/// admission capacity for the supervise scheduler.
 ///
 /// Production uses `available_parallelism`, which reflects the runtime's effective CPU
 /// quota/affinity where the standard library can observe it. A failed production measurement
 /// degrades to one usable lane instead of removing the containment bound. Unit tests pin the
-/// containment capacity. Supervise admission separately composes its configured provider quota
-/// and measured memory, file-descriptor, and disk inputs.
+/// containment capacity. Supervise admission composes measured memory, file-descriptor, and
+/// disk inputs — plus the host's ordinary Linux systemd containment execution slots on Linux
+/// — with any explicit operator, plan, or quota limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostProcessCapacity {
+    #[cfg(any(target_os = "linux", test))]
     parallelism: NonZeroUsize,
 }
 
 impl HostProcessCapacity {
-    #[cfg(not(test))]
+    #[cfg(all(target_os = "linux", not(test)))]
     pub(crate) fn measured() -> Self {
         Self::from_measurement(thread::available_parallelism())
     }
@@ -171,6 +173,7 @@ impl HostProcessCapacity {
         Self { parallelism }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn from_measurement(measurement: io::Result<NonZeroUsize>) -> Self {
         let parallelism = match measurement {
             Ok(parallelism) => parallelism,
@@ -179,37 +182,70 @@ impl HostProcessCapacity {
         Self { parallelism }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) const fn from_parallelism(parallelism: NonZeroUsize) -> Self {
         Self { parallelism }
     }
 
-    pub(crate) const fn supervisor_children(self) -> usize {
-        DEFAULT_NETWORK_BOUND_CHILDREN
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) const fn ordinary_systemd_unit_slots(self) -> usize {
+        // Matches `systemd_unit_slots() - RESERVED_EXPEDITED_SYSTEMD_SLOTS`: the number of
+        // ordinary containment execution slots available to non-expedited children.
+        self.parallelism.get()
     }
 
     pub(crate) fn supervisor_resources(
         repo: &Path,
         inputs: HostResourceInputs,
     ) -> HostResourceCapacity {
-        let memory_available_mib = inputs
-            .memory_available_mib
-            .or_else(measured_available_memory_mib);
-        let fd_available = inputs.fd_available.or_else(measured_available_fds);
-        let disk_available_mib = inputs
-            .disk_available_mib
-            .or_else(|| measured_available_disk_mib(repo));
+        #[cfg(target_os = "linux")]
+        let containment_slot_bound = Some(Self::measured().ordinary_systemd_unit_slots());
+        #[cfg(not(target_os = "linux"))]
+        let containment_slot_bound = None;
+        Self::supervisor_resources_from_measurements(
+            inputs,
+            measured_available_memory_mib(),
+            measured_available_fds(),
+            measured_available_disk_mib(repo),
+            containment_slot_bound,
+        )
+    }
+
+    pub(crate) fn supervisor_resources_from_measurements(
+        inputs: HostResourceInputs,
+        measured_memory_mib: Option<usize>,
+        measured_fds: Option<usize>,
+        measured_disk_mib: Option<usize>,
+        containment_slot_bound: Option<usize>,
+    ) -> HostResourceCapacity {
+        let memory_available_mib = inputs.memory_available_mib.or(measured_memory_mib);
+        let fd_available = inputs.fd_available.or(measured_fds);
+        let disk_available_mib = inputs.disk_available_mib.or(measured_disk_mib);
         let memory_bound =
             memory_available_mib.map(|available| (available / inputs.memory_per_child_mib).max(1));
         let fd_bound = fd_available.map(|available| (available / inputs.fds_per_child).max(1));
         let disk_bound =
             disk_available_mib.map(|available| (available / inputs.disk_per_child_mib).max(1));
-        let resolved_children = [memory_bound, fd_bound, disk_bound]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(inputs.fallback_children)
-            .max(1);
+        let containment_slot_bound = containment_slot_bound.map(|slots| slots.max(1));
+        // Require all three host resource dimensions (memory, FD, and disk) to be known
+        // before exceeding `fallback_children`. When any dimension is unmeasured (for
+        // example disk-only `statvfs` on platforms without `/proc/meminfo` or
+        // `/proc/self/fd`), fail closed by folding `fallback_children` into the minimum
+        // alongside any known bounds. Also clamp by the platform's ordinary containment
+        // execution slot count when present (Linux systemd unit permits) so admission never
+        // exceeds the slots containment can actually grant.
+        let resource_bound = match (memory_bound, fd_bound, disk_bound) {
+            (Some(memory), Some(fd), Some(disk)) => memory.min(fd).min(disk),
+            _ => [memory_bound, fd_bound, disk_bound]
+                .into_iter()
+                .flatten()
+                .fold(inputs.fallback_children, usize::min),
+        };
+        let resolved_children = match containment_slot_bound {
+            Some(slots) => resource_bound.min(slots),
+            None => resource_bound,
+        }
+        .max(1);
         HostResourceCapacity {
             resolved_children,
             memory_available_mib,
@@ -221,6 +257,7 @@ impl HostProcessCapacity {
             disk_available_mib,
             disk_per_child_mib: inputs.disk_per_child_mib,
             disk_bound,
+            containment_slot_bound,
             fallback_children: inputs.fallback_children,
         }
     }
@@ -258,6 +295,7 @@ pub(crate) struct HostResourceCapacity {
     pub(crate) disk_available_mib: Option<usize>,
     pub(crate) disk_per_child_mib: usize,
     pub(crate) disk_bound: Option<usize>,
+    pub(crate) containment_slot_bound: Option<usize>,
     pub(crate) fallback_children: usize,
 }
 

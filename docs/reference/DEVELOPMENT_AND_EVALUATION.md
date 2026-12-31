@@ -313,15 +313,29 @@ authenticated state integrity, and crash-safe quarantine recovery:
     portable checkout on any mismatch), and writes a stat-populated Git index
     so `git status`, `git diff`, and patch/commit recapture behave identically
     to `git worktree`.
-- **Calibrated `auto` concurrency ceiling:**
-  - `SupervisorConcurrencyPolicy::Auto` uses an entrypoint ceiling of
-    `DEFAULT_AUTO_CONCURRENCY_CEILING = 8` (raised from 4, independent of raw
-    CPU core count). It acts strictly as an upper bound (never a fixed
-    minimum): downstream admission preflight composes it via `min(...)` with
-    `provider_inflight_limit` (conservative default 4 unless configured), live
-    quota bounds, measured host RAM/FD/disk guardrails
-    (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
-    breaker.
+- **Measured host-resource `auto` concurrency:**
+  - `SupervisorConcurrencyPolicy::Auto` derives its entrypoint concurrency
+    directly from measured host RAM, file-descriptor, and disk capacity
+    (`HostProcessCapacity::supervisor_resources`) with no hardcoded 4/8 ceiling,
+    bounded on Linux by the host's ordinary systemd containment execution slots
+    (`available_parallelism`). If any of host memory, FD, or disk cannot be
+    measured (and is not explicitly configured), admission fails closed to
+    `host_fallback_children` (default `1`), so hosts without full probing
+    require explicit host capacity inputs or `--host-fallback-children` to
+    exceed `1`. Downstream admission preflight always composes the
+    measured/configured host bound (including Linux containment slots when
+    applicable) via `min(...)` with explicit `--max-concurrent-children`, plan
+    `concurrency.*`, `--provider-inflight-limit` (unbounded by default unless
+    explicitly configured), and `--quota-config` bounds. A shared run-wide
+    dispatch gate bounds ALL concurrent provider processes launched by the run
+    — coordinators, continuations, direct and nested Workers, and auditors —
+    within the run's resolved concurrency bound / measured Linux containment
+    slot bound (noting that containment slots remain shared with other
+    concurrent runs by the same user). During execution, budget-pressure
+    dynamic fan-out reduction narrows active concurrency (including the shared
+    run-wide dispatch gate limit) as remaining budget tightens, and the
+    swarm-health circuit breaker halts new admissions on failure/retry spikes
+    while draining active children.
 - **Verification scope vs. measured Criterion baselines:**
   - Deterministic concurrency stress tests exercise 8, 16, and 32 concurrent
     disjoint managed-worktree admission/materialization/lifecycle threads

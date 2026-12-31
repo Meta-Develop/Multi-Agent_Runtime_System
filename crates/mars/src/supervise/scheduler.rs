@@ -47,51 +47,50 @@ use preclaim::{
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use quarantine_tests::exercise as exercise_quarantined_assignment_schedule;
 
-/// Calibrated default entrypoint ceiling for `SupervisorConcurrencyPolicy::Auto`.
-///
-/// This is an upper bound (never a fixed minimum): downstream admission
-/// preflight (`SupervisorAdmissionPolicyInput::resolve_with_quota`) composes
-/// it via `min(...)` with `provider_inflight_limit` (conservative default 4
-/// unless configured), live quota bounds, measured host RAM/FD/disk guardrails
-/// (`HostProcessCapacity::supervisor_resources`), and the swarm-health circuit
-/// breaker.
-pub const DEFAULT_AUTO_CONCURRENCY_CEILING: usize = 8;
-
 /// Admission policy for concurrently runnable supervisor children.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorConcurrencyPolicy {
-    /// Use the calibrated network-bound entrypoint ceiling (`DEFAULT_AUTO_CONCURRENCY_CEILING`)
-    /// before provider, quota, and host-resource guardrails are composed downward
-    /// via `min(...)` by admission preflight.
+    /// Derive entrypoint concurrency directly from measured host RAM, FD, and
+    /// disk capacity (`HostProcessCapacity::supervisor_resources`, bounded on
+    /// Linux by ordinary systemd containment execution slots
+    /// (`available_parallelism`) and failing closed to `fallback_children = 1`
+    /// when any host dimension is unmeasured and not explicitly configured)
+    /// before composing via `min(...)` with explicit
+    /// `--max-concurrent-children`, plan `concurrency.*`,
+    /// `--provider-inflight-limit`, and `--quota-config` bounds. During
+    /// execution, budget-pressure dynamic fan-out reduction narrows active
+    /// concurrency and the swarm-health circuit breaker halts new admissions on
+    /// failure/retry spikes while draining active children.
     ///
     /// The issue #24 swarm-health circuit breaker remains the admission safety backstop: higher
     /// default fan-out never bypasses its pre-dispatch check or active-child drain behavior.
     #[default]
     Auto,
-    /// Run at most this explicit positive number of children.
+    /// Cap entrypoint concurrency at this explicit positive number of children
+    /// (still composed via `min(...)` with measured/configured host, provider,
+    /// and quota bounds).
     Fixed(NonZeroUsize),
 }
 
 impl SupervisorConcurrencyPolicy {
-    pub(crate) const fn resolve(self, capacity: HostProcessCapacity) -> usize {
+    pub(crate) const fn resolve(self, capacity: HostResourceCapacity) -> usize {
         match self {
             Self::Auto => {
-                // Scale the host network-bound baseline (`capacity.supervisor_children()`)
-                // and clamp to `DEFAULT_AUTO_CONCURRENCY_CEILING` so the constant acts
-                // strictly as an upper ceiling (never a fixed floor). Downstream
-                // admission preflight further clamps via `min(...)` against provider,
-                // quota, and measured host RAM/FD/disk guardrails.
-                let candidate = capacity.supervisor_children().saturating_mul(2);
-                if candidate == 0 {
+                if capacity.resolved_children == 0 {
                     1
-                } else if candidate < DEFAULT_AUTO_CONCURRENCY_CEILING {
-                    candidate
                 } else {
-                    DEFAULT_AUTO_CONCURRENCY_CEILING
+                    capacity.resolved_children
                 }
             }
             Self::Fixed(limit) => limit.get(),
         }
+    }
+
+    pub(crate) fn from_explicit_limit(max_concurrent_children: usize) -> Result<Self> {
+        validate_max_concurrent_children(max_concurrent_children)?;
+        let limit = NonZeroUsize::new(max_concurrent_children)
+            .ok_or_else(|| anyhow::anyhow!("max_concurrent_children must be at least 1"))?;
+        Ok(Self::Fixed(limit))
     }
 
     pub(crate) const fn configured_limit(self) -> Option<usize> {
@@ -1131,11 +1130,164 @@ fn is_default_automatic_review_lens_set(
     true
 }
 
+const RUN_WORKER_DISPATCH_GATE_CANCEL_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Debug)]
+struct RunWorkerDispatchState {
+    active: usize,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunWorkerDispatchAcquireError {
+    Cancelled,
+    Stopped,
+}
+
+/// Run-wide, panic-safe RAII concurrency gate shared across all external
+/// provider process turns launched within one supervised run: direct top-level
+/// assignments (Workers, non-managed coordinators, researchers, auditors, gate
+/// classifiers), managed coordinator initial and continuation turns, serial and
+/// isolated nested Workers, and parent review auditors.
+///
+/// Deadlock-freedom invariants:
+/// - No thread holding a [`RunWorkerDispatchPermit`] ever waits on another
+///   thread or task that acquires a [`RunWorkerDispatchPermit`]. Coordinators
+///   release their parent-turn permit before dispatching nested Workers and
+///   re-acquire a fresh permit only for their post-Worker continuation turn;
+///   assignments release their attempt permit before parent review auditors
+///   acquire permits.
+/// - Lock ordering: every provider turn acquires its dispatch permit strictly
+///   before acquiring a live budget reservation and settles/drops its budget
+///   reservation before dropping the permit. Every permit releases
+///   unconditionally on [`Drop`].
+#[derive(Debug, Clone)]
+pub(super) struct RunWorkerDispatchGate {
+    inner: Arc<(Mutex<RunWorkerDispatchState>, std::sync::Condvar)>,
+}
+
+impl PartialEq for RunWorkerDispatchGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for RunWorkerDispatchGate {}
+
+#[derive(Debug)]
+pub(super) struct RunWorkerDispatchPermit {
+    gate: RunWorkerDispatchGate,
+}
+
+impl RunWorkerDispatchGate {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(RunWorkerDispatchState {
+                    active: 0,
+                    limit: limit.max(1),
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit
+    }
+
+    pub(super) fn set_limit(&self, new_limit: usize) {
+        let clamped = new_limit.max(1);
+        let (mutex, condvar) = &*self.inner;
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.limit = clamped;
+        condvar.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_count(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire(
+        &self,
+        cancellation: &ProcessCancellation,
+    ) -> std::result::Result<RunWorkerDispatchPermit, RunWorkerDispatchAcquireError> {
+        self.acquire_while(cancellation, || false)
+    }
+
+    /// Acquires a dispatch permit, waiting until capacity is available.
+    ///
+    /// Immediate acquisition under available capacity preserves finalizing
+    /// completed work (e.g., parent review auditing an already-completed child
+    /// turn) while process launch retains its independent cancellation gate,
+    /// whereas waiting when saturated is interrupted by cancellation.
+    pub(super) fn acquire_while(
+        &self,
+        cancellation: &ProcessCancellation,
+        mut stop_waiting: impl FnMut() -> bool,
+    ) -> std::result::Result<RunWorkerDispatchPermit, RunWorkerDispatchAcquireError> {
+        let (mutex, condvar) = &*self.inner;
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active < state.limit {
+            if stop_waiting() {
+                return Err(RunWorkerDispatchAcquireError::Stopped);
+            }
+            state.active = state.active.saturating_add(1);
+            return Ok(RunWorkerDispatchPermit { gate: self.clone() });
+        }
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(RunWorkerDispatchAcquireError::Cancelled);
+            }
+            if stop_waiting() {
+                return Err(RunWorkerDispatchAcquireError::Stopped);
+            }
+            if state.active < state.limit {
+                state.active = state.active.saturating_add(1);
+                return Ok(RunWorkerDispatchPermit { gate: self.clone() });
+            }
+            let (next_state, _) = condvar
+                .wait_timeout(state, RUN_WORKER_DISPATCH_GATE_CANCEL_POLL)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+        }
+    }
+}
+
+impl Drop for RunWorkerDispatchPermit {
+    fn drop(&mut self) {
+        let (mutex, condvar) = &*self.gate.inner;
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_sub(1);
+        condvar.notify_all();
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AssignmentBudgetPolicy {
     /// Inner dispatch inherits the run bound, including provider, quota, host
     /// capacity and any subsequent fan-out degradation. Zero fails closed to one.
     pub(super) worker_dispatch_limit: usize,
+    /// Shared run-wide dispatch gate bounding all concurrent external provider
+    /// processes across the run (coordinators, continuations, direct and nested
+    /// Workers, researchers, gate classifiers, and parent auditors).
+    pub(super) worker_dispatch_gate: Option<RunWorkerDispatchGate>,
     model_overrides: BTreeMap<AgentRole, RoleModelSelection>,
     worker_effort_degradation_steps: usize,
     assignment_reasoning_effort: Option<ReasoningEffort>,
@@ -1605,16 +1757,20 @@ impl BudgetDegradationController {
             .map(|state| state.executable_bindings(runtime))
             .transpose()?
             .unwrap_or_default();
+        let effective_fan_out = max_concurrent_children.max(1);
+        let worker_dispatch_gate = RunWorkerDispatchGate::new(effective_fan_out);
         Ok(Self {
             rung: BudgetDegradationRung::ModelTier,
             policy: AssignmentBudgetPolicy {
+                worker_dispatch_limit: effective_fan_out,
+                worker_dispatch_gate: Some(worker_dispatch_gate),
                 selector_state: automatic_selection_state,
                 selector_overrides: selector_bindings.model_overrides,
                 selector_runtime_overrides: selector_bindings.runtime_overrides,
                 ..AssignmentBudgetPolicy::default()
             },
             worker_binding_trigger: None,
-            effective_fan_out: max_concurrent_children.max(1),
+            effective_fan_out,
             records: Vec::new(),
             assignment_effort_bindings: Vec::new(),
             last_new_dispatch_allowed: true,
@@ -1782,6 +1938,9 @@ impl BudgetDegradationController {
                 .insert(assignment.id.clone(), worker_choice);
         }
         policy.worker_dispatch_limit = self.effective_fan_out;
+        if let Some(gate) = policy.worker_dispatch_gate.as_ref() {
+            gate.set_limit(self.effective_fan_out);
+        }
         if mechanical_duties.is_none() {
             policy.model_overrides.remove(&AgentRole::Worker);
             policy.worker_effort_degradation_steps = 0;
@@ -1948,6 +2107,9 @@ impl BudgetDegradationController {
             BudgetDegradationRung::FanOut => {
                 let before = self.effective_fan_out;
                 self.effective_fan_out = (before / 2).max(1);
+                if let Some(gate) = self.policy.worker_dispatch_gate.as_ref() {
+                    gate.set_limit(self.effective_fan_out);
+                }
                 self.rung = BudgetDegradationRung::Exhausted;
                 if self.effective_fan_out == before {
                     return Ok(());
@@ -9176,10 +9338,31 @@ fn refuse_planned_managed_worktree_conflicts(
     Ok(())
 }
 
+#[cfg(test)]
 fn prepare_supervisor_run(
     loaded: LoadedSupervisorPlan,
     options: &SupervisorRunOptions,
     max_concurrent_children: usize,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+) -> Result<PreparedSupervisorRun> {
+    let concurrency_policy =
+        SupervisorConcurrencyPolicy::from_explicit_limit(max_concurrent_children)?;
+    prepare_supervisor_run_with_policy(
+        loaded,
+        options,
+        concurrency_policy,
+        execution_runtime,
+        worktree_creation,
+        runtime_model_catalog,
+    )
+}
+
+fn prepare_supervisor_run_with_policy(
+    loaded: LoadedSupervisorPlan,
+    options: &SupervisorRunOptions,
+    concurrency_policy: SupervisorConcurrencyPolicy,
     execution_runtime: SupervisorExecutionRuntime,
     worktree_creation: SupervisorWorktreeCreation<'_>,
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
@@ -9196,7 +9379,6 @@ fn prepare_supervisor_run(
         assignment_metadata,
         mut plan_metadata,
     } = loaded;
-    validate_max_concurrent_children(max_concurrent_children)?;
     super::plan_validation::validate_effective_run_budget_reservations(
         &plan,
         &plan_metadata.run_budget,
@@ -9413,9 +9595,9 @@ fn prepare_supervisor_run(
             .attach_quota_config(&repo, options.run_id.as_str(), &quota_context.config)
             .context("failed to attach operator quota config to the run budget ledger")?;
     }
-    let admission_policy_input = SupervisorAdmissionPolicyInput::resolve_with_quota(
+    let admission_policy_input = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
         &repo,
-        max_concurrent_children,
+        concurrency_policy,
         plan_metadata.admission,
         options.admission_overrides,
         quota_context.as_ref(),
@@ -11582,7 +11764,7 @@ pub(super) fn acquire_normal_intake_catalog(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) admission_overrides: SupervisorAdmissionConfig,
-    pub(crate) max_concurrent_children: usize,
+    pub(crate) concurrency_policy: SupervisorConcurrencyPolicy,
     pub(crate) objective_profile: Option<&'a str>,
     /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
     pub(crate) codex_bin: &'a Path,
@@ -12029,9 +12211,9 @@ pub(crate) fn select_normal_intake(
                 (discovered, false)
             };
         let explicit_bins = config.explicit_additional_runtime_bins.unwrap_or(&[]);
-        let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
+        let admission = SupervisorAdmissionPolicyInput::resolve_with_policy_and_quota(
             repo,
-            config.max_concurrent_children,
+            config.concurrency_policy,
             SupervisorAdmissionConfig::default(),
             config.admission_overrides,
             quota_context.as_ref(),
@@ -15187,6 +15369,28 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    let concurrency_policy =
+        SupervisorConcurrencyPolicy::from_explicit_limit(max_concurrent_children)?;
+    run_supervisor_plan_with_policy_runner_and_creation(
+        loaded,
+        options,
+        concurrency_policy,
+        execution_runtime,
+        worktree_creation,
+        runtime_model_catalog,
+        external_runner,
+    )
+}
+
+pub(super) fn run_supervisor_plan_with_policy_runner_and_creation(
+    loaded: LoadedSupervisorPlan,
+    options: SupervisorRunOptions,
+    concurrency_policy: SupervisorConcurrencyPolicy,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
     let primary_base_snapshot = worktree_creation.primary_base_snapshot();
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
     let SupervisorRunStartGuards {
@@ -15228,10 +15432,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         dirs,
         manager,
         _process_registration,
-    } = prepare_supervisor_run(
+    } = prepare_supervisor_run_with_policy(
         loaded,
         &options,
-        max_concurrent_children,
+        concurrency_policy,
         execution_runtime,
         worktree_creation,
         runtime_model_catalog,
@@ -20548,7 +20752,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,
@@ -20566,6 +20770,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },
@@ -22214,7 +22419,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,
@@ -22232,6 +22437,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },
@@ -22534,7 +22740,7 @@ mod selection_policy_tests {
             plan: SupervisorAdmissionConfig::default(),
             cli: SupervisorAdmissionConfig::default(),
             effective: SupervisorAdmissionConfig::default(),
-            provider_inflight_bound: 1,
+            provider_inflight_bound: Some(1),
             provider_inflight_source: AdmissionInputSource::ConservativeDefault,
             quota_inflight_bound: None,
             quota_inflight_source: None,
@@ -22552,6 +22758,7 @@ mod selection_policy_tests {
                 disk_available_source: AdmissionInputSource::ConservativeDefault,
                 disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
                 disk_bound: None,
+                containment_slot_bound: None,
                 fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
                 resolved_bound: 1,
             },
@@ -33532,6 +33739,394 @@ mod run_scoped_replan_scheduler_tests {
             "vibe-cli"
         )?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod run_worker_dispatch_gate_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Condvar};
+
+    fn run_two_coordinators_six_workers_each(bound: usize) {
+        let controller = BudgetDegradationController::new(bound);
+        let gate = controller
+            .policy
+            .worker_dispatch_gate
+            .clone()
+            .expect("budget controller must initialize a shared run-wide worker dispatch gate");
+        assert_eq!(gate.limit(), bound);
+
+        let start_barrier = Barrier::new(2);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        // Deterministic saturation witness: hold the first `bound` active Workers
+        // together until combined concurrency hits `bound` so the test proves both
+        // full utilization and strict adherence to `peak <= bound`.
+        let saturation = (Mutex::new((0usize, false)), Condvar::new());
+        let cancellation = ProcessCancellation::new();
+
+        std::thread::scope(|scope| {
+            let mut coordinator_handles = Vec::new();
+            for coordinator_index in 0..2usize {
+                let gate = gate.clone();
+                let start_barrier = &start_barrier;
+                let active = &active;
+                let peak = &peak;
+                let completed = &completed;
+                let saturation = &saturation;
+                let cancellation = cancellation.child_scope();
+                coordinator_handles.push(scope.spawn(move || {
+                    // Coordinators hold zero permits while yielding to their Workers.
+                    start_barrier.wait();
+                    let mut pending = (0..6usize).map(|worker| (coordinator_index, worker));
+                    loop {
+                        let width = bound.min(gate.limit()).max(1);
+                        let batch = pending.by_ref().take(width).collect::<Vec<_>>();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let mut worker_handles = Vec::new();
+                        for _worker in batch {
+                            let permit = gate
+                                .acquire(&cancellation)
+                                .expect("uncontested non-cancelled run must acquire worker permit");
+                            worker_handles.push(scope.spawn(move || {
+                                let _permit = permit;
+                                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(now_active, Ordering::SeqCst);
+                                {
+                                    let (lock, cv) = saturation;
+                                    let mut state = lock
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    if !state.1 {
+                                        state.0 += 1;
+                                        if state.0 >= bound {
+                                            state.1 = true;
+                                            cv.notify_all();
+                                        } else {
+                                            let (guard, timeout) = cv
+                                                .wait_timeout_while(
+                                                    state,
+                                                    Duration::from_secs(5),
+                                                    |s| !s.1,
+                                                )
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            assert!(
+                                                !timeout.timed_out(),
+                                                "two coordinators failed to saturate bound={bound}"
+                                            );
+                                            drop(guard);
+                                        }
+                                    }
+                                }
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                completed.fetch_add(1, Ordering::SeqCst);
+                            }));
+                        }
+                        for handle in worker_handles {
+                            handle.join().expect("worker thread must not panic");
+                        }
+                    }
+                }));
+            }
+            for handle in coordinator_handles {
+                handle.join().expect("coordinator thread must not panic");
+            }
+        });
+
+        assert_eq!(completed.load(Ordering::SeqCst), 12);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.active_count(), 0);
+        assert!(
+            peak.load(Ordering::SeqCst) <= bound,
+            "combined active Workers ({}) exceeded shared bound ({bound})",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            bound,
+            "combined active Workers should saturate the shared bound ({bound})"
+        );
+    }
+
+    #[test]
+    fn two_concurrent_coordinators_respect_shared_worker_dispatch_gate_bounds() {
+        run_two_coordinators_six_workers_each(4);
+        run_two_coordinators_six_workers_each(8);
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_worker_dispatch_permit_unblocks_promptly() {
+        let gate = RunWorkerDispatchGate::new(1);
+        let root_cancel = ProcessCancellation::new();
+        let held_permit = gate
+            .acquire(&root_cancel)
+            .expect("initial permit must succeed");
+        assert_eq!(gate.active_count(), 1);
+
+        let waiter_cancel = root_cancel.child_scope();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        let waiter_gate = gate.clone();
+
+        let started_at = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            started_worker.store(true, Ordering::Release);
+            waiter_gate.acquire(&waiter_cancel)
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the waiter enter the Condvar wait before cancelling.
+        std::thread::sleep(Duration::from_millis(20));
+        root_cancel.cancel();
+
+        let outcome = waiter.join().expect("waiter thread must not panic");
+        assert_eq!(
+            outcome.unwrap_err(),
+            RunWorkerDispatchAcquireError::Cancelled
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_secs(2),
+            "cancelled worker permit wait took too long: {:?}",
+            started_at.elapsed()
+        );
+        assert_eq!(gate.active_count(), 1);
+        drop(held_permit);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn dynamic_limit_reduction_blocks_new_acquisitions_until_active_drains_below_new_limit() {
+        let gate = RunWorkerDispatchGate::new(8);
+        let cancel = ProcessCancellation::new();
+
+        let mut held = (0..6)
+            .map(|_| {
+                gate.acquire(&cancel)
+                    .expect("permit within initial bound 8")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(gate.active_count(), 6);
+
+        // Simulate budget-pressure fan-out degradation from 8 -> 4 while 6 Workers remain active.
+        gate.set_limit(4);
+        assert_eq!(gate.limit(), 4);
+        assert_eq!(gate.active_count(), 6);
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter_gate = gate.clone();
+        let waiter_cancel = cancel.child_scope();
+        let waiter = std::thread::spawn(move || {
+            let permit = waiter_gate
+                .acquire(&waiter_cancel)
+                .expect("waiter must acquire once active drains below 4");
+            let _ = acquired_tx.send(());
+            drop(permit);
+        });
+
+        // Drain 6 -> 5 -> 4: active == 4 == limit, so the waiter must still remain blocked.
+        held.pop();
+        held.pop();
+        assert_eq!(gate.active_count(), 4);
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "waiter acquired a permit while active count was still at the degraded limit 4"
+        );
+
+        // Drain 4 -> 3 < 4: waiter must now acquire promptly.
+        held.pop();
+        acquired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter did not unblock after active count drained below degraded limit 4");
+        waiter.join().expect("waiter thread must not panic");
+
+        drop(held);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn panic_while_holding_worker_dispatch_permit_releases_slot_and_zero_clamps_to_one() {
+        let gate = RunWorkerDispatchGate::new(0);
+        assert_eq!(gate.limit(), 1);
+        gate.set_limit(0);
+        assert_eq!(gate.limit(), 1);
+
+        let panic_gate = gate.clone();
+        let panicked = std::thread::spawn(move || {
+            let _permit = panic_gate
+                .acquire(&ProcessCancellation::new())
+                .expect("single permit must succeed");
+            panic!("simulated worker panic while holding dispatch permit");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert_eq!(gate.active_count(), 0);
+
+        let recovered = gate
+            .acquire(&ProcessCancellation::new())
+            .expect("slot must be released after worker panic");
+        assert_eq!(gate.active_count(), 1);
+        drop(recovered);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn budget_controller_fan_out_degradation_propagates_to_shared_worker_dispatch_gate() {
+        let mut controller = BudgetDegradationController::new(8);
+        let shared_gate = controller
+            .policy
+            .worker_dispatch_gate
+            .clone()
+            .expect("controller must attach shared worker dispatch gate");
+        assert_eq!(shared_gate.limit(), 8);
+
+        // Advance directly from FanOut rung (8 -> 4) via the shared controller gate path.
+        controller.rung = BudgetDegradationRung::FanOut;
+        let assignment = OrchestratorAssignment {
+            assignment_shape: None,
+            id: "coord-a".to_string(),
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: None,
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("src/a.rs")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: None,
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: None,
+            decision_refs: Vec::new(),
+        };
+        let plan = SupervisorPlan {
+            version: SUPERVISOR_SCHEMA_VERSION,
+            task: "worker dispatch gate degradation fixture".to_string(),
+            task_file: None,
+            max_depth: MIN_SUPERVISOR_DEPTH,
+            max_child_assignments: 1,
+            max_child_retries: 0,
+            max_gate_corrections: 0,
+            child_timeout_seconds: 10,
+            semantic_coordination: SemanticCoordinationMode::Off,
+            role_models: BTreeMap::new(),
+            model_pricing: BTreeMap::new(),
+            review_lenses: default_supervisor_review_lenses(),
+            review_lens_correlation: Default::default(),
+            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            assignments: vec![assignment],
+        };
+        let metadata = AssignmentMetadata::new();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            soft_tokens: Some(1),
+            hard_tokens: Some(4),
+            soft_cost_usd: None,
+            hard_cost_usd: None,
+        })
+        .expect("degradation ledger");
+        let report = ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::ChildOrchestrator,
+                tokens: 1,
+                cost_usd: None,
+            })
+            .expect("soft reservation")
+            .report()
+            .clone();
+        let catalog = RuntimeModelCatalog::LocalDeterministicFake;
+        let request = AssignmentBudgetPolicyRequest {
+            assignment: &plan.assignments[0],
+            requested_reasoning_effort: None,
+            report: &report,
+            plan: &plan,
+            requested_plan: &plan,
+            assignment_metadata: &metadata,
+            catalog: &catalog,
+            runtime: SupervisorRuntime::Fake,
+        };
+        controller
+            .advance(&request, None, BudgetDegradationTrigger::BudgetPressure)
+            .expect("fan-out degradation rung must succeed");
+
+        assert_eq!(controller.effective_fan_out, 4);
+        assert_eq!(shared_gate.limit(), 4);
+    }
+
+    #[test]
+    fn acquire_while_distinguishes_budget_stop_from_process_cancellation() {
+        let gate = RunWorkerDispatchGate::new(1);
+        let cancel = ProcessCancellation::new();
+        let held = gate.acquire(&cancel).expect("initial permit must succeed");
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_for_waiter = Arc::clone(&stopped);
+        let waiter_gate = gate.clone();
+        let waiter_cancel = cancel.child_scope();
+        let waiter = std::thread::spawn(move || {
+            waiter_gate.acquire_while(&waiter_cancel, || {
+                stopped_for_waiter.load(Ordering::Acquire)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        stopped.store(true, Ordering::Release);
+        assert_eq!(
+            waiter.join().expect("waiter must not panic").unwrap_err(),
+            RunWorkerDispatchAcquireError::Stopped
+        );
+
+        let cancel_waiter_gate = gate.clone();
+        let cancel_waiter_cancel = cancel.child_scope();
+        let cancel_waiter = std::thread::spawn(move || {
+            cancel_waiter_gate.acquire_while(&cancel_waiter_cancel, || false)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.cancel();
+        assert_eq!(
+            cancel_waiter
+                .join()
+                .expect("cancel waiter must not panic")
+                .unwrap_err(),
+            RunWorkerDispatchAcquireError::Cancelled
+        );
+
+        drop(held);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn acquire_while_preserves_immediate_capacity_on_pre_cancelled_token_and_cancels_when_saturated(
+    ) {
+        let gate = RunWorkerDispatchGate::new(1);
+        let cancel = ProcessCancellation::new();
+        cancel.cancel();
+
+        // (a) When capacity is available, stop_waiting() == true still returns Stopped
+        // without consuming a permit, whereas a pre-cancelled token still acquires immediately.
+        assert_eq!(
+            gate.acquire_while(&cancel, || true).unwrap_err(),
+            RunWorkerDispatchAcquireError::Stopped
+        );
+        assert_eq!(gate.active_count(), 0);
+
+        let held = gate
+            .acquire_while(&cancel, || false)
+            .expect("available capacity must acquire immediately even when pre-cancelled");
+        assert_eq!(gate.active_count(), 1);
+
+        // (b) When capacity is saturated, a pre-cancelled token returns Cancelled immediately.
+        assert_eq!(
+            gate.acquire_while(&cancel, || false).unwrap_err(),
+            RunWorkerDispatchAcquireError::Cancelled
+        );
+        assert_eq!(gate.active_count(), 1);
+
+        drop(held);
+        assert_eq!(gate.active_count(), 0);
     }
 }
 

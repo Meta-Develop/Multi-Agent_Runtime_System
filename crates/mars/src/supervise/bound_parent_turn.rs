@@ -186,8 +186,8 @@ impl<'inbox, 'parent> BoundParentTurnYield<'inbox, 'parent> {
             .get(context.index)
             .context("isolated parent is outside its validated schedule")?
             .depth;
-        if view.requests.len() > frozen.policy.tree.max_workers
-            || usize::from(depth) + 1 > frozen.policy.tree.max_depth
+        if view.requests.len() > frozen.policy.tree.effective_max_workers()
+            || usize::from(depth) + 1 > frozen.policy.tree.effective_max_depth()
         {
             bail!("isolated authored Worker tree exceeds its frozen policy bounds");
         }
@@ -253,7 +253,37 @@ impl<'inbox, 'parent> BoundParentTurnYield<'inbox, 'parent> {
                 let usage_start = driver.outcome.usage_samples.len();
                 #[cfg(test)]
                 mutate_candidate_at_handoff(true, &preflight.worktree.path)?;
+                let worker_cancellation = preflight.managed_process_cancellation().cancellation();
+                let worker_dispatch_permit = match policy.worker_dispatch_gate.as_ref() {
+                    Some(gate) => match gate.acquire_while(worker_cancellation, || {
+                        context.budget_ledger.dispatch_stopped()
+                    }) {
+                        Ok(permit) => Some(permit),
+                        Err(RunWorkerDispatchAcquireError::Stopped) => {
+                            // Fall through to `driver.execute_worker` so budget admission
+                            // records and returns its typed budget refusal without launching.
+                            None
+                        }
+                        Err(RunWorkerDispatchAcquireError::Cancelled) => {
+                            bail!(
+                                "serial nested Worker '{}' cancelled before acquiring run-wide dispatch permit",
+                                worker_id
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                if policy.worker_dispatch_gate.is_some()
+                    && worker_dispatch_permit.is_none()
+                    && !context.budget_ledger.dispatch_stopped()
+                {
+                    bail!(
+                        "serial nested Worker '{}' cannot launch without an active run-wide dispatch permit",
+                        worker_id
+                    );
+                }
                 let evidence = driver.execute_worker(&worker_id, policy)?;
+                drop(worker_dispatch_permit);
                 let handoff = (|| -> Result<()> {
                     #[cfg(test)]
                     mutate_candidate_at_handoff(false, &preflight.worktree.path)?;
@@ -473,6 +503,30 @@ pub(super) struct IsolatedWorkerDispatchAuthority {
 }
 
 impl IsolatedWorkerDispatchAuthority {
+    #[cfg(all(test, target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_for_test(
+        sequence: usize,
+        request_id: String,
+        worker: WorkerAssignment,
+        run_id: RunId,
+        parent_attempt: usize,
+        parent_claim: PathClaim,
+        source_digest: String,
+        claim: PathClaim,
+    ) -> Self {
+        Self {
+            sequence,
+            request_id,
+            worker,
+            run_id,
+            parent_attempt,
+            parent_claim,
+            source_digest,
+            claim,
+        }
+    }
+
     pub(super) fn identity(&self) -> (usize, &str, &str) {
         (self.sequence, &self.request_id, &self.worker.id)
     }

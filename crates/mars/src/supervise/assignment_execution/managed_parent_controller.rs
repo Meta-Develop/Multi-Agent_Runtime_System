@@ -33,7 +33,10 @@ pub(super) fn adopt_prepared_continuation_policy(
     budget_policy: &mut AssignmentBudgetPolicy,
     updated: Option<AssignmentBudgetPolicy>,
 ) {
-    if let Some(updated) = updated {
+    if let Some(mut updated) = updated {
+        if updated.worker_dispatch_gate.is_none() {
+            updated.worker_dispatch_gate = budget_policy.worker_dispatch_gate.clone();
+        }
         *budget_policy = updated;
     }
 }

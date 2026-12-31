@@ -1764,20 +1764,39 @@ assignments but leaves a non-empty child worktree diff, the retained runner
 still launches the parent read-only `REVIEW_AUDITOR` and requires it to cover
 the child orchestrator id and changed paths.
 The retained supervisor runner does not apply worker changes to the primary worktree
-automatically. Omitting `--max-concurrent-children` selects `auto`, whose
-network-bound entrypoint ceiling is a conservative four children rather than the
-host CPU count. Final admission takes the minimum of that entrypoint ceiling (or
-the explicit positive flag), the optional plan/CLI maximum, a configured provider
-in-flight quota, and host memory/file-descriptor/disk bounds. There is no live
-provider probing: `provider_inflight_limit` and `--provider-inflight-limit` are
-operator-supplied quota data. Host available/per-child inputs can likewise be
-specified in a plan's `concurrency` object or with the corresponding
-`--host-*-available-*` and `--host-*-per-child-*` flags. Missing host observations
-fall back conservatively to one child. Zero inputs are rejected before dispatch.
-Isolated nested Workers inherit the effective concurrency bound, including
-provider in-flight and host limits. At width one, they run in authored order
-through settlement. Observed budget exhaustion records typed admission refusals
-for queued Workers without another provider invocation.
+automatically. Omitting `--max-concurrent-children` selects `auto`, which
+derives entrypoint concurrency directly from measured host memory,
+file-descriptor, and disk capacity — bounded on Linux by the host's ordinary
+systemd containment execution slots (`available_parallelism`) so each run stays
+within its measured containment slot bound (containment slots remain shared
+with other concurrent runs by the same user) — rather than a hardcoded 4/8
+ceiling. Final admission always takes the minimum of the measured/configured
+host bound (including Linux containment slots when applicable) AND any explicit
+`--max-concurrent-children`, plan `concurrency.*`, `--provider-inflight-limit`
+(unbounded by default unless explicitly configured), and `--quota-config` bounds
+— an explicit `--max-concurrent-children` value never bypasses the host
+capacity bound. During execution, budget-pressure dynamic fan-out reduction
+narrows concurrency as remaining budget tightens, and the swarm-health circuit
+breaker halts new admissions on failure/retry spikes while draining active
+children. There is no live provider probing: `provider_inflight_limit`,
+`--provider-inflight-limit`, and `--quota-config` are operator-supplied quota
+inputs. Host available/per-child inputs can likewise be specified in a plan's
+`concurrency` object or with the corresponding `--host-*-available-*` and
+`--host-*-per-child-*` flags. Whenever any of host memory, file-descriptor, or
+disk capacity cannot be measured (and is not explicitly configured), admission
+fails closed to `host_fallback_children` (default one child), so hosts where
+RAM, FD, and disk cannot all be measured require explicit host capacity inputs
+or `--host-fallback-children` to exceed 1. Zero inputs are rejected before
+dispatch.
+A shared run-wide dispatch gate bounds ALL concurrent provider processes
+launched by the run — coordinators, continuations, direct and nested Workers,
+and auditors — within the run's resolved concurrency bound (including the
+measured Linux containment slot bound when applicable) and narrows dynamically
+under budget-pressure fan-out reduction; note that Linux containment slots
+remain shared with other concurrent runs by the same user. At width one,
+isolated nested Workers run in authored order through settlement. Observed
+budget exhaustion records typed admission refusals for queued provider turns
+without another provider invocation.
 `max_child_assignments` separately bounds plan fan-out; it is not the concurrency
 limit.
 

@@ -6107,6 +6107,10 @@
                             "minimum": 1,
                             "type": "integer"
                           },
+                          "max_workers_per_coordinator": {
+                            "minimum": 2,
+                            "type": "integer"
+                          },
                           "min_independent_groups": {
                             "minimum": 1,
                             "type": "integer"
@@ -6118,9 +6122,7 @@
                           "coordinated_horizon_min",
                           "coordinated_context_tokens_min",
                           "coordinated_scope_paths_min",
-                          "min_independent_groups",
-                          "max_workers",
-                          "max_depth"
+                          "min_independent_groups"
                         ],
                         "type": "object"
                       },
@@ -13576,6 +13578,10 @@
                                   "minimum": 1,
                                   "type": "integer"
                                 },
+                                "max_workers_per_coordinator": {
+                                  "minimum": 2,
+                                  "type": "integer"
+                                },
                                 "min_independent_groups": {
                                   "minimum": 1,
                                   "type": "integer"
@@ -13587,9 +13593,7 @@
                                 "coordinated_horizon_min",
                                 "coordinated_context_tokens_min",
                                 "coordinated_scope_paths_min",
-                                "min_independent_groups",
-                                "max_workers",
-                                "max_depth"
+                                "min_independent_groups"
                               ],
                               "type": "object"
                             },
@@ -19186,6 +19190,13 @@
                         "host": {
                           "additionalProperties": false,
                           "properties": {
+                            "containment_slot_bound": {
+                              "minimum": 1,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
                             "disk_available_mib": {
                               "minimum": 1,
                               "type": [
@@ -19198,7 +19209,8 @@
                                 "configured",
                                 "operator_quota_config",
                                 "conservative_default",
-                                "measured"
+                                "measured",
+                                "unbounded"
                               ],
                               "type": "string"
                             },
@@ -19229,7 +19241,8 @@
                                 "configured",
                                 "operator_quota_config",
                                 "conservative_default",
-                                "measured"
+                                "measured",
+                                "unbounded"
                               ],
                               "type": "string"
                             },
@@ -19256,7 +19269,8 @@
                                 "configured",
                                 "operator_quota_config",
                                 "conservative_default",
-                                "measured"
+                                "measured",
+                                "unbounded"
                               ],
                               "type": "string"
                             },
@@ -19365,14 +19379,18 @@
                         },
                         "provider_inflight_bound": {
                           "minimum": 1,
-                          "type": "integer"
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
                         },
                         "provider_inflight_source": {
                           "enum": [
                             "configured",
                             "operator_quota_config",
                             "conservative_default",
-                            "measured"
+                            "measured",
+                            "unbounded"
                           ],
                           "type": "string"
                         },
@@ -19395,7 +19413,8 @@
                             "configured",
                             "operator_quota_config",
                             "conservative_default",
-                            "measured"
+                            "measured",
+                            "unbounded"
                           ],
                           "type": "string"
                         },
@@ -25893,6 +25912,10 @@
                                         "minimum": 1,
                                         "type": "integer"
                                       },
+                                      "max_workers_per_coordinator": {
+                                        "minimum": 2,
+                                        "type": "integer"
+                                      },
                                       "min_independent_groups": {
                                         "minimum": 1,
                                         "type": "integer"
@@ -25904,9 +25927,7 @@
                                       "coordinated_horizon_min",
                                       "coordinated_context_tokens_min",
                                       "coordinated_scope_paths_min",
-                                      "min_independent_groups",
-                                      "max_workers",
-                                      "max_depth"
+                                      "min_independent_groups"
                                     ],
                                     "type": "object"
                                   },

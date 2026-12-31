@@ -959,8 +959,6 @@ fn run_follow_up_supervisor_loaded_plan(
     runtime_catalog: FollowUpRuntimeCatalog,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
-    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
-    validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
     let manager = WorktreeManager::new(&repo);
     let cleanliness = manager.acquire_repository_cleanliness()?;
@@ -975,10 +973,10 @@ fn run_follow_up_supervisor_loaded_plan(
             Ok(test_runtime_model_catalog(&loaded.plan, options.runtime)?)
         }
     };
-    run_supervisor_plan_with_runner_and_creation(
+    run_supervisor_plan_with_policy_runner_and_creation(
         *loaded,
         options,
-        max_concurrent_children,
+        concurrency_policy,
         SupervisorExecutionRuntime::Verified,
         SupervisorWorktreeCreation::Bound(&cleanliness),
         runtime_model_catalog,

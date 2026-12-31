@@ -813,7 +813,8 @@ pub use util::*;
 // mandatory read-only auditor turn. Keep the default large enough for that
 // complete evidence chain instead of timing out after only the worker finishes.
 const DEFAULT_CHILD_TIMEOUT_SECONDS: u64 = 1_200;
-const DEFAULT_MAX_CHILD_ASSIGNMENTS: usize = 4;
+const DEFAULT_MAX_CHILD_ASSIGNMENTS: usize =
+    crate::selection::routing_policy::DEFAULT_PROTOCOL_MAX_WORKERS;
 const DEFAULT_MAX_CHILD_RETRIES: u8 = 0;
 const MAX_CHILD_RETRIES_LIMIT: u8 = 2;
 const DEFAULT_MAX_GATE_CORRECTIONS: u8 = 0;
@@ -1334,7 +1335,6 @@ pub struct SupervisorAdmissionConfig {
     pub host_fallback_children: Option<usize>,
 }
 
-const DEFAULT_PROVIDER_INFLIGHT_LIMIT: usize = 4;
 const DEFAULT_HOST_MEMORY_PER_CHILD_MIB: usize = 1_024;
 const DEFAULT_HOST_FDS_PER_CHILD: usize = 128;
 const DEFAULT_HOST_DISK_PER_CHILD_MIB: usize = 512;
@@ -1347,6 +1347,7 @@ pub enum AdmissionInputSource {
     OperatorQuotaConfig,
     ConservativeDefault,
     Measured,
+    Unbounded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -1364,6 +1365,8 @@ pub struct SupervisorHostResourcePolicyInput {
     pub disk_available_source: AdmissionInputSource,
     pub disk_per_child_mib: usize,
     pub disk_bound: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_slot_bound: Option<usize>,
     pub fallback_children: usize,
     pub resolved_bound: usize,
 }
@@ -1375,7 +1378,7 @@ pub struct SupervisorAdmissionPolicyInput {
     pub plan: SupervisorAdmissionConfig,
     pub cli: SupervisorAdmissionConfig,
     pub effective: SupervisorAdmissionConfig,
-    pub provider_inflight_bound: usize,
+    pub provider_inflight_bound: Option<usize>,
     pub provider_inflight_source: AdmissionInputSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_inflight_bound: Option<usize>,
@@ -1470,6 +1473,7 @@ impl SupervisorAdmissionPolicyInput {
         Self::resolve_with_quota(repo, entrypoint_bound, plan, cli, None)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn resolve_with_quota(
         repo: &Path,
         entrypoint_bound: usize,
@@ -1477,13 +1481,20 @@ impl SupervisorAdmissionPolicyInput {
         cli: SupervisorAdmissionConfig,
         quota_context: Option<&LiveQuotaSelectionContext>,
     ) -> Result<Self> {
-        validate_max_concurrent_children(entrypoint_bound)?;
+        let policy = SupervisorConcurrencyPolicy::from_explicit_limit(entrypoint_bound)?;
+        Self::resolve_with_policy_and_quota(repo, policy, plan, cli, quota_context)
+    }
+
+    pub(crate) fn resolve_with_policy_and_quota(
+        repo: &Path,
+        entrypoint_policy: SupervisorConcurrencyPolicy,
+        plan: SupervisorAdmissionConfig,
+        cli: SupervisorAdmissionConfig,
+        quota_context: Option<&LiveQuotaSelectionContext>,
+    ) -> Result<Self> {
         let plan = plan.validate()?;
         let cli = cli.validate()?;
         let effective = plan.strictest(cli);
-        let provider_inflight_bound = effective
-            .provider_inflight_limit
-            .unwrap_or(DEFAULT_PROVIDER_INFLIGHT_LIMIT);
         let host = HostProcessCapacity::supervisor_resources(
             repo,
             HostResourceInputs {
@@ -1504,6 +1515,48 @@ impl SupervisorAdmissionPolicyInput {
                     .unwrap_or(DEFAULT_HOST_FALLBACK_CHILDREN),
             },
         );
+        Self::resolve_with_policy_host_and_quota(
+            entrypoint_policy,
+            plan,
+            cli,
+            effective,
+            host,
+            quota_context,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_with_policy_host_and_quota_for_test(
+        entrypoint_policy: SupervisorConcurrencyPolicy,
+        plan: SupervisorAdmissionConfig,
+        cli: SupervisorAdmissionConfig,
+        host: HostResourceCapacity,
+        quota_context: Option<&LiveQuotaSelectionContext>,
+    ) -> Result<Self> {
+        let plan = plan.validate()?;
+        let cli = cli.validate()?;
+        let effective = plan.strictest(cli);
+        Self::resolve_with_policy_host_and_quota(
+            entrypoint_policy,
+            plan,
+            cli,
+            effective,
+            host,
+            quota_context,
+        )
+    }
+
+    fn resolve_with_policy_host_and_quota(
+        entrypoint_policy: SupervisorConcurrencyPolicy,
+        plan: SupervisorAdmissionConfig,
+        cli: SupervisorAdmissionConfig,
+        effective: SupervisorAdmissionConfig,
+        host: HostResourceCapacity,
+        quota_context: Option<&LiveQuotaSelectionContext>,
+    ) -> Result<Self> {
+        let entrypoint_bound = entrypoint_policy.resolve(host);
+        validate_max_concurrent_children(entrypoint_bound)?;
+        let provider_inflight_bound = effective.provider_inflight_limit;
         let configured_bound = effective
             .max_concurrent_children
             .unwrap_or(entrypoint_bound);
@@ -1513,7 +1566,7 @@ impl SupervisorAdmissionPolicyInput {
             .flatten();
         let resolved_bound = entrypoint_bound
             .min(configured_bound)
-            .min(provider_inflight_bound)
+            .min(provider_inflight_bound.unwrap_or(usize::MAX))
             .min(quota_inflight_bound.unwrap_or(usize::MAX))
             .min(host.resolved_children)
             .max(1);
@@ -1523,10 +1576,10 @@ impl SupervisorAdmissionPolicyInput {
             cli,
             effective,
             provider_inflight_bound,
-            provider_inflight_source: if effective.provider_inflight_limit.is_some() {
+            provider_inflight_source: if provider_inflight_bound.is_some() {
                 AdmissionInputSource::Configured
             } else {
-                AdmissionInputSource::ConservativeDefault
+                AdmissionInputSource::Unbounded
             },
             quota_inflight_bound,
             quota_inflight_source: quota_context
@@ -1575,6 +1628,7 @@ impl SupervisorHostResourcePolicyInput {
             },
             disk_per_child_mib: capacity.disk_per_child_mib,
             disk_bound: capacity.disk_bound,
+            containment_slot_bound: capacity.containment_slot_bound,
             fallback_children: capacity.fallback_children,
             resolved_bound: capacity.resolved_children,
         }

@@ -1003,20 +1003,22 @@ fn task_estimation_policy() -> Value {
 
 fn routing_policy_receipt() -> Value {
     let role = role_routing_preference();
+    let mut tree = strict_object!(
+        "coordinated_complexity_min" => basis_points(),
+        "coordinated_risk_min" => basis_points(),
+        "coordinated_horizon_min" => basis_points(),
+        "coordinated_context_tokens_min" => nonnegative_integer(),
+        "coordinated_scope_paths_min" => nonnegative_integer(),
+        "min_independent_groups" => positive_integer(),
+    );
+    tree["properties"]["max_workers"] = positive_integer();
+    tree["properties"]["max_depth"] = positive_integer();
+    tree["properties"]["max_workers_per_coordinator"] = json!({"type":"integer","minimum":2});
     let mut policy = strict_object!(
                 "schema_version" => json!({"type":"integer","const":1}),
                 "policy_id" => nonempty_string(),
                 "unknown_access_policy" => enum_schema(&["reject", "unknown_access_for_productive_attempt"]),
-                "tree" => strict_object!(
-                    "coordinated_complexity_min" => basis_points(),
-                    "coordinated_risk_min" => basis_points(),
-                    "coordinated_horizon_min" => basis_points(),
-                    "coordinated_context_tokens_min" => nonnegative_integer(),
-                    "coordinated_scope_paths_min" => nonnegative_integer(),
-                    "min_independent_groups" => positive_integer(),
-                    "max_workers" => positive_integer(),
-                    "max_depth" => positive_integer(),
-                ),
+                "tree" => tree,
                 "default_role" => role.clone(),
                 "role_preferences" => json!({"type":"object","additionalProperties":role}),
                 "objective" => strict_object!(
@@ -1164,6 +1166,8 @@ mod tests {
                         &["requested_effort", "cost_per_task_microunits"][..]
                     } else if path == policy_path {
                         &["task_estimation"][..]
+                    } else if path == format!("{policy_path}/properties/tree") {
+                        &["max_workers", "max_depth", "max_workers_per_coordinator"][..]
                     } else if path == format!("{policy_path}/properties/default_role")
                         || path == format!("{role_map_path}/additionalProperties")
                     {

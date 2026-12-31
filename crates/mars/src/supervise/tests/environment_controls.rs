@@ -793,96 +793,411 @@ fn concurrency_policy_parses_auto_and_positive_limits_with_auto_default() {
 }
 
 #[test]
-fn concurrency_policy_auto_is_independent_of_cpu_parallelism() {
-    let capacity = HostProcessCapacity::from_parallelism(
-        NonZeroUsize::new(13).expect("test capacity is non-zero"),
+fn concurrency_policy_auto_scales_from_host_resources_independently_of_cpu_parallelism() {
+    let generous_capacity = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: Some(32_768),
+            memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+            fd_available: Some(4_096),
+            fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+            disk_available_mib: Some(65_536),
+            disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+            fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+        },
+        None,
+        None,
+        None,
+        Some(64),
     );
     assert_eq!(
-        SupervisorConcurrencyPolicy::Auto.resolve(capacity),
-        8,
-        "network-bound auto admission must not silently equal CPU parallelism"
+        SupervisorConcurrencyPolicy::Auto.resolve(generous_capacity),
+        32,
+        "auto admission must derive concurrency from measured host resources rather than an arbitrary 4/8 constant"
     );
     assert_eq!(
         SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::new(1).expect("serial limit is non-zero"))
-            .resolve(capacity),
+            .resolve(generous_capacity),
         1,
         "explicit one must remain the exact serial opt-out"
     );
-}
 
-#[test]
-fn concurrency_policy_auto_uses_conservative_network_default() {
+    let unmeasurable_capacity = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: None,
+            memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+            fd_available: None,
+            fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+            disk_available_mib: None,
+            disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+            fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+        },
+        None,
+        None,
+        None,
+        None,
+    );
     assert_eq!(
-        SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::measured()),
-        DEFAULT_AUTO_CONCURRENCY_CEILING,
-        "supervise admission must remain independent of containment CPU slots"
+        SupervisorConcurrencyPolicy::Auto.resolve(unmeasurable_capacity),
+        1,
+        "unmeasurable host resources must fail closed to fallback_children = 1"
     );
 }
 
 #[test]
-fn concurrency_policy_auto_respects_host_ram_fd_disk_and_provider_guardrails() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let entrypoint = SupervisorConcurrencyPolicy::Auto.resolve(HostProcessCapacity::measured());
-    assert_eq!(entrypoint, DEFAULT_AUTO_CONCURRENCY_CEILING);
+fn concurrency_policy_auto_scales_past_legacy_caps_and_respects_explicit_and_host_guardrails() {
+    // Use injected host capacities (including 64 ordinary containment slots) so this test
+    // remains deterministic on both macOS and Linux CI (where `HostProcessCapacity::measured()`
+    // pins test containment parallelism to 3).
 
-    // 1. Without an elevated provider_inflight_limit, admission stays bounded
-    //    by the conservative provider default (4), never forcing 8.
-    let generous_host = SupervisorAdmissionConfig {
+    // 1. With Auto concurrency, unconfigured provider_inflight_limit, and generous
+    //    host RAM/FD/disk (32 GiB RAM -> 32 children) on a 64-slot host, resolved_bound
+    //    scales past the removed 4/8 caps to the measured host bound (32), with unbounded
+    //    provider admission.
+    let generous_config = SupervisorAdmissionConfig {
         host_memory_available_mib: Some(32_768),
         host_fd_available: Some(4_096),
         host_disk_available_mib: Some(65_536),
         ..SupervisorAdmissionConfig::default()
     };
-    let default_provider = SupervisorAdmissionPolicyInput::resolve_with_quota(
-        temp.path(),
-        entrypoint,
-        generous_host,
-        SupervisorAdmissionConfig::default(),
+    let generous_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: generous_config.host_memory_available_mib,
+            memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+            fd_available: generous_config.host_fd_available,
+            fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+            disk_available_mib: generous_config.host_disk_available_mib,
+            disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+            fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+        },
         None,
-    )
-    .expect("resolve with conservative provider default");
+        None,
+        None,
+        Some(64),
+    );
+    let auto_generous =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            generous_config,
+            SupervisorAdmissionConfig::default(),
+            generous_host,
+            None,
+        )
+        .expect("resolve auto with generous host and unbounded provider");
+    assert_eq!(auto_generous.entrypoint_bound, 32);
+    assert_eq!(auto_generous.host.containment_slot_bound, Some(64));
+    assert_eq!(auto_generous.provider_inflight_bound, None);
     assert_eq!(
-        default_provider.resolved_bound, DEFAULT_PROVIDER_INFLIGHT_LIMIT,
-        "auto ceiling must not override the conservative provider default"
+        auto_generous.provider_inflight_source,
+        AdmissionInputSource::Unbounded
+    );
+    assert_eq!(
+        auto_generous.resolved_bound, 32,
+        "auto concurrency with unbounded provider must scale to measured host capacity"
     );
 
-    // 2. With elevated provider_inflight_limit but tight RAM, host RAM guardrail
-    //    clamps effective concurrency downward below 8.
-    let ram_constrained = SupervisorAdmissionPolicyInput::resolve_with_quota(
-        temp.path(),
-        entrypoint,
-        SupervisorAdmissionConfig {
-            provider_inflight_limit: Some(16),
-            host_memory_available_mib: Some(2 * DEFAULT_HOST_MEMORY_PER_CHILD_MIB),
-            host_fd_available: Some(4_096),
-            host_disk_available_mib: Some(65_536),
-            ..SupervisorAdmissionConfig::default()
+    // 2. With tight host RAM (2 GiB), resolved_bound clamps down to 2.
+    let ram_constrained_config = SupervisorAdmissionConfig {
+        host_memory_available_mib: Some(2 * DEFAULT_HOST_MEMORY_PER_CHILD_MIB),
+        host_fd_available: Some(4_096),
+        host_disk_available_mib: Some(65_536),
+        ..SupervisorAdmissionConfig::default()
+    };
+    let ram_constrained_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: ram_constrained_config.host_memory_available_mib,
+            memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+            fd_available: ram_constrained_config.host_fd_available,
+            fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+            disk_available_mib: ram_constrained_config.host_disk_available_mib,
+            disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+            fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
         },
-        SupervisorAdmissionConfig::default(),
         None,
-    )
-    .expect("resolve with constrained host RAM");
+        None,
+        None,
+        Some(64),
+    );
+    let ram_constrained =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            ram_constrained_config,
+            SupervisorAdmissionConfig::default(),
+            ram_constrained_host,
+            None,
+        )
+        .expect("resolve with constrained host RAM");
+    assert_eq!(ram_constrained.entrypoint_bound, 2);
+    assert_eq!(ram_constrained.provider_inflight_bound, None);
+    assert_eq!(
+        ram_constrained.provider_inflight_source,
+        AdmissionInputSource::Unbounded
+    );
     assert_eq!(
         ram_constrained.resolved_bound, 2,
-        "auto ceiling must respect constrained host RAM rather than acting as a floor of 8"
+        "auto concurrency must still clamp down to tight host RAM"
     );
 
-    // 3. When both provider limit and host RAM/FD/disk exceed the ceiling,
-    //    effective concurrency caps cleanly at DEFAULT_AUTO_CONCURRENCY_CEILING (8).
-    let elevated = SupervisorAdmissionPolicyInput::resolve_with_quota(
-        temp.path(),
-        entrypoint,
-        SupervisorAdmissionConfig {
-            provider_inflight_limit: Some(16),
-            ..generous_host
-        },
+    // 3. Explicit --provider-inflight-limit 6 strictly clamps resolved_bound to 6.
+    let provider_capped =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            generous_config,
+            SupervisorAdmissionConfig {
+                provider_inflight_limit: Some(6),
+                ..SupervisorAdmissionConfig::default()
+            },
+            generous_host,
+            None,
+        )
+        .expect("resolve with explicit provider_inflight_limit");
+    assert_eq!(provider_capped.entrypoint_bound, 32);
+    assert_eq!(provider_capped.provider_inflight_bound, Some(6));
+    assert_eq!(
+        provider_capped.provider_inflight_source,
+        AdmissionInputSource::Configured
+    );
+    assert_eq!(
+        provider_capped.resolved_bound, 6,
+        "explicit --provider-inflight-limit must strictly clamp resolved_bound"
+    );
+
+    // 4. Explicit --max-concurrent-children 1 strictly enforces exact serial opt-out.
+    let serial = SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+        SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::new(1).expect("serial limit is non-zero")),
+        generous_config,
         SupervisorAdmissionConfig::default(),
+        generous_host,
         None,
     )
-    .expect("resolve with elevated provider and generous host");
+    .expect("resolve with explicit serial limit");
+    assert_eq!(serial.entrypoint_bound, 1);
+    assert_eq!(serial.provider_inflight_bound, None);
     assert_eq!(
-        elevated.resolved_bound, DEFAULT_AUTO_CONCURRENCY_CEILING,
-        "auto ceiling must cap effective concurrency at DEFAULT_AUTO_CONCURRENCY_CEILING"
+        serial.provider_inflight_source,
+        AdmissionInputSource::Unbounded
+    );
+    assert_eq!(
+        serial.resolved_bound, 1,
+        "explicit --max-concurrent-children 1 must strictly enforce serial execution"
+    );
+
+    // 5. Unmeasurable host resources fail closed to fallback_children = 1.
+    let unmeasurable_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        HostResourceInputs {
+            memory_available_mib: None,
+            memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+            fd_available: None,
+            fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+            disk_available_mib: None,
+            disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+            fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+        },
+        None,
+        None,
+        None,
+        None,
+    );
+    let fail_closed = SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+        SupervisorConcurrencyPolicy::Auto,
+        SupervisorAdmissionConfig::default(),
+        SupervisorAdmissionConfig::default(),
+        unmeasurable_host,
+        None,
+    )
+    .expect("resolve with unmeasurable host resources");
+    assert_eq!(fail_closed.entrypoint_bound, 1);
+    assert_eq!(fail_closed.host.fallback_children, 1);
+    assert_eq!(fail_closed.host.resolved_bound, 1);
+    assert_eq!(
+        fail_closed.resolved_bound, 1,
+        "unmeasurable host resources must fail closed to fallback_children = 1"
+    );
+}
+
+#[test]
+fn concurrency_policy_auto_clamps_to_linux_containment_slots_and_scales_on_large_hosts() {
+    let base_inputs = HostResourceInputs {
+        memory_available_mib: None,
+        memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+        fd_available: None,
+        fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+        disk_available_mib: None,
+        disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+        fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+    };
+
+    // 8-CPU / 32 GiB Linux host: RAM (32), FD (512), and disk (128) all allow 32+,
+    // but Linux containment provides only 8 ordinary systemd slots. Admission must
+    // clamp cleanly to 8 so children never saturate containment slot acquisition.
+    let eight_cpu_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        Some(32_768),
+        Some(65_536),
+        Some(65_536),
+        Some(8),
+    );
+    let eight_cpu_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            eight_cpu_host,
+            None,
+        )
+        .expect("resolve admission on 8-CPU / 32 GiB Linux host");
+    assert_eq!(eight_cpu_admission.host.memory_bound, Some(32));
+    assert_eq!(eight_cpu_admission.host.fd_bound, Some(512));
+    assert_eq!(eight_cpu_admission.host.disk_bound, Some(128));
+    assert_eq!(eight_cpu_admission.host.containment_slot_bound, Some(8));
+    assert_eq!(eight_cpu_admission.host.resolved_bound, 8);
+    assert_eq!(eight_cpu_admission.entrypoint_bound, 8);
+    assert_eq!(
+        eight_cpu_admission.resolved_bound, 8,
+        "Linux admission must clamp to ordinary containment slots instead of saturating them"
+    );
+
+    // 64-CPU / 32 GiB Linux host: containment allows 64 slots, so admission scales
+    // freely past 4 and 8 to the 32 GiB RAM bound (32).
+    let sixty_four_cpu_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        Some(32_768),
+        Some(65_536),
+        Some(65_536),
+        Some(64),
+    );
+    let sixty_four_cpu_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            sixty_four_cpu_host,
+            None,
+        )
+        .expect("resolve admission on 64-CPU / 32 GiB Linux host");
+    assert_eq!(
+        sixty_four_cpu_admission.host.containment_slot_bound,
+        Some(64)
+    );
+    assert_eq!(sixty_four_cpu_admission.host.resolved_bound, 32);
+    assert_eq!(sixty_four_cpu_admission.entrypoint_bound, 32);
+    assert_eq!(
+        sixty_four_cpu_admission.resolved_bound, 32,
+        "large Linux host must scale freely past 4 and 8 to the RAM bound"
+    );
+}
+
+#[test]
+fn concurrency_policy_auto_fails_closed_on_partial_host_measurements_and_scales_when_complete() {
+    let base_inputs = HostResourceInputs {
+        memory_available_mib: None,
+        memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+        fd_available: None,
+        fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+        disk_available_mib: None,
+        disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+        fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+    };
+
+    // Disk-only measured (e.g., macOS statvfs without /proc/meminfo or /proc/self/fd)
+    // must fail closed to fallback_children = 1, never admitting 1953 children.
+    let disk_only_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        None,
+        None,
+        Some(1_000_000),
+        None,
+    );
+    assert_eq!(disk_only_host.disk_bound, Some(1_953));
+    assert_eq!(SupervisorConcurrencyPolicy::Auto.resolve(disk_only_host), 1);
+    let disk_only_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            disk_only_host,
+            None,
+        )
+        .expect("resolve with disk-only host measurement");
+    assert_eq!(disk_only_admission.entrypoint_bound, 1);
+    assert_eq!(disk_only_admission.host.disk_bound, Some(1_953));
+    assert_eq!(disk_only_admission.host.resolved_bound, 1);
+    assert_eq!(
+        disk_only_admission.resolved_bound, 1,
+        "disk-only measurement must fail closed to fallback_children = 1"
+    );
+
+    // Memory-only, FD-only, and two-of-three partial measurements must all fail closed to 1.
+    for (label, measured_memory, measured_fds, measured_disk) in [
+        ("memory-only", Some(32_768), None, None),
+        ("fd-only", None, Some(4_096), None),
+        ("memory+fd without disk", Some(32_768), Some(4_096), None),
+        (
+            "memory+disk without fd",
+            Some(32_768),
+            None,
+            Some(1_000_000),
+        ),
+        ("fd+disk without memory", None, Some(4_096), Some(1_000_000)),
+    ] {
+        let partial_host = HostProcessCapacity::supervisor_resources_from_measurements(
+            base_inputs,
+            measured_memory,
+            measured_fds,
+            measured_disk,
+            Some(8),
+        );
+        assert_eq!(
+            SupervisorConcurrencyPolicy::Auto.resolve(partial_host),
+            1,
+            "{label} must fail closed to fallback_children = 1"
+        );
+        let admission =
+            SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+                SupervisorConcurrencyPolicy::Auto,
+                SupervisorAdmissionConfig::default(),
+                SupervisorAdmissionConfig::default(),
+                partial_host,
+                None,
+            )
+            .expect("resolve with partial host measurement");
+        assert_eq!(
+            admission.resolved_bound, 1,
+            "{label} admission must fail closed to fallback_children = 1"
+        );
+    }
+
+    // When all three dimensions are measured, Auto scales freely past 4 and 8 to
+    // min(memory_bound, fd_bound, disk_bound) (and containment slots when present).
+    let complete_host = HostProcessCapacity::supervisor_resources_from_measurements(
+        base_inputs,
+        Some(32_768),
+        Some(2_048),
+        Some(1_000_000),
+        Some(64),
+    );
+    assert_eq!(complete_host.memory_bound, Some(32));
+    assert_eq!(complete_host.fd_bound, Some(16));
+    assert_eq!(complete_host.disk_bound, Some(1_953));
+    assert_eq!(complete_host.containment_slot_bound, Some(64));
+    let complete_admission =
+        SupervisorAdmissionPolicyInput::resolve_with_policy_host_and_quota_for_test(
+            SupervisorConcurrencyPolicy::Auto,
+            SupervisorAdmissionConfig::default(),
+            SupervisorAdmissionConfig::default(),
+            complete_host,
+            None,
+        )
+        .expect("resolve with complete host measurements");
+    assert_eq!(complete_admission.entrypoint_bound, 16);
+    assert_eq!(complete_admission.host.resolved_bound, 16);
+    assert_eq!(complete_admission.provider_inflight_bound, None);
+    assert_eq!(
+        complete_admission.provider_inflight_source,
+        AdmissionInputSource::Unbounded
+    );
+    assert_eq!(
+        complete_admission.resolved_bound, 16,
+        "complete host measurements must scale freely past 4 and 8 to min(memory, fd, disk)"
     );
 }
 
