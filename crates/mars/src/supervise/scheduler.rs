@@ -1227,6 +1227,12 @@ impl RunWorkerDispatchGate {
         self.acquire_while(cancellation, || false)
     }
 
+    /// Acquires a dispatch permit, waiting until capacity is available.
+    ///
+    /// Immediate acquisition under available capacity preserves finalizing
+    /// completed work (e.g., parent review auditing an already-completed child
+    /// turn) while process launch retains its independent cancellation gate,
+    /// whereas waiting when saturated is interrupted by cancellation.
     pub(super) fn acquire_while(
         &self,
         cancellation: &ProcessCancellation,
@@ -1236,6 +1242,13 @@ impl RunWorkerDispatchGate {
         let mut state = mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active < state.limit {
+            if stop_waiting() {
+                return Err(RunWorkerDispatchAcquireError::Stopped);
+            }
+            state.active = state.active.saturating_add(1);
+            return Ok(RunWorkerDispatchPermit { gate: self.clone() });
+        }
         loop {
             if cancellation.is_cancelled() {
                 return Err(RunWorkerDispatchAcquireError::Cancelled);
@@ -34080,6 +34093,37 @@ mod run_worker_dispatch_gate_tests {
                 .unwrap_err(),
             RunWorkerDispatchAcquireError::Cancelled
         );
+
+        drop(held);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn acquire_while_preserves_immediate_capacity_on_pre_cancelled_token_and_cancels_when_saturated(
+    ) {
+        let gate = RunWorkerDispatchGate::new(1);
+        let cancel = ProcessCancellation::new();
+        cancel.cancel();
+
+        // (a) When capacity is available, stop_waiting() == true still returns Stopped
+        // without consuming a permit, whereas a pre-cancelled token still acquires immediately.
+        assert_eq!(
+            gate.acquire_while(&cancel, || true).unwrap_err(),
+            RunWorkerDispatchAcquireError::Stopped
+        );
+        assert_eq!(gate.active_count(), 0);
+
+        let held = gate
+            .acquire_while(&cancel, || false)
+            .expect("available capacity must acquire immediately even when pre-cancelled");
+        assert_eq!(gate.active_count(), 1);
+
+        // (b) When capacity is saturated, a pre-cancelled token returns Cancelled immediately.
+        assert_eq!(
+            gate.acquire_while(&cancel, || false).unwrap_err(),
+            RunWorkerDispatchAcquireError::Cancelled
+        );
+        assert_eq!(gate.active_count(), 1);
 
         drop(held);
         assert_eq!(gate.active_count(), 0);

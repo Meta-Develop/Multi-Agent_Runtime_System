@@ -1162,6 +1162,8 @@ mod tests {
                         &["requested_effort", "cost_per_task_microunits"][..]
                     } else if path == policy_path {
                         &["task_estimation"][..]
+                    } else if path == format!("{policy_path}/properties/tree") {
+                        &["max_workers", "max_depth", "max_workers_per_coordinator"][..]
                     } else if path == format!("{policy_path}/properties/default_role")
                         || path == format!("{role_map_path}/additionalProperties")
                     {
