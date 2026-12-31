@@ -1,20 +1,17 @@
 /// <reference types="vite/client" />
+import { ChevronRight } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useInRouterContext } from 'react-router-dom'
 import AccountAuthorityNotice, {
   CREDENTIAL_STORE_STATUS_LABEL,
 } from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
-import NotImplemented from '@/components/NotImplemented'
 import {
   Alert,
   Badge,
   Button,
   Card,
   CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
   ThemeToggle,
 } from '@/components/ui'
 import {
@@ -243,7 +240,7 @@ export default function Settings() {
     <>
       <PageHeader
         title="Settings"
-        description="Credential storage backend, backup retention, relay binding, and diagnostics."
+        description="Appearance, local credential store status, MARS CLI, and third-party notices."
       />
       <div className="grid max-w-[880px] gap-4">
         <Card role="region" aria-labelledby="appearance-heading">
@@ -263,41 +260,27 @@ export default function Settings() {
           </CardContent>
         </Card>
 
-        <div className="grid gap-4">
-          <LocalCredentialStoreSection />
-          <Card role="region" aria-labelledby="storage-heading">
-            <CardHeader>
-              <CardTitle id="storage-heading">
-                Storage &amp; diagnostics
-              </CardTitle>
-              <CardDescription>
-                Credential storage backend and backup behavior.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <NotImplemented requirement="FR-3">
-                Storage backend selection appears once the keychain and
-                encrypted-file stores are implemented.
-              </NotImplemented>
-            </CardContent>
-          </Card>
-        </div>
+        <LocalCredentialStoreSection />
 
         <MarsCliSection />
 
-        <Card role="region" aria-labelledby="third-party-notices-heading">
-          <CardHeader>
-            <CardTitle id="third-party-notices-heading">
-              Third-party notices
-            </CardTitle>
-            <CardDescription>
-              Open-source licenses bundled with this application.
-            </CardDescription>
-          </CardHeader>
+        <Card role="region" aria-label="Third-party licenses and notices">
           <CardContent>
-            <pre className="max-h-96 overflow-auto rounded-inner bg-surface-well p-3 font-mono ring-1 ring-border-subtle ring-inset text-xs leading-5 break-words whitespace-pre-wrap text-ink-muted">
-              {thirdPartyNotice}
-            </pre>
+            <details className="group">
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[13px] font-semibold text-ink select-none">
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-3.5 text-ink-muted transition-transform group-open:rotate-90"
+                />
+                Third-party licenses &amp; notices
+              </summary>
+              <p className="mt-2 text-xs leading-5 text-ink-muted">
+                Open-source licenses bundled with this application.
+              </p>
+              <pre className="mt-2 max-h-96 overflow-auto rounded-inner bg-surface-well p-3 font-mono ring-1 ring-border-subtle ring-inset text-xs leading-5 break-words whitespace-pre-wrap text-ink-muted">
+                {thirdPartyNotice}
+              </pre>
+            </details>
           </CardContent>
         </Card>
       </div>

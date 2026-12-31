@@ -36,7 +36,6 @@
   --color-provider-claude-code: oklch(0.58 0.17 45);
   --color-provider-codex-cli: oklch(0.52 0.13 165);
   --color-provider-grok-cli: oklch(0.3 0 0);
-  --color-provider-cursor: oklch(0.5 0.19 305);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.03);
   --shadow-card: 0 1px 2px oklch(0 0 0 / 0.04), 0 0 0 1px oklch(0 0 0 / 0.055);
   --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.04), 0 0 0 0.5px oklch(0 0 0 / 0.02);
@@ -84,7 +83,6 @@
     --color-provider-claude-code: oklch(0.78 0.13 48);
     --color-provider-codex-cli: oklch(0.78 0.12 165);
     --color-provider-grok-cli: oklch(0.85 0 0);
-    --color-provider-cursor: oklch(0.79 0.12 300);
     --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
     --shadow-card: 0 1px 2px oklch(0 0 0 / 0.3), 0 0 0 1px oklch(1 0 0 / 0.08);
     --shadow-sm:
@@ -123,7 +121,6 @@
   --color-provider-claude-code: oklch(0.78 0.13 48);
   --color-provider-codex-cli: oklch(0.78 0.12 165);
   --color-provider-grok-cli: oklch(0.85 0 0);
-  --color-provider-cursor: oklch(0.79 0.12 300);
   --shadow-xs: 0 1px 1px 0 oklch(0 0 0 / 0.3);
   --shadow-card: 0 1px 2px oklch(0 0 0 / 0.3), 0 0 0 1px oklch(1 0 0 / 0.08);
   --shadow-sm: 0 1px 2px 0 oklch(0 0 0 / 0.35), 0 0 0 0.5px oklch(1 0 0 / 0.03);
@@ -317,10 +314,6 @@ meter::-moz-meter-bar {
 
   [data-provider='grok-cli'] {
     --provider-color: var(--color-provider-grok-cli);
-  }
-
-  [data-provider='cursor'] {
-    --provider-color: var(--color-provider-cursor);
   }
 
   .app-canvas {

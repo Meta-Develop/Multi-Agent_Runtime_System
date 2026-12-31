@@ -614,12 +614,6 @@ function AccountUsageRow({
             </button>
           )}
         </div>
-        {mode === 'auto' && account.rank > 1 && badge !== 'Throttled' && (
-          <p className="mt-1 text-xs text-ink-muted">
-            Used when higher-ranked accounts are exhausted, throttled or rate
-            limited.
-          </p>
-        )}
       </div>
       <div className="min-w-0 text-sm">
         {governing === null || totalSnapshots === 0 ? (
@@ -828,9 +822,6 @@ export default function ProviderUsagePanel({
                 ? ` · auto-selected: ${autoSelected.label || autoSelected.accountId}`
                 : ''}
             </p>
-            {onRefresh && (
-              <p className="mt-0.5 text-xs text-ink-muted">Live monitoring</p>
-            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1088,16 +1079,21 @@ export function MultiAccountUsage({
               'Every registered account is ranked by verified usage and reset timing. Auto is the default; pin one account to opt out.'}
           </p>
         </div>
-        <button
-          type="button"
-          className="btn"
-          disabled={busy}
-          onClick={() => {
-            refreshUsage(providerId)
-          }}
-        >
-          Refresh usage
-        </button>
+        <div className="flex items-center gap-3">
+          {visible.length > 0 && (
+            <span className="text-xs text-ink-muted">Live monitoring</span>
+          )}
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => {
+              refreshUsage(providerId)
+            }}
+          >
+            Refresh usage
+          </button>
+        </div>
       </div>
       {error !== null && (
         <p className="notice notice-danger" role="alert">

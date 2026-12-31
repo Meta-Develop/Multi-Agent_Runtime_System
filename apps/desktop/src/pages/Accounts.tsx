@@ -29,7 +29,6 @@ import AccountActions, {
 } from '@/components/AccountActions'
 import AddAccountForm from '@/components/AddAccountForm'
 import InitialMark from '@/components/InitialMark'
-import LaunchOperations from '@/components/LaunchOperations'
 import NotImplemented from '@/components/NotImplemented'
 import PageHeader from '@/components/PageHeader'
 import { MultiAccountUsage } from '@/components/ProviderUsagePanel'
@@ -261,11 +260,24 @@ export default function Accounts() {
         ) ??
         addableProviders[0] ??
         null)
-  const cannotSelectOrSwitch = visibleProviders.filter(
+  const cannotSwitch = visibleProviders.filter(
     (provider) =>
       !hasCapability(provider, 'switch-account') &&
       !hasCapability(provider, 'launch-tool'),
   )
+  const fullCardProviders =
+    selected !== undefined
+      ? visibleProviders
+      : visibleProviders.filter(
+          (provider) =>
+            !isCompactAvailableProvider(listingFor(listings, provider.id)),
+        )
+  const availableProviders =
+    selected !== undefined
+      ? []
+      : visibleProviders.filter((provider) =>
+          isCompactAvailableProvider(listingFor(listings, provider.id)),
+        )
 
   const activeOAuthForModal =
     modal !== null &&
@@ -475,7 +487,6 @@ export default function Accounts() {
           </div>
         }
       />
-      <LaunchOperations />
       {modal !== null && activeModalProvider !== null && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
@@ -709,7 +720,7 @@ export default function Accounts() {
                   No providers were returned.
                 </p>
               )}
-              {visibleProviders.map((provider) => (
+              {fullCardProviders.map((provider) => (
                 <ProviderAccounts
                   key={`${provider.id}:${listingEpoch}`}
                   provider={provider}
@@ -737,13 +748,20 @@ export default function Accounts() {
                   onConfirmPending={handleConfirmPending}
                 />
               ))}
-              {cannotSelectOrSwitch.length > 0 && (
+              {availableProviders.length > 0 && (
+                <AvailableProvidersCard
+                  providers={availableProviders}
+                  busy={busy}
+                  onOpenAdd={openAddPanel}
+                />
+              )}
+              {cannotSwitch.length > 0 && (
                 <NotImplemented requirement="FR-1">
-                  {cannotSelectOrSwitch
+                  {cannotSwitch
                     .map((provider) => provider.displayName)
                     .join(', ')}{' '}
-                  cannot switch accounts or select an account for app launch
-                  yet. This page only lists what those adapters can see.
+                  cannot switch accounts yet. This page only lists what those
+                  adapters can see.
                 </NotImplemented>
               )}
             </div>
@@ -1540,27 +1558,21 @@ function AccountTable({
                         confirmDanger={pendingKind === 'delete'}
                         label={
                           pendingKind === 'switch'
-                            ? canLaunch
-                              ? `Confirm selection of ${accountDisplayName(account)} for app launch`
-                              : `Confirm switch to ${accountDisplayName(account)}`
+                            ? `Confirm switch to ${accountDisplayName(account)}`
                             : retainsVendorHome(provider, account)
                               ? `Confirm forgetting ${accountDisplayName(account)}`
                               : `Confirm deletion of ${accountDisplayName(account)}`
                         }
                         confirmLabel={
                           pendingKind === 'switch'
-                            ? canLaunch
-                              ? `Confirm selection of ${accountDisplayName(account)} for app launch`
-                              : `Confirm switch to ${accountDisplayName(account)}`
+                            ? `Confirm switch to ${accountDisplayName(account)}`
                             : retainsVendorHome(provider, account)
                               ? `Confirm forgetting ${accountDisplayName(account)}`
                               : `Confirm deletion of ${accountDisplayName(account)}`
                         }
                         cancelLabel={
                           pendingKind === 'switch'
-                            ? canLaunch
-                              ? 'Cancel launch selection'
-                              : 'Cancel switch'
+                            ? 'Cancel switch'
                             : retainsVendorHome(provider, account)
                               ? 'Cancel forgetting'
                               : 'Cancel deletion'
@@ -1570,23 +1582,12 @@ function AccountTable({
                         onConfirm={onConfirmPending}
                       >
                         {pendingKind === 'switch' ? (
-                          canLaunch ? (
-                            <>
-                              Select {accountDisplayName(account)} for{' '}
-                              {provider.displayName} app launches? This changes
-                              manager metadata only, affects only a process
-                              launched by this application, and does not rewrite
-                              the tool&apos;s configuration or change
-                              already-running sessions.
-                            </>
-                          ) : (
-                            <>
-                              Switch {provider.displayName} to{' '}
-                              {accountDisplayName(account)}? This rewrites the
-                              live tool config, behind a restorable backup.{' '}
-                              {provider.displayName} must not be running.
-                            </>
-                          )
+                          <>
+                            Switch {provider.displayName} to{' '}
+                            {accountDisplayName(account)}? This rewrites the
+                            live tool config, behind a restorable backup.{' '}
+                            {provider.displayName} must not be running.
+                          </>
                         ) : (
                           deleteConfirmation(provider, account)
                         )}
@@ -1600,6 +1601,82 @@ function AccountTable({
         </tbody>
       </table>
     </div>
+  )
+}
+
+function isCompactAvailableProvider(
+  listing: ProviderAccountList | undefined,
+): boolean {
+  if (listing === undefined || listing.outcome.kind !== 'listed') {
+    return false
+  }
+  return listing.accounts.length === 0
+}
+
+function AvailableProvidersCard({
+  providers,
+  busy,
+  onOpenAdd,
+}: {
+  providers: ProviderDescriptor[]
+  busy: boolean
+  onOpenAdd: (providerId: string) => void
+}) {
+  const headingId = 'accounts-available-providers-heading'
+  return (
+    <section
+      aria-labelledby={headingId}
+      className="rounded-panel bg-surface-card p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id={headingId}
+          className="text-[14px] leading-6 font-semibold tracking-[-0.01em] text-ink"
+        >
+          Available providers ({providers.length})
+        </h2>
+        <span className="text-xs text-ink-muted">No accounts added yet</span>
+      </div>
+      <ul className="mt-3 divide-y divide-border-subtle">
+        {providers.map((provider) => {
+          const canAdd = hasCapability(provider, 'add-account')
+          return (
+            <li
+              key={provider.id}
+              data-provider={provider.id}
+              className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <InitialMark name={provider.displayName} />
+                <span className="text-[13px] font-medium text-ink">
+                  {provider.displayName}
+                </span>
+                <Badge>{provider.vendor}</Badge>
+                {provider.installState === 'installed' ? (
+                  <Badge variant="ok">Installed</Badge>
+                ) : provider.installState === 'not-installed' ? (
+                  <Badge variant="secondary">Not installed</Badge>
+                ) : (
+                  <Badge variant="warn">Unknown</Badge>
+                )}
+              </div>
+              {canAdd && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy}
+                  aria-label={`Add ${provider.displayName} account`}
+                  onClick={() => onOpenAdd(provider.id)}
+                >
+                  <Plus aria-hidden="true" />
+                  Add account
+                </Button>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </section>
   )
 }
 

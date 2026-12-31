@@ -27,7 +27,6 @@ import {
   activateAccount,
   addAccount,
   deleteAccount,
-  launchProvider,
   loginCancel,
   loginOpenAuthorization,
   loginStart,
@@ -35,7 +34,6 @@ import {
 } from '@/lib/tauri'
 import type {
   AuthKind,
-  LaunchOperationStatus,
   LoginState,
   LoginStatus,
   ProviderDescriptor,
@@ -87,8 +85,6 @@ export interface Notice {
 
 interface AccountMutationValue {
   busy: boolean
-  remoteLaunches: LaunchOperationStatus[]
-  updateRemoteLaunch: (status: LaunchOperationStatus) => void
   notice: Notice | null
   pending: PendingConfirmation | null
   oauth: OAuthLoginSession | null
@@ -108,11 +104,6 @@ interface AccountMutationValue {
     expectedIncarnation?: string,
     options?: OAuthLoginOptions,
   ) => Promise<boolean>
-  runLaunch: (
-    provider: ProviderDescriptor,
-    accountName: string,
-    expectedIncarnation?: string,
-  ) => Promise<boolean>
   cancelOAuthLogin: () => void
   checkOAuthLoginStatus: () => void
   openOAuthAuthorization: () => void
@@ -129,15 +120,6 @@ const AccountMutationContext = createContext<AccountMutationValue | null>(null)
  * bounded status polling instead of blocking `add_account`.
  */
 export function AccountMutationProvider({ children }: { children: ReactNode }) {
-  const [remoteLaunches, setRemoteLaunches] = useState<LaunchOperationStatus[]>(
-    [],
-  )
-  const updateRemoteLaunch = useCallback((status: LaunchOperationStatus) => {
-    setRemoteLaunches((current) => [
-      ...current.filter((item) => item.handle !== status.handle),
-      status,
-    ])
-  }, [])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [pending, setPending] = useState<PendingConfirmation | null>(null)
@@ -876,62 +858,8 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     openAuthorizationForSession(session)
   }, [openAuthorizationForSession])
 
-  const runLaunch = useCallback(
-    async (
-      provider: ProviderDescriptor,
-      accountName: string,
-      expectedIncarnation?: string,
-    ): Promise<boolean> => {
-      if (busyRef.current) {
-        return false
-      }
-      busyRef.current = true
-      setPending(null)
-      setBusy(true)
-      setNotice({
-        tone: 'progress',
-        message: `Launching ${provider.displayName} with ${accountName}, using the account selected for this app-owned process…`,
-      })
-      try {
-        try {
-          const process = await launchProvider(provider.id, expectedIncarnation)
-          if ('handle' in process) {
-            updateRemoteLaunch(process)
-            setNotice({
-              tone: process.state === 'failed' ? 'failure' : 'progress',
-              message: `Authority launch ${process.handle}: ${process.state}.`,
-            })
-          } else
-            setNotice({
-              tone: 'success',
-              message: `Launched an app-owned ${provider.displayName} child for ${process.accountId} (PID ${process.processId}). External launches and already-running sessions are unchanged.`,
-            })
-        } catch (cause: unknown) {
-          const reason = commandErrorMessage(cause)
-          const lead = reason.startsWith(
-            'configuration for `account-authority` could not be read: launch reply unconfirmed;',
-          )
-            ? `Could not confirm launch of ${provider.displayName} for ${accountName}`
-            : `Could not launch ${provider.displayName} for ${accountName}`
-          setNotice({
-            tone: 'failure',
-            message: `${lead}: ${reason}`,
-          })
-          return false
-        }
-        return true
-      } finally {
-        busyRef.current = false
-        setBusy(false)
-      }
-    },
-    [updateRemoteLaunch],
-  )
-
   const value = useMemo<AccountMutationValue>(
     () => ({
-      remoteLaunches,
-      updateRemoteLaunch,
       busy,
       notice,
       pending,
@@ -943,7 +871,6 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       requestPending,
       cancelPending,
       runMutation,
-      runLaunch,
       cancelOAuthLogin,
       checkOAuthLoginStatus,
       openOAuthAuthorization,
@@ -951,8 +878,6 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       setSuppressGlobalNotice,
     }),
     [
-      remoteLaunches,
-      updateRemoteLaunch,
       busy,
       notice,
       pending,
@@ -964,7 +889,6 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       requestPending,
       cancelPending,
       runMutation,
-      runLaunch,
       cancelOAuthLogin,
       checkOAuthLoginStatus,
       openOAuthAuthorization,
@@ -1173,9 +1097,6 @@ function progressMessage(
     return `Signing in to ${provider.displayName} as ${accountId}. The vendor window or terminal completes OAuth; this window will update when it finishes. Closing this window does not cancel that sign-in, and this application cannot cancel it either.`
   }
   if (kind === 'switch') {
-    if (provider.capabilities.includes('launch-tool')) {
-      return `Selecting ${accountName} for ${provider.displayName} app launches…`
-    }
     return `Switching ${provider.displayName} to ${accountName}…`
   }
   if (retainsVendorHome(provider, authKind)) {
@@ -1201,9 +1122,6 @@ function successMessage(
     return `Signed in to ${provider.displayName} as ${accountId}.`
   }
   if (kind === 'switch') {
-    if (provider.capabilities.includes('launch-tool')) {
-      return `Selected ${accountName} for ${provider.displayName} app launches.`
-    }
     return `Switched ${provider.displayName} to ${accountName}.`
   }
   if (retainsVendorHome(provider, authKind)) {
@@ -1226,9 +1144,6 @@ function failureLead(
     return `Could not sign in to ${provider.displayName} as ${accountId}:`
   }
   if (kind === 'switch') {
-    if (provider.capabilities.includes('launch-tool')) {
-      return `Could not select ${accountName} for ${provider.displayName} app launches:`
-    }
     return `Could not switch ${provider.displayName} to ${accountName}:`
   }
   if (retainsVendorHome(provider, authKind)) {

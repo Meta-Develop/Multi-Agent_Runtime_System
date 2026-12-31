@@ -15,7 +15,6 @@ vi.mock('@/lib/tauri', () => ({
   listAccounts: vi.fn(),
   listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
-  listQuota: vi.fn(),
   listAccountUsage: vi.fn(),
   refreshAccountUsage: vi.fn(),
   setSelectionPolicy: vi.fn(),
@@ -91,18 +90,10 @@ describe('Dashboard multi-account usage', () => {
     vi.mocked(tauri.listDependencies).mockResolvedValue([])
     vi.mocked(tauri.listProviders).mockResolvedValue([PROVIDER])
     vi.mocked(tauri.listAccounts).mockResolvedValue([LISTING])
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: PROVIDER.id,
-        planLabel: null,
-        outcome: { kind: 'no-signal' },
-        snapshots: [],
-      },
-    ])
     vi.mocked(tauri.listAccountUsage).mockResolvedValue([usage('b')])
   })
 
-  it('shows ranked accounts for every provider with its Auto default', async () => {
+  it('shows ranked accounts for every provider with its Auto default and no duplicate quota section', async () => {
     const user = userEvent.setup()
     render(<Dashboard />, { wrapper: MemoryRouter })
 
@@ -112,6 +103,8 @@ describe('Dashboard multi-account usage', () => {
     expect(
       screen.queryByRole('heading', { name: /Local credential store/i }),
     ).toBeNull()
+    // Duplicate second quota section is gone
+    expect(screen.queryByRole('heading', { name: 'Account quota' })).toBeNull()
     expect(
       within(panel).getByRole('radio', { name: 'Auto (Usage + Reset)' }),
     ).toBeChecked()
@@ -138,31 +131,29 @@ describe('Dashboard multi-account usage', () => {
     expect(tauri.listAccountUsage).toHaveBeenCalledWith(undefined)
   })
 
-  it('annotates each quota card with its rank and eligibility', async () => {
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const cardB = await screen.findByRole('article', { name: 'Acct b quota' })
-    expect(within(cardB).getByText('Rank #1')).toBeVisible()
-    expect(within(cardB).getByText('Auto-selected')).toBeVisible()
-    expect(within(cardB).getByText('No signal')).toBeVisible()
-    const cardA = screen.getByRole('article', { name: 'Acct a quota' })
-    expect(within(cardA).getByText('Rank #2')).toBeVisible()
-    expect(within(cardA).queryByText('Auto-selected')).toBeNull()
-    expect(within(cardA).queryByText('Selected for app launch')).toBeNull()
-  })
-
-  it('refreshes usage from the dashboard and re-ranks the cards', async () => {
+  it('refreshes usage from the dashboard and re-ranks the accounts', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.refreshAccountUsage).mockResolvedValue([usage('a')])
     render(<Dashboard />, { wrapper: MemoryRouter })
 
-    await screen.findByRole('article', { name: 'Acct b quota' })
+    const panel = await screen.findByRole('region', { name: 'Mistral Vibe' })
+    const initialRows = within(
+      within(panel).getByRole('list', {
+        name: 'Mistral Vibe accounts by rank',
+      }),
+    ).getAllByRole('listitem')
+    expect(initialRows[0]).toHaveAttribute('data-account', 'b')
+
     await user.click(screen.getByRole('button', { name: 'Refresh usage' }))
 
     expect(tauri.refreshAccountUsage).toHaveBeenCalledWith(undefined)
-    const cardA = await screen.findByRole('article', { name: 'Acct a quota' })
-    expect(await within(cardA).findByText('Rank #1')).toBeVisible()
-    expect(within(cardA).getByText('Auto-selected')).toBeVisible()
+    const updatedRows = within(
+      within(panel).getByRole('list', {
+        name: 'Mistral Vibe accounts by rank',
+      }),
+    ).getAllByRole('listitem')
+    expect(updatedRows[0]).toHaveAttribute('data-account', 'a')
+    expect(within(updatedRows[0]!).getByText('Auto-selected')).toBeVisible()
   })
 
   it('reports an empty registry without inventing accounts', async () => {
@@ -178,7 +169,7 @@ describe('Dashboard multi-account usage', () => {
     ).toBeVisible()
   })
 
-  it('groups Antigravity 4-bucket quota by model on both the quota card and usage panel', async () => {
+  it('groups Antigravity 4-bucket quota by model on the usage panel', async () => {
     const capturedAt = new Date(Date.now() - 60_000).toISOString()
     const fiveHourReset = new Date(Date.now() + 4 * 3_600_000).toISOString()
     const weeklyReset = new Date(Date.now() + 5 * 24 * 3_600_000).toISOString()
@@ -256,14 +247,6 @@ describe('Dashboard multi-account usage', () => {
         ],
       },
     ])
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: agyProvider.id,
-        planLabel: null,
-        outcome: { kind: 'available' },
-        snapshots,
-      },
-    ])
     vi.mocked(tauri.listAccountUsage).mockResolvedValue([
       {
         providerId: agyProvider.id,
@@ -290,36 +273,9 @@ describe('Dashboard multi-account usage', () => {
 
     render(<Dashboard />, { wrapper: MemoryRouter })
 
-    const card = await screen.findByRole('article', { name: 'AGY Main quota' })
-    const geminiSection = within(card).getByRole('region', {
-      name: 'Gemini Models quota',
+    const panel = await screen.findByRole('region', {
+      name: 'Antigravity CLI',
     })
-    const geminiItems = within(
-      within(geminiSection).getByRole('list', {
-        name: 'Gemini Models quota snapshots',
-      }),
-    ).getAllByRole('listitem')
-    expect(geminiItems).toHaveLength(2)
-    expect(geminiItems[0]).toHaveTextContent('93% remaining')
-    expect(geminiItems[0]).toHaveTextContent('5h')
-    expect(geminiItems[1]).toHaveTextContent('63% remaining')
-    expect(geminiItems[1]).toHaveTextContent('weekly')
-
-    const claudeSection = within(card).getByRole('region', {
-      name: 'Claude and GPT models quota',
-    })
-    const claudeItems = within(
-      within(claudeSection).getByRole('list', {
-        name: 'Claude and GPT models quota snapshots',
-      }),
-    ).getAllByRole('listitem')
-    expect(claudeItems).toHaveLength(2)
-    expect(claudeItems[0]).toHaveTextContent('100% remaining')
-    expect(claudeItems[0]).toHaveTextContent('5h')
-    expect(claudeItems[1]).toHaveTextContent('2% remaining')
-    expect(claudeItems[1]).toHaveTextContent('weekly')
-
-    const panel = screen.getByRole('region', { name: 'Antigravity CLI' })
     const panelGroups = within(panel).getAllByRole('group')
     expect(panelGroups.map((g) => g.getAttribute('aria-label'))).toEqual([
       'Gemini Models',
@@ -331,7 +287,7 @@ describe('Dashboard multi-account usage', () => {
     expect(within(panelGroups[1]!).getByText('98%')).toBeVisible()
   })
 
-  it('hides both retired Gemini CLI and Cursor from Dashboard quota cards and usage panels', async () => {
+  it('hides both retired Gemini CLI and Cursor from Dashboard usage panels', async () => {
     const retiredGemini: ProviderDescriptor = {
       id: 'gemini-cli',
       displayName: 'Gemini CLI',
@@ -399,11 +355,5 @@ describe('Dashboard multi-account usage', () => {
     ).toBeVisible()
     expect(screen.queryByRole('region', { name: 'Gemini CLI' })).toBeNull()
     expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
-    expect(
-      screen.queryByRole('article', { name: 'Gemini Work quota' }),
-    ).toBeNull()
-    expect(
-      screen.queryByRole('article', { name: 'Cursor Work quota' }),
-    ).toBeNull()
   })
 })

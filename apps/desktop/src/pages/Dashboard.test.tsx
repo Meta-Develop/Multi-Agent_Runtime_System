@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,10 +12,10 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   accountAuthorityState,
   installMissingDependencies,
+  listAccountUsage,
   listAccounts,
   listDependencies,
   listProviders,
-  listQuota,
   type AccountAuthorityState,
 } from '@/lib/tauri'
 import type {
@@ -23,8 +23,8 @@ import type {
   DependencyStatus,
   InstallItemResult,
   ProviderAccountList,
+  ProviderAccountUsage,
   ProviderDescriptor,
-  ProviderQuotaList,
 } from '@/types'
 
 vi.mock('@/lib/tauri', () => ({
@@ -38,13 +38,12 @@ vi.mock('@/lib/tauri', () => ({
   listAccounts: vi.fn(),
   listDependencies: vi.fn(async () => []),
   listProviders: vi.fn(),
-  listQuota: vi.fn(),
   listAccountUsage: vi.fn(async () => []),
   refreshAccountUsage: vi.fn(async () => []),
   setSelectionPolicy: vi.fn(),
 }))
 
-describe('Dashboard quota visibility', () => {
+describe('Dashboard overview', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(accountAuthorityState).mockResolvedValue({
@@ -58,9 +57,7 @@ describe('Dashboard quota visibility', () => {
     vi.mocked(listAccounts).mockResolvedValue(
       PROVIDERS.map((item) => listing(item)),
     )
-    vi.mocked(listQuota).mockResolvedValue(
-      PROVIDERS.map((item) => noSignal(item.id)),
-    )
+    vi.mocked(listAccountUsage).mockResolvedValue([])
   })
 
   afterEach(() => {
@@ -68,588 +65,7 @@ describe('Dashboard quota visibility', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps the account name visible next to an honest no-signal state', async () => {
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    for (const provider of PROVIDERS) {
-      const name = accountLabel(provider)
-      const card = await screen.findByRole('article', {
-        name: `${name} quota`,
-      })
-      expect(within(card).getByText(name)).toBeVisible()
-      expect(within(card).getByText(provider.displayName)).toBeVisible()
-      expect(within(card).getByText('No quota signal available')).toBeVisible()
-      expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
-      expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
-      expect(within(card).getByText('—')).toBeVisible()
-    }
-  })
-
-  it('switches between accessible grid and list views', async () => {
-    const user = userEvent.setup()
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    expect(
-      await screen.findByRole('list', { name: 'Quota grid' }),
-    ).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Grid' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
-    expect(screen.getByRole('button', { name: 'List' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    )
-
-    await user.click(screen.getByRole('button', { name: 'List' }))
-
-    expect(screen.getByRole('list', { name: 'Quota list' })).toBeVisible()
-    expect(screen.getByRole('button', { name: 'List' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
-    expect(screen.getAllByRole('article')).toHaveLength(PROVIDERS.length)
-    expect(
-      screen.getByRole('article', {
-        name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
-      }),
-    ).toBeVisible()
-  })
-
-  it('shows name, remaining quota, and reset on the same sourced card', async () => {
-    const provider = CLAUDE_PROVIDER
-    const capturedAt = new Date(Date.now() - 60_000).toISOString()
-    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, { id: 'work', label: 'Work', isActive: true }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: 'Pro',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            model: 'claude-sonnet',
-            utilization: 0.25,
-            windowLabel: '5 hours',
-            resetsAt,
-            capturedAt,
-            source: 'local-file',
-          },
-        ],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const card = await screen.findByRole('article', {
-      name: 'Work quota',
-    })
-    expect(within(card).getByText('Work')).toBeVisible()
-    expect(within(card).getByText('Tool reports active')).toBeVisible()
-    expect(within(card).getByText(provider.displayName)).toBeVisible()
-    expect(within(card).getByText('75% remaining')).toBeVisible()
-    expect(within(card).getByRole('progressbar')).toHaveAttribute(
-      'aria-valuenow',
-      '75',
-    )
-    expect(within(card).getByText('Pro')).toBeVisible()
-    expect(within(card).getByText('5 hours')).toBeVisible()
-    expect(within(card).getByTitle(capturedAt)).toHaveAttribute(
-      'dateTime',
-      capturedAt,
-    )
-    expect(within(card).getByText(/Source: local-file/)).toBeVisible()
-    expect(
-      within(card).getByText(/current remaining quota is unverified/i),
-    ).toBeVisible()
-    const snapshotList = within(card).getByRole('list', {
-      name: 'Sourced quota snapshots',
-    })
-    expect(within(snapshotList).getByTitle(resetsAt)).toHaveAttribute(
-      'dateTime',
-      resetsAt,
-    )
-    expect(within(card).getByText(/Next reset/i)).toBeVisible()
-    expect(within(card).getAllByTitle(resetsAt)).toHaveLength(2)
-  })
-
-  it('shows per-window resets and earliest Next reset in both window orders and views', async () => {
-    const user = userEvent.setup()
-    const provider = CODEX_PROVIDER
-    const capturedAt = new Date(Date.now() - 60_000).toISOString()
-    const fiveHourReset = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
-    const sevenDayReset = new Date(
-      Date.now() + 7 * 24 * 60 * 60_000,
-    ).toISOString()
-
-    for (const orderedSnapshots of [
-      [
-        {
-          accountId: 'work',
-          accountIncarnation: 'inc-work',
-          model: 'codex',
-          utilization: 0.4,
-          windowLabel: 'codex:7d',
-          resetsAt: sevenDayReset,
-          capturedAt,
-          source: 'api' as const,
-        },
-        {
-          accountId: 'work',
-          accountIncarnation: 'inc-work',
-          model: 'codex',
-          utilization: 0.25,
-          windowLabel: 'codex:5h',
-          resetsAt: fiveHourReset,
-          capturedAt,
-          source: 'api' as const,
-        },
-      ],
-      [
-        {
-          accountId: 'work',
-          accountIncarnation: 'inc-work',
-          model: 'codex',
-          utilization: 0.25,
-          windowLabel: 'codex:5h',
-          resetsAt: fiveHourReset,
-          capturedAt,
-          source: 'api' as const,
-        },
-        {
-          accountId: 'work',
-          accountIncarnation: 'inc-work',
-          model: 'codex',
-          utilization: 0.4,
-          windowLabel: 'codex:7d',
-          resetsAt: sevenDayReset,
-          capturedAt,
-          source: 'api' as const,
-        },
-      ],
-    ]) {
-      vi.mocked(listProviders).mockResolvedValue([provider])
-      vi.mocked(listAccounts).mockResolvedValue([
-        listing(provider, [
-          account(provider, {
-            id: 'work',
-            label: 'Work',
-            isSelectedForLaunch: true,
-            accountIncarnation: 'inc-work',
-          }),
-        ]),
-      ])
-      vi.mocked(listQuota).mockResolvedValue([
-        {
-          providerId: provider.id,
-          planLabel: 'Plus',
-          planAccountId: 'work',
-          planAccountIncarnation: 'inc-work',
-          outcome: { kind: 'available' },
-          snapshots: orderedSnapshots,
-        },
-      ])
-
-      const { unmount } = render(<Dashboard />, { wrapper: MemoryRouter })
-
-      const assertCardResets = async () => {
-        const card = await screen.findByRole('article', { name: 'Work quota' })
-        const items = within(
-          within(card).getByRole('list', { name: 'Sourced quota snapshots' }),
-        ).getAllByRole('listitem')
-        expect(items).toHaveLength(2)
-
-        const fiveHourItem = items.find((item) =>
-          item.textContent?.includes('codex:5h'),
-        )
-        const sevenDayItem = items.find((item) =>
-          item.textContent?.includes('codex:7d'),
-        )
-        expect(fiveHourItem).toBeDefined()
-        expect(sevenDayItem).toBeDefined()
-        expect(within(fiveHourItem!).getByTitle(fiveHourReset)).toBeVisible()
-        expect(within(sevenDayItem!).getByTitle(sevenDayReset)).toBeVisible()
-
-        // Account-level summary explicitly identifies Next reset and always selects the earliest future timestamp.
-        const nextResetLine = within(card)
-          .getByText(/Next reset/i)
-          .closest('p')
-        expect(nextResetLine).not.toBeNull()
-        expect(within(nextResetLine!).getByTitle(fiveHourReset)).toBeVisible()
-        expect(
-          within(nextResetLine!).queryByTitle(sevenDayReset),
-        ).not.toBeInTheDocument()
-      }
-
-      // Grid view (default)
-      await assertCardResets()
-      // List view
-      await user.click(screen.getByRole('button', { name: 'List' }))
-      await assertCardResets()
-      unmount()
-    }
-  })
-
-  it('rejects ambient quota and plan when live on-disk identity changes between listAccounts and listQuota', async () => {
-    const provider = CODEX_PROVIDER
-    const capturedAt = new Date(Date.now() - 60_000).toISOString()
-    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
-
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, {
-          id: 'codex-cli-on-disk',
-          label: 'Codex CLI',
-          isActive: true,
-          isStored: false,
-          accountIncarnation: 'ambient:aaaaaaaaaaaaaaaa',
-        }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: 'Pro',
-        planAccountId: 'codex-cli-on-disk',
-        planAccountIncarnation: 'ambient:bbbbbbbbbbbbbbbb',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'codex-cli-on-disk',
-            accountIncarnation: 'ambient:bbbbbbbbbbbbbbbb',
-            model: 'codex',
-            utilization: 0.5,
-            windowLabel: 'codex:5h',
-            resetsAt,
-            capturedAt,
-            source: 'api',
-          },
-        ],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const card = await screen.findByRole('article', { name: 'Codex CLI quota' })
-    expect(within(card).getByText('No quota signal available')).toBeVisible()
-    expect(within(card).queryByText('50% remaining')).not.toBeInTheDocument()
-    expect(within(card).queryByText('Pro')).not.toBeInTheDocument()
-  })
-
-  it('expires mounted dashboard quota cards automatically after explicit resetsAt', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
-
-    const provider = CLAUDE_PROVIDER
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, { id: 'work', label: 'Work', isActive: true }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: 'Pro',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            model: 'claude-sonnet',
-            utilization: 0.25,
-            windowLabel: '5 hours',
-            resetsAt: '2026-12-20T00:00:10Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'local-file',
-          },
-        ],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    const card = screen.getByRole('article', { name: 'Work quota' })
-    expect(within(card).getByText('75% remaining')).toBeVisible()
-    expect(within(card).getByRole('progressbar')).toBeVisible()
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(11_000)
-    })
-
-    expect(within(card).getByText('No quota signal available')).toBeVisible()
-    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
-    expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
-    expect(within(card).getByText('—')).toBeVisible()
-  })
-
-  it('expires mounted dashboard quota cards without resetsAt after 15 minutes', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
-
-    const provider = CODEX_PROVIDER
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, { id: 'work', label: 'Work', isActive: true }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: null,
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            model: null,
-            utilization: 0.25,
-            windowLabel: '5 hours',
-            resetsAt: null,
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'api',
-          },
-        ],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    const card = screen.getByRole('article', { name: 'Work quota' })
-    expect(within(card).getByText('75% remaining')).toBeVisible()
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 100)
-    })
-
-    expect(within(card).getByText('No quota signal available')).toBeVisible()
-    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
-    expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
-  })
-
-  it('shows provider planLabel only on the launch-selected account card, not sibling cards', async () => {
-    const provider = CLAUDE_PROVIDER
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, {
-          id: 'work',
-          label: 'Work',
-          isSelectedForLaunch: true,
-        }),
-        account(provider, {
-          id: 'personal',
-          label: 'Personal',
-          isSelectedForLaunch: false,
-        }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: 'Max',
-        outcome: { kind: 'no-signal' },
-        snapshots: [],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const workCard = await screen.findByRole('article', {
-      name: 'Work quota',
-    })
-    const personalCard = await screen.findByRole('article', {
-      name: 'Personal quota',
-    })
-    expect(within(workCard).getByText('Max')).toBeVisible()
-    expect(within(personalCard).queryByText('Max')).toBeNull()
-  })
-
-  it('rejects predecessor incarnation snapshots and mismatched planLabel owners', async () => {
-    const provider = CODEX_PROVIDER
-    const capturedAt = new Date(Date.now() - 60_000).toISOString()
-    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
-    vi.mocked(listProviders).mockResolvedValue([provider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [
-        account(provider, {
-          id: 'work',
-          label: 'Work',
-          isSelectedForLaunch: true,
-          accountIncarnation: 'inc-new-2',
-        }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: provider.id,
-        planLabel: 'Pro',
-        planAccountId: 'work',
-        planAccountIncarnation: 'inc-old-1',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            accountIncarnation: 'inc-old-1',
-            model: 'gpt-5',
-            utilization: 0.8,
-            windowLabel: '5h',
-            resetsAt,
-            capturedAt,
-            source: 'api',
-          },
-        ],
-      },
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-    const card = await screen.findByRole('article', { name: 'Work quota' })
-    expect(within(card).getByText('No quota signal available')).toBeVisible()
-    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
-    expect(within(card).queryByText('Pro')).toBeNull()
-  })
-
-  it('renders collection failures distinctly from no-signal states', async () => {
-    const failedProvider = CLAUDE_PROVIDER
-    const emptyProvider = CODEX_PROVIDER
-    vi.mocked(listProviders).mockResolvedValue([failedProvider, emptyProvider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(failedProvider),
-      listing(emptyProvider),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: failedProvider.id,
-        planLabel: null,
-        snapshots: [],
-        outcome: {
-          kind: 'failed',
-          error: {
-            kind: 'config-read',
-            path: null,
-            message: 'Quota cache is unreadable',
-          },
-        },
-      },
-      noSignal(emptyProvider.id),
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const failedCard = await screen.findByRole('article', {
-      name: `${accountLabel(failedProvider)} quota`,
-    })
-    expect(
-      within(failedCard).getByText(accountLabel(failedProvider)),
-    ).toBeVisible()
-    expect(within(failedCard).getByRole('alert')).toHaveTextContent(
-      'Quota collection failed: Quota cache is unreadable',
-    )
-    expect(
-      within(failedCard).queryByText('No quota signal available'),
-    ).not.toBeInTheDocument()
-
-    const emptyCard = screen.getByRole('article', {
-      name: `${accountLabel(emptyProvider)} quota`,
-    })
-    expect(
-      within(emptyCard).getByText(accountLabel(emptyProvider)),
-    ).toBeVisible()
-    expect(
-      within(emptyCard).getByText('No quota signal available'),
-    ).toBeVisible()
-    expect(within(emptyCard).queryByRole('alert')).not.toBeInTheDocument()
-    expect(within(emptyCard).getByText('—')).toBeVisible()
-  })
-
-  it('treats a missing provider result as an error', async () => {
-    vi.mocked(listProviders).mockResolvedValue([CLAUDE_PROVIDER])
-    vi.mocked(listAccounts).mockResolvedValue([listing(CLAUDE_PROVIDER)])
-    vi.mocked(listQuota).mockResolvedValue([])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const card = await screen.findByRole('article', {
-      name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
-    })
-    expect(within(card).getByText(accountLabel(CLAUDE_PROVIDER))).toBeVisible()
-    expect(within(card).getByRole('alert')).toHaveTextContent(
-      'Quota result missing for this provider.',
-    )
-    expect(
-      within(card).queryByText('No quota signal available'),
-    ).not.toBeInTheDocument()
-  })
-
-  it('omits the Selected for app launch chip on all quota cards', async () => {
-    const launchProvider = provider('grok-cli', 'Grok Build', 'experimental', [
-      'launch-tool',
-    ])
-    const otherProvider = CLAUDE_PROVIDER
-    vi.mocked(listProviders).mockResolvedValue([launchProvider, otherProvider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(launchProvider, [
-        account(launchProvider, {
-          id: 'selected',
-          label: 'Grok selected',
-          isSelectedForLaunch: true,
-        }),
-        account(launchProvider, {
-          id: 'not-selected',
-          label: 'Grok other',
-          isSelectedForLaunch: false,
-        }),
-      ]),
-      listing(otherProvider, [
-        account(otherProvider, { isSelectedForLaunch: false }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      noSignal(launchProvider.id),
-      noSignal(otherProvider.id),
-    ])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const selectedCard = await screen.findByRole('article', {
-      name: 'Grok selected quota',
-    })
-    expect(
-      within(selectedCard).queryByText('Selected for app launch'),
-    ).not.toBeInTheDocument()
-
-    const notSelectedCard = screen.getByRole('article', {
-      name: 'Grok other quota',
-    })
-    expect(
-      within(notSelectedCard).queryByText('Selected for app launch'),
-    ).not.toBeInTheDocument()
-
-    const claudeCard = screen.getByRole('article', {
-      name: `${accountLabel(otherProvider)} quota`,
-    })
-    expect(
-      within(claudeCard).queryByText('Selected for app launch'),
-    ).not.toBeInTheDocument()
-  })
-
-  it('warns when a launch-tool provider has stored accounts but none selected', async () => {
+  it('produces no "none is selected for app launch" warning for Auto-mode stored accounts with isSelectedForLaunch=false', async () => {
     const launchProvider = provider(
       'antigravity-cli',
       'Antigravity CLI',
@@ -669,73 +85,42 @@ describe('Dashboard quota visibility', () => {
         account(noLaunchProvider, { isSelectedForLaunch: false }),
       ]),
     ])
-    vi.mocked(listQuota).mockResolvedValue([
-      noSignal(launchProvider.id),
-      noSignal(noLaunchProvider.id),
+    vi.mocked(listAccountUsage).mockResolvedValue([
+      providerUsage(launchProvider),
+      providerUsage(noLaunchProvider),
     ])
 
     render(<Dashboard />, { wrapper: MemoryRouter })
 
-    const status = await screen.findByRole('list', { name: 'Adapter status' })
-    expect(status).toHaveTextContent(
-      'Antigravity CLI has stored accounts but none is selected for app launch.',
-    )
-    expect(status).not.toHaveTextContent('Codex CLI has stored accounts')
-  })
-
-  it('does not warn for launch-tool providers when an account is selected', async () => {
-    const launchProvider = provider('grok-cli', 'Grok Build', 'experimental', [
-      'launch-tool',
-    ])
-    vi.mocked(listProviders).mockResolvedValue([launchProvider])
-    vi.mocked(listAccounts).mockResolvedValue([
-      listing(launchProvider, [
-        account(launchProvider, { isSelectedForLaunch: true }),
-      ]),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([noSignal(launchProvider.id)])
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    await screen.findByRole('article', {
-      name: `${accountLabel(launchProvider)} quota`,
-    })
+    expect(
+      await screen.findByRole('region', { name: 'Antigravity CLI' }),
+    ).toBeVisible()
     expect(
       screen.queryByRole('list', { name: 'Adapter status' }),
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/none is selected for app launch/i),
+    ).not.toBeInTheDocument()
   })
 
-  it('keeps the account row when quota loading rejects', async () => {
-    vi.mocked(listProviders).mockResolvedValue([CLAUDE_PROVIDER])
-    vi.mocked(listAccounts).mockResolvedValue([listing(CLAUDE_PROVIDER)])
-    vi.mocked(listQuota).mockImplementation(() => {
-      throw new Error('quota command unavailable')
-    })
-
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    const card = await screen.findByRole('article', {
-      name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
-    })
-    expect(within(card).getByText(accountLabel(CLAUDE_PROVIDER))).toBeVisible()
-    expect(within(card).getByRole('alert')).toHaveTextContent(
-      'Quota collection failed: Error: quota command unavailable',
-    )
-  })
-
-  it('provides concrete first-use actions without connecting or probing accounts', async () => {
+  it('shows a slim empty WorkOverview when no session is observed and avoids probing accounts', async () => {
     vi.mocked(listAccounts).mockResolvedValue(
       PROVIDERS.map((item) => listing(item, [])),
     )
     render(<Dashboard />, { wrapper: MemoryRouter })
+
     expect(screen.getByRole('heading', { name: 'Overview' })).toBeVisible()
-    expect(screen.getByText(/No session observed in this window/)).toBeVisible()
-    expect(screen.getByText(/Unknown — load planning questions/)).toBeVisible()
     expect(
-      screen.getByText(/Not reported — load an assignment preview/),
+      screen.getByText('No session observed in this window.'),
     ).toBeVisible()
     expect(
-      await screen.findByText(/No accounts are listed. Open Accounts/),
+      screen.queryByText(/Unknown — load planning questions/),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Not reported — load an assignment preview/),
+    ).not.toBeInTheDocument()
+    expect(
+      await screen.findByText(/No registered accounts to rank yet/),
     ).toBeVisible()
     expect(screen.getByRole('link', { name: 'Open Accounts' })).toHaveAttribute(
       'href',
@@ -746,7 +131,6 @@ describe('Dashboard quota visibility', () => {
       '/sessions',
     )
     expect(invoke).not.toHaveBeenCalled()
-    expect(listQuota).toHaveBeenCalledTimes(1)
   })
 
   it('summarizes the shared first-run failure once with distinct provider names and accessible details', async () => {
@@ -761,9 +145,6 @@ describe('Dashboard quota visibility', () => {
     vi.mocked(listProviders).mockResolvedValue(providers)
     vi.mocked(listAccounts).mockResolvedValue(
       providers.map((item) => failedListing(item, message)),
-    )
-    vi.mocked(listQuota).mockResolvedValue(
-      providers.map((item) => failedQuota(item, message)),
     )
 
     render(<Dashboard />, { wrapper: MemoryRouter })
@@ -787,8 +168,9 @@ describe('Dashboard quota visibility', () => {
       screen.queryByRole('list', { name: 'Adapter status' }),
     ).not.toBeInTheDocument()
     expect(screen.getByText(/Account availability is unverified/)).toBeVisible()
-    expect(screen.queryByText(/No accounts are listed/)).not.toBeInTheDocument()
-    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/No registered accounts to rank yet/),
+    ).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
       'href',
@@ -802,17 +184,18 @@ describe('Dashboard quota visibility', () => {
 
     await user.click(within(summary).getByText('Technical details'))
     expect(
-      within(summary).getByText(/Last completed check 12: setup-required/),
+      within(summary).getByText(/Last completed check 12: Not set up/),
     ).toBeVisible()
+    expect(within(summary).getByText('setup-required')).toBeVisible()
     expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
     expect(within(summary).getByRole('listitem')).toHaveTextContent(
-      'account listing, quota collection',
+      'account listing',
     )
     expect(within(summary).getByText(message, { exact: false })).toBeVisible()
     expect(invoke).not.toHaveBeenCalled()
   })
 
-  it('keeps distinct provider failures and successful zero quota beside a shared authority failure', async () => {
+  it('keeps distinct provider failures beside a shared authority failure', async () => {
     const user = userEvent.setup()
     const [successful, blocked, distinct, retained, missing] = PROVIDERS as [
       ProviderDescriptor,
@@ -844,60 +227,13 @@ describe('Dashboard quota visibility', () => {
         },
       },
     ])
-    const capturedAt = new Date(Date.now() - 60_000).toISOString()
-    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
-    vi.mocked(listQuota).mockResolvedValue([
-      {
-        providerId: successful.id,
-        planLabel: 'Pro',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: account(successful).id,
-            model: null,
-            utilization: 1,
-            windowLabel: '5 hours',
-            capturedAt,
-            resetsAt,
-            source: 'local-file',
-          },
-        ],
-      },
-      failedQuota(blocked, message),
-      {
-        ...failedQuota(distinct, 'Quota cache damaged'),
-        outcome: {
-          kind: 'failed',
-          error: {
-            kind: 'invalid-snapshot',
-            path: null,
-            message: 'Quota cache damaged',
-          },
-        },
-      },
-      noSignal(retained.id),
-      noSignal(missing.id),
-    ])
+    vi.mocked(listAccountUsage).mockResolvedValue([providerUsage(successful)])
+
     render(<Dashboard />, { wrapper: MemoryRouter })
 
-    const card = await screen.findByRole('article', {
-      name: `${accountLabel(successful)} quota`,
-    })
-    expect(within(card).getByText('0% remaining')).toBeVisible()
-    expect(within(card).getByRole('progressbar')).toHaveAttribute(
-      'aria-valuenow',
-      '0',
-    )
-    expect(within(card).getByTitle(capturedAt)).toBeVisible()
-    const snapshotList = within(card).getByRole('list', {
-      name: 'Sourced quota snapshots',
-    })
-    expect(within(snapshotList).getByTitle(resetsAt)).toBeVisible()
-    expect(within(card).getByText(/Next reset/i)).toBeVisible()
     expect(
-      within(card).getByText(/current remaining quota is unverified/i),
+      await screen.findByRole('region', { name: successful.displayName }),
     ).toBeVisible()
-    expect(within(card).getByText(/Source: local-file/)).toBeVisible()
     const summary = screen.getByRole('region', {
       name: /Local credential store/,
     })
@@ -911,53 +247,12 @@ describe('Dashboard quota visibility', () => {
     expect(notes).toHaveTextContent(
       `${distinct.displayName}: account listing failed — ${message}`,
     )
-    expect(notes).toHaveTextContent('Quota cache damaged')
     expect(notes).toHaveTextContent('Credential store locked')
     expect(notes).toHaveTextContent(
       `${missing.displayName}: account listing result missing; account availability is unverified.`,
     )
-    const retainedCard = screen.getByRole('article', {
-      name: `${accountLabel(retained)} quota`,
-    })
-    expect(
-      within(retainedCard).getByText('No quota signal available'),
-    ).toBeVisible()
-    expect(
-      within(retainedCard).queryByRole('progressbar'),
-    ).not.toBeInTheDocument()
     await user.click(within(summary).getByText('Technical details'))
     expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
-  })
-
-  it('keeps listed accounts while pointing shared quota failures to the summary in either view', async () => {
-    const user = userEvent.setup()
-    vi.mocked(listQuota).mockResolvedValue(
-      PROVIDERS.map((item) =>
-        failedQuota(item, 'Authority temporarily unreachable'),
-      ),
-    )
-    render(<Dashboard />, { wrapper: MemoryRouter })
-
-    await screen.findByRole('list', { name: 'Quota grid' })
-    for (const provider of PROVIDERS) {
-      const card = screen.getByRole('article', {
-        name: `${accountLabel(provider)} quota`,
-      })
-      expect(within(card).getByText(/Quota unverified/)).toBeVisible()
-      expect(
-        within(card).getByRole('link', { name: 'See account authority' }),
-      ).toHaveAttribute('href', '#account-authority-heading')
-      expect(within(card).queryByRole('alert')).not.toBeInTheDocument()
-      expect(
-        within(card).queryByText('No quota signal available'),
-      ).not.toBeInTheDocument()
-    }
-    await user.click(screen.getByRole('button', { name: 'List' }))
-    expect(screen.getByRole('list', { name: 'Quota list' })).toBeVisible()
-    expect(
-      screen.getAllByRole('heading', { name: /Local credential store/ }),
-    ).toHaveLength(1)
-    expect(screen.getAllByRole('article')).toHaveLength(PROVIDERS.length)
   })
 
   it.each([
@@ -994,9 +289,8 @@ describe('Dashboard quota visibility', () => {
         await screen.findByText(/Account availability is unverified/),
       ).toBeVisible()
       expect(
-        screen.queryByText(/No accounts are listed/),
+        screen.queryByText(/No registered accounts to rank yet/),
       ).not.toBeInTheDocument()
-      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
     },
   )
 
@@ -1012,11 +306,10 @@ describe('Dashboard quota visibility', () => {
         failedListing(item, 'Install the managed authority connection'),
       ),
     )
-    vi.mocked(listQuota).mockResolvedValueOnce(
-      PROVIDERS.map((item) =>
-        failedQuota(item, 'Install the managed authority connection'),
-      ),
-    )
+    vi.mocked(listAccountUsage)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([providerUsage(CLAUDE_PROVIDER)])
+
     render(<Dashboard />, { wrapper: MemoryRouter })
     expect(await screen.findByText(/Affected providers \(5\)/)).toBeVisible()
 
@@ -1024,7 +317,7 @@ describe('Dashboard quota visibility', () => {
       screen.getByRole('button', { name: 'Refresh account summary' }),
     )
     expect(
-      await screen.findByRole('list', { name: 'Quota grid' }),
+      await screen.findByRole('region', { name: CLAUDE_PROVIDER.displayName }),
     ).toBeVisible()
     // Once healthy, the local credential store notice is completely hidden.
     expect(
@@ -1040,14 +333,11 @@ describe('Dashboard quota visibility', () => {
     expect(
       screen.queryByText(/Account availability is unverified/),
     ).not.toBeInTheDocument()
-    expect(screen.getAllByText('No quota signal available')).toHaveLength(
-      PROVIDERS.length,
-    )
     for (const request of [
       accountAuthorityState,
       listProviders,
       listAccounts,
-      listQuota,
+      listAccountUsage,
     ]) {
       expect(request).toHaveBeenCalledTimes(2)
     }
@@ -1063,10 +353,6 @@ describe('Dashboard quota visibility', () => {
     vi.mocked(listAccounts).mockResolvedValue([
       failedListing(CLAUDE_PROVIDER, 'Authority connection record missing'),
       failedListing(CODEX_PROVIDER, 'Authority connection refused'),
-    ])
-    vi.mocked(listQuota).mockResolvedValue([
-      failedQuota(CLAUDE_PROVIDER, 'Authority connection record missing'),
-      failedQuota(CODEX_PROVIDER, 'Authority connection refused'),
     ])
     render(<Dashboard />, { wrapper: MemoryRouter })
     const affected = await screen.findByText(/Affected providers \(2\)/)
@@ -1085,36 +371,14 @@ describe('Dashboard quota visibility', () => {
     )
   })
 
-  it('shows an ordinary quota request failure after a previous authority failure', async () => {
-    const user = userEvent.setup()
-    vi.mocked(listQuota)
-      .mockResolvedValueOnce(
-        PROVIDERS.map((item) => failedQuota(item, 'Old authority failure')),
-      )
-      .mockRejectedValueOnce(new Error('Quota command unavailable'))
+  it('surfaces ordinary account usage failures cleanly', async () => {
+    vi.mocked(listAccountUsage).mockRejectedValueOnce(
+      new Error('Usage command unavailable'),
+    )
     render(<Dashboard />, { wrapper: MemoryRouter })
-    await screen.findByText(/Affected providers/)
-    await user.click(
-      screen.getByRole('button', { name: 'Refresh account summary' }),
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Usage command unavailable',
     )
-    await waitFor(() =>
-      expect(
-        screen.getByRole('button', { name: 'Refresh account summary' }),
-      ).toBeEnabled(),
-    )
-    expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/Old authority failure/)).not.toBeInTheDocument()
-    for (const provider of PROVIDERS) {
-      const card = screen.getByRole('article', {
-        name: `${accountLabel(provider)} quota`,
-      })
-      expect(within(card).getByRole('alert')).toHaveTextContent(
-        'Quota command unavailable',
-      )
-      expect(
-        within(card).queryByText(/Quota unverified/),
-      ).not.toBeInTheDocument()
-    }
   })
 
   it('offers the remembered run without inventing current progress', async () => {
@@ -1128,10 +392,14 @@ describe('Dashboard quota visibility', () => {
       screen.getByText(/current progress has not been observed/),
     ).toBeVisible()
     expect(screen.queryByText(/Running —/)).not.toBeInTheDocument()
-    await screen.findByRole('list', { name: 'Quota grid' })
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Refresh account summary' }),
+      ).toBeEnabled(),
+    )
   })
 
-  it('shows only reported evidence bound to the displayed native attempt', async () => {
+  it('shows full WorkOverview evidence bound to the displayed native attempt when session is present', async () => {
     const runId = 'wb-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     const nativeId = 'wb-cccccccccccccccccccccccccccccccc'
     const session: OverviewSession = {
@@ -1208,7 +476,11 @@ describe('Dashboard quota visibility', () => {
       screen.queryByText('Which verification target?'),
     ).not.toBeInTheDocument()
     expect(screen.queryByText(/candidate pending/)).not.toBeInTheDocument()
-    await screen.findByRole('list', { name: 'Quota grid' })
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Refresh account summary' }),
+      ).toBeEnabled(),
+    )
   })
 
   it('shows Required environment setup banner when host prerequisites are missing, installs in one click, and hides once ready', async () => {
@@ -1356,7 +628,11 @@ describe('Dashboard quota visibility', () => {
     ])
 
     const { unmount } = render(<Dashboard />, { wrapper: MemoryRouter })
-    await screen.findByRole('list', { name: 'Quota grid' })
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Refresh account summary' }),
+      ).toBeEnabled(),
+    )
     expect(
       screen.queryByRole('region', { name: 'Required environment setup' }),
     ).not.toBeInTheDocument()
@@ -1364,7 +640,11 @@ describe('Dashboard quota visibility', () => {
 
     vi.mocked(listDependencies).mockRejectedValueOnce(new Error('no tauri'))
     render(<Dashboard />, { wrapper: MemoryRouter })
-    await screen.findByRole('list', { name: 'Quota grid' })
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Refresh account summary' }),
+      ).toBeEnabled(),
+    )
     expect(
       screen.queryByRole('region', { name: 'Required environment setup' }),
     ).not.toBeInTheDocument()
@@ -1383,7 +663,7 @@ describe('Dashboard native account authority errors', () => {
     )
     vi.mocked(listProviders).mockImplementation(native.listProviders)
     vi.mocked(listAccounts).mockImplementation(native.listAccounts)
-    vi.mocked(listQuota).mockImplementation(native.listQuota)
+    vi.mocked(listAccountUsage).mockImplementation(native.listAccountUsage)
   })
 
   it.each(['setup-required', 'invalid-configuration', 'unavailable'] as const)(
@@ -1411,8 +691,8 @@ describe('Dashboard native account authority errors', () => {
             return [CLAUDE_PROVIDER]
           case 'list_accounts':
             return [listing(CLAUDE_PROVIDER)]
-          case 'list_quota':
-            return [noSignal(CLAUDE_PROVIDER.id)]
+          case 'list_account_usage':
+            return [providerUsage(CLAUDE_PROVIDER)]
           default:
             throw new Error(`Unexpected command: ${command}`)
         }
@@ -1439,7 +719,7 @@ describe('Dashboard native account authority errors', () => {
         screen.queryByText(/No providers were returned/),
       ).not.toBeInTheDocument()
       expect(
-        screen.queryByText(/No accounts are listed/),
+        screen.queryByText(/No registered accounts to rank yet/),
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       await user.click(within(summary).getByText('Technical details'))
@@ -1447,7 +727,7 @@ describe('Dashboard native account authority errors', () => {
       expect(diagnostic).toHaveTextContent(
         `account-authority-unavailable (${state})`,
       )
-      expect(diagnostic).toHaveTextContent('providers, accounts, quota')
+      expect(diagnostic).toHaveTextContent('providers, accounts')
       expect(diagnostic).toHaveTextContent(cause.message)
       expect(
         screen.queryByText(
@@ -1464,8 +744,8 @@ describe('Dashboard native account authority errors', () => {
         ).not.toBeInTheDocument(),
       )
       expect(
-        await screen.findByRole('article', {
-          name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
+        await screen.findByRole('region', {
+          name: CLAUDE_PROVIDER.displayName,
         }),
       ).toBeVisible()
       expect(
@@ -1476,14 +756,14 @@ describe('Dashboard native account authority errors', () => {
       ).not.toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+        'list_account_usage',
         'account_authority_state',
         'list_providers',
         'list_accounts',
-        'list_quota',
+        'list_account_usage',
         'account_authority_state',
         'list_providers',
         'list_accounts',
-        'list_quota',
       ])
     },
   )
@@ -1550,12 +830,28 @@ function listing(
   }
 }
 
-function noSignal(providerId: string): ProviderQuotaList {
+function providerUsage(item: ProviderDescriptor): ProviderAccountUsage {
+  const acct = account(item)
   return {
-    providerId,
-    planLabel: null,
-    snapshots: [],
-    outcome: { kind: 'no-signal' },
+    providerId: item.id,
+    selectionMode: 'auto',
+    pinnedAccountId: null,
+    autoSelectedAccountId: acct.id,
+    accounts: [
+      {
+        accountId: acct.id,
+        label: acct.label,
+        rank: 1,
+        eligibility: 'eligible',
+        nearExhaustion: false,
+        isAutoSelected: true,
+        isPinned: false,
+        isSelected: false,
+        throttledUntil: null,
+        quota: [],
+        refreshFailed: false,
+      },
+    ],
   }
 }
 
@@ -1565,23 +861,6 @@ function failedListing(
 ): ProviderAccountList {
   return {
     ...listing(item, []),
-    outcome: {
-      kind: 'failed',
-      error: {
-        kind: 'account-authority-unavailable',
-        path: null,
-        message,
-      },
-    },
-  }
-}
-
-function failedQuota(
-  item: ProviderDescriptor,
-  message: string,
-): ProviderQuotaList {
-  return {
-    ...noSignal(item.id),
     outcome: {
       kind: 'failed',
       error: {

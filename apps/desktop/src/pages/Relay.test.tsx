@@ -110,19 +110,15 @@ describe('Relay page FR-9 default reasoning budget', () => {
     }) as HTMLButtonElement
     expect(saveButton.disabled).toBe(true)
   })
-  it('explains multi-account ranking, 429 sibling failover and manual pins', async () => {
+  it('omits the verbose account-routing callout while preserving the managed API-key safety warning', async () => {
     render(<Relay />)
 
-    const note = await screen.findByText(
-      /ranks every registered account of that provider by verified usage and reset timing/,
-    )
-    expect(note).toHaveTextContent('fails over to a sibling account')
-    expect(note).toHaveTextContent('rate limited (429)')
-    expect(note).toHaveTextContent('pinned on the Accounts page')
     expect(
       await screen.findByText(
         /By default \(Auto\) every registered API-key account/,
       ),
     ).toBeVisible()
+    expect(screen.getByText(/headless/i)).toBeVisible()
+    expect(document.querySelector('[data-relay-account-routing]')).toBeNull()
   })
 })

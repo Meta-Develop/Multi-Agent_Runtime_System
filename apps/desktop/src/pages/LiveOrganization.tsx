@@ -325,15 +325,21 @@ function TopologyMonitor({
           Live Organization
         </h2>
         <div className="flex flex-wrap gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setLive(!live)}
-            disabled={complete}
-          >
-            {live ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-            {live ? 'Pause live updates' : 'Resume live updates'}
-          </Button>
+          {controlledLive === undefined && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setLive(!live)}
+              disabled={complete}
+            >
+              {live ? (
+                <Pause aria-hidden="true" />
+              ) : (
+                <Play aria-hidden="true" />
+              )}
+              {live ? 'Pause live updates' : 'Resume live updates'}
+            </Button>
+          )}
           <Button
             variant="secondary"
             size="sm"

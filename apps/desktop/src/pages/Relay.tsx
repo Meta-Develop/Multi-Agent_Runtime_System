@@ -166,18 +166,8 @@ export default function Relay() {
     <>
       <PageHeader
         title="Relay"
-        description="Local HTTP endpoint that adapts between OpenAI, Anthropic, and Gemini wire formats."
+        description="Local HTTP endpoint adapting OpenAI, Anthropic, and Gemini wire formats with usage-ranked account failover."
       />
-      <p
-        className="surface-well mb-4 max-w-[880px] p-3 text-[13px] leading-5 text-ink-muted"
-        data-relay-account-routing
-      >
-        Routing rules pick a provider; the relay then ranks every registered
-        account of that provider by verified usage and reset timing and fails
-        over to a sibling account automatically when one is rate limited (429).
-        A provider pinned on the Accounts page always uses its pinned account.
-        Observed usage and cooldowns persist across restarts.
-      </p>
       {loading && (
         <p className="text-[13px] text-ink-muted" role="status">
           Loading relay state…

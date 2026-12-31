@@ -23,19 +23,8 @@ import type {
 } from '@/types'
 
 describe('Accounts page', () => {
-  it('opens a provider from its quota card on the Credentials tab and filters by provider', async () => {
+  it('opens Accounts from Overview on the Credentials tab and filters by provider', async () => {
     const user = userEvent.setup()
-    const freshCapturedAt = new Date(Date.now() - 60_000).toISOString()
-    const staleCapturedAt = new Date(Date.now() - 16 * 60_000).toISOString()
-    const snapshot = {
-      accountId: 'work',
-      model: null,
-      utilization: 0.205,
-      windowLabel: '5 hours',
-      resetsAt: null,
-      capturedAt: freshCapturedAt,
-      source: 'api' as const,
-    }
     stubInvoke({
       providers: [provider(), claudeProviderDescriptor()],
       listings: [
@@ -46,35 +35,19 @@ describe('Accounts page', () => {
           accounts: [account({ id: 'work', providerId: 'claude-code' })],
         }),
       ],
-      quota: [
-        {
-          providerId: 'codex-cli',
-          planLabel: null,
-          outcome: { kind: 'available' },
-          snapshots: [
-            { ...snapshot, utilization: 0 },
-            snapshot,
-            { ...snapshot, utilization: 1.2 },
-            {
-              ...snapshot,
-              accountId: 'other',
-              utilization: 0.9,
-              capturedAt: staleCapturedAt,
-            },
-          ],
-        },
-      ],
     })
     renderApp('/')
-    const card = await screen.findByRole('article', { name: 'other quota' })
-    await user.click(
-      within(card).getByRole('link', { name: 'Manage Codex CLI accounts' }),
-    )
+    await user.click(await screen.findByRole('link', { name: 'Open Accounts' }))
     expect(
       await screen.findByRole('tab', { name: 'Credentials', selected: true }),
     ).toBeVisible()
-    expect(screen.getByRole('row', { name: /work/ })).toBeVisible()
-    expect(screen.getByRole('row', { name: /other/ })).toBeVisible()
+    const codexSection = screen.getByRole('region', { name: 'Codex CLI' })
+    expect(
+      within(codexSection).getByRole('row', { name: /work/ }),
+    ).toBeVisible()
+    expect(
+      within(codexSection).getByRole('row', { name: /other/ }),
+    ).toBeVisible()
     expect(
       screen.queryByRole('columnheader', { name: /Quota|Usage/i }),
     ).toBeNull()
@@ -120,17 +93,17 @@ describe('Accounts page', () => {
 
       await user.click(screen.getByRole('link', { name: 'Overview' }))
       await user.click(
-        await screen.findByRole('link', {
-          name: 'Manage Claude Code accounts',
-        }),
+        await screen.findByRole('link', { name: 'Open Accounts' }),
       )
 
       expect(
         await screen.findByRole('region', { name: 'Claude Code' }),
       ).toBeVisible()
       const filter = screen.getByRole('combobox', { name: 'Provider' })
-      expect(filter).toHaveValue('claude-code')
+      expect(filter).toHaveValue('')
       expect(filter).toBeEnabled()
+
+      await user.selectOptions(filter, 'claude-code')
       expect(screen.queryByRole('heading', { name: 'Codex CLI' })).toBeNull()
 
       await user.selectOptions(filter, 'codex-cli')
@@ -1185,9 +1158,13 @@ describe('Accounts page', () => {
     renderApp()
 
     // Retired Gemini CLI and Cursor are never shown in the GUI.
-    await screen.findByRole('heading', { name: 'Codex CLI' })
-    expect(screen.queryByRole('heading', { name: 'Gemini CLI' })).toBeNull()
-    expect(screen.queryByRole('heading', { name: 'Cursor' })).toBeNull()
+    const availableCard = await screen.findByRole('region', {
+      name: 'Available providers (2)',
+    })
+    expect(within(availableCard).getByText('Codex CLI')).toBeVisible()
+    expect(within(availableCard).getByText('Antigravity CLI')).toBeVisible()
+    expect(screen.queryByText('Gemini CLI')).toBeNull()
+    expect(screen.queryByText('Cursor')).toBeNull()
     expect(screen.queryByTestId('top-add-account-panel')).toBeNull()
 
     // Usage tab also hides retired Gemini CLI and Cursor.
@@ -2933,6 +2910,122 @@ describe('Accounts page', () => {
     expect(disclosure).not.toBeNull()
     expect(disclosure).not.toHaveAttribute('open')
     expect(within(disclosure!).getByText('Ambient CLI')).toBeInTheDocument()
+  })
+
+  it('groups unconnected healthy providers into Available providers (N) on All providers view and renders full card when filtered', async () => {
+    const user = userEvent.setup()
+    stubInvoke({
+      providers: [
+        provider(),
+        claudeProviderDescriptor(),
+        {
+          ...launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
+          installState: 'not-installed',
+        },
+        {
+          ...launchProviderDescriptor('vibe-cli', 'Mistral Vibe'),
+          vendor: 'Mistral AI',
+        },
+      ],
+      listings: [
+        listing('codex-cli', {
+          accounts: [account({ id: 'work', label: 'Work', isStored: true })],
+        }),
+        listing('claude-code', {
+          outcome: {
+            kind: 'failed',
+            error: {
+              kind: 'config-read',
+              path: null,
+              message: 'permission denied',
+            },
+          },
+          accounts: [],
+        }),
+        listing('antigravity-cli', { accounts: [] }),
+        listing('vibe-cli', { accounts: [] }),
+      ],
+    })
+    renderApp()
+
+    // Connected provider and errored provider stay as full provider-block cards.
+    expect(
+      await screen.findByRole('region', { name: 'Codex CLI' }),
+    ).toBeVisible()
+    const failedSection = screen.getByRole('region', { name: 'Claude Code' })
+    expect(
+      within(failedSection).getByText(/Looking failed: permission denied/),
+    ).toBeVisible()
+
+    // Unconnected healthy providers are grouped into a compact Available providers (2) card.
+    const availableCard = screen.getByRole('region', {
+      name: 'Available providers (2)',
+    })
+    expect(within(availableCard).getByText('Antigravity CLI')).toBeVisible()
+    expect(within(availableCard).getByText('Not installed')).toBeVisible()
+    expect(within(availableCard).getByText('Mistral Vibe')).toBeVisible()
+    expect(within(availableCard).getByText('Mistral AI')).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Antigravity CLI' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Mistral Vibe' })).toBeNull()
+
+    // 1-click Add account button opens the modal pre-selected to that provider.
+    await user.click(
+      within(availableCard).getByRole('button', {
+        name: 'Add Mistral Vibe account',
+      }),
+    )
+    expect(
+      screen.getByRole('dialog', { name: 'Add Mistral Vibe account' }),
+    ).toBeVisible()
+    await user.keyboard('{Escape}')
+
+    // Filtering to a specific unconnected provider renders its full provider card directly.
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Provider' }),
+      'antigravity-cli',
+    )
+    const antigravitySection = screen.getByRole('region', {
+      name: 'Antigravity CLI',
+    })
+    expect(within(antigravitySection).getByText('Not connected')).toBeVisible()
+    expect(
+      within(antigravitySection).getByText('No accounts added yet.'),
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('region', { name: /Available providers/ }),
+    ).toBeNull()
+  })
+
+  it('updates NotImplemented copy to omit app-launch wording and hides it when all providers support switching or launching', async () => {
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'custom-tool',
+          displayName: 'Custom Tool',
+          vendor: 'Custom',
+          capabilities: [],
+        }),
+      ],
+      listings: [
+        listing('custom-tool', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'custom-tool',
+              label: 'Work',
+              isStored: true,
+            }),
+          ],
+        }),
+      ],
+    })
+    renderApp()
+
+    const note = await screen.findByText(
+      /Custom Tool cannot switch accounts yet\./,
+    )
+    expect(note).toBeVisible()
+    expect(note).not.toHaveTextContent(/app launch/i)
   })
 
   it('refreshes list_accounts immediately on login_start and on failed or cancelled OAuth outcomes', async () => {

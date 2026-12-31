@@ -309,7 +309,8 @@ describe('Sessions operator workflow', () => {
     ).toHaveLength(1)
   })
 
-  it('shows unavailable and unconfigured environments with setup links and no automatic execution', async () => {
+  it('shows unavailable and unconfigured environments with collapsed setup notes, hidden template preference buttons, collapsed capabilities, and no automatic execution', async () => {
+    const user = userEvent.setup()
     vi.mocked(invoke).mockResolvedValue({
       routes: [],
       selected: { handle: 'stale' },
@@ -317,12 +318,30 @@ describe('Sessions operator workflow', () => {
       remote: 'unavailable',
     })
     mount()
-    await screen.findByText(/Local WSL: not configured/)
+    const notesSummary = await screen.findByText('Setup & recovery notes')
+    const notesDetails = notesSummary.closest('details')
+    expect(notesDetails).not.toBeNull()
+    expect(notesDetails).not.toHaveAttribute('open')
     expect(screen.getByRole('combobox', { name: 'Session route' })).toHaveValue(
       '',
     )
     expect(screen.getByRole('button', { name: 'Connect route' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Reconnect run' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Remember template choice' }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Forget template preference' }),
+    ).not.toBeInTheDocument()
+    const capabilitiesDetails = screen
+      .getByText('Workbench capabilities')
+      .closest('details')
+    expect(capabilitiesDetails).not.toBeNull()
+    expect(capabilitiesDetails).not.toHaveAttribute('open')
+
+    await user.click(notesSummary)
+    expect(notesDetails).toHaveAttribute('open')
+    expect(screen.getByText(/Local WSL: not configured/)).toBeVisible()
     expect(screen.getByRole('link', { name: 'installation' })).toHaveAttribute(
       'href',
       expect.stringContaining('/docs/PACKAGING.md'),

@@ -1,7 +1,8 @@
 import { ArrowDown, ArrowUp, Plus, Save, Trash2 } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
+import { Link, useInRouterContext } from 'react-router-dom'
 import PageHeader from '@/components/PageHeader'
-import { Button, Input, Select } from '@/components/ui'
+import { Badge, Button, Input, Select } from '@/components/ui'
 import { isRetiredProvider } from '@/lib/providerOrdering'
 import {
   getSelectionPolicy,
@@ -41,6 +42,7 @@ interface DraftRule {
 let nextDraftKey = 0
 
 export default function RouterRules() {
+  const inRouter = useInRouterContext()
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [rules, setRules] = useState<DraftRule[]>([])
   const [loading, setLoading] = useState(true)
@@ -156,25 +158,8 @@ export default function RouterRules() {
     <>
       <PageHeader
         title="Router"
-        description="Ordered model mappings that select a provider and upstream model."
+        description="Ordered top-to-bottom model mappings that select a provider and upstream model; saved changes apply on the next relay start."
       />
-
-      <p className="mb-5 max-w-[48rem] text-[13px] leading-5 text-ink-muted">
-        Rules are tried strictly from top to bottom. There is no default route;
-        a request errors when every matching rule is ineligible or no rule
-        matches. Saved changes apply when the relay next starts. If it is
-        running, stop and start it to apply them.
-      </p>
-      <p
-        className="surface-well mb-5 max-w-[48rem] p-3 text-[13px] leading-5 text-ink-muted"
-        data-account-routing-note
-      >
-        A rule selects a provider, not a single account. By default (Auto) every
-        registered account of that provider is ranked by verified usage and
-        reset timing, and a rate-limited (429) request fails over to a sibling
-        account automatically. A provider pinned on the Accounts page uses only
-        its pinned account.
-      </p>
 
       {loading && (
         <p className="text-[13px] text-ink-muted" role="status">
@@ -285,18 +270,27 @@ export default function RouterRules() {
                             </option>
                           ))}
                         </Select>
-                        {rule.providerId !== '' && (
-                          <p
-                            className="mt-1 text-xs text-ink-muted"
-                            data-account-routing={rule.providerId}
-                          >
-                            {accountRoutingSummary(
+                        {rule.providerId !== '' &&
+                          (() => {
+                            const selection = accountRoutingBadge(
                               rule.providerId,
-                              providers,
                               policies,
-                            )}
-                          </p>
-                        )}
+                            )
+                            return (
+                              <div
+                                className="mt-1.5"
+                                data-account-routing={rule.providerId}
+                              >
+                                <Badge
+                                  variant={
+                                    selection.pinned ? 'warn' : 'secondary'
+                                  }
+                                >
+                                  {selection.label}
+                                </Badge>
+                              </div>
+                            )
+                          })()}
                       </div>
 
                       <div>
@@ -499,8 +493,26 @@ export default function RouterRules() {
             </p>
           )}
           {saveStatus !== null && (
-            <p className="mt-4 text-[13px] text-ink-muted" role="status">
-              {saveStatus}
+            <p
+              className="mt-4 flex flex-wrap items-center gap-2 text-[13px] text-ink-muted"
+              role="status"
+            >
+              <span>{saveStatus}</span>
+              {inRouter ? (
+                <Link
+                  to="/relay"
+                  className="font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
+                >
+                  Open Relay
+                </Link>
+              ) : (
+                <a
+                  href="#/relay"
+                  className="font-medium text-ink underline decoration-border-strong underline-offset-4 hover:decoration-ink"
+                >
+                  Open Relay
+                </a>
+              )}
             </p>
           )}
         </form>
@@ -608,18 +620,14 @@ function validatedRules(
   return rules
 }
 
-/** How a rule's provider picks among its registered accounts (policy default: Auto). */
-function accountRoutingSummary(
+/** Compact inline badge describing how a rule's provider picks an account. */
+function accountRoutingBadge(
   providerId: string,
-  providers: ProviderDescriptor[],
   policies: ProviderSelectionPolicy[],
-): string {
-  const name =
-    providers.find((provider) => provider.id === providerId)?.displayName ??
-    providerId
+): { label: string; pinned: boolean } {
   const policy = policies.find((item) => item.providerId === providerId)
   if (policy?.mode === 'pinned' && policy.pinnedAccountId) {
-    return `Pinned: only account "${policy.pinnedAccountId}" serves this rule; there is no sibling failover. Switch ${name} back to Auto on the Accounts page to rank all accounts.`
+    return { label: `Pinned: ${policy.pinnedAccountId}`, pinned: true }
   }
-  return `Auto: ranks all registered ${name} accounts by usage and reset timing, with automatic 429 failover to a sibling account.`
+  return { label: 'Auto', pinned: false }
 }

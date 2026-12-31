@@ -84,20 +84,23 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
         },
       ])
     })
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/Saved 1 routing rule/i)
+    const relayLink = screen.getByRole('link', { name: 'Open Relay' })
+    expect(relayLink).toHaveAttribute('href', '#/relay')
   })
-  it('explains usage-ranked account routing with 429 sibling failover by default', async () => {
+  it('shows compact Auto badge by default without the verbose account-routing callout', async () => {
     render(<RouterRules />)
 
-    const note = await screen.findByText(
-      /ranks all registered Claude Code accounts by usage and reset timing, with automatic 429 failover/,
-    )
-    expect(note).toHaveTextContent('Auto:')
+    const badge = await screen.findByText('Auto')
+    expect(badge).toBeVisible()
     expect(
-      screen.getByText(/A rule selects a provider, not a single account/),
-    ).toBeInTheDocument()
+      screen.queryByText(/A rule selects a provider, not a single account/),
+    ).not.toBeInTheDocument()
   })
 
-  it("respects a provider's manual pin in the routing note", async () => {
+  it("shows compact Pinned badge when a provider's account is manually pinned", async () => {
     mockGetSelectionPolicy.mockResolvedValue([
       {
         providerId: 'claude-code',
@@ -107,9 +110,7 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
     ])
     render(<RouterRules />)
 
-    const note = await screen.findByText(/only account "work" serves this rule/)
-    expect(note).toHaveTextContent('Pinned:')
-    expect(note).toHaveTextContent('no sibling failover')
+    expect(await screen.findByText('Pinned: work')).toBeVisible()
   })
 
   it('keeps editing rules when the policy cannot be read', async () => {
@@ -117,9 +118,7 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
     render(<RouterRules />)
 
     expect(await screen.findByLabelText('Reasoning override')).toBeVisible()
-    expect(
-      await screen.findByText(/ranks all registered Claude Code accounts/),
-    ).toBeVisible()
+    expect(await screen.findByText('Auto')).toBeVisible()
   })
 
   it('filters retired cursor and gemini-cli from selectable providers while preserving legacy rule fallback display', async () => {
