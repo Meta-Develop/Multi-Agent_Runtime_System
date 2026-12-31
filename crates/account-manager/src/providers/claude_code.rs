@@ -310,10 +310,20 @@ impl ClaudeCodeAdapter {
     }
 
     pub(crate) fn has_oauth_material(&self, home: &Path) -> bool {
-        if home.join(".credentials.json").is_file() {
-            return true;
+        let Ok(dir_meta) = fs::symlink_metadata(home) else {
+            return false;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return false;
         }
-        home.join(".claude.json").is_file() && self.probe_cli_auth_status(Some(home)).is_some()
+        let paths = claude_switch::stored_paths(home);
+        if let Ok(cred_meta) = fs::symlink_metadata(&paths.credentials) {
+            return !cred_meta.file_type().is_symlink() && cred_meta.is_file();
+        }
+        matches!(
+            claude_switch::read_optional_regular_object(&paths.identity, self.id()),
+            Ok(Some(_))
+        ) && self.probe_cli_auth_status(Some(home)).is_some()
     }
 
     fn load_stored_pair(&self, dir: &Path) -> Result<Option<claude_switch::StoredPair>> {
@@ -723,6 +733,10 @@ fn run_claude_auth_status_command(managed_dir: Option<&Path>) -> Option<Vec<u8>>
             .env("CLAUDE_CONFIG_DIR", dir)
             .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", dir)
             .current_dir(dir);
+    } else {
+        command
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
     }
     let mut child = command.spawn().ok()?;
     let Some(mut stdout) = child.stdout.take() else {
@@ -2152,6 +2166,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         };
         if !creds_on_disk {
+            if claude_switch::read_optional_regular_object(&identity_path, self.id())?.is_none() {
+                return Ok(None);
+            }
             return Ok(self
                 .probe_cli_auth_status(Some(&dir))
                 .and_then(|status| status.plan_label));
