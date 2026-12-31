@@ -159,18 +159,31 @@ describe('Accounts page', () => {
         'discards an unconfirmed %s and leaves the selected provider usable',
         async (kind) => {
           const user = userEvent.setup()
+          const secondProvider =
+            kind === 'switch'
+              ? provider({
+                  id: 'config-switch-tool',
+                  displayName: 'Config Switch Tool',
+                  vendor: 'Example',
+                  capabilities: [
+                    'add-account',
+                    'switch-account',
+                    'delete-account',
+                  ],
+                })
+              : claudeProviderDescriptor()
           stubInvoke({
-            providers: [provider(), claudeProviderDescriptor()],
+            providers: [provider(), secondProvider],
             listings: [
               listing('codex-cli', {
                 accounts: [account({ id: 'work', label: 'Work' })],
               }),
-              listing('claude-code', {
+              listing(secondProvider.id, {
                 accounts: [
                   account({
                     id: 'work',
                     label: 'Work',
-                    providerId: 'claude-code',
+                    providerId: secondProvider.id,
                   }),
                 ],
               }),
@@ -181,41 +194,26 @@ describe('Accounts page', () => {
             name: 'Provider',
           })
           // Push a second query-only entry through the real provider picker.
-          await user.selectOptions(filter, 'claude-code')
+          await user.selectOptions(filter, secondProvider.id)
           if (direction === 'Forward') {
             await act(async () => {
               await router.navigate(-1)
             })
           }
           const delta = direction === 'Back' ? -1 : 1
-          const destination = direction === 'Back' ? 'codex-cli' : 'claude-code'
+          const destination =
+            direction === 'Back' ? 'codex-cli' : secondProvider.id
           const destinationName =
-            direction === 'Back' ? 'Codex CLI' : 'Claude Code'
-          const origin = direction === 'Back' ? 'claude-code' : 'codex-cli'
+            direction === 'Back' ? 'Codex CLI' : secondProvider.displayName
+          const origin = direction === 'Back' ? secondProvider.id : 'codex-cli'
           const originActionLabel =
-            kind === 'switch'
-              ? origin === 'claude-code'
-                ? 'Select Work for app launch'
-                : 'Switch to Work'
-              : 'Delete Work'
+            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
           const originCancelLabel =
-            kind === 'switch'
-              ? origin === 'claude-code'
-                ? 'Cancel launch selection'
-                : 'Cancel switch'
-              : 'Cancel deletion'
+            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
           const destinationActionLabel =
-            kind === 'switch'
-              ? destination === 'claude-code'
-                ? 'Select Work for app launch'
-                : 'Switch to Work'
-              : 'Delete Work'
+            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
           const destinationCancelLabel =
-            kind === 'switch'
-              ? destination === 'claude-code'
-                ? 'Cancel launch selection'
-                : 'Cancel switch'
-              : 'Cancel deletion'
+            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
 
           await user.click(
             screen.getByRole('button', { name: originActionLabel }),
@@ -324,7 +322,7 @@ describe('Accounts page', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('offers Claude sign-in and switch that rewrites the live tool config', async () => {
+  it('offers Claude sign-in, keeps on-disk session in a collapsed disclosure, and omits Select/Launch buttons', async () => {
     const user = userEvent.setup()
     const loginStart = vi.fn(async () =>
       loginStatusFixture('ready', {
@@ -369,12 +367,28 @@ describe('Accounts page', () => {
     expect(
       screen.queryByText(/cannot switch accounts or select an account/i),
     ).not.toBeInTheDocument()
-
-    const liveRow = screen.getByRole('row', { name: /Live Claude/ })
     expect(
-      within(liveRow).queryByRole('button', {
-        name: /Switch|Delete|Forget|Launch|Select/,
-      }),
+      screen.queryByText(/current identity is not stored here/i),
+    ).not.toBeInTheDocument()
+
+    // Unmanaged local CLI row is NOT in the primary table; it lives inside the collapsed disclosure.
+    expect(
+      screen.queryByRole('row', { name: /Live Claude/ }),
+    ).not.toBeInTheDocument()
+    const disclosureSummary = screen.getByText('Local CLI session (read-only)')
+    const disclosure = disclosureSummary.closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(disclosure).not.toHaveAttribute('open')
+    expect(within(disclosure!).getByText('Live Claude')).toBeInTheDocument()
+    expect(within(disclosure!).queryByRole('button')).not.toBeInTheDocument()
+
+    // Summary badge counts only managed stored accounts (1 ready, not 2).
+    const section = screen.getByRole('region', { name: 'Claude Code' })
+    expect(within(section).getByText('1 ready')).toBeVisible()
+
+    // No Select or Launch buttons on stored rows.
+    expect(
+      screen.queryByRole('button', { name: /Select Work|Launch Work/i }),
     ).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Add account' }))
@@ -400,18 +414,7 @@ describe('Accounts page', () => {
     })
     expect(callsOf('add_account')).toHaveLength(0)
 
-    await user.click(
-      screen.getByRole('button', { name: 'Select Work for app launch' }),
-    )
-    const switchCopy = screen.getByText(
-      /Select Work for Claude Code app launches\?/,
-    )
-    expect(switchCopy).toHaveTextContent(/changes manager metadata only/i)
-    expect(switchCopy).not.toHaveTextContent(/rewrites the live tool config/i)
-
-    await user.click(
-      screen.getByRole('button', { name: 'Cancel launch selection' }),
-    )
+    await user.click(screen.getByRole('button', { name: 'Done' }))
     await user.click(screen.getByRole('button', { name: 'Delete Work' }))
     const deleteCopy = screen.getByText(
       /Forget this application's stored copy of Work\?/,
@@ -710,7 +713,7 @@ describe('Accounts page', () => {
     expect(alert).toHaveTextContent(
       'Codex CLI appears to be running (process name `codex`). Close the Codex CLI before switching.',
     )
-    expect(callsOf('list_accounts')).toHaveLength(listsBefore)
+    expect(callsOf('list_accounts').length).toBeGreaterThan(listsBefore)
     expect(screen.getByRole('table')).toBeInTheDocument()
     expect(
       within(screen.getByRole('row', { name: /Personal/ })).getByText('Active'),
@@ -903,7 +906,7 @@ describe('Accounts page', () => {
     expect(callsOf('add_account')).toHaveLength(0)
   })
 
-  it('renders launch selection independently from the active tool identity', async () => {
+  it('omits Selected for app launch and Select/Launch buttons while keeping crisp Ready/Active/Incomplete status and Auto/Pin controls', async () => {
     stubInvoke({
       providers: [
         provider({
@@ -952,20 +955,95 @@ describe('Accounts page', () => {
           ],
         }),
       ],
+      usage: [
+        {
+          providerId: 'antigravity-cli',
+          selectionMode: 'auto',
+          pinnedAccountId: null,
+          autoSelectedAccountId: 'google-work',
+          accounts: [
+            {
+              accountId: 'google-work',
+              label: 'Google work',
+              rank: 1,
+              eligibility: 'eligible',
+              nearExhaustion: false,
+              isAutoSelected: true,
+              isPinned: false,
+              isSelected: false,
+              throttledUntil: null,
+              refreshFailed: false,
+              quota: [
+                {
+                  accountId: 'google-work',
+                  model: null,
+                  utilization: 0.25,
+                  windowLabel: '5 hours',
+                  resetsAt: null,
+                  capturedAt: new Date().toISOString(),
+                  source: 'api',
+                },
+              ],
+            },
+          ],
+        },
+      ],
     })
     renderApp()
 
     const selectedRow = await screen.findByRole('row', { name: /Selected/ })
     const oauthRow = screen.getByRole('row', { name: /Google work/ })
     const activeRow = screen.getByRole('row', { name: /Active elsewhere/ })
+    const incompleteRow = screen.getByRole('row', { name: /Unfinished/ })
+
     expect(within(oauthRow).getByText('oauth')).toBeInTheDocument()
     expect(
       screen.queryByText(/lists API-key accounts only/i),
     ).not.toBeInTheDocument()
     expect(
-      within(selectedRow).getByText('Selected for app launch'),
+      screen.queryByText('Selected for app launch'),
+    ).not.toBeInTheDocument()
+    expect(within(selectedRow).getByText(/^Ready$/)).toBeInTheDocument()
+    expect(within(activeRow).getByText(/^Active$/)).toBeInTheDocument()
+    expect(within(incompleteRow).getByText(/^Incomplete$/)).toBeInTheDocument()
+
+    // No Select or Launch buttons anywhere in the Accounts table.
+    expect(
+      screen.queryByRole('button', { name: /Select .* for app launch/i }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /^Launch /i }),
+    ).not.toBeInTheDocument()
+
+    // Row actions are minimal: Retry sign-in / Re-auth / Forget.
+    expect(
+      within(incompleteRow).getByRole('button', {
+        name: 'Retry sign-in for Unfinished',
+      }),
     ).toBeInTheDocument()
-    expect(within(selectedRow).queryByText(/^Active$/)).not.toBeInTheDocument()
+    expect(
+      within(oauthRow).getByRole('button', {
+        name: 'Re-authenticate Google work',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      within(selectedRow).queryByRole('button', {
+        name: /Re-authenticate|Retry/,
+      }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(selectedRow).getByRole('button', { name: 'Forget Selected' }),
+    ).toBeInTheDocument()
+
+    // MultiAccountUsage Auto / Pin routing policy controls remain visible.
+    expect(
+      await screen.findByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('radio', { name: 'Pin account' }),
+    ).toBeInTheDocument()
+
+    // Account details observation remains available inside its disclosure.
     expect(
       screen.getByRole('button', {
         name: 'Check selected account access for antigravity-cli',
@@ -973,92 +1051,26 @@ describe('Accounts page', () => {
     ).toBeInTheDocument()
     expect(callsOf('observe_account')).toHaveLength(0)
     expect(callsOf('selected_account_binding')).toHaveLength(0)
-    expect(within(activeRow).getByText(/^Active$/)).toBeInTheDocument()
-    expect(
-      within(activeRow).queryByText('Selected for app launch'),
-    ).not.toBeInTheDocument()
-    expect(
-      within(selectedRow).getByRole('button', { name: 'Launch Selected' }),
-    ).toBeInTheDocument()
-    expect(
-      within(selectedRow).queryByRole('button', {
-        name: /Select Selected for app launch/,
-      }),
-    ).not.toBeInTheDocument()
-    expect(
-      within(activeRow).getByRole('button', {
-        name: 'Select Active elsewhere for app launch',
-      }),
-    ).toBeInTheDocument()
-    expect(
-      within(screen.getByRole('row', { name: /Unfinished/ })).queryByRole(
-        'button',
-        { name: /Launch Unfinished/ },
-      ),
-    ).not.toBeInTheDocument()
   })
 
-  it('confirms launch selection as metadata-only and invokes activation with public ids', async () => {
-    const user = userEvent.setup()
-    const activate = vi.fn(async () => undefined)
-    stubInvoke({
-      providers: [
-        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
-      ],
-      listings: [
-        listing('antigravity-cli', {
-          accounts: [
-            account({
-              id: 'work',
-              providerId: 'antigravity-cli',
-              label: 'Work',
-              authKind: 'oauth',
-            }),
-          ],
-        }),
-      ],
-      activate,
-    })
-    renderApp()
-
-    await user.click(
-      await screen.findByRole('button', {
-        name: 'Select Work for app launch',
-      }),
-    )
-    expect(
-      screen.getByText(/changes manager metadata only/i),
-    ).toHaveTextContent(/affects only a process launched by this application/i)
-    expect(
-      screen.getByText(/changes manager metadata only/i),
-    ).toHaveTextContent(/does not rewrite the tool's configuration/i)
-    await user.click(
-      screen.getByRole('button', {
-        name: 'Confirm selection of Work for app launch',
-      }),
-    )
-
-    expect(activate).toHaveBeenCalledWith('antigravity-cli', 'work')
-    expect(callsOf('activate_account').at(-1)?.[1]).toEqual({
-      providerId: 'antigravity-cli',
-      accountId: 'work',
-    })
-    expect(
-      await screen.findByText(/Selected Work for Antigravity CLI app launches/),
-    ).toBeInTheDocument()
-  })
-
-  it('forwards the confirmed accountIncarnation when activating an account', async () => {
+  it('forwards the confirmed accountIncarnation when activating a legacy config-switch account', async () => {
     const user = userEvent.setup()
     const activate = vi.fn(async () => {})
     stubInvoke({
-      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
+      providers: [
+        provider({
+          id: 'config-switch-tool',
+          displayName: 'Config Switch Tool',
+          vendor: 'Example',
+          capabilities: ['add-account', 'switch-account', 'delete-account'],
+        }),
+      ],
       listings: [
-        listing('claude-code', {
+        listing('config-switch-tool', {
           accounts: [
             account({
               id: 'legacy-work',
-              providerId: 'claude-code',
+              providerId: 'config-switch-tool',
               label: 'Legacy Work',
               isStored: true,
               isSelectedForLaunch: false,
@@ -1074,168 +1086,25 @@ describe('Accounts page', () => {
 
     await user.click(
       await screen.findByRole('button', {
-        name: 'Select Legacy Work for app launch',
+        name: 'Switch to Legacy Work',
       }),
     )
     await user.click(
       screen.getByRole('button', {
-        name: 'Confirm selection of Legacy Work for app launch',
+        name: 'Confirm switch to Legacy Work',
       }),
     )
 
     expect(activate).toHaveBeenCalledWith(
-      'claude-code',
+      'config-switch-tool',
       'legacy-work',
       'legacy:abcdef0123456789',
     )
     expect(callsOf('activate_account').at(-1)?.[1]).toEqual({
-      providerId: 'claude-code',
+      providerId: 'config-switch-tool',
       accountId: 'legacy-work',
       expectedIncarnation: 'legacy:abcdef0123456789',
     })
-  })
-
-  it('launches only the selected complete account with provider-id-only IPC', async () => {
-    const user = userEvent.setup()
-    const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
-      providerId: 'antigravity-cli',
-      accountId: 'work',
-      processId: 4242,
-    }))
-    stubInvoke({
-      providers: [
-        launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
-      ],
-      listings: [
-        listing('antigravity-cli', {
-          accounts: [
-            account({
-              id: 'work',
-              providerId: 'antigravity-cli',
-              label: 'Work',
-              authKind: 'oauth',
-              isSelectedForLaunch: true,
-            }),
-          ],
-        }),
-      ],
-      launch,
-    })
-    renderApp()
-
-    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
-
-    expect(launch).toHaveBeenCalledWith('antigravity-cli')
-    expect(callsOf('launch_provider')).toHaveLength(1)
-    expect(callsOf('launch_provider')[0]?.[1]).toEqual({
-      providerId: 'antigravity-cli',
-    })
-    expect(
-      await screen.findByText(
-        /Launched an app-owned Antigravity CLI child for work \(PID 4242\)/,
-      ),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/app-owned Antigravity CLI child/i),
-    ).toHaveTextContent(
-      /External launches and already-running sessions are unchanged/i,
-    )
-  })
-
-  it('forwards expectedIncarnation on launch so a stale row cannot launch a switched account', async () => {
-    const user = userEvent.setup()
-    const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
-      providerId: 'claude-code',
-      accountId: 'work',
-      processId: 7777,
-    }))
-    stubInvoke({
-      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
-      listings: [
-        listing('claude-code', {
-          accounts: [
-            account({
-              id: 'work',
-              providerId: 'claude-code',
-              label: 'Work',
-              authKind: 'oauth',
-              isSelectedForLaunch: true,
-              accountIncarnation: 'inc-work-0001',
-            }),
-          ],
-        }),
-      ],
-      launch,
-    })
-    renderApp()
-
-    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
-
-    expect(callsOf('launch_provider')).toHaveLength(1)
-    expect(callsOf('launch_provider')[0]?.[1]).toEqual({
-      providerId: 'claude-code',
-      expectedIncarnation: 'inc-work-0001',
-    })
-  })
-
-  it('reports launch refusal without claiming an external session changed', async () => {
-    const user = userEvent.setup()
-    stubInvoke({
-      providers: [launchProviderDescriptor('grok-cli', 'Grok CLI')],
-      listings: [
-        listing('grok-cli', {
-          accounts: [
-            account({
-              id: 'work',
-              providerId: 'grok-cli',
-              label: 'Work',
-              isSelectedForLaunch: true,
-            }),
-          ],
-        }),
-      ],
-      launch: async () => {
-        throw 'vendor lock is held'
-      },
-    })
-    renderApp()
-
-    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(
-      'Could not launch Grok CLI for Work: vendor lock is held',
-    )
-    expect(alert).not.toHaveTextContent(/switched|active session changed/i)
-  })
-
-  it('reports an unconfirmed remote launch only after a lost reply', async () => {
-    const user = userEvent.setup()
-    const reason =
-      'configuration for `account-authority` could not be read: launch reply unconfirmed; retry Launch to recover a pending start, or Check launch status for a known handle'
-    stubInvoke({
-      providers: [launchProviderDescriptor('grok-cli', 'Grok CLI')],
-      listings: [
-        listing('grok-cli', {
-          accounts: [
-            account({
-              id: 'work',
-              providerId: 'grok-cli',
-              label: 'Work',
-              isSelectedForLaunch: true,
-            }),
-          ],
-        }),
-      ],
-      launch: async () => {
-        throw reason
-      },
-    })
-    renderApp()
-
-    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      `Could not confirm launch of Grok CLI for Work: ${reason}`,
-    )
   })
 
   it('opens the top Add account panel from the header or per-provider button and filters out retired Gemini CLI', async () => {
@@ -1399,7 +1268,7 @@ describe('Accounts page', () => {
     expect(remove).toHaveBeenCalledWith('grok-cli', 'work')
   })
 
-  it('lists a live Antigravity OAuth row as a read-only on-disk identity', async () => {
+  it('tucks a live Antigravity OAuth on-disk row inside the collapsed Local CLI session disclosure', async () => {
     stubInvoke({
       providers: [
         launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
@@ -1427,27 +1296,32 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    const liveRow = await screen.findByRole('row', {
-      name: /On-disk Antigravity OAuth/,
-    })
-    expect(within(liveRow).getByText('oauth')).toBeInTheDocument()
+    const storedRow = await screen.findByRole('row', { name: /^Work/ })
     expect(
-      within(liveRow).queryByRole('button', {
-        name: /Select|Forget|Launch|Switch|Delete/,
-      }),
+      screen.queryByRole('row', { name: /On-disk Antigravity OAuth/ }),
     ).not.toBeInTheDocument()
 
-    const storedRow = screen.getByRole('row', { name: /^Work/ })
+    const disclosure = screen
+      .getByText('Local CLI session (read-only)')
+      .closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(disclosure).not.toHaveAttribute('open')
     expect(
-      within(storedRow).getByRole('button', {
-        name: 'Select Work for app launch',
-      }),
+      within(disclosure!).getByText('On-disk Antigravity OAuth'),
+    ).toBeInTheDocument()
+    expect(within(disclosure!).getByText('oauth')).toBeInTheDocument()
+    expect(within(disclosure!).queryByRole('button')).not.toBeInTheDocument()
+
+    expect(
+      within(storedRow).getByRole('button', { name: 'Re-authenticate Work' }),
     ).toBeInTheDocument()
     expect(
       within(storedRow).getByRole('button', { name: 'Forget Work' }),
     ).toBeInTheDocument()
     expect(
-      within(storedRow).queryByRole('button', { name: /Launch Work/ }),
+      within(storedRow).queryByRole('button', {
+        name: /Select Work|Launch Work/i,
+      }),
     ).not.toBeInTheDocument()
   })
 
@@ -2502,15 +2376,20 @@ describe('Accounts page', () => {
     })
     expect(reauthButton).toHaveTextContent('Re-auth')
 
-    // Complete API-key and unstored rows do not show OAuth Re-auth.
+    // Complete API-key rows do not show OAuth Re-auth, and unstored rows are tucked inside the disclosure.
     const apiRow = screen.getByRole('row', { name: /API Only/ })
     expect(
       within(apiRow).queryByRole('button', { name: /Re-authenticate|Retry/ }),
     ).toBeNull()
-    const liveRow = screen.getByRole('row', { name: /Live On Disk/ })
     expect(
-      within(liveRow).queryByRole('button', { name: /Re-authenticate|Retry/ }),
-    ).toBeNull()
+      screen.queryByRole('row', { name: /Live On Disk/ }),
+    ).not.toBeInTheDocument()
+    const disclosure = screen
+      .getByText('Local CLI session (read-only)')
+      .closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(within(disclosure!).getByText('Live On Disk')).toBeInTheDocument()
+    expect(within(disclosure!).queryByRole('button')).toBeNull()
 
     // For Codex, Re-auth opens Step 1 with locked account and browser/device choices.
     await user.click(reauthButton)
@@ -2545,6 +2424,148 @@ describe('Accounts page', () => {
     ).toBeVisible()
     await user.click(within(dialog).getByRole('button', { name: 'Done' }))
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('shows clean empty state and Not connected badge when only unmanaged on-disk rows exist', async () => {
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'claude-code-on-disk',
+              providerId: 'claude-code',
+              label: 'Ambient CLI',
+              maskedIdentity: null,
+              isActive: true,
+              isStored: false,
+            }),
+          ],
+        }),
+      ],
+    })
+    renderApp()
+
+    const section = await screen.findByRole('region', { name: 'Claude Code' })
+    expect(within(section).getByText('Not connected')).toBeVisible()
+    expect(within(section).getByText('No accounts added yet.')).toBeVisible()
+    expect(within(section).queryByRole('table')).not.toBeInTheDocument()
+    expect(
+      within(section).queryByText(/current identity is not stored here/i),
+    ).not.toBeInTheDocument()
+
+    const disclosure = within(section)
+      .getByText('Local CLI session (read-only)')
+      .closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(disclosure).not.toHaveAttribute('open')
+    expect(within(disclosure!).getByText('Ambient CLI')).toBeInTheDocument()
+  })
+
+  it('refreshes list_accounts immediately on login_start and on failed or cancelled OAuth outcomes', async () => {
+    let statusOutcome: 'failed' | 'cancelled' = 'failed'
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [listing('claude-code')],
+      loginStart: async () =>
+        loginStatusFixture('waiting-for-user', {
+          binding: loginBinding({
+            providerId: 'claude-code',
+            accountId: 'work',
+          }),
+        }),
+      loginStatus: async () =>
+        loginStatusFixture(statusOutcome, {
+          binding: loginBinding({
+            providerId: 'claude-code',
+            accountId: 'work',
+          }),
+          ...(statusOutcome === 'failed'
+            ? { failureReason: 'OAuth timed out.' }
+            : {}),
+        }),
+      loginCancel: async ({ handle, binding }) =>
+        loginStatusFixture('cancelled', { handle, binding }),
+    })
+
+    const nickname = await mountAccountsNicknameField()
+    const callsBeforeStart = callsOf('list_accounts').length
+    vi.useFakeTimers()
+    try {
+      await submitOAuthSignIn(nickname, 'Claude Code')
+      // login_start resolving to waiting-for-user triggers an immediate refresh.
+      const callsAfterStart = callsOf('list_accounts').length
+      expect(callsAfterStart).toBeGreaterThan(callsBeforeStart)
+
+      // Failed OAuth outcome also triggers a refresh.
+      await advanceOAuthPollTimers(OAUTH_LOGIN_POLL_INTERVAL_MS)
+      const callsAfterFailure = callsOf('list_accounts').length
+      expect(callsAfterFailure).toBeGreaterThan(callsAfterStart)
+
+      // Retry and cancel -> cancelled OAuth outcome also triggers a refresh.
+      statusOutcome = 'cancelled'
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await flushReactUpdates()
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Sign in to Claude Code' }),
+      )
+      await flushReactUpdates()
+      const callsAfterSecondStart = callsOf('list_accounts').length
+      expect(callsAfterSecondStart).toBeGreaterThan(callsAfterFailure)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel sign-in' }))
+      await flushReactUpdates()
+      expect(callsOf('list_accounts').length).toBeGreaterThan(
+        callsAfterSecondStart,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes list_accounts on header Refresh click and throttled window focus / visibilitychange', async () => {
+    const user = userEvent.setup()
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [listing('claude-code')],
+    })
+    renderApp()
+
+    const refreshButton = await screen.findByRole('button', { name: 'Refresh' })
+    const initialCalls = callsOf('list_accounts').length
+
+    // Manual Refresh button triggers an immediate re-fetch.
+    await user.click(refreshButton)
+    expect(callsOf('list_accounts').length).toBe(initialCalls + 1)
+
+    // Focus right after a refresh is throttled.
+    const baseTime = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now')
+    try {
+      nowSpy.mockReturnValue(baseTime + 2000)
+      fireEvent(window, new Event('focus'))
+      await flushReactUpdates()
+      const callsAfterFocus = callsOf('list_accounts').length
+      expect(callsAfterFocus).toBe(initialCalls + 2)
+
+      // Immediate visibilitychange within 1500ms is throttled.
+      nowSpy.mockReturnValue(baseTime + 2500)
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      })
+      fireEvent(document, new Event('visibilitychange'))
+      await flushReactUpdates()
+      expect(callsOf('list_accounts').length).toBe(callsAfterFocus)
+
+      // visibilitychange after >= 1500ms triggers a re-fetch.
+      nowSpy.mockReturnValue(baseTime + 4500)
+      fireEvent(document, new Event('visibilitychange'))
+      await flushReactUpdates()
+      expect(callsOf('list_accounts').length).toBe(callsAfterFocus + 1)
+    } finally {
+      nowSpy.mockRestore()
+    }
   })
 })
 

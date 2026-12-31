@@ -795,7 +795,10 @@ fn vibe_oauth_launch_selects_vibe_home_and_removes_ambient_api_key() {
     assert!(!spec.requires_credential());
     assert_eq!(
         spec.plain_environment(),
-        vec![("VIBE_HOME".to_string(), home.as_os_str().to_os_string())]
+        vec![
+            ("VIBE_HOME".to_string(), home.as_os_str().to_os_string()),
+            ("VIBE_TOKEN_STORE".to_string(), "file".into()),
+        ]
     );
     assert_eq!(
         spec.environment_removals(),

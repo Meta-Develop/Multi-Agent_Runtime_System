@@ -237,6 +237,11 @@ impl LoginPort for GeminiLoginPort {
                 &self.antigravity,
                 browser_mode,
             ),
+            "vibe-cli" => self.service.start_pending_oauth_with_browser_mode(
+                request,
+                &self.vibe,
+                browser_mode,
+            ),
             "github-copilot" => self.service.start_pending_oauth_with_browser_mode(
                 request,
                 &self.copilot,

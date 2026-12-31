@@ -307,12 +307,8 @@ function addFlow(provider: ProviderDescriptor): {
   }
   if (provider.id === 'vibe-cli') {
     return {
-      summary: (
-        <>
-          Completes <code className="font-mono">vibe --setup</code> in an
-          isolated Vibe home so you can register multiple Mistral accounts.
-        </>
-      ),
+      summary:
+        'Opens your browser to sign in with Mistral in an isolated Vibe home so you can register multiple Mistral accounts.',
       submitLabel: `Sign in to ${provider.displayName}`,
     }
   }

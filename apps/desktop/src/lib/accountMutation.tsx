@@ -94,8 +94,9 @@ interface AccountMutationValue {
   oauth: OAuthLoginSession | null
   lastCompletedAccount: CompletedAccountInfo | null
   clearLastCompletedAccount: () => void
-  /** Bumped after a successful command so a mounted page re-fetches. */
+  /** Bumped after a mutation or manual/focus refresh so a mounted page re-fetches. */
   listingEpoch: number
+  refreshListings: () => void
   requestPending: (pending: PendingConfirmation) => void
   cancelPending: () => void
   runMutation: (
@@ -167,6 +168,10 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
 
   const clearLastCompletedAccount = useCallback(() => {
     setLastCompletedAccount(null)
+  }, [])
+
+  const refreshListings = useCallback(() => {
+    setListingEpoch((epoch) => epoch + 1)
   }, [])
 
   const clearIdempotencyKey = useCallback(
@@ -321,7 +326,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           authKind: 'oauth',
           completionId: completionIdRef.current,
         })
-        setListingEpoch((epoch) => epoch + 1)
+        refreshListings()
         setNotice({
           tone: 'success',
           message: session.reauthenticate
@@ -339,6 +344,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       }
 
       if (status.state === 'cancelled') {
+        refreshListings()
         setNotice({
           tone: 'success',
           message: oauthCancelledMessage(
@@ -357,6 +363,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       }
 
       if (status.state === 'failed') {
+        refreshListings()
         setNotice({
           tone: 'failure',
           message: oauthFailedMessage(
@@ -384,6 +391,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         setOAuth(stoppedSession)
         busyRef.current = false
         setBusy(false)
+        refreshListings()
         setNotice({
           tone: 'failure',
           message: oauthUnknownMessage(session.accountId, session.displayName),
@@ -439,7 +447,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         ),
       })
     },
-    [finishOAuthSession, openAuthorizationForSession],
+    [finishOAuthSession, openAuthorizationForSession, refreshListings],
   )
 
   const runPollTick = useCallback(
@@ -635,10 +643,14 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         }
         oauthRef.current = session
         setOAuth(session)
+        if (isActiveLoginState(status.state)) {
+          refreshListings()
+        }
         applyOAuthStatus(status, session)
         return status.state === 'ready'
       } catch (cause: unknown) {
         clearIdempotencyKey(provider.id, accountId, deviceAuth, reauthenticate)
+        refreshListings()
         setNotice({
           tone: 'failure',
           message: oauthFailedMessage(
@@ -652,7 +664,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         return false
       }
     },
-    [applyOAuthStatus, clearIdempotencyKey, clearPollTimer],
+    [applyOAuthStatus, clearIdempotencyKey, clearPollTimer, refreshListings],
   )
 
   const requestPending = useCallback((next: PendingConfirmation) => {
@@ -710,6 +722,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
             await deleteAccount(provider.id, accountId, expectedIncarnation)
           }
         } catch (cause: unknown) {
+          refreshListings()
           setNotice({
             tone: 'failure',
             message: `${failureLead(kind, provider, accountId, accountName, authKind)} ${commandErrorMessage(cause)}`,
@@ -727,7 +740,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
             completionId: completionIdRef.current,
           })
         }
-        setListingEpoch((epoch) => epoch + 1)
+        refreshListings()
         setNotice({
           tone: 'success',
           message: successMessage(
@@ -744,7 +757,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
         setBusy(false)
       }
     },
-    [startOAuthLogin],
+    [refreshListings, startOAuthLogin],
   )
 
   const cancelOAuthLogin = useCallback(() => {
@@ -926,6 +939,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       lastCompletedAccount,
       clearLastCompletedAccount,
       listingEpoch,
+      refreshListings,
       requestPending,
       cancelPending,
       runMutation,
@@ -946,6 +960,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       lastCompletedAccount,
       clearLastCompletedAccount,
       listingEpoch,
+      refreshListings,
       requestPending,
       cancelPending,
       runMutation,

@@ -2705,3 +2705,86 @@ fn reauthenticate_nonexistent_account_fails_closed_with_unknown_account() {
     );
     assert!(registry.load().expect("registry").is_empty());
 }
+
+#[test]
+fn vibe_authorization_url_validates_mistral_pkce_and_loopback_redirect() {
+    let valid_127 = "https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=829da7e7-628f-4795-829a-8cca609c76d4&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&scope=openid+offline_access+email+profile&state=MDhAH3oXYvqbqsxvkDcxg9c2Q2qDAFxHHl9lF-UGOZQ&nonce=kPZ58A6M7M8z1ayyYenQbu1apojboqkolDDIZwuXUTA&audience=https%3A%2F%2Fapi.mistral.ai&code_challenge=UhTvYv2QFbXgFIRlNyL_d7XQ1cJxw1-y6Fjjfk3GUjU&code_challenge_method=S256";
+    assert_eq!(
+        vendor_authorization_url("vibe-cli", &format!("  {valid_127}  ")),
+        Some(valid_127.to_string())
+    );
+
+    let valid_localhost = "https://AUTH.MISTRAL.AI:443/authorize?response_type=code&client_id=test-client&redirect_uri=http%3A%2F%2Flocalhost%3A43123%2Fcallback&state=state123&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    assert!(vendor_authorization_url("vibe-cli", valid_localhost).is_some());
+
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    for rejected in [
+        // Wrong scheme / host / port / userinfo / fragment
+        format!("http://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://evil.example/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai.evil.example/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai:8443/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://user@auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256#frag"),
+        // Non-authorize paths on auth.mistral.ai
+        format!("https://auth.mistral.ai/oauth2/sessions/logout?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/userinfo?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        // Missing or invalid PKCE / OAuth params
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=token&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=plain"),
+        "https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge=&code_challenge_method=S256".to_string(),
+        "https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge=too-short&code_challenge_method=S256".to_string(),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}X&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        // Missing or empty state
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=&code_challenge={challenge}&code_challenge_method=S256"),
+        // Non-callback / non-loopback or malformed redirect_uri
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=https%3A%2F%2Fevil.example%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fother&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2Fuser%40127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback%23frag&state=s1&code_challenge={challenge}&code_challenge_method=S256"),
+        // Secret, unknown, or disallowed query parameters
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256&code=leaked"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256&code_verifier=secret-verifier"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256&post_logout_redirect_uri=https%3A%2F%2Fevil.example"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256&return_to=https%3A%2F%2Fevil.example"),
+        // Control characters / whitespace
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256\x1b[0m"),
+        format!("https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=s1&code_challenge={challenge}&code_challenge_method=S256 extra"),
+    ] {
+        assert_eq!(
+            vendor_authorization_url("vibe-cli", &rejected),
+            None,
+            "must reject {rejected}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_oauth_handoff_captures_stdout_authorization_url() {
+    let runtime = Runtime::new().expect("runtime");
+    let expected = "https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=829da7e7-628f-4795-829a-8cca609c76d4&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=state123&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!("printf '%s\\n' '{expected}'"));
+    let published = Arc::new(Mutex::new(None::<String>));
+    let slot = Arc::clone(&published);
+    let handoff = LoginUrlHandoff::new(move |authorization| {
+        if let Some(auth) = authorization {
+            *slot.lock().expect("slot") = Some(auth.public.authorization_url);
+        }
+        true
+    });
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    assert!(runtime
+        .block_on(run_vendor_oauth_handoff(
+            command, "vibe-cli", cancel_rx, handoff,
+        ))
+        .is_ok());
+    assert_eq!(published.lock().expect("slot").as_deref(), Some(expected));
+}

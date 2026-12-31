@@ -314,10 +314,13 @@ fn oauth_accounts_are_isolated_listed_switched_and_launched() {
         assert!(!spec.requires_credential());
         assert_eq!(
             spec.plain_environment(),
-            vec![(
-                "VIBE_HOME".to_string(),
-                fixture.home(selected).as_os_str().to_os_string()
-            )]
+            vec![
+                (
+                    "VIBE_HOME".to_string(),
+                    fixture.home(selected).as_os_str().to_os_string()
+                ),
+                ("VIBE_TOKEN_STORE".to_string(), "file".into()),
+            ]
         );
         assert_eq!(
             spec.environment_removals(),
@@ -643,7 +646,7 @@ fn launched_children_receive_exact_credentials_and_home() {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nprintf '%s|%s|%s' \"${{VIBE_HOME-unset}}\" \"${{MISTRAL_API_KEY-unset}}\" \"$PWD\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"${{VIBE_HOME-unset}}\" \"${{MISTRAL_API_KEY-unset}}\" \"$PWD\" \"${{VIBE_TOKEN_STORE-unset}}\" > '{}'\n",
             observation.display()
         ),
     )
@@ -687,6 +690,10 @@ fn launched_children_receive_exact_credentials_and_home() {
         "inherited MISTRAL_API_KEY must be removed"
     );
     assert_eq!(Path::new(&oidc[2]).canonicalize().expect("cwd"), workspace);
+    assert_eq!(
+        oidc[3], "file",
+        "isolated VIBE_HOME launch must pin VIBE_TOKEN_STORE=file"
+    );
 
     // API key: the stored secret replaces the inherited one; no key text was
     // ever part of the launch spec.

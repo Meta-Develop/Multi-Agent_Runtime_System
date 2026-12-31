@@ -546,26 +546,9 @@ fn production_login_port_supports_antigravity_vibe_and_claude_browser_modes() {
                 .with_vibe_adapter(vibe),
         ));
 
-    // Vibe reaches GeminiLoginPort over protocol and refuses caller-managed browser mode.
-    let vibe_caller_managed = serde_json::json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "requestId": "login-vibe-cm",
-        "operation": "login.start",
-        "providerId": "vibe-cli",
-        "accountId": "work",
-        "label": "Work",
-        "authKind": "oauth",
-        "idempotencyKey": "key-vibe-cm",
-        "browserMode": "caller-managed"
-    });
-    let refused = dispatch_json(&config.context, &vibe_caller_managed.to_string());
-    assert_eq!(refused["error"]["code"], "unsupported-operation");
-    assert_eq!(refused["error"]["message"], "operation is not implemented");
-    assert!(config.context.registry.load().expect("metadata").is_empty());
-
-    // Vibe succeeds in automatic mode, and Antigravity + Claude accept caller-managed mode.
+    // Vibe, Antigravity, and Claude all accept caller-managed browser mode over protocol.
     for (provider_id, browser_mode, key) in [
-        ("vibe-cli", None, "key-vibe-auto"),
+        ("vibe-cli", Some("caller-managed"), "key-vibe-cm"),
         ("antigravity-cli", Some("caller-managed"), "key-agy-cm"),
         ("claude-code", Some("caller-managed"), "key-claude-cm"),
     ] {
@@ -1690,7 +1673,7 @@ fn production_port_refuses_caller_managed_mode_for_other_providers_before_regist
         .expect("config")
         .with_gemini_login(service, GeminiCliAdapter::default())
         .context;
-    let provider = "vibe-cli";
+    let provider = "unknown-provider";
     let body = serde_json::json!({"protocolVersion":1,"requestId":"other-mode","operation":"login.start","providerId":provider,"accountId":"work","label":"Work","authKind":"oauth","idempotencyKey":format!("other-mode-{provider}"),"browserMode":"caller-managed"});
     let response = dispatch_json(&ctx, &body.to_string());
     assert_eq!(response["error"]["code"], "unsupported-operation");

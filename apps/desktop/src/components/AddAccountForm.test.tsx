@@ -68,12 +68,15 @@ describe('AddAccountForm multi-account providers', () => {
     const onAdd = vi.fn().mockResolvedValue(true)
     render(<AddAccountForm provider={VIBE} disabled={false} onAdd={onAdd} />)
 
+    expect(
+      screen.getByText(/Opens your browser to sign in with Mistral/i),
+    ).toBeVisible()
     expect(screen.getByText(/isolated Vibe home/)).toBeVisible()
     expect(screen.queryByText('GEMINI_API_KEY')).toBeNull()
 
     await user.click(screen.getByText('Other sign-in options'))
     expect(screen.getByText('MISTRAL_API_KEY')).toBeVisible()
-    expect(screen.getAllByText('vibe --setup')).toHaveLength(2)
+    expect(screen.getByText('vibe --setup')).toBeVisible()
 
     await user.type(screen.getByLabelText('Nickname'), 'team')
     await user.click(
