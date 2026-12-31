@@ -8854,3 +8854,184 @@ fn validate_pool_accounts_rejects_control_chars_unknown_and_non_antigravity_quot
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn empty_priors_loaded_policy_allows_cold_start_judgment_when_measured_quality_not_required(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.frozen.policy.default_role.require_measured_quality = false;
+    receipt.frozen.policy.default_role.minimum_effort = Some(ReasoningEffort::High);
+    receipt.frozen.policy.role_preferences.clear();
+    receipt.frozen.sha256 =
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&receipt.frozen.policy)?);
+
+    for authority in [
+        AuthorityRole::AcceptanceGate,
+        AuthorityRole::ReviewAuditor,
+        AuthorityRole::FailureClassification,
+    ] {
+        let mut input = current_codex_input(authority);
+        input.priors.models.clear();
+        input.catalogs[0]
+            .models
+            .retain(|model| model.model == "gpt-6.1-sol");
+        input.catalogs[0].models[0]
+            .supported_efforts
+            .insert(0, ReasoningEffort::Low);
+        let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        let choice = decision
+            .choice
+            .as_ref()
+            .expect("empty priors cold-start should select live-advertised model");
+        assert_eq!(choice.reason, ChoiceReason::LoadedRoutingPolicy);
+        assert_eq!(choice.candidate.model, "gpt-6.1-sol");
+        assert!(
+            choice.candidate.effort >= ReasoningEffort::High,
+            "minimum_effort must still be enforced for {authority:?}"
+        );
+        let selected_eval = decision
+            .candidate_set
+            .iter()
+            .find(|eval| eval.candidate == choice.candidate)
+            .expect("selected candidate evaluation");
+        let evidence = selected_eval
+            .loaded_policy_evidence
+            .as_ref()
+            .expect("loaded policy evidence");
+        assert!(
+            evidence.quality_basis_points.is_none(),
+            "cold-start empty-priors choice must keep quality unknown"
+        );
+        assert_eq!(
+            evidence.uncertainty_penalty, receipt.frozen.policy.objective.unknown_evidence_penalty,
+            "cold-start empty-priors choice must apply unknown_evidence_penalty"
+        );
+        assert!(
+            selected_eval
+                .prior_limitations
+                .iter()
+                .any(|lim| lim.contains("unknown")),
+            "cold-start choice must record unknown-evidence limitation"
+        );
+        // Below minimum_effort candidates must still be rejected.
+        let low_eval = decision
+            .candidate_set
+            .iter()
+            .find(|eval| eval.candidate.effort == ReasoningEffort::Low)
+            .expect("low effort candidate");
+        assert!(!low_eval.eligible);
+        assert!(low_eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::OperatorConstraint));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn populated_priors_or_required_measured_quality_still_rejects_unpriored_judgment_candidate(
+) -> anyhow::Result<()> {
+    // (a) Populated priors.models still rejects an unpriored candidate with MissingDatedPrior.
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.frozen.policy.default_role.require_measured_quality = false;
+    receipt.frozen.policy.role_preferences.clear();
+    receipt.frozen.sha256 =
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&receipt.frozen.policy)?);
+
+    let mut populated = current_codex_input(AuthorityRole::AcceptanceGate);
+    assert!(!populated.priors.models.is_empty());
+    let mut unpriored_model = populated.catalogs[0].models[0].clone();
+    unpriored_model.model = "unpriored-live-model".to_string();
+    populated.catalogs[0].models = vec![unpriored_model];
+
+    let decision = select_with_loaded_routing_policy(&populated, &[], Some(&receipt))?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible
+        && eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::MissingDatedPrior)));
+
+    // (b) Empty priors.models with role.require_measured_quality = true still rejects with MissingDatedPrior.
+    receipt.frozen.policy.default_role.require_measured_quality = true;
+    receipt.frozen.policy.default_role.minimum_samples = 1;
+    receipt.frozen.sha256 =
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&receipt.frozen.policy)?);
+    let mut empty_required = current_codex_input(AuthorityRole::AcceptanceGate);
+    empty_required.priors.models.clear();
+    empty_required.catalogs[0]
+        .models
+        .retain(|model| model.model == "gpt-6.1-sol");
+
+    let decision = select_with_loaded_routing_policy(&empty_required, &[], Some(&receipt))?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible
+        && eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::MissingDatedPrior)));
+
+    Ok(())
+}
+
+#[test]
+fn empty_priors_loaded_policy_still_rejects_unknown_judgment_and_prohibited_models(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.frozen.policy.default_role.require_measured_quality = false;
+    receipt.frozen.policy.role_preferences.clear();
+    receipt.frozen.sha256 =
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&receipt.frozen.policy)?);
+
+    // (a) AuthorityRole::UnknownJudgment is still rejected even with empty priors.
+    let mut unknown = current_codex_input(AuthorityRole::UnknownJudgment);
+    unknown.priors.models.clear();
+    unknown.catalogs[0]
+        .models
+        .retain(|model| model.model == "gpt-6.1-sol");
+    let decision = select_with_loaded_routing_policy(&unknown, &[], Some(&receipt))?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible
+        && eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::UnknownJudgmentAuthority)));
+
+    // (b) Forbidden models are still rejected even with empty priors.
+    let mut forbidden = current_codex_input(AuthorityRole::AcceptanceGate);
+    forbidden.priors.models.clear();
+    forbidden.catalogs[0]
+        .models
+        .retain(|model| model.model == "gpt-6.1-sol");
+    forbidden
+        .constraints
+        .forbidden_models
+        .insert("gpt-6.1-sol".to_string());
+    let decision = select_with_loaded_routing_policy(&forbidden, &[], Some(&receipt))?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible
+        && eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::OperatorConstraint)));
+
+    // (c) Prior-prohibited models are still rejected with PolicyProhibited.
+    let mut prohibited = current_codex_input(AuthorityRole::AcceptanceGate);
+    prohibited
+        .priors
+        .models
+        .retain(|prior| prior.model == "gpt-6-astra");
+    prohibited.catalogs[0]
+        .models
+        .retain(|model| model.model == "gpt-6-astra");
+    let decision = select_with_loaded_routing_policy(&prohibited, &[], Some(&receipt))?;
+    assert!(decision.choice.is_none());
+    assert!(decision.candidate_set.iter().all(|eval| !eval.eligible
+        && eval
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::PolicyProhibited)));
+
+    Ok(())
+}

@@ -209,9 +209,12 @@ class MarsMacosSetupTests(unittest.TestCase):
             'macos_run_version_test', SCRIPT_PATH.with_name('mars-macos-run.py'))
         run_mod = importlib.util.module_from_spec(run_spec)
         run_spec.loader.exec_module(run_mod)
+        valid_tree = '0123456789abcdef' * 4
         for module in (MOD, run_mod):
             for valid in (CLEAN_VERSION_EXPECTED, CLEAN_VERSION_EXPECTED.rstrip('\n'),
-                          CLEAN_VERSION_EXPECTED.replace('\n', '\r\n')):
+                          CLEAN_VERSION_EXPECTED.replace('\n', '\r\n'),
+                          CLEAN_VERSION_EXPECTED + f'cli_tree_sha256={valid_tree}\n',
+                          CLEAN_VERSION_EXPECTED + 'cli_tree_sha256=unknown\n'):
                 self.assertEqual(module.version_identity(valid),
                                  ('0.3.0', '0.3.0', EXPECTED_REV, 'clean'))
             for invalid in (
@@ -221,6 +224,9 @@ class MarsMacosSetupTests(unittest.TestCase):
                 CLEAN_VERSION_EXPECTED.replace('source_state=clean', 'source_state=unknown'),
                 CLEAN_VERSION_EXPECTED.replace(EXPECTED_REV, 'a' * 39),
                 CLEAN_VERSION_EXPECTED.replace(EXPECTED_REV, 'A' * 40),
+                CLEAN_VERSION_EXPECTED + 'cli_tree_sha256=invalid\n',
+                CLEAN_VERSION_EXPECTED + f'cli_tree_sha256={valid_tree.upper()}\n',
+                CLEAN_VERSION_EXPECTED + f'cli_tree_sha256={valid_tree}\nextra\n',
                 CLEAN_VERSION_EXPECTED + '\n',
             ):
                 with self.subTest(parser=module.__name__, invalid=invalid):

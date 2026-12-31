@@ -962,3 +962,48 @@ fn normal_intake_keeps_paid_overage_sibling_pool_open_when_regular_sibling_exhau
         .is_some_and(|pool| pool.admission_open));
     Ok(())
 }
+
+#[test]
+fn automatic_normal_intake_excludes_cursor_and_gemini_cli_runtimes() {
+    use crate::supervise::scheduler::excluded_from_automatic_normal_intake;
+
+    assert!(excluded_from_automatic_normal_intake(
+        SupervisorRuntime::Cursor
+    ));
+    assert!(excluded_from_automatic_normal_intake(
+        SupervisorRuntime::GeminiCli
+    ));
+    for runtime in [
+        SupervisorRuntime::Codex,
+        SupervisorRuntime::ClaudeCode,
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::Grok,
+    ] {
+        assert!(
+            !excluded_from_automatic_normal_intake(runtime),
+            "runtime {runtime:?} must remain eligible for automatic normal intake"
+        );
+    }
+}
+
+#[test]
+fn catalog_model_from_observed_without_prior_allows_long_context_by_default() -> Result<()> {
+    let observed = ObservedModel {
+        model_id: "live-unpriored-model".to_string(),
+        access: ModelAccessOutcome::Available,
+        supported_efforts: Some(vec!["low".into(), "high".into()]),
+        default_effort: Some("high".into()),
+    };
+    let mut priors = selector_priors_with_terminal_worker_economics()?;
+    priors.models.clear();
+    let task = task_profile_for_role(AgentRole::Supervisor);
+    let catalog_model = catalog_model_from_observed("codex", &observed, &task, &priors)?
+        .context("unpriored live-advertised model should be admitted into catalog")?;
+    assert_eq!(catalog_model.capabilities.maximum_context, ContextSize::Long);
+    assert!(
+        catalog_model.capabilities.long_context,
+        "fallback capabilities without a prior must align long_context with maximum_context"
+    );
+    Ok(())
+}

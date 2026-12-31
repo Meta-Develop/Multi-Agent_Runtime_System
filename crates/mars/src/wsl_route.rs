@@ -1073,8 +1073,8 @@ pub fn version_identity(value: &str) -> Result<VersionIdentity> {
         .replace("\r\n", "\n");
     let lines: Vec<&str> = value.split('\n').collect();
     require(
-        lines.len() == 4,
-        "MARS version requires a four-line structured build identity",
+        lines.len() == 4 || lines.len() == 5,
+        "MARS version requires a four- or five-line structured build identity",
     )?;
     require(
         lines.iter().all(|line| clean_text(line, false)),
@@ -1096,7 +1096,17 @@ pub fn version_identity(value: &str) -> Result<VersionIdentity> {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
     let clean = lines[3] == "source_state=clean";
-    let (Some(package), Some(revision), true) = (package, revision, clean) else {
+    let cli_tree_valid = lines.get(4).is_none_or(|line| {
+        line.strip_prefix("cli_tree_sha256=").is_some_and(|raw| {
+            raw == "unknown"
+                || (raw.len() == 64
+                    && raw
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        })
+    });
+    let (Some(package), Some(revision), true, true) = (package, revision, clean, cli_tree_valid)
+    else {
         return Err(Refusal(
             "MARS structured version requires valid identity fields, a known source_revision and clean source_state".into(),
         ));

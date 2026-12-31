@@ -320,7 +320,9 @@ fn bind_test_below_floor_review_auditor() -> Result<(
 /// optional Cursor catalog cannot be observed.
 pub(super) fn advertised_catalogs_for_launch(repo: &Path) -> Result<AdvertisedCatalogSet> {
     #[cfg(target_os = "linux")]
-    if super::scheduler::vm_cam_catalog_for_selection()?.is_some() {
+    if super::scheduler::vm_cam_catalog_for_selection()?.is_some()
+        && super::scheduler::vm_cam_catalog_is_exclusive()
+    {
         return Ok(AdvertisedCatalogSet::empty());
     }
     #[cfg(test)]
@@ -7768,10 +7770,15 @@ fn catalogs_from_account_observation(
 /// Keep the ordinary account observation digest and source provenance intact.
 /// The separate envelope digest also binds the authenticated host authority.
 #[cfg(target_os = "linux")]
-fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
+pub(super) fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
     let Some(catalog) = super::scheduler::vm_cam_catalog_for_selection()? else {
         return Ok(String::new());
     };
+    if !super::scheduler::vm_cam_catalog_is_exclusive()
+        && observation.binding.provider_id != catalog.binding.provider_id
+    {
+        return Ok(String::new());
+    }
     let (_, expected) = super::scheduler::vm_cam_observation_from_catalog(&catalog)?;
     if observation != &expected {
         bail!("selection observation differs from the frozen VM CAM catalog");
@@ -7918,7 +7925,7 @@ fn catalog_model_from_observed(
             maximum_risk: RiskLevel::Critical,
             maximum_context: ContextSize::Long,
             maximum_horizon: TaskHorizon::Long,
-            long_context: false,
+            long_context: true,
         });
     if let Some(prior) = prior {
         add_public_terminal_capabilities(&mut capabilities, prior, priors, task);

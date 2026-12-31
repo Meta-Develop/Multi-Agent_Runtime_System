@@ -593,18 +593,63 @@ where
         }
     }
 
-    fn finish_with_exit_code(mut self, code: i32) {
+    fn finish_with_exit_code(self, code: i32) {
+        let keep_failed = std::env::var("MARS_LIMA_KEEP_FAILED_PREVIEW").as_deref() == Ok("1");
+        self.finish_with_exit_code_and_keep(code, keep_failed);
+    }
+
+    fn finish_with_exit_code_and_keep(mut self, code: i32, keep_failed_preview: bool) {
         if self.retire.is_none() {
             return;
         }
-        if code != 0 {
+        if code != 0 && keep_failed_preview {
             self.retire = None;
             eprintln!(
-                "Lima preview session {} retained at {}",
+                "Lima preview session {} retained at {} (MARS_LIMA_KEEP_FAILED_PREVIEW=1)",
                 self.session_id, self.session_repo
             );
         } else {
             self.retire_now();
+        }
+    }
+}
+
+/// Decide whether to invoke `retire-if-untouched` after a bridged command exits.
+/// Only freshly created `run` sessions (not resuming `MARS_LIMA_SESSION`) exiting
+/// non-zero are checked; if retained (had actual work/evidence), returns `false`.
+#[cfg(any(target_os = "macos", test))]
+fn maybe_retire_untouched_run_session<F>(
+    subcommand: &str,
+    selected_session: Option<&str>,
+    exit_code: i32,
+    session_id: &str,
+    session_repo: &str,
+    retire_fn: F,
+) -> bool
+where
+    F: FnOnce() -> anyhow::Result<bool>,
+{
+    if subcommand != "run" || selected_session.is_some() || exit_code == 0 {
+        return false;
+    }
+    match retire_fn() {
+        Ok(true) => {
+            eprintln!(
+                "Lima bridge session {session_id} retired (untouched after exit {exit_code})"
+            );
+            true
+        }
+        Ok(false) => {
+            eprintln!(
+                "macOS bridge session {session_id} retained at {session_repo}; follow up with MARS_LIMA_SESSION={session_id}"
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!(
+                "macOS bridge session {session_id} retained at {session_repo} (untouched check failed: {error}); follow up with MARS_LIMA_SESSION={session_id}"
+            );
+            false
         }
     }
 }
@@ -825,6 +870,16 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
     let code = run_child_preserving_drop(cmd, true, packet)?;
     if let Some(guard) = preview_guard {
         guard.finish_with_exit_code(code);
+    }
+    if let Some(session) = session.as_ref().filter(|s| !s.preview) {
+        maybe_retire_untouched_run_session(
+            subcommand,
+            selected_session.as_deref(),
+            code,
+            &session.session,
+            &session.repo,
+            || candidate::retire_if_untouched(&limactl, &vm_name, guest_home, session),
+        );
     }
     Ok(Some(code))
 }
@@ -3444,7 +3499,7 @@ mod tests {
         guard.finish_with_exit_code(0);
         assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
 
-        // Case 3: preview session + Ok(nonzero) -> retained for diagnostics, retire NOT called.
+        // Case 3a: preview session + Ok(nonzero) + default (keep_failed_preview=false) -> retired to avoid leaks.
         let retire_calls = AtomicUsize::new(0);
         let guard = PreviewSessionGuard::new(
             "0123456789abcdef0123456789abcdef".to_string(),
@@ -3455,7 +3510,21 @@ mod tests {
                 Ok(())
             },
         );
-        guard.finish_with_exit_code(1);
+        guard.finish_with_exit_code_and_keep(1, false);
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
+
+        // Case 3b: preview session + Ok(nonzero) + MARS_LIMA_KEEP_FAILED_PREVIEW=1 -> retained for diagnostics.
+        let retire_calls = AtomicUsize::new(0);
+        let guard = PreviewSessionGuard::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo".to_string(),
+            true,
+            || {
+                retire_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        guard.finish_with_exit_code_and_keep(1, true);
         assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
 
         // Case 4a: non-preview session + Err -> NEVER calls retire.
@@ -3488,6 +3557,88 @@ mod tests {
         );
         guard.finish_with_exit_code(0);
         assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn maybe_retire_untouched_run_session_only_checks_fresh_failed_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sid = "0123456789abcdef0123456789abcdef";
+        let repo = "/home/user/mars-bridge-sessions/0123456789abcdef0123456789abcdef/repo";
+
+        // Fresh `run` with non-zero exit invokes check and returns true when retired.
+        let calls = AtomicUsize::new(0);
+        assert!(maybe_retire_untouched_run_session(
+            "run",
+            None,
+            1,
+            sid,
+            repo,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Fresh `run` with non-zero exit returns false when retained (had work/evidence).
+        let calls = AtomicUsize::new(0);
+        assert!(!maybe_retire_untouched_run_session(
+            "run",
+            None,
+            1,
+            sid,
+            repo,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Resumed `MARS_LIMA_SESSION` is NEVER checked for retirement.
+        let calls = AtomicUsize::new(0);
+        assert!(!maybe_retire_untouched_run_session(
+            "run",
+            Some(sid),
+            1,
+            sid,
+            repo,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Exit 0 `run` is NEVER checked for retirement.
+        let calls = AtomicUsize::new(0);
+        assert!(!maybe_retire_untouched_run_session(
+            "run",
+            None,
+            0,
+            sid,
+            repo,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Non-`run` subcommand is NEVER checked for retirement.
+        let calls = AtomicUsize::new(0);
+        assert!(!maybe_retire_untouched_run_session(
+            "resume",
+            None,
+            1,
+            sid,
+            repo,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

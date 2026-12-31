@@ -402,7 +402,8 @@ def version_identity(value):
             'MARS version is missing or too long')
     value = re.sub(r'\r?\n\Z', '', value).replace('\r\n', '\n')
     lines = value.split('\n')
-    require(len(lines) == 4, 'MARS version requires a four-line structured build identity')
+    require(len(lines) in (4, 5),
+            'MARS version requires a four- or five-line structured build identity')
     require(all(clean_text(line) for line in lines),
             'MARS version contains control characters')
     semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
@@ -414,7 +415,9 @@ def version_identity(value):
     package = re.fullmatch(r'package_version=(' + semver + ')', lines[1])
     revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
     state = re.fullmatch(r'source_state=(clean)', lines[3])
-    require(package is not None and revision is not None and state is not None,
+    cli_tree_valid = (len(lines) == 4 or
+                      re.fullmatch(r'cli_tree_sha256=(?:[0-9a-f]{64}|unknown)', lines[4]) is not None)
+    require(package is not None and revision is not None and state is not None and cli_tree_valid,
             'MARS version requires valid package_version, 40-hex source_revision, and clean source_state')
     require(header == package[1], 'MARS header and package_version differ')
     return header, package[1], revision[1], state[1]
@@ -1737,7 +1740,7 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
         'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
         '--quiet -p Delegate=yes --working-directory="$3" -- '
-        '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION '
+        '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION -u MARS_CLI_TREE_SHA256 '
         'CARGO_INCREMENTAL=0 '
         'CARGO_PROFILE_RELEASE_OPT_LEVEL=1 '
         '"$4" run "$5" cargo build --locked --release --bin mars --jobs 1'

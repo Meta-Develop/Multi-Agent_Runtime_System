@@ -109,12 +109,18 @@ jobs:
           with open("crates/mars/Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["package"]["version"]
           lines = subprocess.check_output([binary, "--version"], text=True).splitlines()
-          if not re.fullmatch(r"[0-9a-f]{40}", commit) or lines != [
-              f"mars {version}",
-              f"package_version={version}",
-              f"source_revision={commit}",
-              "source_state=clean",
-          ]:
+          if (
+              not re.fullmatch(r"[0-9a-f]{40}", commit)
+              or len(lines) != 5
+              or lines[:4]
+              != [
+                  f"mars {version}",
+                  f"package_version={version}",
+                  f"source_revision={commit}",
+                  "source_state=clean",
+              ]
+              or not re.fullmatch(r"cli_tree_sha256=(?:[0-9a-f]{64}|unknown)", lines[4])
+          ):
               raise SystemExit(f"Unexpected mars --version output: {lines!r}")
 
           root = Path(os.environ["RUNNER_TEMP"])

@@ -215,23 +215,46 @@ fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> 
 }
 
 #[cfg(target_os = "macos")]
+fn validate_network_profile(profile: Option<&str>) -> Result<&str> {
+    let profile = profile.unwrap_or("egress");
+    ensure!(
+        matches!(profile, "egress" | "apple_nat"),
+        "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
+    );
+    Ok(profile)
+}
+
+#[cfg(target_os = "macos")]
+fn env_network_profile() -> Result<String> {
+    match std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE") {
+        Ok(profile) => {
+            validate_network_profile(Some(&profile))?;
+            Ok(profile)
+        }
+        Err(std::env::VarError::NotPresent) => Ok("egress".to_owned()),
+        Err(_) => anyhow::bail!(
+            "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<BridgeAttachment>> {
     let provider = match std::env::var("MARS_LIMA_CAM_PROVIDER") {
-        Ok(provider) => provider,
-        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Ok(provider) => Some(provider),
+        Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error).context("invalid MARS_LIMA_CAM_PROVIDER"),
     };
-    if matches!(
-        std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE").as_deref(),
-        Ok("none")
-    ) {
-        anyhow::bail!(
-            "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
-        );
-    }
+    let Some(provider) = provider else {
+        if subcommand != "run" {
+            return Ok(None);
+        }
+        return Ok(try_prepare_additive_run_packet());
+    };
+    let network_profile = env_network_profile()?;
     match plan_bridge_action(subcommand, &provider)? {
-        BridgeAction::Doctor => prepare_doctor_packet(&provider).map(Some),
-        BridgeAction::RunBroker => prepare_run_packet(&provider).map(Some),
+        BridgeAction::Doctor => prepare_doctor_packet(&provider, &network_profile).map(Some),
+        BridgeAction::RunBroker => prepare_run_packet(&provider, &network_profile, true).map(Some),
         BridgeAction::Passthrough => Ok(None),
     }
 }
@@ -242,20 +265,10 @@ fn open_host_session_from_registry(
     provider_id: &str,
     network_profile: &str,
 ) -> Result<std::sync::Arc<super::VmCamSession>> {
-    ensure!(
-        network_profile == "egress",
-        "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
-    );
+    validate_network_profile(Some(network_profile))?;
     ensure!(
         std::fs::symlink_metadata(registry.metadata_path()).is_ok_and(|entry| entry.is_file()),
         "host Desktop CAM has no local account metadata"
-    );
-    ensure!(
-        registry
-            .selected_binding(provider_id)
-            .map_err(|_| anyhow::anyhow!("host Desktop CAM could not verify its selected account"))?
-            .is_some(),
-        "select an account for {provider_id} in host MARS Desktop; ambient guest login is refused"
     );
     let (session, _) = coding_agent_manager_lib::account_authority::vm_relay::open_host_session(
         registry,
@@ -268,18 +281,14 @@ fn open_host_session_from_registry(
 #[cfg(target_os = "macos")]
 fn open_host_session(
     provider_id: &str,
+    network_profile: &str,
 ) -> Result<(
     std::sync::Arc<super::VmCamSession>,
     coding_agent_manager_lib::account_authority::StoredAccountRegistry,
 )> {
     use coding_agent_manager_lib::{account_authority::StoredAccountRegistry, paths};
 
-    let network_profile = std::env::var("MARS_LIMA_CAM_NETWORK_PROFILE")
-        .context("set MARS_LIMA_CAM_NETWORK_PROFILE=egress to attach host CAM")?;
-    ensure!(
-        network_profile == "egress",
-        "Lima CAM needs an egress profile. Offline and unknown profiles refuse host CAM attachments"
-    );
+    validate_network_profile(Some(network_profile))?;
     ensure!(
         std::env::var_os("CAM_ACCOUNT_AUTHORITY_SOCKET").is_none()
             && std::env::var_os("MARS_CAM_AUTHORITY_SOCKET").is_none(),
@@ -288,13 +297,13 @@ fn open_host_session(
     let dirs = paths::project_dirs().context("cannot resolve the Desktop CAM data directory")?;
     let metadata = paths::stored_accounts_path(dirs.data_dir());
     let registry = StoredAccountRegistry::new(metadata);
-    let session = open_host_session_from_registry(&registry, provider_id, &network_profile)?;
+    let session = open_host_session_from_registry(&registry, provider_id, network_profile)?;
     Ok((session, registry))
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_doctor_packet(provider_id: &str) -> Result<BridgeAttachment> {
-    let (session, registry) = open_host_session(provider_id)?;
+fn prepare_doctor_packet(provider_id: &str, network_profile: &str) -> Result<BridgeAttachment> {
+    let (session, registry) = open_host_session(provider_id, network_profile)?;
     prepare_doctor_packet_for_session(session, &registry)
 }
 
@@ -345,19 +354,68 @@ fn prepare_doctor_packet_for_session(
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_run_packet(provider_id: &str) -> Result<BridgeAttachment> {
-    let (session, registry) = open_host_session(provider_id)?;
+fn prepare_run_packet(
+    provider_id: &str,
+    network_profile: &str,
+    exclusive: bool,
+) -> Result<BridgeAttachment> {
+    let (session, registry) = open_host_session(provider_id, network_profile)?;
+    prepare_run_packet_for_session(session, &registry, exclusive)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_run_packet_for_session(
+    session: std::sync::Arc<super::VmCamSession>,
+    registry: &coding_agent_manager_lib::account_authority::StoredAccountRegistry,
+    exclusive: bool,
+) -> Result<BridgeAttachment> {
     let catalog = session.catalog()?;
-    let (relay, packet) =
+    let (relay, mut packet) =
         coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay::start(
-            &session, &registry, catalog,
+            &session, registry, catalog,
         )?;
+    packet.exclusive = exclusive;
     Ok(BridgeAttachment {
         flag: "--lima-cam-run-stdin",
         packet: encode_packet(&packet)?,
         _relay: Some(relay),
         _session: session,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn try_prepare_additive_run_packet_from_registry(
+    registry: &coding_agent_manager_lib::account_authority::StoredAccountRegistry,
+    network_profile: &str,
+) -> Option<BridgeAttachment> {
+    if validate_network_profile(Some(network_profile)).is_err() {
+        return None;
+    }
+    if !std::fs::symlink_metadata(registry.metadata_path()).is_ok_and(|entry| entry.is_file()) {
+        return None;
+    }
+    let session = open_host_session_from_registry(
+        registry,
+        crate::account_authority::CLAUDE_CODE_PROVIDER_ID,
+        network_profile,
+    )
+    .ok()?;
+    prepare_run_packet_for_session(session, registry, false).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn try_prepare_additive_run_packet() -> Option<BridgeAttachment> {
+    use coding_agent_manager_lib::{account_authority::StoredAccountRegistry, paths};
+
+    let network_profile = env_network_profile().ok()?;
+    if std::env::var_os("CAM_ACCOUNT_AUTHORITY_SOCKET").is_some()
+        || std::env::var_os("MARS_CAM_AUTHORITY_SOCKET").is_some()
+    {
+        return None;
+    }
+    let dirs = paths::project_dirs()?;
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(dirs.data_dir()));
+    try_prepare_additive_run_packet_from_registry(&registry, &network_profile)
 }
 
 #[cfg(target_os = "macos")]
@@ -387,6 +445,7 @@ mod guest {
         pub(crate) address: SocketAddr,
         pub(crate) token: Secret,
         pub(crate) deadline_unix_millis: u64,
+        pub(crate) exclusive: bool,
     }
 
     impl GuestRelay {
@@ -473,6 +532,7 @@ mod guest {
             address,
             token: Secret::new(packet.relay_token.into_bytes()),
             deadline_unix_millis: packet.relay_deadline_unix_millis,
+            exclusive: packet.exclusive,
         };
         relay.verify_ready()?;
         let mut binding = RUN_BINDING
@@ -493,10 +553,16 @@ mod guest {
     pub(crate) fn active_catalog() -> Option<VmCamCatalog> {
         active_relay().map(|relay| relay.catalog.clone())
     }
+
+    pub(crate) fn active_catalog_is_exclusive() -> bool {
+        active_relay().is_some_and(|relay| relay.exclusive)
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use guest::{active_catalog, active_relay, bind_run_from_stdin, GuestRelay};
+pub(crate) use guest::{
+    active_catalog, active_catalog_is_exclusive, active_relay, bind_run_from_stdin, GuestRelay,
+};
 
 #[cfg(test)]
 mod tests {
@@ -907,6 +973,123 @@ mod tests {
         for secret in ["private-claude", secret_token, secret_refresh] {
             assert!(!obs_json.contains(secret), "leaked {secret}");
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_session_supports_auto_pin_policies_and_additive_run_attachment() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            claude_credential::now_unix_millis,
+            vm_relay::{VmRunPacket, MAX_RELAY_LIFETIME_MILLIS},
+            StoredAccountRegistry,
+        };
+        use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
+        use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+        use coding_agent_manager_lib::{paths, providers};
+        use std::fs::{self, OpenOptions};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let temp = tempfile::tempdir()?;
+        let missing = StoredAccountRegistry::new(temp.path().join("absent/stored-accounts.json"));
+        assert!(try_prepare_additive_run_packet_from_registry(&missing, "egress").is_none());
+        assert!(validate_network_profile(None).is_ok_and(|p| p == "egress"));
+        assert!(validate_network_profile(Some("egress")).is_ok());
+        assert!(validate_network_profile(Some("apple_nat")).is_ok());
+        assert!(validate_network_profile(Some("none")).is_err());
+        assert!(validate_network_profile(Some("bogus")).is_err());
+
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(temp.path()));
+        // Complete account with legacy is_selected == false succeeds in Auto mode.
+        registry.begin_add(
+            "claude-code",
+            "auto-claude",
+            "Auto Claude",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )?;
+        registry.complete_add("claude-code", "auto-claude")?;
+        assert!(registry.selected_binding("claude-code")?.is_none());
+
+        let home = providers::managed_account_dir(temp.path(), "claude-code", "auto-claude");
+        fs::create_dir_all(&home)?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let cred_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(home.join(".credentials.json"))?;
+        serde_json::to_writer(
+            cred_file,
+            &serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "synthetic-auto-token",
+                    "refreshToken": "synthetic-auto-refresh",
+                    "expiresAt": now_unix_millis()? + MAX_RELAY_LIFETIME_MILLIS,
+                }
+            }),
+        )?;
+        let cat_dir = home.join("cache/model-catalog");
+        fs::create_dir_all(&cat_dir)?;
+        fs::write(
+            cat_dir.join("managed.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "fetchedAt": 1_797_889_531_499i64,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "models": [{
+                            "id": "claude-fixture",
+                            "section": "main",
+                            "thinking": {
+                                "type": "effort",
+                                "effort_options": [{"id": "high"}]
+                            },
+                            "runtime": {"effort_levels": ["high"], "default_effort": "high"}
+                        }]
+                    }
+                }
+            }))?,
+        )?;
+
+        // Additive attachment succeeds on egress and apple_nat with exclusive = false,
+        // and silently refuses offline / unknown profiles.
+        assert!(try_prepare_additive_run_packet_from_registry(&registry, "none").is_none());
+        assert!(try_prepare_additive_run_packet_from_registry(&registry, "unknown").is_none());
+        let additive = try_prepare_additive_run_packet_from_registry(&registry, "egress")
+            .expect("ready Auto Claude account should attach additively");
+        assert_eq!(additive.flag, "--lima-cam-run-stdin");
+        let packet: VmRunPacket = serde_json::from_slice(&additive.packet)?;
+        assert!(!packet.exclusive);
+        assert_eq!(packet.catalog.binding.account_id, "auto-claude");
+        drop(additive);
+
+        let apple_nat_doc =
+            prepare_doctor_packet_from_registry(&registry, "claude-code", "apple_nat")?;
+        let obs = read_doctor_observation_with_route(apple_nat_doc.packet.as_slice(), || true)?;
+        assert_eq!(obs.execution_state, VmExecutionState::VmExecutionReady);
+        drop(apple_nat_doc);
+
+        // Pinned mode pins exact account and fails closed when pinned account is missing.
+        registry.begin_add(
+            "claude-code",
+            "pinned-claude",
+            "Pinned Claude",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )?;
+        registry.complete_add("claude-code", "pinned-claude")?;
+        let mut policies = SelectionPolicyStore::load(temp.path())?;
+        policies.set_pinned("claude-code", "pinned-claude")?;
+
+        let pinned_session = open_host_session_from_registry(&registry, "claude-code", "egress")?;
+        assert_eq!(pinned_session.binding().account_id, "pinned-claude");
+        drop(pinned_session);
+
+        policies.set_pinned("claude-code", "missing-claude")?;
+        assert!(open_host_session_from_registry(&registry, "claude-code", "egress").is_err());
+        assert!(try_prepare_additive_run_packet_from_registry(&registry, "egress").is_none());
         Ok(())
     }
 }

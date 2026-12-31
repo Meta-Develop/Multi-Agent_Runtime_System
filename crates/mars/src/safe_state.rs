@@ -6092,10 +6092,17 @@ fn open_relative_no_follow_components_impl(
                 return Ok(None);
             }
             return Err(error).with_context(|| {
-                format!(
-                    "failed to open repository-relative component {} without following links",
-                    walked.display()
-                )
+                if same_mount {
+                    format!(
+                        "failed to open repository-relative component {} without following links",
+                        walked.display()
+                    )
+                } else {
+                    format!(
+                        "failed to open path component /{} without following links",
+                        walked.display()
+                    )
+                }
             });
         }
         // SAFETY: successful openat returned a new descriptor owned here.

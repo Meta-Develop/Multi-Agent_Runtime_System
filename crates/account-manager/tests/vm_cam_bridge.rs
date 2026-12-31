@@ -609,3 +609,90 @@ fn partial_guest_requests_cannot_extend_the_host_request_deadline() {
     thread.join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn open_host_session_honors_auto_and_pinned_selection_policies_and_fails_closed_offline() {
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        open_host_session, VmRelayError, VmRunPacket,
+    };
+    use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
+    use coding_agent_manager_lib::paths;
+
+    // Offline and unknown network profiles fail closed before touching registry or policy files.
+    let missing_dir = tempfile::tempdir().unwrap();
+    let absent_metadata = missing_dir
+        .path()
+        .join("must-not-exist/stored-accounts.json");
+    let absent_registry = StoredAccountRegistry::new(&absent_metadata);
+    assert!(matches!(
+        open_host_session(&absent_registry, "claude-code", "none"),
+        Err(VmRelayError::Cam(VmCamError::Offline))
+    ));
+    assert!(matches!(
+        open_host_session(&absent_registry, "claude-code", "invalid-profile"),
+        Err(VmRelayError::Cam(VmCamError::NetworkProfile))
+    ));
+    assert!(!absent_metadata.parent().unwrap().exists());
+
+    // Auto mode: a complete account with legacy is_selected == false succeeds without manual selection.
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    add_account(&registry, "auto-acct");
+    assert!(registry.selected_binding("claude-code").unwrap().is_none());
+
+    let (session, binding) = open_host_session(&registry, "claude-code", "egress").unwrap();
+    assert_eq!(binding.account_id, "auto-acct");
+    session.verify_active().unwrap();
+    drop(session);
+
+    // apple_nat profile is also accepted consistently.
+    let (nat_session, nat_binding) =
+        open_host_session(&registry, "claude-code", "apple_nat").unwrap();
+    assert_eq!(nat_binding.account_id, "auto-acct");
+    nat_session.verify_active().unwrap();
+    drop(nat_session);
+
+    // Pinned mode: pins the exact complete account even when another account was selected.
+    add_account(&registry, "pinned-acct");
+    let mut policies = SelectionPolicyStore::load(data.path()).unwrap();
+    policies.set_pinned("claude-code", "pinned-acct").unwrap();
+
+    let (pinned_session, pinned_binding) =
+        open_host_session(&registry, "claude-code", "egress").unwrap();
+    assert_eq!(pinned_binding.account_id, "pinned-acct");
+    pinned_session.verify_active().unwrap();
+    drop(pinned_session);
+
+    // Pinned mode fails closed when the pinned account is missing or incomplete.
+    policies.set_pinned("claude-code", "missing-acct").unwrap();
+    assert!(matches!(
+        open_host_session(&registry, "claude-code", "egress"),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    ));
+
+    // VmRunPacket defaults `exclusive` to true for backwards compatibility and preserves explicit false.
+    let catalog = VmCamCatalog::from_observation(
+        &coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path()),
+        &pinned_binding,
+        &observation(pinned_binding.clone()),
+    )
+    .unwrap();
+    let legacy_json = json!({
+        "catalog": catalog,
+        "relay_port": 12345,
+        "relay_token": "a".repeat(64),
+        "relay_deadline_unix_millis": 9_999_999_999_999u64
+    });
+    let legacy_packet: VmRunPacket = serde_json::from_value(legacy_json).unwrap();
+    assert!(legacy_packet.exclusive);
+
+    let additive_json = json!({
+        "catalog": legacy_packet.catalog,
+        "relay_port": 12345,
+        "relay_token": "a".repeat(64),
+        "relay_deadline_unix_millis": 9_999_999_999_999u64,
+        "exclusive": false
+    });
+    let additive_packet: VmRunPacket = serde_json::from_value(additive_json).unwrap();
+    assert!(!additive_packet.exclusive);
+}
