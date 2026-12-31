@@ -132,13 +132,26 @@ mod tests {
                 .expect("optional integration entry");
             assert_eq!(entry["category"], "optionalIntegration");
         }
+        for retired_id in ["gemini-cli", "cursor"] {
+            assert!(
+                !dependencies
+                    .iter()
+                    .any(|dependency| dependency["id"] == retired_id),
+                "retired {retired_id} must be absent from list_dependencies"
+            );
+        }
         let providers: Vec<Value> = call("list_providers", json!({}))
             .expect("list_providers")
             .deserialize()
             .expect("provider list");
-        assert!(!providers
-            .iter()
-            .any(|provider| provider["id"] == "gemini-cli"));
+        for retired_id in ["gemini-cli", "cursor"] {
+            assert!(
+                !providers
+                    .iter()
+                    .any(|provider| provider["id"] == retired_id),
+                "retired {retired_id} must be absent from list_providers"
+            );
+        }
         assert!(providers
             .iter()
             .any(|provider| provider["id"] == "codex-cli"));

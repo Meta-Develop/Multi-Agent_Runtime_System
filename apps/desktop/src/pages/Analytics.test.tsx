@@ -770,4 +770,78 @@ describe('Analytics page', () => {
     expect(screen.getByText('9,007,199,254,740,993')).toBeInTheDocument()
     expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
   })
+
+  it('excludes retired cursor and gemini-cli quota entries and issues from Analytics rendering', async () => {
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [],
+      selected: null,
+      local: 'not_configured',
+      remote: 'not_configured',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: 'grok-cli',
+        planLabel: 'SuperGrok',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'main',
+            model: 'grok-4',
+            utilization: 0.4,
+            windowLabel: '5h',
+            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+            capturedAt: new Date(Date.now() - 60_000).toISOString(),
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'cursor',
+        planLabel: 'Pro',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'legacy-cursor',
+            model: 'cursor-small',
+            utilization: 0.9,
+            windowLabel: '5h',
+            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+            capturedAt: new Date(Date.now() - 60_000).toISOString(),
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'gemini-cli',
+        planLabel: null,
+        outcome: {
+          kind: 'failed',
+          error: {
+            kind: 'other',
+            path: null,
+            message: 'retired provider probe error',
+          },
+        },
+        snapshots: [],
+      },
+    ])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/grok-cli · main · SuperGrok/i),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText(/40% used/i)).toBeInTheDocument()
+    expect(screen.queryByText(/cursor/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/gemini-cli/i)).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/retired provider probe error/i),
+    ).not.toBeInTheDocument()
+  })
 })

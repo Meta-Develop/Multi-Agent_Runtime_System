@@ -85,13 +85,17 @@ pub async fn account_authority_state() -> authority_client::AuthorityState {
         .expect("account authority state worker")
 }
 
+fn is_retired_desktop_provider(id: &str) -> bool {
+    matches!(id, "gemini-cli" | "cursor")
+}
+
 /// Every adapter compiled into this build, with live detection state.
 #[tauri::command]
 pub fn list_providers() -> Vec<ProviderDescriptor> {
     providers::registry()
         .iter()
         .map(|adapter| adapter.descriptor())
-        .filter(|descriptor| descriptor.id != "gemini-cli")
+        .filter(|descriptor| !is_retired_desktop_provider(&descriptor.id))
         .collect()
 }
 
@@ -949,6 +953,7 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
     let authority = account_authority();
     providers::registry()
         .iter()
+        .filter(|adapter| !is_retired_desktop_provider(adapter.id()))
         .map(|adapter| match &authority {
             Ok(AccountAuthority::InProcess(registry)) => {
                 quota_listing_for(adapter.as_ref(), registry)
@@ -1949,15 +1954,28 @@ mod tests {
     }
 
     #[test]
-    fn list_providers_excludes_retired_gemini_cli() {
+    fn list_providers_excludes_retired_providers_and_includes_current_lineup() {
         let providers = list_providers();
         assert!(!providers.is_empty());
+        for retired_id in ["gemini-cli", "cursor"] {
+            assert!(
+                providers
+                    .iter()
+                    .all(|descriptor| descriptor.id != retired_id),
+                "retired {retired_id} must be excluded from desktop provider list"
+            );
+        }
         assert!(
             providers
                 .iter()
-                .all(|descriptor| descriptor.id != "gemini-cli"),
-            "retired gemini-cli must be excluded from desktop provider list"
+                .any(|descriptor| descriptor.id == "opencode-cli"),
+            "opencode-cli must be present in desktop provider list"
         );
+        let grok = providers
+            .iter()
+            .find(|descriptor| descriptor.id == "grok-cli")
+            .expect("grok-cli must be present in desktop provider list");
+        assert_eq!(grok.display_name, "Grok Build");
     }
 
     #[test]
