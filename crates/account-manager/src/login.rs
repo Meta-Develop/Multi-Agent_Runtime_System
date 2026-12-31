@@ -595,6 +595,9 @@ pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
     if provider == "github-copilot" {
         return github_copilot_authorization_url(line);
     }
+    if provider == "vibe-cli" {
+        return vibe_authorization_url(line);
+    }
     if provider == "codex-cli" {
         if let Some(device_url) = codex_device_authorization_url(line) {
             return Some(device_url);
@@ -703,12 +706,39 @@ fn validate_pkce_oauth_query(
     };
     redirect.scheme() == "http"
         && matches!(redirect.host_str(), Some("localhost" | "127.0.0.1"))
-        && redirect.port().is_some()
+        && redirect.port().is_some_and(|port| port != 0)
         && redirect.path() == callback_path
         && redirect.username().is_empty()
         && redirect.password().is_none()
         && redirect.query().is_none()
         && redirect.fragment().is_none()
+}
+
+fn vibe_authorization_url(line: &str) -> Option<String> {
+    let text = line.trim();
+    if text.is_empty()
+        || text.len() > 8192
+        || text
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("auth.mistral.ai")
+        || !matches!(url.path(), "/oauth2/auth" | "/authorize")
+        || url.port().is_some_and(|port| port != 443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if !validate_pkce_oauth_query(&url, "/callback", false) {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 fn github_copilot_authorization_url(line: &str) -> Option<String> {
@@ -992,8 +1022,10 @@ async fn run_vendor_oauth_handoff_inner(
             return Err(OAuthLoginRunError::Cancelled);
         }
         let is_codex_device_auth = provider == "codex-cli" && device_auth;
-        let captures_stdout = matches!(provider, "cursor" | "claude-code" | "antigravity-cli")
-            || is_codex_device_auth;
+        let captures_stdout = matches!(
+            provider,
+            "cursor" | "claude-code" | "antigravity-cli" | "vibe-cli"
+        ) || is_codex_device_auth;
         command
             .stdin(Stdio::null())
             // Cursor, Claude Code, Antigravity CLI, and Codex device auth print
@@ -1335,6 +1367,7 @@ impl LoginService {
                     | "grok-cli"
                     | "cursor"
                     | "antigravity-cli"
+                    | "vibe-cli"
                     | "github-copilot"
             )
         {

@@ -21,7 +21,13 @@ fn browser_mode_for_provider(provider_id: &str) -> LoginBrowserMode {
     #[cfg(unix)]
     if matches!(
         provider_id,
-        "gemini-cli" | "codex-cli" | "grok-cli" | "cursor" | "antigravity-cli" | "github-copilot"
+        "gemini-cli"
+            | "codex-cli"
+            | "grok-cli"
+            | "cursor"
+            | "antigravity-cli"
+            | "vibe-cli"
+            | "github-copilot"
     ) {
         return LoginBrowserMode::CallerManaged;
     }
@@ -243,18 +249,22 @@ mod tests {
             );
         }
         #[cfg(unix)]
-        assert_eq!(
-            browser_mode_for_provider("antigravity-cli"),
-            LoginBrowserMode::CallerManaged,
-            "unix provider=antigravity-cli"
-        );
+        for provider in ["antigravity-cli", "vibe-cli"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::CallerManaged,
+                "unix provider={provider}"
+            );
+        }
         #[cfg(not(unix))]
-        assert_eq!(
-            browser_mode_for_provider("antigravity-cli"),
-            LoginBrowserMode::Automatic,
-            "non-unix provider=antigravity-cli"
-        );
-        for provider in ["claude-code", "vibe-cli", "unknown-provider"] {
+        for provider in ["antigravity-cli", "vibe-cli"] {
+            assert_eq!(
+                browser_mode_for_provider(provider),
+                LoginBrowserMode::Automatic,
+                "non-unix provider={provider}"
+            );
+        }
+        for provider in ["claude-code", "unknown-provider"] {
             assert_eq!(
                 browser_mode_for_provider(provider),
                 LoginBrowserMode::Automatic,

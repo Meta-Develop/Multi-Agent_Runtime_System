@@ -8,36 +8,30 @@ const dangerButton = 'btn btn-danger shrink-0'
 export type PendingKind = 'switch' | 'delete'
 
 /**
- * Per-row selection/switch, launch, and delete, gated by the adapter's
- * capabilities and whether this application holds a usable stored row.
+ * Per-row retry/re-auth, legacy live-config switch, and delete, gated by the
+ * adapter's capabilities and whether this application holds a stored row.
  * Confirm and Cancel sit in a following table row rather than in a dialog so
  * they stay in the tab order without a focus trap (`NFR-6`).
  */
 export default function AccountActions({
   account,
-  canSwitch,
-  canLaunch,
-  usesLaunchSelection,
+  canSwitch = false,
   canReauthenticate = false,
   isIncomplete,
   canDelete,
   forgetsMetadataOnly,
   disabled,
   onRequest,
-  onLaunch,
   onReauthenticate,
 }: {
   account: Account
-  canSwitch: boolean
-  canLaunch: boolean
-  usesLaunchSelection: boolean
+  canSwitch?: boolean
   canReauthenticate?: boolean
   isIncomplete?: boolean
   canDelete: boolean
   forgetsMetadataOnly: boolean
   disabled: boolean
   onRequest: (kind: PendingKind) => void
-  onLaunch: () => void
   onReauthenticate?: () => void
 }) {
   const name = accountDisplayName(account)
@@ -45,7 +39,7 @@ export default function AccountActions({
   const showReauth =
     canReauthenticate && account.isStored && onReauthenticate !== undefined
 
-  if (!canSwitch && !canLaunch && !canDelete && !showReauth) {
+  if (!canSwitch && !canDelete && !showReauth) {
     return null
   }
 
@@ -62,30 +56,15 @@ export default function AccountActions({
           Retry sign-in
         </button>
       )}
-      {canLaunch && (
-        <button
-          type="button"
-          disabled={disabled}
-          className={primaryButton}
-          aria-label={`Launch ${name}`}
-          onClick={onLaunch}
-        >
-          Launch
-        </button>
-      )}
       {canSwitch && (
         <button
           type="button"
           disabled={disabled}
           className={quietButton}
-          aria-label={
-            usesLaunchSelection
-              ? `Select ${name} for app launch`
-              : `Switch to ${name}`
-          }
+          aria-label={`Switch to ${name}`}
           onClick={() => onRequest('switch')}
         >
-          {usesLaunchSelection ? 'Select' : 'Use'}
+          Use
         </button>
       )}
       {showReauth && !incomplete && (

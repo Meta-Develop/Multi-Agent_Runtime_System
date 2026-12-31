@@ -557,6 +557,7 @@ impl AuthorityClient {
                     | "grok-cli"
                     | "cursor"
                     | "antigravity-cli"
+                    | "vibe-cli"
                     | "github-copilot"
             );
         let mut payload = serde_json::Map::from_iter([
@@ -2261,7 +2262,13 @@ mod tests {
 
         #[test]
         fn remote_login_requests_owner_browser_and_preserves_bound_authorization() {
-            for provider in ["codex-cli", "cursor", "antigravity-cli", "github-copilot"] {
+            for provider in [
+                "codex-cli",
+                "cursor",
+                "antigravity-cli",
+                "vibe-cli",
+                "github-copilot",
+            ] {
                 let (_guard, root) = private_tempdir();
                 let socket = root.join("authority.sock");
                 let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -2277,6 +2284,10 @@ mod tests {
                         "https://accounts.google.com/o/oauth2/v2/auth?state=test-sentinel"
                             .to_string()
                     }
+                    "vibe-cli" => format!(
+                        "https://auth.mistral.ai/oauth2/auth?response_type=code&client_id=test-client&code_challenge={}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback&state=test-sentinel",
+                        "A".repeat(43)
+                    ),
                     _ => "https://auth.openai.com/authorize?state=test-sentinel".to_string(),
                 };
                 let authorization = if provider == "github-copilot" {

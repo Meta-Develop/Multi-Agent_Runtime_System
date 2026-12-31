@@ -24,9 +24,10 @@
 //! holds the token in zeroizing memory. Every failure yields an empty vector.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -59,6 +60,53 @@ const PROVIDER_ID: &str = "vibe-cli";
 const AMBIENT_ACCOUNT_ID: &str = "vibe-cli-on-disk";
 const API_KEY_ENV: &str = "MISTRAL_API_KEY";
 const HOME_ENV: &str = "VIBE_HOME";
+const TOKEN_STORE_ENV: &str = "VIBE_TOKEN_STORE";
+const TOKEN_STORE_FILE: &str = "file";
+const CLI_OIDC_ENABLED_ENV: &str = "VIBE_CLI_OIDC_ENABLED";
+const MAX_SHEBANG_BYTES: usize = 1024;
+const HEADLESS_OIDC_SCRIPT: &str = r#"import asyncio, os, pathlib, signal, sys, webbrowser
+webbrowser.open = lambda *a, **kw: True
+from vibe.setup.auth._oidc_service import OidcService
+
+async def main() -> int:
+    service = OidcService.from_env()
+    attempt = await service.start(flow="browser")
+    loop = asyncio.get_running_loop()
+    def _on_signal() -> None:
+        if attempt.task is not None and not attempt.task.done():
+            attempt.task.cancel()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_signal)
+        except (NotImplementedError, ValueError):
+            pass
+    try:
+        deadline = loop.time() + 30.0
+        while attempt.authorization_url is None:
+            if attempt.task is None or attempt.task.done():
+                break
+            if loop.time() >= deadline:
+                await service.cancel(attempt.attempt_id)
+                print("vibe oidc authorization url timeout", file=sys.stderr, flush=True)
+                return 1
+            await asyncio.sleep(0.05)
+        if attempt.authorization_url:
+            print(attempt.authorization_url, flush=True)
+        if attempt.task is not None:
+            await attempt.task
+    except asyncio.CancelledError:
+        await service.cancel(attempt.attempt_id)
+        return 130
+    vibe_home = os.environ.get("VIBE_HOME", "")
+    tokens_path = pathlib.Path(vibe_home) / "oidc_tokens.json" if vibe_home else None
+    if attempt.status == "completed" and tokens_path is not None and tokens_path.is_file():
+        return 0
+    reason = attempt.error_reason or attempt.status
+    print(f"vibe oidc login failed ({reason})", file=sys.stderr, flush=True)
+    return 1
+
+raise SystemExit(asyncio.run(main()))
+"#;
 const TOKENS_FILE: &str = "oidc_tokens.json";
 const WHOAMI_FILE: &str = "whoami_cache.json";
 const MODELS_CACHE_FILE: &str = "model_catalog_cache.json";
@@ -204,22 +252,26 @@ impl VibeCliAdapter {
         let home = self.managed_home(account)?;
         let _operation = HomeOperationGuard::acquire(&home)?;
         ensure_private_managed_home(&self.resolved_data_dir()?, &home)?;
-        let plan = match fs::symlink_metadata(home.join(TOKENS_FILE)) {
-            Ok(_) => {
-                gate_managed_home(&home, true)?;
-                PendingOAuthHomePlan::RecoveredExistingMarker
+        match fs::symlink_metadata(home.join(TOKENS_FILE)) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(config_write(
+                        "managed Vibe OIDC tokens are not a regular non-symlink file",
+                    ));
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                PendingOAuthHomePlan::NeedsInteractiveOAuth
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(config_write(format!(
                     "managed Vibe OIDC tokens cannot be inspected ({})",
                     error.kind()
                 )))
             }
-        };
-        Ok(PreparedPendingOAuthHome { path: home, plan })
+        }
+        Ok(PreparedPendingOAuthHome {
+            path: home,
+            plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        })
     }
 
     pub(crate) fn prepare_reauth_oauth_home(
@@ -251,7 +303,7 @@ impl VibeCliAdapter {
         home: &Path,
         plan: PendingOAuthHomePlan,
         cancel: tokio::sync::watch::Receiver<bool>,
-        _handoff: Option<crate::login::LoginUrlHandoff>,
+        handoff: Option<crate::login::LoginUrlHandoff>,
     ) -> std::result::Result<(), super::OAuthLoginRunError> {
         if *cancel.borrow() {
             return Err(super::OAuthLoginRunError::Cancelled);
@@ -261,6 +313,23 @@ impl VibeCliAdapter {
         }
         let _operation =
             HomeOperationGuard::acquire(home).map_err(super::OAuthLoginRunError::Failed)?;
+        if let Some(handoff) = handoff {
+            if self.login_runner.is_none() {
+                if self.home.is_some() {
+                    return Err(super::OAuthLoginRunError::Failed(config_write(
+                        "refusing a native authorization handoff against an injected home",
+                    )));
+                }
+                let command = self.build_oauth_handoff_command(home);
+                return crate::login::run_vendor_oauth_handoff(
+                    command,
+                    PROVIDER_ID,
+                    cancel,
+                    handoff,
+                )
+                .await;
+            }
+        }
         let adapter = self.clone_for_login_task();
         let home = home.to_path_buf();
         let result = tokio::task::spawn_blocking(move || adapter.run_login(&home)).await;
@@ -271,6 +340,26 @@ impl VibeCliAdapter {
                 "Vibe login task failed",
             ))),
         }
+    }
+
+    fn build_oauth_handoff_command(&self, home: &Path) -> Command {
+        let program = self.program();
+        let mut command = if let Some(python) = resolve_vibe_python_interpreter(&program) {
+            let mut cmd = Command::new(python);
+            cmd.args(["-u", "-c", HEADLESS_OIDC_SCRIPT]);
+            cmd
+        } else {
+            let mut cmd = Command::new(program);
+            cmd.arg("--setup");
+            cmd
+        };
+        command
+            .env(HOME_ENV, home)
+            .env(TOKEN_STORE_ENV, TOKEN_STORE_FILE)
+            .env(CLI_OIDC_ENABLED_ENV, "1")
+            .env_remove(API_KEY_ENV)
+            .current_dir(home);
+        command
     }
 
     pub(crate) fn finish_pending_oauth_login(&self, home: &Path) -> Result<()> {
@@ -411,6 +500,8 @@ impl VibeCliAdapter {
                 .arg("--setup")
                 .current_dir(self.resolved_working_directory()?)
                 .env(HOME_ENV, managed_home)
+                .env(TOKEN_STORE_ENV, TOKEN_STORE_FILE)
+                .env(CLI_OIDC_ENABLED_ENV, "1")
                 .env_remove(API_KEY_ENV)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -499,6 +590,154 @@ fn config_write(reason: impl Into<String>) -> Error {
         provider: PROVIDER_ID.to_string(),
         reason: reason.into(),
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_bare_command_name(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn resolve_executable_path_in(program: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if program.as_os_str().is_empty() {
+        return None;
+    }
+    if program.is_absolute() {
+        return is_executable_file(program).then(|| program.to_path_buf());
+    }
+    if !is_bare_command_name(program) {
+        return None;
+    }
+    let path_env = path_env?;
+    for directory in std::env::split_paths(path_env) {
+        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+            continue;
+        }
+        let candidate = directory.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn read_shebang_line(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buffer = Vec::new();
+    file.take(MAX_SHEBANG_BYTES as u64 + 1)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    if !buffer.starts_with(b"#!") {
+        return None;
+    }
+    let end = match buffer.iter().position(|byte| *byte == b'\n') {
+        Some(index) if index <= MAX_SHEBANG_BYTES => index,
+        Some(_) => return None,
+        None if buffer.len() >= MAX_SHEBANG_BYTES => return None,
+        None => buffer.len(),
+    };
+    let line = std::str::from_utf8(&buffer[..end]).ok()?;
+    Some(line.trim_end_matches('\r').to_string())
+}
+
+fn is_python_binary_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "python" || stem == "python3" {
+        return true;
+    }
+    let Some(minor) = stem.strip_prefix("python3.") else {
+        return false;
+    };
+    let digits = minor.strip_suffix('t').unwrap_or(minor);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_python_shebang_in(first_line: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let body = first_line.strip_prefix("#!")?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let direct_path = Path::new(body);
+    if direct_path.is_absolute()
+        && is_python_binary_name(direct_path)
+        && is_executable_file(direct_path)
+    {
+        return Some(direct_path.to_path_buf());
+    }
+    let mut tokens = body.split_ascii_whitespace();
+    let first = tokens.next()?;
+    let first_path = Path::new(first);
+    if !first_path.is_absolute() {
+        return None;
+    }
+    if is_python_binary_name(first_path) {
+        return is_executable_file(first_path).then(|| first_path.to_path_buf());
+    }
+    let is_env = first_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "env");
+    if !is_env || !is_executable_file(first_path) {
+        return None;
+    }
+    while let Some(token) = tokens.next() {
+        if token == "-S" {
+            continue;
+        }
+        let target = if token == "--" {
+            tokens.next()?
+        } else if token.starts_with('-') {
+            return None;
+        } else {
+            token
+        };
+        let candidate = Path::new(target);
+        if (!candidate.is_absolute() && !is_bare_command_name(candidate))
+            || !is_python_binary_name(candidate)
+        {
+            return None;
+        }
+        return resolve_executable_path_in(candidate, path_env);
+    }
+    None
+}
+
+fn resolve_vibe_python_interpreter_in(program: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let executable = resolve_executable_path_in(program, path_env)?;
+    let shebang = read_shebang_line(&executable)?;
+    parse_python_shebang_in(&shebang, path_env)
+}
+
+fn resolve_vibe_python_interpreter(program: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    resolve_vibe_python_interpreter_in(program, path_env.as_deref())
 }
 
 fn validate_metadata(account: &StoredAccountMetadata) -> Result<()> {
@@ -1216,6 +1455,7 @@ impl ProviderAdapter for VibeCliAdapter {
             .current_dir(cwd)
             .credential_environment_inputs([API_KEY_ENV])
             .set_plain_env(HOME_ENV, home.as_os_str())
+            .set_plain_env(TOKEN_STORE_ENV, TOKEN_STORE_FILE)
             .remove_env(API_KEY_ENV))
     }
 
@@ -1595,7 +1835,8 @@ mod tests {
             assert!(adapter.prepare_pending_oauth_home(&account).is_err());
         }
 
-        // 3. Real private ancestors and valid token file recover cleanly.
+        // 3. Real private ancestors with an existing token file still require
+        // interactive OAuth (never silently skipping OAuth on a leftover home).
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let data = dir.path().join("data");
@@ -1609,8 +1850,243 @@ mod tests {
             let adapter = VibeCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
             let prepared = adapter
                 .prepare_pending_oauth_home(&account)
-                .expect("valid recovery");
-            assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
+                .expect("valid prepare");
+            assert_eq!(prepared.plan, PendingOAuthHomePlan::NeedsInteractiveOAuth);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shebang_parser_resolves_python_wrappers_and_ignores_non_python_binaries() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let python = dir.path().join("python3.14");
+        fs::write(&python, b"#!/bin/sh\nexit 0\n").expect("write fake python");
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let direct_wrapper = dir.path().join("vibe-direct");
+        fs::write(
+            &direct_wrapper,
+            format!("#!{}\nimport sys\n", python.display()),
+        )
+        .expect("write direct wrapper");
+        fs::set_permissions(&direct_wrapper, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(
+            resolve_vibe_python_interpreter(&direct_wrapper),
+            Some(python.clone())
+        );
+
+        let symlink_wrapper = dir.path().join("vibe-link");
+        symlink(&direct_wrapper, &symlink_wrapper).expect("symlink wrapper");
+        assert_eq!(
+            resolve_vibe_python_interpreter(&symlink_wrapper),
+            Some(python.clone())
+        );
+
+        let shell_wrapper = dir.path().join("vibe-sh");
+        fs::write(&shell_wrapper, b"#!/bin/sh\nexit 0\n").expect("write shell wrapper");
+        fs::set_permissions(&shell_wrapper, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(resolve_vibe_python_interpreter(&shell_wrapper), None);
+
+        let native_binary = dir.path().join("vibe-elf");
+        fs::write(&native_binary, b"\x7fELF\x02\x01\x01\x00").expect("write native binary");
+        fs::set_permissions(&native_binary, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(resolve_vibe_python_interpreter(&native_binary), None);
+
+        let missing_python = dir.path().join("vibe-missing-py");
+        fs::write(
+            &missing_python,
+            format!("#!{}/does-not-exist/python3\n", dir.path().display()),
+        )
+        .expect("write missing python wrapper");
+        fs::set_permissions(&missing_python, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(resolve_vibe_python_interpreter(&missing_python), None);
+
+        // Verify direct command construction uses python -u -c when resolved,
+        // and falls back to `vibe --setup` when not.
+        let home = dir.path().join("vibe-home");
+        fs::create_dir_all(&home).expect("mkdir");
+        let py_adapter = VibeCliAdapter::default().with_program(&direct_wrapper);
+        let py_cmd = py_adapter.build_oauth_handoff_command(&home);
+        assert_eq!(py_cmd.get_program(), python.as_os_str());
+        let py_args: Vec<_> = py_cmd.get_args().collect();
+        assert_eq!(py_args.len(), 3);
+        assert_eq!(py_args[0], "-u");
+        assert_eq!(py_args[1], "-c");
+        let py_envs: Vec<_> = py_cmd.get_envs().collect();
+        assert!(py_envs.contains(&(
+            std::ffi::OsStr::new("VIBE_TOKEN_STORE"),
+            Some(std::ffi::OsStr::new("file"))
+        )));
+        assert!(py_envs.contains(&(
+            std::ffi::OsStr::new("VIBE_CLI_OIDC_ENABLED"),
+            Some(std::ffi::OsStr::new("1"))
+        )));
+        assert!(py_envs.contains(&(std::ffi::OsStr::new("MISTRAL_API_KEY"), None)));
+
+        let sh_adapter = VibeCliAdapter::default().with_program(&shell_wrapper);
+        let sh_cmd = sh_adapter.build_oauth_handoff_command(&home);
+        assert_eq!(sh_cmd.get_program(), shell_wrapper.as_os_str());
+        let sh_args: Vec<_> = sh_cmd.get_args().collect();
+        assert_eq!(sh_args, vec![std::ffi::OsStr::new("--setup")]);
+    }
+
+    #[test]
+    fn python_binary_name_accepts_only_python_interpreters() {
+        for ok in [
+            "python",
+            "python3",
+            "python3.14",
+            "python3.14t",
+            "python.exe",
+            "python3.exe",
+            "python3.14.exe",
+            "python3.14t.exe",
+            "PYTHON3.12T.EXE",
+        ] {
+            assert!(is_python_binary_name(Path::new(ok)), "must accept {ok}");
+        }
+        for bad in [
+            "python3.14-config",
+            "python3.foo",
+            "python3.",
+            "python3.t",
+            "python3.14tt",
+            "python2",
+            "python3-config",
+            "sh",
+        ] {
+            assert!(!is_python_binary_name(Path::new(bad)), "must reject {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shebang_resolution_enforces_absolute_paths_env_allowlist_spaces_and_line_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let python3 = bin_dir.join("python3");
+        fs::write(&python3, b"#!/bin/sh\nexit 0\n").expect("write python3");
+        fs::set_permissions(&python3, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let python_config = bin_dir.join("python3.14-config");
+        fs::write(&python_config, b"#!/bin/sh\nexit 0\n").expect("write python3.14-config");
+        fs::set_permissions(&python_config, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let fake_env = bin_dir.join("env");
+        fs::write(&fake_env, b"#!/bin/sh\nexit 0\n").expect("write env");
+        fs::set_permissions(&fake_env, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let path_env = std::env::join_paths([Path::new(""), Path::new("."), bin_dir.as_path()])
+            .expect("join PATH");
+
+        let write_wrapper = |name: &str, content: &[u8]| -> PathBuf {
+            let path = dir.path().join(name);
+            fs::write(&path, content).expect("write wrapper");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+            path
+        };
+
+        // 1. Accept `#!/.../env python3`, `#!/.../env -S python3`, and `#!/.../env -- python3`.
+        for (name, shebang) in [
+            ("vibe-env", format!("#!{} python3\n", fake_env.display())),
+            (
+                "vibe-env-s",
+                format!("#!{} -S python3\n", fake_env.display()),
+            ),
+            (
+                "vibe-env-dd",
+                format!("#!{} -- python3\n", fake_env.display()),
+            ),
+        ] {
+            let wrapper = write_wrapper(name, shebang.as_bytes());
+            assert_eq!(
+                resolve_vibe_python_interpreter_in(&wrapper, Some(path_env.as_os_str())),
+                Some(python3.clone()),
+                "must accept {name}"
+            );
+        }
+
+        // 2. Accept absolute interpreter path containing spaces.
+        let spaced_dir = dir.path().join("my venv dir");
+        fs::create_dir_all(&spaced_dir).expect("mkdir spaced");
+        let spaced_python = spaced_dir.join("python3.14");
+        fs::write(&spaced_python, b"#!/bin/sh\nexit 0\n").expect("write spaced python");
+        fs::set_permissions(&spaced_python, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let spaced_wrapper = write_wrapper(
+            "vibe-spaced",
+            format!("#!{}\nimport sys\n", spaced_python.display()).as_bytes(),
+        );
+        assert_eq!(
+            resolve_vibe_python_interpreter_in(&spaced_wrapper, Some(path_env.as_os_str())),
+            Some(spaced_python)
+        );
+
+        // 3. Reject relative shebang paths and relative env targets.
+        for (name, shebang) in [
+            ("vibe-rel-dot", "#!./python3\n".to_string()),
+            ("vibe-rel-bare", "#!python3\n".to_string()),
+            ("vibe-rel-env", "#!env python3\n".to_string()),
+            (
+                "vibe-env-rel-target",
+                format!("#!{} ./python3\n", fake_env.display()),
+            ),
+        ] {
+            let wrapper = write_wrapper(name, shebang.as_bytes());
+            assert_eq!(
+                resolve_vibe_python_interpreter_in(&wrapper, Some(path_env.as_os_str())),
+                None,
+                "must reject {name}"
+            );
+        }
+
+        // 4. Reject non-absolute PATH entries when resolving bare command names.
+        let relative_path = std::env::join_paths([Path::new("."), Path::new("relative/bin")])
+            .expect("join relative PATH");
+        let env_wrapper = write_wrapper(
+            "vibe-env-rel-path",
+            format!("#!{} python3\n", fake_env.display()).as_bytes(),
+        );
+        assert_eq!(
+            resolve_vibe_python_interpreter_in(&env_wrapper, Some(relative_path.as_os_str())),
+            None
+        );
+        assert_eq!(
+            resolve_executable_path_in(Path::new("./python3"), Some(path_env.as_os_str())),
+            None
+        );
+
+        // 5. Reject python3.14-config and unknown/argument-taking env flags (`-u`).
+        let config_wrapper = write_wrapper(
+            "vibe-py-config",
+            format!("#!{}\n", python_config.display()).as_bytes(),
+        );
+        assert_eq!(
+            resolve_vibe_python_interpreter_in(&config_wrapper, Some(path_env.as_os_str())),
+            None
+        );
+        let env_u_wrapper = write_wrapper(
+            "vibe-env-u",
+            format!("#!{} -u python3\n", fake_env.display()).as_bytes(),
+        );
+        assert_eq!(
+            resolve_vibe_python_interpreter_in(&env_u_wrapper, Some(path_env.as_os_str())),
+            None
+        );
+
+        // 6. Fail closed on oversized no-newline shebang lines (>= MAX_SHEBANG_BYTES without '\n').
+        let mut oversized = format!("#!{} ", python3.display()).into_bytes();
+        oversized.resize(MAX_SHEBANG_BYTES, b'a');
+        let oversized_wrapper = write_wrapper("vibe-oversized", &oversized);
+        assert_eq!(read_shebang_line(&oversized_wrapper), None);
+        assert_eq!(
+            resolve_vibe_python_interpreter_in(&oversized_wrapper, Some(path_env.as_os_str())),
+            None
+        );
     }
 }

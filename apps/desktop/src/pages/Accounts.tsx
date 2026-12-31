@@ -5,11 +5,13 @@ import {
   ExternalLink,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   X,
 } from 'lucide-react'
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -52,6 +54,7 @@ import type {
 
 const RETIRED_PROVIDER_IDS = new Set(['gemini-cli'])
 const CODEX_PROVIDER_ID = 'codex-cli'
+const AUTO_REFRESH_MIN_INTERVAL_MS = 1500
 
 type AuthModalState =
   | {
@@ -82,12 +85,15 @@ export default function Accounts() {
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [modal, setModal] = useState<AuthModalState | null>(null)
   const [modalFocusCount, setModalFocusCount] = useState(0)
   const [modalAttempted, setModalAttempted] = useState(false)
   const [modalFailureDismissed, setModalFailureDismissed] = useState(false)
   const modalStartedCompletionIdRef = useRef(0)
   const modalPanelRef = useRef<HTMLDivElement | null>(null)
+  const listingInFlightRef = useRef(false)
+  const lastRefreshAtRef = useRef(0)
   const {
     busy,
     notice,
@@ -96,10 +102,10 @@ export default function Accounts() {
     lastCompletedAccount,
     clearLastCompletedAccount,
     listingEpoch,
+    refreshListings,
     requestPending,
     cancelPending,
     runMutation,
-    runLaunch,
     cancelOAuthLogin,
     checkOAuthLoginStatus,
     openOAuthAuthorization,
@@ -115,6 +121,11 @@ export default function Accounts() {
 
   useEffect(() => {
     let cancelled = false
+    listingInFlightRef.current = true
+    lastRefreshAtRef.current = Date.now()
+    if (listingEpoch > 0) {
+      setRefreshing(true)
+    }
     Promise.all([listProviders(), listAccounts()])
       .then(([nextProviders, nextListings]) => {
         if (cancelled) return
@@ -137,12 +148,45 @@ export default function Accounts() {
       })
       .finally(() => {
         if (cancelled) return
+        listingInFlightRef.current = false
         setLoading(false)
+        setRefreshing(false)
       })
     return () => {
       cancelled = true
     }
   }, [listingEpoch])
+
+  const handleManualRefresh = useCallback(() => {
+    if (listingInFlightRef.current) return
+    refreshListings()
+  }, [refreshListings])
+
+  useEffect(() => {
+    function maybeAutoRefresh() {
+      if (listingInFlightRef.current) return
+      const now = Date.now()
+      if (now - lastRefreshAtRef.current < AUTO_REFRESH_MIN_INTERVAL_MS) {
+        return
+      }
+      lastRefreshAtRef.current = now
+      refreshListings()
+    }
+    function handleFocus() {
+      maybeAutoRefresh()
+    }
+    function handleVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        maybeAutoRefresh()
+      }
+    }
+    window.addEventListener('focus', handleFocus)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.removeEventListener('focus', handleFocus)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [refreshListings])
 
   const [quota, setQuota] = useState<ProviderQuotaList[]>([])
   const [quotaState, setQuotaState] = useState<'loading' | 'ready' | 'failed'>(
@@ -366,18 +410,32 @@ export default function Accounts() {
         title="Accounts"
         description="Manage accounts, sign-in status, and quota across your coding agents."
         actions={
-          addableProviders.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
             <Button
-              variant="primary"
+              variant="secondary"
               size="sm"
-              disabled={loading || busy}
-              aria-expanded={modal !== null}
-              onClick={() => openAddPanel(selected?.id)}
+              disabled={loading || refreshing}
+              onClick={handleManualRefresh}
             >
-              <Plus aria-hidden="true" />
-              Add account
+              <RefreshCw
+                className={refreshing ? 'animate-spin' : undefined}
+                aria-hidden="true"
+              />
+              Refresh
             </Button>
-          ) : undefined
+            {addableProviders.length > 0 && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={loading || busy}
+                aria-expanded={modal !== null}
+                onClick={() => openAddPanel(selected?.id)}
+              >
+                <Plus aria-hidden="true" />
+                Add account
+              </Button>
+            )}
+          </div>
         }
       />
       <LaunchOperations />
@@ -588,13 +646,6 @@ export default function Accounts() {
               }
               onOpenAdd={() => openAddPanel(provider.id)}
               onReauthenticate={(account) => openReauthPanel(provider, account)}
-              onLaunch={(account) => {
-                void runLaunch(
-                  provider,
-                  accountDisplayName(account),
-                  account.accountIncarnation ?? undefined,
-                )
-              }}
               onRequest={(accountId, kind, authKind, expectedIncarnation) =>
                 requestPending({
                   providerId: provider.id,
@@ -867,7 +918,6 @@ function ProviderAccounts({
   pending,
   onOpenAdd,
   onReauthenticate,
-  onLaunch,
   onRequest,
   onCancelPending,
   onConfirmPending,
@@ -880,7 +930,6 @@ function ProviderAccounts({
   pending: PendingConfirmation | null
   onOpenAdd: () => void
   onReauthenticate: (account: Account) => void
-  onLaunch: (account: Account) => void
   onRequest: (
     accountId: string,
     kind: PendingKind,
@@ -896,9 +945,12 @@ function ProviderAccounts({
   const canLaunch = hasCapability(provider, 'launch-tool')
   const canDelete = hasCapability(provider, 'delete-account')
   const canOAuthReauth = canAdd && provider.authKinds.includes('oauth')
-  const selectedAccount = listing?.accounts.find(
-    (account) =>
-      account.isSelectedForLaunch && account.isStored && !account.isIncomplete,
+  const storedAccounts =
+    listing?.accounts.filter((account) => account.isStored) ?? []
+  const unstoredAccounts =
+    listing?.accounts.filter((account) => !account.isStored) ?? []
+  const selectedAccount = storedAccounts.find(
+    (account) => account.isSelectedForLaunch && !account.isIncomplete,
   )
   const summaryBadge = accountSummaryBadge(listing)
 
@@ -944,6 +996,7 @@ function ProviderAccounts({
         quotaState,
         headingId,
         listing,
+        storedAccounts,
         provider,
         busy,
         pending,
@@ -952,12 +1005,11 @@ function ProviderAccounts({
         canOAuthReauth,
         canDelete,
         onRequest,
-        onLaunch,
         onReauthenticate,
         onCancelPending,
         onConfirmPending,
       })}
-      {listing !== undefined && listing.accounts.length > 0 && (
+      {storedAccounts.length > 0 && (
         <MultiAccountUsage
           providerId={provider.id}
           providerNames={{ [provider.id]: provider.displayName }}
@@ -966,13 +1018,40 @@ function ProviderAccounts({
           hideWhenEmpty
         />
       )}
-      {canAdd && listingHasUnstored(listing) && (
-        <p className="mt-3 text-[13px] text-ink-muted">
-          {canLaunch
-            ? "The tool's current identity is not stored here, so this application cannot select it for an app-owned launch."
-            : "The tool's current identity is not stored here, so this application cannot switch back to it."}
-        </p>
-      )}
+      {unstoredAccounts.length > 0 &&
+        listing !== undefined &&
+        listing.outcome.kind !== 'failed' &&
+        listing.outcome.kind !== 'not-implemented' && (
+          <details className="mt-3 rounded-inner border border-border-subtle bg-surface-raised/50 px-3 py-2">
+            <summary className="cursor-pointer text-xs font-medium text-ink-muted select-none">
+              Local CLI session (read-only)
+            </summary>
+            <ul className="mt-2 space-y-1.5 text-xs text-ink-muted">
+              {unstoredAccounts.map((account) => (
+                <li
+                  key={account.id}
+                  className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-1.5 first:border-t-0 first:pt-0"
+                >
+                  <span className="font-medium text-ink">
+                    {presentOrAbsent(account.label, 'No label')}
+                  </span>
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span>
+                      {presentOrAbsent(
+                        account.maskedIdentity,
+                        'Not established',
+                      )}
+                    </span>
+                    <span>{account.authKind}</span>
+                    {account.isActive && (
+                      <span className="chip chip-muted">Active in CLI</span>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       {selectedAccount !== undefined && (
         <details className="mt-3 rounded-inner border border-border-subtle bg-surface-raised/50 px-3 py-2">
           <summary className="cursor-pointer text-xs font-medium text-ink-muted select-none">
@@ -1000,11 +1079,12 @@ function accountSummaryBadge(
   ) {
     return null
   }
-  const total = listing.accounts.length
+  const stored = listing.accounts.filter((account) => account.isStored)
+  const total = stored.length
   if (total === 0) {
     return { label: 'Not connected', className: 'chip chip-muted' }
   }
-  const incompleteCount = listing.accounts.filter(
+  const incompleteCount = stored.filter(
     (account) => account.isIncomplete,
   ).length
   const readyCount = total - incompleteCount
@@ -1028,6 +1108,7 @@ function listingBody({
   quotaState,
   headingId,
   listing,
+  storedAccounts,
   provider,
   busy,
   pending,
@@ -1036,7 +1117,6 @@ function listingBody({
   canOAuthReauth,
   canDelete,
   onRequest,
-  onLaunch,
   onReauthenticate,
   onCancelPending,
   onConfirmPending,
@@ -1045,6 +1125,7 @@ function listingBody({
   quotaState: 'loading' | 'ready' | 'failed'
   headingId: string
   listing: ProviderAccountList | undefined
+  storedAccounts: Account[]
   provider: ProviderDescriptor
   busy: boolean
   pending: PendingConfirmation | null
@@ -1058,7 +1139,6 @@ function listingBody({
     authKind?: AuthKind,
     expectedIncarnation?: string | null,
   ) => void
-  onLaunch: (account: Account) => void
   onReauthenticate: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
@@ -1085,7 +1165,6 @@ function listingBody({
       canOAuthReauth={canOAuthReauth}
       canDelete={canDelete}
       onRequest={onRequest}
-      onLaunch={onLaunch}
       onReauthenticate={onReauthenticate}
       onCancelPending={onCancelPending}
       onConfirmPending={onConfirmPending}
@@ -1094,16 +1173,16 @@ function listingBody({
 
   switch (listing.outcome.kind) {
     case 'listed':
-      if (listing.accounts.length === 0) {
+      if (storedAccounts.length === 0) {
         return (
           <p className="mt-3 text-[13px] text-ink-muted">
-            No accounts connected yet.
+            No accounts added yet.
           </p>
         )
       }
-      return table(listing.accounts)
+      return table(storedAccounts)
     case 'listed-api-key-only':
-      if (listing.accounts.length === 0) {
+      if (storedAccounts.length === 0) {
         return (
           <LimitationNote>
             No stored API-key account is available. This listing does not
@@ -1113,7 +1192,7 @@ function listingBody({
       }
       return (
         <>
-          {table(listing.accounts)}
+          {table(storedAccounts)}
           <LimitationNote>
             This adapter lists API-key accounts only.
           </LimitationNote>
@@ -1127,8 +1206,8 @@ function listingBody({
             message={listing.outcome.error.message}
             path={listing.outcome.error.path}
           />
-          {listing.accounts.length > 0 ? (
-            table(listing.accounts)
+          {storedAccounts.length > 0 ? (
+            table(storedAccounts)
           ) : (
             <p className="mt-3 text-[13px] text-ink-muted">
               No stored copy is available to switch over the damaged file.
@@ -1201,7 +1280,6 @@ function AccountTable({
   canOAuthReauth,
   canDelete,
   onRequest,
-  onLaunch,
   onReauthenticate,
   onCancelPending,
   onConfirmPending,
@@ -1223,24 +1301,20 @@ function AccountTable({
     authKind?: AuthKind,
     expectedIncarnation?: string | null,
   ) => void
-  onLaunch: (account: Account) => void
   onReauthenticate: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
 }) {
   const activeKnown = accounts.some((account) => account.isActive)
   const showExpires = accounts.some(hasExpiry)
+  const canLegacyConfigSwitch = canSwitch && !canLaunch
   const rowCanReauth = (account: Account) =>
     canOAuthReauth &&
     account.isStored &&
     (account.isIncomplete || account.authKind === 'oauth')
   const showActions = accounts.some(
     (account) =>
-      (canSwitch && account.isStored && !account.isIncomplete) ||
-      (canLaunch &&
-        account.isStored &&
-        !account.isIncomplete &&
-        account.isSelectedForLaunch) ||
+      (canLegacyConfigSwitch && account.isStored && !account.isIncomplete) ||
       rowCanReauth(account) ||
       (canDelete && account.isStored),
   )
@@ -1366,18 +1440,10 @@ function AccountTable({
                         <AccountActions
                           account={account}
                           canSwitch={
-                            canSwitch &&
+                            canLegacyConfigSwitch &&
                             account.isStored &&
-                            !account.isIncomplete &&
-                            (!canLaunch || !account.isSelectedForLaunch)
+                            !account.isIncomplete
                           }
-                          canLaunch={
-                            canLaunch &&
-                            account.isStored &&
-                            !account.isIncomplete &&
-                            account.isSelectedForLaunch
-                          }
-                          usesLaunchSelection={canLaunch}
                           canReauthenticate={rowCanReauth(account)}
                           isIncomplete={account.isIncomplete}
                           canDelete={canDelete && account.isStored}
@@ -1394,7 +1460,6 @@ function AccountTable({
                               account.accountIncarnation,
                             )
                           }
-                          onLaunch={() => onLaunch(account)}
                           onReauthenticate={() => onReauthenticate(account)}
                         />
                       )}
@@ -1486,13 +1551,6 @@ function listingFor(
   return listings.find((listing) => listing.providerId === providerId)
 }
 
-function listingHasUnstored(listing: ProviderAccountList | undefined): boolean {
-  return (
-    listing !== undefined &&
-    listing.accounts.some((account) => !account.isStored)
-  )
-}
-
 function presentOrAbsent(
   value: string | null,
   absent: string,
@@ -1546,8 +1604,8 @@ function accountRowClass(isActive: boolean): string {
 /**
  * Incomplete is a structural fact about the stored directory, not a
  * missing active-account probe. Say that first with an unmistakable warning
- * pill and short inline hint. Complete rows show Active, Selected for app
- * launch, or Ready so the user can scan status at a glance.
+ * pill and short inline hint. Complete rows show Active or Ready so the user
+ * can scan status at a glance.
  */
 function statusCell(account: Account, activeKnown: boolean): ReactNode {
   if (account.isIncomplete) {
@@ -1563,19 +1621,11 @@ function statusCell(account: Account, activeKnown: boolean): ReactNode {
   }
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      {account.isSelectedForLaunch && (
-        <span
-          className="chip chip-accent"
-          title="Selected for this application's next launch. Credential validity and model access are not established by selection."
-        >
-          Selected for app launch
-        </span>
-      )}
       {activeKnown && account.isActive ? (
         <span className="chip chip-ok">Active</span>
-      ) : !account.isSelectedForLaunch ? (
+      ) : (
         <span className="chip chip-ok">Ready</span>
-      ) : null}
+      )}
     </span>
   )
 }
