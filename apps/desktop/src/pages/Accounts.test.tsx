@@ -23,7 +23,7 @@ import type {
 } from '@/types'
 
 describe('Accounts page', () => {
-  it('opens a provider from its quota card and binds each gauge to its account', async () => {
+  it('opens a provider from its quota card on the Credentials tab and filters by provider', async () => {
     const user = userEvent.setup()
     const freshCapturedAt = new Date(Date.now() - 60_000).toISOString()
     const staleCapturedAt = new Date(Date.now() - 16 * 60_000).toISOString()
@@ -70,18 +70,22 @@ describe('Accounts page', () => {
     await user.click(
       within(card).getByRole('link', { name: 'Manage Codex CLI accounts' }),
     )
-    const row = await screen.findByRole('row', { name: /work/ })
-    expect(within(row).getByText('21% used')).toBeVisible()
-    expect(within(row).getByText('5 hours')).toBeVisible()
     expect(
-      within(screen.getByRole('row', { name: /other/ })).getByText('Unknown'),
+      await screen.findByRole('tab', { name: 'Credentials', selected: true }),
     ).toBeVisible()
+    expect(screen.getByRole('row', { name: /work/ })).toBeVisible()
+    expect(screen.getByRole('row', { name: /other/ })).toBeVisible()
+    expect(
+      screen.queryByRole('columnheader', { name: /Quota|Usage/i }),
+    ).toBeNull()
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Provider' }),
       'claude-code',
     )
     const otherProvider = screen.getByRole('region', { name: 'Claude Code' })
-    expect(within(otherProvider).getByText('Unknown')).toBeVisible()
+    expect(
+      within(otherProvider).getByRole('row', { name: /work/ }),
+    ).toBeVisible()
     expect(screen.queryByRole('heading', { name: 'Codex CLI' })).toBeNull()
   })
 
@@ -906,7 +910,8 @@ describe('Accounts page', () => {
     expect(callsOf('add_account')).toHaveLength(0)
   })
 
-  it('omits Selected for app launch and Select/Launch buttons while keeping crisp Ready/Active/Incomplete status and Auto/Pin controls', async () => {
+  it('omits Selected for app launch and Select/Launch buttons while keeping crisp Ready/Active/Incomplete status and Auto/Pin controls on the Usage tab', async () => {
+    const user = userEvent.setup()
     stubInvoke({
       providers: [
         provider({
@@ -1035,14 +1040,6 @@ describe('Accounts page', () => {
       within(selectedRow).getByRole('button', { name: 'Forget Selected' }),
     ).toBeInTheDocument()
 
-    // MultiAccountUsage Auto / Pin routing policy controls remain visible.
-    expect(
-      await screen.findByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('radio', { name: 'Pin account' }),
-    ).toBeInTheDocument()
-
     // Account details observation remains available inside its disclosure.
     expect(
       screen.getByRole('button', {
@@ -1051,6 +1048,18 @@ describe('Accounts page', () => {
     ).toBeInTheDocument()
     expect(callsOf('observe_account')).toHaveLength(0)
     expect(callsOf('selected_account_binding')).toHaveLength(0)
+
+    // MultiAccountUsage is NOT rendered on the Credentials tab; switching to Usage reveals Auto / Pin controls.
+    expect(
+      screen.queryByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Usage' }))
+    expect(
+      await screen.findByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('radio', { name: 'Pin account' }),
+    ).toBeInTheDocument()
   })
 
   it('forwards the confirmed accountIncarnation when activating a legacy config-switch account', async () => {
@@ -2566,6 +2575,194 @@ describe('Accounts page', () => {
     } finally {
       nowSpy.mockRestore()
     }
+  })
+
+  it('defaults to the Credentials tab without a Usage column or MultiAccountUsage panel', async () => {
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'claude-code',
+              label: 'Work',
+              authKind: 'oauth',
+              isStored: true,
+            }),
+          ],
+        }),
+      ],
+      usage: [
+        {
+          providerId: 'claude-code',
+          selectionMode: 'auto',
+          pinnedAccountId: null,
+          autoSelectedAccountId: 'work',
+          accounts: [
+            {
+              accountId: 'work',
+              label: 'Work',
+              rank: 1,
+              eligibility: 'eligible',
+              nearExhaustion: false,
+              isAutoSelected: true,
+              isPinned: false,
+              isSelected: false,
+              throttledUntil: null,
+              refreshFailed: false,
+              quota: [
+                {
+                  accountId: 'work',
+                  model: null,
+                  utilization: 0.3,
+                  windowLabel: '5 hours',
+                  resetsAt: null,
+                  capturedAt: new Date().toISOString(),
+                  source: 'api',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    renderApp()
+
+    const tablist = await screen.findByRole('tablist', {
+      name: 'Accounts view',
+    })
+    const credentialsTab = within(tablist).getByRole('tab', {
+      name: 'Credentials',
+    })
+    const usageTab = within(tablist).getByRole('tab', { name: 'Usage' })
+    expect(credentialsTab).toHaveAttribute('aria-selected', 'true')
+    expect(usageTab).toHaveAttribute('aria-selected', 'false')
+
+    const panel = screen.getByRole('tabpanel', { name: 'Credentials' })
+    const headers = within(panel)
+      .getAllByRole('columnheader')
+      .map((cell) => cell.textContent?.trim())
+    expect(headers).toEqual(['Account', 'Identity', 'Status', 'Actions'])
+    expect(within(panel).getByRole('row', { name: /Work/ })).toBeVisible()
+    expect(
+      screen.queryByRole('heading', { name: /usage & selection/i }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).not.toBeInTheDocument()
+    expect(callsOf('list_account_usage')).toHaveLength(0)
+  })
+
+  it('switches to the Usage tab, hides the credentials table, preserves ?provider, and refreshes on header Refresh', async () => {
+    const user = userEvent.setup()
+    stubInvoke({
+      providers: [provider(), claudeProviderDescriptor()],
+      listings: [
+        listing('codex-cli', {
+          accounts: [account({ id: 'work', label: 'Work' })],
+        }),
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'personal',
+              providerId: 'claude-code',
+              label: 'Personal',
+            }),
+          ],
+        }),
+      ],
+      usage: [
+        {
+          providerId: 'codex-cli',
+          selectionMode: 'auto',
+          pinnedAccountId: null,
+          autoSelectedAccountId: 'work',
+          accounts: [
+            {
+              accountId: 'work',
+              label: 'Work',
+              rank: 1,
+              eligibility: 'eligible',
+              nearExhaustion: false,
+              isAutoSelected: true,
+              isPinned: false,
+              isSelected: false,
+              throttledUntil: null,
+              refreshFailed: false,
+              quota: [
+                {
+                  accountId: 'work',
+                  model: null,
+                  utilization: 0.42,
+                  windowLabel: '5 hours',
+                  resetsAt: null,
+                  capturedAt: new Date().toISOString(),
+                  source: 'api',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    const { router } = renderApp('/accounts?provider=codex-cli')
+
+    await screen.findByRole('table')
+    const usageTab = screen.getByRole('tab', { name: 'Usage' })
+    await user.click(usageTab)
+
+    expect(usageTab).toHaveAttribute('aria-selected', 'true')
+    expect(router.state.location.search).toBe('?provider=codex-cli&tab=usage')
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    const usagePanel = screen.getByRole('tabpanel', { name: 'Usage' })
+    expect(
+      await within(usagePanel).findByRole('heading', {
+        name: 'Codex CLI usage & selection',
+      }),
+    ).toBeVisible()
+    expect(within(usagePanel).getByText('42%')).toBeVisible()
+    expect(
+      within(usagePanel).getByRole('radio', { name: 'Auto (Usage + Reset)' }),
+    ).toBeInTheDocument()
+
+    // Header Refresh button reloads account usage while on the Usage tab.
+    const usageCallsBefore = callsOf('list_account_usage').length
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(callsOf('list_account_usage').length).toBeGreaterThan(
+      usageCallsBefore,
+    )
+
+    // Keyboard ArrowLeft switches back to Credentials and preserves ?provider=codex-cli.
+    usageTab.focus()
+    await user.keyboard('{ArrowLeft}')
+    expect(
+      screen.getByRole('tab', { name: 'Credentials', selected: true }),
+    ).toHaveFocus()
+    expect(router.state.location.search).toBe('?provider=codex-cli')
+    expect(screen.getByRole('table')).toBeVisible()
+  })
+
+  it('opens the Usage tab directly when navigating to /accounts?tab=usage', async () => {
+    stubInvoke({
+      providers: [claudeProviderDescriptor()],
+      listings: [listing('claude-code')],
+      usage: [],
+    })
+    renderApp('/accounts?tab=usage')
+
+    expect(
+      await screen.findByRole('tab', { name: 'Usage', selected: true }),
+    ).toBeVisible()
+    expect(
+      screen.getByRole('tab', { name: 'Credentials', selected: false }),
+    ).toBeVisible()
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    expect(
+      await screen.findByText(
+        /No accounts connected yet\. Switch to Credentials or click Add account to connect one\./i,
+      ),
+    ).toBeVisible()
   })
 })
 

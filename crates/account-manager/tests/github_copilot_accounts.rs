@@ -150,7 +150,7 @@ impl Fixture {
         .expect("add Copilot token fixture account");
     }
 
-    fn add_oauth(&self, token: &'static str, store: &FakeStore, account_id: &str) {
+    fn add_oauth(&self, token: &'static str, account_id: &str) {
         let adapter = self
             .adapter()
             .with_device_flow_runner(Arc::new(move || Ok(Zeroizing::new(token.to_string()))));
@@ -159,7 +159,7 @@ impl Fixture {
             &adapter,
             account_id,
             account_id,
-            Some(store),
+            None,
             Some(AuthKind::OAuth),
         )
         .expect("add Copilot OAuth fixture account");
@@ -303,25 +303,58 @@ fn token_accounts_use_only_the_credential_store_and_no_vendor_file() {
 }
 
 #[test]
-fn oauth_device_flow_accounts_store_the_token_and_coexist_with_token_accounts() {
+fn oauth_device_flow_accounts_store_the_token_in_vendor_home_and_coexist_with_token_accounts() {
     let fixture = Fixture::new();
     let store = FakeStore::default();
 
-    fixture.add_oauth(FAKE_TOKEN_OAUTH, &store, "oidc");
+    // OAuth succeeds with ZERO CredentialStore (store = None) and writes 0600 VendorHome file.
+    fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
     fixture.add_token(FAKE_TOKEN_WORK, &store, "key");
 
     assert_eq!(
-        store.value("oidc").as_deref(),
-        Some(FAKE_TOKEN_OAUTH.as_bytes())
+        store.value("oidc"),
+        None,
+        "OAuth account must not touch CredentialStore"
     );
+    let token_path = fixture
+        .data_dir
+        .join("accounts/github-copilot/oidc/oauth-token");
+    assert_eq!(
+        fs::read(&token_path).expect("oauth-token"),
+        FAKE_TOKEN_OAUTH.as_bytes()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(token_path.parent().expect("parent"))
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::metadata(&token_path)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "managed home must be 0700");
+        assert_eq!(file_mode, 0o600, "oauth-token must be 0600");
+    }
     assert_eq!(fixture.account("oidc").auth_kind, AuthKind::OAuth);
     assert_eq!(
         fixture.account("oidc").material,
-        StoredAccountMaterial::CredentialStore
+        StoredAccountMaterial::VendorHome
     );
     assert_eq!(fixture.account("key").auth_kind, AuthKind::ApiKey);
+    assert_eq!(
+        fixture.account("key").material,
+        StoredAccountMaterial::CredentialStore
+    );
 
     let adapter = fixture.adapter();
+    assert!(
+        adapter.config_paths().contains(&token_path),
+        "config_paths must include managed VendorHome oauth-token path"
+    );
     select_launch_account(&fixture.registry, &adapter, "oidc").expect("select oidc");
     let accounts = adapter.list_accounts().expect("list");
     let selected: Vec<&str> = accounts
@@ -340,6 +373,15 @@ fn oauth_device_flow_accounts_store_the_token_and_coexist_with_token_accounts() 
         .collect();
     assert_eq!(selected, vec!["key"], "exactly one account is selected");
     assert!(!surfaces(&accounts).contains("FAKE-"));
+
+    // Deleting VendorHome OAuth account succeeds without CredentialStore and delete_account removes dir.
+    delete_managed_account(&fixture.registry, &adapter, "oidc", None).expect("delete oidc");
+    assert!(fixture.registry.account(PROVIDER_ID, "oidc").is_err());
+    adapter.delete_account("oidc").expect("remove vendor home");
+    assert!(
+        !token_path.parent().expect("dir").exists(),
+        "delete_account must remove the managed directory"
+    );
 }
 
 #[test]
@@ -502,10 +544,10 @@ fn launch_spec_injects_the_stored_token_and_removes_ambient_github_tokens() {
     let fixture = Fixture::new();
     let store = FakeStore::default();
     fixture.add_token(FAKE_TOKEN_WORK, &store, "work");
-    fixture.add_oauth(FAKE_TOKEN_OAUTH, &store, "oidc");
+    fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
     let adapter = fixture.adapter();
 
-    for id in ["work", "oidc"] {
+    for (id, expects_store) in [("work", true), ("oidc", false)] {
         select_launch_account(&fixture.registry, &adapter, id).expect("select");
         let selected = fixture
             .registry
@@ -514,7 +556,7 @@ fn launch_spec_injects_the_stored_token_and_removes_ambient_github_tokens() {
             .expect("selected account");
         assert_eq!(selected.id, id);
         let spec = launch_spec_for(&adapter, &selected).expect("launch spec");
-        assert!(spec.requires_credential());
+        assert_eq!(spec.requires_credential(), expects_store);
         assert!(
             spec.plain_environment().is_empty(),
             "launch spec must carry no token text"
@@ -565,7 +607,7 @@ fn launched_children_receive_the_exact_token_and_no_ambient_github_token() {
     let store = FakeStore::default();
     let adapter = fixture.adapter().with_program(&script);
     fixture.add_token(FAKE_TOKEN_WORK, &store, "work");
-    fixture.add_oauth(FAKE_TOKEN_OAUTH, &store, "oidc");
+    fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
     let workspace = fixture.workspace.canonicalize().expect("workspace");
     let parent = [
         std::env::var_os("COPILOT_GITHUB_TOKEN"),
@@ -573,12 +615,13 @@ fn launched_children_receive_the_exact_token_and_no_ambient_github_token() {
         std::env::var_os("GITHUB_TOKEN"),
     ];
 
-    let run = |account_id: &str| -> Vec<String> {
+    let run = |account_id: &str, with_store: bool| -> Vec<String> {
         select_launch_account(&fixture.registry, &adapter, account_id).expect("select");
         let selected = fixture.account(account_id);
+        let store_opt: Option<&dyn CredentialStore> = with_store.then_some(&store);
         for attempt in 0..10 {
             let spec = launch_spec_for(&adapter, &selected).expect("launch spec");
-            match coding_agent_manager_lib::providers::spawn_launch(spec, &selected, Some(&store)) {
+            match coding_agent_manager_lib::providers::spawn_launch(spec, &selected, store_opt) {
                 Ok(mut child) => {
                     assert!(child.wait().expect("wait").success());
                     return fs::read_to_string(&observation)
@@ -596,8 +639,11 @@ fn launched_children_receive_the_exact_token_and_no_ambient_github_token() {
         unreachable!("retry loop always returns or panics")
     };
 
-    for (id, token) in [("work", FAKE_TOKEN_WORK), ("oidc", FAKE_TOKEN_OAUTH)] {
-        let seen = run(id);
+    for (id, token, with_store) in [
+        ("work", FAKE_TOKEN_WORK, true),
+        ("oidc", FAKE_TOKEN_OAUTH, false),
+    ] {
+        let seen = run(id, with_store);
         assert_eq!(
             seen[0], token,
             "{id}: stored token replaces the inherited one"
@@ -897,18 +943,20 @@ fn live_quota_uses_each_accounts_own_token_and_maps_every_bucket() {
 }
 
 #[test]
-fn observation_reports_live_quota_through_the_credential_store() {
+fn observation_reports_live_quota_from_vendor_home_without_credential_store_and_legacy_store() {
     let quota = QuotaFixture::new();
+    quota.fixture.add_oauth(FAKE_TOKEN_OAUTH, "oauth-work");
     quota
         .fixture
-        .add_oauth(FAKE_TOKEN_OAUTH, &quota.store, "work");
+        .add_token(FAKE_TOKEN_WORK, &quota.store, "key-work");
     let adapter = quota.adapter(fixture_answer("user-multi-bucket.json"));
-    let account = quota.fixture.account("work");
     let categories = BTreeSet::from([ObserveCategory::Quota, ObserveCategory::Auth]);
 
+    // VendorHome OAuth observes auth and quota with credential_store = None!
+    let oauth_account = quota.fixture.account("oauth-work");
     let payload = adapter
-        .observe_account(&account, &categories, Some(&quota.store))
-        .expect("observe");
+        .observe_account(&oauth_account, &categories, None)
+        .expect("observe vendor-home oauth without store");
     let observed = payload.quota.expect("quota category");
     assert_eq!(observed.outcome, ObservationOutcome::Observed);
     let content = observed.content.expect("observed quota");
@@ -919,11 +967,24 @@ fn observation_reports_live_quota_through_the_credential_store() {
         ObservationOutcome::Observed
     );
 
-    // Without a store the adapter cannot authenticate: unknown, never a number.
+    // CredentialStore API key observes with store, and returns Unknown without store.
+    let key_account = quota.fixture.account("key-work");
+    let payload = adapter
+        .observe_account(&key_account, &categories, Some(&quota.store))
+        .expect("observe api-key with store");
+    assert_eq!(
+        payload.quota.expect("quota category").outcome,
+        ObservationOutcome::Observed
+    );
+    assert_eq!(
+        payload.auth.expect("auth category").outcome,
+        ObservationOutcome::Observed
+    );
+
     let before = quota.call_count();
     let payload = adapter
-        .observe_account(&account, &categories, None)
-        .expect("observe without a store");
+        .observe_account(&key_account, &categories, None)
+        .expect("observe api-key without a store");
     assert_eq!(
         payload.quota.expect("quota category").outcome,
         ObservationOutcome::Unknown
@@ -1078,9 +1139,7 @@ fn no_token_material_reaches_snapshots_accounts_debug_or_errors() {
     quota
         .fixture
         .add_token(FAKE_TOKEN_WORK, &quota.store, "work");
-    quota
-        .fixture
-        .add_oauth(FAKE_TOKEN_OAUTH, &quota.store, "oidc");
+    quota.fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
     let adapter = quota
         .adapter(fixture_answer("user-multi-bucket.json"))
         .with_test_token(FAKE_TOKEN_PERSONAL);
@@ -1123,5 +1182,98 @@ fn no_token_material_reaches_snapshots_accounts_debug_or_errors() {
     }
     for surface in rendered {
         assert!(!surface.contains("FAKE-"), "secret surfaced: {surface}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vendor_home_oauth_rejects_symlink_world_readable_and_oversize_token_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    // 1. World-readable oauth-token (0644) is rejected fail-closed.
+    {
+        let fixture = Fixture::new();
+        fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
+        let token_path = fixture
+            .data_dir
+            .join("accounts/github-copilot/oidc/oauth-token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        let adapter = fixture.adapter();
+        let account = fixture.account("oidc");
+        assert!(
+            launch_spec_for(&adapter, &account).is_err(),
+            "world-readable oauth-token must be rejected for launch"
+        );
+        let auth = adapter
+            .observe_auth_for_account(&account, None)
+            .expect("observe");
+        assert!(
+            matches!(auth.outcome, ObservationOutcome::Failed { .. }),
+            "world-readable oauth-token must fail auth observation, got {:?}",
+            auth.outcome
+        );
+    }
+
+    // 2. Symlinked oauth-token is rejected fail-closed.
+    {
+        let fixture = Fixture::new();
+        fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
+        let token_path = fixture
+            .data_dir
+            .join("accounts/github-copilot/oidc/oauth-token");
+        let outside = fixture.root.join("outside-token");
+        fs::write(&outside, FAKE_TOKEN_OAUTH).expect("outside token");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::remove_file(&token_path).expect("remove real token");
+        symlink(&outside, &token_path).expect("symlink token");
+        let adapter = fixture.adapter();
+        let account = fixture.account("oidc");
+        assert!(
+            launch_spec_for(&adapter, &account).is_err(),
+            "symlinked oauth-token must be rejected"
+        );
+        assert!(
+            adapter.validate_stored_account_delete(&account).is_err(),
+            "symlinked oauth-token must be rejected on delete validation"
+        );
+    }
+
+    // 3. Oversize oauth-token (> 4096 bytes) is rejected fail-closed.
+    {
+        let fixture = Fixture::new();
+        fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
+        let token_path = fixture
+            .data_dir
+            .join("accounts/github-copilot/oidc/oauth-token");
+        fs::write(&token_path, vec![b'a'; 4097]).expect("oversize token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let adapter = fixture.adapter();
+        let account = fixture.account("oidc");
+        assert!(
+            launch_spec_for(&adapter, &account).is_err(),
+            "oversize oauth-token must be rejected"
+        );
+    }
+
+    // 4. Symlinked managed account directory is rejected fail-closed.
+    {
+        let fixture = Fixture::new();
+        fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
+        let managed_dir = fixture.data_dir.join("accounts/github-copilot/oidc");
+        let outside_dir = fixture.root.join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("outside dir");
+        fs::set_permissions(&outside_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::remove_dir_all(&managed_dir).expect("remove real dir");
+        symlink(&outside_dir, &managed_dir).expect("symlink dir");
+        let adapter = fixture.adapter();
+        let account = fixture.account("oidc");
+        assert!(
+            launch_spec_for(&adapter, &account).is_err(),
+            "symlinked managed home must be rejected"
+        );
+        assert!(
+            adapter.delete_account("oidc").is_err(),
+            "symlinked managed home must be refused by delete_account"
+        );
     }
 }

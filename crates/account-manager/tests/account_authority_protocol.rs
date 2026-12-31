@@ -649,87 +649,11 @@ fn production_login_port_starts_cursor_and_github_copilot() {
         )
         .with_data_dir(&data)
         .with_credential_store_factory(Arc::new(|| {
-            #[derive(Default)]
-            struct InMemoryStore(
-                std::sync::Mutex<
-                    std::collections::HashMap<
-                        coding_agent_manager_lib::storage::SecretRef,
-                        Vec<u8>,
-                    >,
-                >,
-            );
-            impl coding_agent_manager_lib::storage::CredentialStore for InMemoryStore {
-                fn id(&self) -> &'static str {
-                    "protocol-test-memory"
-                }
-                fn is_available(&self) -> bool {
-                    true
-                }
-                fn put(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                    secret: &coding_agent_manager_lib::storage::Secret,
-                ) -> coding_agent_manager_lib::error::Result<()> {
-                    self.0
-                        .lock()
-                        .expect("lock")
-                        .insert(key.clone(), secret.expose().to_vec());
-                    Ok(())
-                }
-                fn get(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                ) -> coding_agent_manager_lib::error::Result<
-                    Option<coding_agent_manager_lib::storage::Secret>,
-                > {
-                    Ok(self
-                        .0
-                        .lock()
-                        .expect("lock")
-                        .get(key)
-                        .map(|bytes| coding_agent_manager_lib::storage::Secret::new(bytes.clone())))
-                }
-                fn delete(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                ) -> coding_agent_manager_lib::error::Result<()> {
-                    self.0.lock().expect("lock").remove(key);
-                    Ok(())
-                }
-            }
-            static SHARED: std::sync::OnceLock<Arc<InMemoryStore>> = std::sync::OnceLock::new();
-            let shared = Arc::clone(SHARED.get_or_init(|| Arc::new(InMemoryStore::default())));
-            struct SharedRef(Arc<InMemoryStore>);
-            impl coding_agent_manager_lib::storage::CredentialStore for SharedRef {
-                fn id(&self) -> &'static str {
-                    self.0.id()
-                }
-                fn is_available(&self) -> bool {
-                    self.0.is_available()
-                }
-                fn put(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                    secret: &coding_agent_manager_lib::storage::Secret,
-                ) -> coding_agent_manager_lib::error::Result<()> {
-                    self.0.put(key, secret)
-                }
-                fn get(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                ) -> coding_agent_manager_lib::error::Result<
-                    Option<coding_agent_manager_lib::storage::Secret>,
-                > {
-                    self.0.get(key)
-                }
-                fn delete(
-                    &self,
-                    key: &coding_agent_manager_lib::storage::SecretRef,
-                ) -> coding_agent_manager_lib::error::Result<()> {
-                    self.0.delete(key)
-                }
-            }
-            Ok(Box::new(SharedRef(shared)))
+            Err(
+                coding_agent_manager_lib::error::Error::CredentialStoreUnavailable(
+                    "GitHub Copilot OAuth must not touch CredentialStore".to_string(),
+                ),
+            )
         }))
         .with_device_flow_transport(Arc::new(|url, _fields| {
             if url.ends_with("/login/device/code") {
@@ -883,7 +807,14 @@ fn production_login_port_starts_cursor_and_github_copilot() {
         .complete("github-copilot", "work")
         .expect("complete copilot");
     assert_eq!(copilot_account.state, StoredAccountState::Complete);
+    assert_eq!(copilot_account.material, StoredAccountMaterial::VendorHome);
     assert!(!copilot_account.is_selected);
+    assert_eq!(
+        std::fs::read(data.join("accounts/github-copilot/work/oauth-token"))
+            .expect("copilot oauth token file")
+            .as_slice(),
+        b"FAKE-proto-copilot-token"
+    );
     assert_eq!(config.context.registry.load().expect("metadata").len(), 2);
     assert_eq!(
         std::fs::read(managed_home.join(".cursor/auth.json"))

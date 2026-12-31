@@ -33,7 +33,9 @@ use coding_agent_manager_core::reset_override::{
 
 use crate::account_authority::{ObservationOutcome, ObserveCategory, StoredAccountRegistry};
 use crate::error::{Error, Result};
-use crate::model::{QuotaSnapshot, StoredAccountMetadata};
+use crate::model::{
+    QuotaSnapshot, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
+};
 use crate::providers::observe::observe_all_accounts_with_deadline;
 use crate::providers::ProviderAdapter;
 use crate::storage;
@@ -736,7 +738,16 @@ pub async fn refresh_account_usage(
         let registry = authority.in_process_registry()?;
         let dir = data_dir()?;
         apply_desktop_reset_overrides(OffsetDateTime::now_utc())?;
-        let store = storage::default_store().ok();
+        let needs_store = registry.load().ok().is_some_and(|accounts| {
+            accounts.iter().any(|account| {
+                account.state == StoredAccountState::Complete
+                    && account.material == StoredAccountMaterial::CredentialStore
+                    && provider_id
+                        .as_deref()
+                        .is_none_or(|pid| account.provider_id == pid)
+            })
+        });
+        let store = needs_store.then(|| storage::default_store().ok()).flatten();
         refresh_usage_with(
             registry,
             &dir,

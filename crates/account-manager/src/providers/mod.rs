@@ -87,6 +87,7 @@ pub struct ManagedAccountPlan {
 enum LaunchEnvironment {
     SetPlain { name: String, value: OsString },
     SetSecret { name: String },
+    SetPrivateFileSecret { name: String, path: PathBuf },
     Remove { name: String },
 }
 
@@ -141,6 +142,22 @@ impl LaunchSpec {
         self
     }
 
+    /// Set one variable from a validated owner-only private file in the
+    /// selected account's `VendorHome` at spawn time without touching
+    /// `CredentialStore`.
+    pub fn set_private_file_secret_env(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        self.environment
+            .push(LaunchEnvironment::SetPrivateFileSecret {
+                name: name.into(),
+                path: path.into(),
+            });
+        self
+    }
+
     /// Remove an inherited variable which would override the selected account.
     pub fn remove_env(mut self, name: impl Into<String>) -> Self {
         self.environment
@@ -171,7 +188,9 @@ impl LaunchSpec {
             .iter()
             .filter_map(|entry| match entry {
                 LaunchEnvironment::SetPlain { name, value } => Some((name.clone(), value.clone())),
-                LaunchEnvironment::SetSecret { .. } | LaunchEnvironment::Remove { .. } => None,
+                LaunchEnvironment::SetSecret { .. }
+                | LaunchEnvironment::SetPrivateFileSecret { .. }
+                | LaunchEnvironment::Remove { .. } => None,
             })
             .collect()
     }
@@ -182,7 +201,9 @@ impl LaunchSpec {
             .iter()
             .filter_map(|entry| match entry {
                 LaunchEnvironment::Remove { name } => Some(name.clone()),
-                LaunchEnvironment::SetPlain { .. } | LaunchEnvironment::SetSecret { .. } => None,
+                LaunchEnvironment::SetPlain { .. }
+                | LaunchEnvironment::SetSecret { .. }
+                | LaunchEnvironment::SetPrivateFileSecret { .. } => None,
             })
             .collect()
     }
@@ -596,6 +617,16 @@ fn spawn_launch_with(
                 })?;
                 command.env(name, value);
             }
+            LaunchEnvironment::SetPrivateFileSecret { name, path } => {
+                let secret = read_launch_private_secret_file(&account.provider_id, &path)?;
+                let value = std::str::from_utf8(&secret).map_err(|_| {
+                    metadata_write_error(
+                        &account.provider_id,
+                        "the selected private token file is not valid UTF-8",
+                    )
+                })?;
+                command.env(name, value);
+            }
             LaunchEnvironment::Remove { name } => {
                 command.env_remove(name);
             }
@@ -894,7 +925,12 @@ fn delete_managed_account_impl(
             let plan = adapter
                 .managed_account_plan_for(account.auth_kind)
                 .ok_or(Error::NotImplemented("delete_managed_account"))?;
-            if account.material != plan.material || account.auth_kind != plan.auth_kind {
+            let is_legacy_copilot_oauth = adapter.id() == "github-copilot"
+                && account.auth_kind == AuthKind::OAuth
+                && account.material == StoredAccountMaterial::CredentialStore;
+            if account.auth_kind != plan.auth_kind
+                || (account.material != plan.material && !is_legacy_copilot_oauth)
+            {
                 return Err(metadata_write_error(
                     adapter.id(),
                     "stored account metadata does not match the adapter lifecycle",
@@ -933,6 +969,15 @@ fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadat
             LaunchEnvironment::SetPlain { name, .. }
             | LaunchEnvironment::SetSecret { name }
             | LaunchEnvironment::Remove { name } => name,
+            LaunchEnvironment::SetPrivateFileSecret { name, path } => {
+                if !path.is_absolute() || account.material != StoredAccountMaterial::VendorHome {
+                    return Err(metadata_write_error(
+                        &account.provider_id,
+                        "private file secret requires an absolute path on a vendor-home account",
+                    ));
+                }
+                name
+            }
         };
         if !environment_name_is_safe(name) || !names.insert(name.to_ascii_uppercase()) {
             return Err(metadata_write_error(
@@ -946,6 +991,9 @@ fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadat
         if !environment_name_is_safe(name)
             || !spec.environment.iter().any(|entry| match entry {
                 LaunchEnvironment::SetSecret { name: controlled }
+                | LaunchEnvironment::SetPrivateFileSecret {
+                    name: controlled, ..
+                }
                 | LaunchEnvironment::Remove { name: controlled } => controlled == name,
                 LaunchEnvironment::SetPlain { .. } => false,
             })
@@ -963,6 +1011,137 @@ fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadat
         ));
     }
     Ok(())
+}
+
+fn read_launch_private_secret_file(
+    provider_id: &str,
+    path: &Path,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+
+    const MAX_SECRET_BYTES: usize = 4096;
+    if !path.is_absolute() {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token file path is not absolute",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        metadata_write_error(provider_id, "private token file has no parent directory")
+    })?;
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
+        metadata_write_error(
+            provider_id,
+            format!(
+                "private token parent directory cannot be inspected ({})",
+                error.kind()
+            ),
+        )
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token parent directory is not a non-symlink directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if parent_meta.permissions().mode() & 0o077 != 0 {
+            return Err(metadata_write_error(
+                provider_id,
+                "private token parent directory is not owner-only",
+            ));
+        }
+    }
+    let link_meta = std::fs::symlink_metadata(path).map_err(|error| {
+        metadata_write_error(
+            provider_id,
+            format!("private token file cannot be inspected ({})", error.kind()),
+        )
+    })?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token file is not a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if link_meta.permissions().mode() & 0o077 != 0 {
+            return Err(metadata_write_error(
+                provider_id,
+                "private token file is not owner-only",
+            ));
+        }
+    }
+    if usize::try_from(link_meta.len()).map_or(true, |len| len > MAX_SECRET_BYTES) {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token file exceeds size limit",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|error| {
+        metadata_write_error(
+            provider_id,
+            format!("private token file cannot be opened ({})", error.kind()),
+        )
+    })?;
+    let fd_meta = file.metadata().map_err(|error| {
+        metadata_write_error(
+            provider_id,
+            format!("private token file cannot be verified ({})", error.kind()),
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token file is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(metadata_write_error(
+                provider_id,
+                "private token file changed while opening",
+            ));
+        }
+        if fd_meta.permissions().mode() & 0o077 != 0 {
+            return Err(metadata_write_error(
+                provider_id,
+                "private token file is not owner-only",
+            ));
+        }
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            metadata_write_error(
+                provider_id,
+                format!("private token file cannot be read ({})", error.kind()),
+            )
+        })?;
+    if bytes.is_empty()
+        || bytes.len() > MAX_SECRET_BYTES
+        || !bytes.iter().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(metadata_write_error(
+            provider_id,
+            "private token file does not contain a valid header-safe token",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn metadata_write_error(provider_id: &str, reason: impl Into<String>) -> Error {

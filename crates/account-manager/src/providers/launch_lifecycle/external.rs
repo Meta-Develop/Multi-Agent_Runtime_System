@@ -125,7 +125,8 @@ impl LaunchLifecycle {
                     LaunchEnvironment::SetPlain { name, .. } => {
                         Some(CredentialEnvironmentInput::SelectedCredential(name.clone()))
                     }
-                    LaunchEnvironment::SetSecret { .. } => None,
+                    LaunchEnvironment::SetSecret { .. }
+                    | LaunchEnvironment::SetPrivateFileSecret { .. } => None,
                 })
                 .collect();
         }
