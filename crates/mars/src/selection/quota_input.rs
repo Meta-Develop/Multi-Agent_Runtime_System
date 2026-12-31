@@ -86,6 +86,7 @@ pub fn runtime_pool_states(
         pools.push(RuntimePoolState {
             runtime: pool.runtime.to_string(),
             account_id,
+            quota_group: None,
             admission_open: pool.admission_open,
             pool_reference: Some(PoolReference {
                 runtime: pool.runtime.clone(),
@@ -283,6 +284,7 @@ mod tests {
         RuntimePoolState {
             runtime: runtime.to_string(),
             account_id: None,
+            quota_group: None,
             admission_open: true,
             pool_reference: None,
             pool_kind: None,

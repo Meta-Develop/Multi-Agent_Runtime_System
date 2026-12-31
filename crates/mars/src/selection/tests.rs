@@ -66,6 +66,7 @@ fn catalog(
 fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
     RuntimePoolState {
         account_id: None,
+        quota_group: None,
         runtime: runtime.to_string(),
         admission_open: true,
         pool_reference: None,
@@ -4720,6 +4721,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     };
     let make_pool = |runtime: &str, pressure_bp: u16, reset_bp: Option<u16>| RuntimePoolState {
         account_id: None,
+        quota_group: None,
         runtime: runtime.to_string(),
         admission_open: true,
         pool_reference: None,
@@ -4990,6 +4992,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             .iter()
             .map(|&rt| RuntimePoolState {
                 account_id: None,
+                quota_group: None,
                 runtime: rt.to_string(),
                 admission_open: true,
                 pool_reference: None,
@@ -5624,6 +5627,7 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
             .iter()
             .map(|&rt| RuntimePoolState {
                 account_id: None,
+                quota_group: None,
                 runtime: rt.to_string(),
                 admission_open: true,
                 pool_reference: None,
@@ -8679,4 +8683,174 @@ fn measured_switch_calibration_replaces_fixed_constants_at_threshold_and_falls_b
     assert_eq!(calibrated_score.applied_switch_cost_microunits, 2_000);
     assert!(calibrated_score.switch_cost_microunits < below_score.switch_cost_microunits);
     Ok(())
+}
+
+#[test]
+fn antigravity_quota_groups_score_and_gate_gemini_and_third_party_independently(
+) -> Result<(), SelectionError> {
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "antigravity",
+        "agy-grouped-r1",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            ("gemini-4-neon-high", &[ReasoningEffort::High], true),
+            ("claude-opus-4-6-thinking", &[ReasoningEffort::High], true),
+        ],
+    )];
+    // Give both models identical priors so pool pressure / exhaustion alone decides.
+    let template = input.priors.models[0].clone();
+    let mut gemini_prior = template.clone();
+    gemini_prior.runtime = "antigravity".to_string();
+    gemini_prior.model = "gemini-4-neon-high".to_string();
+    gemini_prior.strength_rank = 100;
+    let mut claude_prior = template;
+    claude_prior.runtime = "antigravity".to_string();
+    claude_prior.model = "claude-opus-4-6-thinking".to_string();
+    claude_prior.strength_rank = 100;
+    input.priors.models = vec![gemini_prior, claude_prior];
+
+    let make_group_pool = |group: &str, remaining_bp: u16, exhausted: bool| {
+        let mut p = pool("antigravity", 10_000_u16.saturating_sub(remaining_bp));
+        p.quota_group = Some(group.to_string());
+        p.entitlement_capacity_units = 10_000;
+        p.entitlement_remaining_units = u64::from(remaining_bp);
+        p.exhausted = exhausted;
+        p.admission_open = !exhausted;
+        p.reset_remaining_basis_points = Some(5_000);
+        p
+    };
+
+    // 1. Gemini healthy (63% remaining -> 37% pressure) vs 3P near-exhausted (2% remaining -> 98% pressure):
+    //    Gemini is selected and 3P carries strictly higher pool pressure cost.
+    input.pools = vec![
+        make_group_pool("gemini", 6_300, false),
+        make_group_pool("third_party", 200, false),
+    ];
+    let decision = select(&input)?;
+    assert_eq!(decision.status, DecisionStatus::Selected);
+    assert_eq!(
+        decision.choice.as_ref().map(|c| c.candidate.model.as_str()),
+        Some("gemini-4-neon-high")
+    );
+    // Exactly one evaluation per model (no duplicate candidates from having 2 group pools).
+    assert_eq!(decision.candidate_set.len(), 2);
+    let gemini_eval = decision
+        .candidate_set
+        .iter()
+        .find(|e| e.candidate.model == "gemini-4-neon-high")
+        .expect("gemini eval");
+    let claude_eval = decision
+        .candidate_set
+        .iter()
+        .find(|e| e.candidate.model == "claude-opus-4-6-thinking")
+        .expect("claude eval");
+    assert!(
+        claude_eval
+            .score
+            .as_ref()
+            .expect("claude score")
+            .pool_pressure_cost_microunits
+            > gemini_eval
+                .score
+                .as_ref()
+                .expect("gemini score")
+                .pool_pressure_cost_microunits
+    );
+
+    // 2. Gemini exhausted (0%) while 3P is healthy (80%): Gemini is rejected, 3P is selected!
+    let mut gemini_exhausted = input.clone();
+    gemini_exhausted.pools = vec![
+        make_group_pool("gemini", 0, true),
+        make_group_pool("third_party", 8_000, false),
+    ];
+    let decision_3p = select(&gemini_exhausted)?;
+    assert_eq!(decision_3p.status, DecisionStatus::Selected);
+    assert_eq!(
+        decision_3p
+            .choice
+            .as_ref()
+            .map(|c| c.candidate.model.as_str()),
+        Some("claude-opus-4-6-thinking")
+    );
+    let gemini_rejected = decision_3p
+        .candidate_set
+        .iter()
+        .find(|e| e.candidate.model == "gemini-4-neon-high")
+        .expect("gemini eval");
+    assert!(!gemini_rejected.eligible);
+
+    // 3. Only Gemini group pool present -> 3P candidate must NOT inherit Gemini's pool.
+    let mut gemini_only = input.clone();
+    gemini_only.pools = vec![make_group_pool("gemini", 9_000, false)];
+    let decision_only = select(&gemini_only)?;
+    assert_eq!(decision_only.status, DecisionStatus::Selected);
+    let claude_missing_pool = decision_only
+        .candidate_set
+        .iter()
+        .find(|e| e.candidate.model == "claude-opus-4-6-thinking")
+        .expect("claude eval");
+    assert!(!claude_missing_pool.eligible);
+    assert!(claude_missing_pool
+        .ineligibility_reasons
+        .iter()
+        .any(|r| r.code == IneligibilityCode::RuntimeAdmissionClosed));
+
+    // 4. Validation rejects duplicate quota_group and mixing ungrouped with grouped pools.
+    let mut dup_group = input.clone();
+    dup_group.pools = vec![
+        make_group_pool("gemini", 6_000, false),
+        make_group_pool("gemini", 5_000, false),
+    ];
+    assert!(select(&dup_group).is_err());
+
+    let mut mixed_group = input.clone();
+    mixed_group.pools = vec![
+        pool("antigravity", 0),
+        make_group_pool("gemini", 6_000, false),
+    ];
+    assert!(select(&mixed_group).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn validate_pool_accounts_rejects_control_chars_unknown_and_non_antigravity_quota_groups() {
+    let base = base_input();
+
+    // 1. Control characters in quota_group are rejected.
+    for bad_group in ["gem\0ini", "gem\nini", "gemini\t", " gemini", ""] {
+        let mut input = base.clone();
+        let mut p = pool("antigravity", 0);
+        p.quota_group = Some(bad_group.to_string());
+        input.pools = vec![p];
+        let err = select(&input).expect_err("control/whitespace quota_group must fail");
+        assert!(
+            err.to_string().contains("quota_group"),
+            "unexpected error for {bad_group:?}: {err}"
+        );
+    }
+
+    // 2. Unknown Antigravity quota_group identifier is rejected fail-closed.
+    let mut unknown_group = base.clone();
+    let mut p = pool("antigravity", 0);
+    p.quota_group = Some("experimental".to_string());
+    unknown_group.pools = vec![p];
+    let err = select(&unknown_group).expect_err("unknown antigravity quota_group must fail");
+    assert!(
+        err.to_string().contains("unsupported quota_group"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Non-Antigravity runtimes do not support quota_group and fail closed.
+    let mut non_antigravity = base;
+    let mut p = pool("codex", 0);
+    p.quota_group = Some("gemini".to_string());
+    non_antigravity.pools = vec![p];
+    let err = select(&non_antigravity).expect_err("non-antigravity quota_group must fail");
+    assert!(
+        err.to_string().contains("does not support quota_group"),
+        "unexpected error: {err}"
+    );
 }

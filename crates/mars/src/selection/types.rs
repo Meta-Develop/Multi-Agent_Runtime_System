@@ -259,6 +259,9 @@ pub struct RuntimePoolState {
     /// single-account pool and is omitted from the wire form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Optional model-family quota group within a runtime (e.g. `"gemini"` vs `"third_party"` for Antigravity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
     pub admission_open: bool,
     /// Exact configured pool identity. `None` is the legacy/no-quota-config path.
     #[serde(default)]

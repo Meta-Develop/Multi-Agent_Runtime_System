@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AccountWindow from './AccountWindow'
 import type { ProviderQuotaList } from '@/types'
@@ -144,7 +144,7 @@ describe('AccountWindow', () => {
     expect(screen.queryByRole('meter')).toBeNull()
   })
 
-  it('reports the peak window with its model and window label', () => {
+  it('renders every model group and window without collapsing to a single peak', () => {
     const result = available(0.2, { model: 'm1', windowLabel: '5h' })
     result.snapshots.push({
       ...result.snapshots[0]!,
@@ -153,8 +153,113 @@ describe('AccountWindow', () => {
       windowLabel: '7d',
     })
     render(<AccountWindow accountId="work" result={result} state="ready" />)
-    expect(screen.getByText('60% used')).toBeVisible()
-    expect(screen.getByText('m2 · 7d')).toBeVisible()
+
+    const m1 = screen.getByRole('group', { name: 'm1' })
+    expect(within(m1).getByText('m1')).toBeVisible()
+    expect(within(m1).getByText('5h')).toBeVisible()
+    expect(within(m1).getByText('20% used')).toBeVisible()
+    expect(
+      within(m1).getByRole('progressbar', { name: 'm1 5h quota usage' }),
+    ).toHaveAttribute('aria-valuenow', '20')
+
+    const m2 = screen.getByRole('group', { name: 'm2' })
+    expect(within(m2).getByText('m2')).toBeVisible()
+    expect(within(m2).getByText('7d')).toBeVisible()
+    expect(within(m2).getByText('60% used')).toBeVisible()
+    expect(
+      within(m2).getByRole('progressbar', { name: 'm2 7d quota usage' }),
+    ).toHaveAttribute('aria-valuenow', '60')
+  })
+
+  it('renders all 4 Antigravity quota buckets grouped by model in deterministic order', () => {
+    const now = new Date().toISOString()
+    const result: ProviderQuotaList = {
+      providerId: 'antigravity-cli',
+      planLabel: null,
+      outcome: { kind: 'available' },
+      // Deliberately shuffled order + a lower duplicate for Gemini weekly.
+      snapshots: [
+        {
+          accountId: 'agy-1',
+          model: 'Claude and GPT models',
+          utilization: 0.98,
+          windowLabel: 'weekly',
+          resetsAt: null,
+          capturedAt: now,
+          source: 'api',
+        },
+        {
+          accountId: 'agy-1',
+          model: 'Gemini Models',
+          utilization: 0.37,
+          windowLabel: 'weekly',
+          resetsAt: null,
+          capturedAt: now,
+          source: 'api',
+        },
+        {
+          accountId: 'agy-1',
+          model: 'Gemini Models',
+          utilization: 0.1,
+          windowLabel: 'weekly',
+          resetsAt: null,
+          capturedAt: now,
+          source: 'api',
+        },
+        {
+          accountId: 'agy-1',
+          model: 'Claude and GPT models',
+          utilization: 0,
+          windowLabel: '5h',
+          resetsAt: null,
+          capturedAt: now,
+          source: 'api',
+        },
+        {
+          accountId: 'agy-1',
+          model: 'Gemini Models',
+          utilization: 0.07,
+          windowLabel: '5h',
+          resetsAt: null,
+          capturedAt: now,
+          source: 'api',
+        },
+      ],
+    }
+
+    render(<AccountWindow accountId="agy-1" result={result} state="ready" />)
+
+    const groups = screen.getAllByRole('group')
+    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual([
+      'Gemini Models',
+      'Claude and GPT models',
+    ])
+
+    const gemini = groups[0]!
+    const geminiBars = within(gemini).getAllByRole('progressbar')
+    expect(geminiBars.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Gemini Models 5h quota usage',
+      'Gemini Models weekly quota usage',
+    ])
+    expect(geminiBars.map((b) => b.getAttribute('aria-valuenow'))).toEqual([
+      '7',
+      '37',
+    ])
+    expect(within(gemini).getByText('7% used')).toBeVisible()
+    expect(within(gemini).getByText('37% used')).toBeVisible()
+
+    const claudeGpt = groups[1]!
+    const claudeBars = within(claudeGpt).getAllByRole('progressbar')
+    expect(claudeBars.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Claude and GPT models 5h quota usage',
+      'Claude and GPT models weekly quota usage',
+    ])
+    expect(claudeBars.map((b) => b.getAttribute('aria-valuenow'))).toEqual([
+      '0',
+      '98',
+    ])
+    expect(within(claudeGpt).getByText('0% used')).toBeVisible()
+    expect(within(claudeGpt).getByText('98% used')).toBeVisible()
   })
 
   it('shows Unknown for a stale snapshot and for invalid utilization', () => {

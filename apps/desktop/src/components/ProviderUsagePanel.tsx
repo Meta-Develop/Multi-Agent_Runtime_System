@@ -8,6 +8,7 @@ import {
 import ManualResetControl from '@/components/ManualResetControl'
 import SelectionPolicyControl from '@/components/SelectionPolicyControl'
 import { partitionFreshSnapshots } from '@/lib/quotaExpiry'
+import { groupQuotaSnapshots } from '@/lib/quotaGrouping'
 import {
   clearResetOverride,
   listAccountUsage,
@@ -466,14 +467,20 @@ function percent(value: number): string {
   return `${new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(value * 100)}%`
 }
 
-function UsageBar({ utilization }: { utilization: number }) {
+function UsageBar({
+  utilization,
+  label = 'Utilization',
+}: {
+  utilization: number
+  label?: string
+}) {
   const width = Math.min(100, Math.max(0, utilization * 100))
   const tone = width >= 90 ? 'bg-danger' : width >= 70 ? 'bg-warn' : 'bg-ok'
   return (
     <div
       className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-sunken"
       role="progressbar"
-      aria-label="Utilization"
+      aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(width)}
@@ -493,6 +500,15 @@ function AccountUsageRow({
   mode: AccountSelectionMode
 }) {
   const fresh = freshQuota(account, nowMs)
+  const validFresh = fresh.filter(
+    (snapshot) =>
+      Number.isFinite(snapshot.utilization) && snapshot.utilization >= 0,
+  )
+  const groups = groupQuotaSnapshots(validFresh)
+  const totalSnapshots = groups.reduce(
+    (sum, group) => sum + group.snapshots.length,
+    0,
+  )
   const governing = governingSnapshot(fresh)
   const badge = usageBadge(account, governing !== null, nowMs)
   const observedAt = governing?.resetsAt
@@ -519,6 +535,13 @@ function AccountUsageRow({
     account.detail === undefined
       ? undefined
       : { ...account.detail, warnings: liveWarnings(account, nowMs) }
+  const singleSnapshot = totalSnapshots === 1 ? groups[0]!.snapshots[0]! : null
+  const singleDetail =
+    singleSnapshot !== null
+      ? [singleSnapshot.model?.trim(), singleSnapshot.windowLabel?.trim()]
+          .filter(Boolean)
+          .join(' · ')
+      : ''
 
   return (
     <li
@@ -551,24 +574,97 @@ function AccountUsageRow({
         )}
       </div>
       <div className="min-w-0 text-sm">
-        {governing === null ? (
+        {governing === null || totalSnapshots === 0 ? (
           <p className="text-ink-muted">No verified usage signal.</p>
-        ) : (
+        ) : singleSnapshot !== null ? (
           <>
             <p>
               <span className="font-semibold">
-                {percent(governing.utilization)}
+                {percent(singleSnapshot.utilization)}
               </span>{' '}
               used
-              {governing.windowLabel ? (
-                <span className="text-ink-muted">
-                  {' '}
-                  · {governing.windowLabel}
-                </span>
+              {singleDetail !== '' ? (
+                <span className="text-ink-muted"> · {singleDetail}</span>
               ) : null}
             </p>
-            <UsageBar utilization={governing.utilization} />
+            <UsageBar utilization={singleSnapshot.utilization} />
             <p className="mt-1 text-xs text-ink-muted">
+              Observed{' '}
+              <time dateTime={singleSnapshot.capturedAt}>
+                {new Date(singleSnapshot.capturedAt).toLocaleString()}
+              </time>{' '}
+              · {singleSnapshot.source}
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="space-y-2.5">
+              {groups.map((group) => (
+                <div
+                  key={group.model || '__default'}
+                  className="space-y-1.5"
+                  role={group.model !== '' ? 'group' : undefined}
+                  aria-label={group.model !== '' ? group.model : undefined}
+                >
+                  {group.model !== '' && (
+                    <p className="text-xs font-semibold text-ink">
+                      {group.model}
+                    </p>
+                  )}
+                  <div className="space-y-1.5">
+                    {group.snapshots.map((snapshot) => {
+                      const windowText = snapshot.windowLabel?.trim() || 'Quota'
+                      const bucketResetIn =
+                        snapshot.resetsAt !== null && snapshot.resetsAt !== ''
+                          ? formatCountdown(
+                              Date.parse(snapshot.resetsAt),
+                              nowMs,
+                            )
+                          : null
+                      const barLabel = [
+                        group.model,
+                        snapshot.windowLabel?.trim(),
+                        'utilization',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')
+                      return (
+                        <div
+                          key={`${group.model}-${snapshot.windowLabel ?? 'default'}`}
+                          className="text-xs"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                            <span>
+                              <span className="font-semibold tabular-nums">
+                                {percent(snapshot.utilization)}
+                              </span>{' '}
+                              used
+                              <span className="text-ink-muted">
+                                {' '}
+                                · {windowText}
+                              </span>
+                            </span>
+                            {bucketResetIn !== null && (
+                              <span className="text-ink-muted tabular-nums">
+                                Resets in{' '}
+                                <time dateTime={snapshot.resetsAt!}>
+                                  {bucketResetIn}
+                                </time>
+                              </span>
+                            )}
+                          </div>
+                          <UsageBar
+                            utilization={snapshot.utilization}
+                            label={barLabel}
+                          />
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="mt-1.5 text-xs text-ink-muted">
               Observed{' '}
               <time dateTime={governing.capturedAt}>
                 {new Date(governing.capturedAt).toLocaleString()}

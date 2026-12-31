@@ -209,11 +209,15 @@ fn runtime_pool_state() -> Value {
         with_optional_property(
             with_optional_property(
                 with_optional_property(
-                    runtime_pool_state_required(),
-                    "expected_burn_before_reset_basis_points",
-                    nullable(basis_points()),
+                    with_optional_property(
+                        runtime_pool_state_required(),
+                        "expected_burn_before_reset_basis_points",
+                        nullable(basis_points()),
+                    ),
+                    "account_id",
+                    nullable(nonempty_string()),
                 ),
-                "account_id",
+                "quota_group",
                 nullable(nonempty_string()),
             ),
             "limit_closed",
@@ -1174,14 +1178,17 @@ mod tests {
                             .is_some_and(|schema| schema.get("oneOf").is_some());
                         let account_optional =
                             usize::from(nullable_account && !optional.contains(&"account_id"));
-                        // `limit_closed` is an additive optional field on every
-                        // embedded `RuntimePoolState`.
+                        // `limit_closed`, `soft_reached`, and `quota_group` are
+                        // additive optional fields on every embedded `RuntimePoolState`.
                         let limit_closed_optional = usize::from(
                             properties.contains_key("limit_closed")
                                 && !optional.contains(&"limit_closed"),
                         ) + usize::from(
                             properties.contains_key("soft_reached")
                                 && !optional.contains(&"soft_reached"),
+                        ) + usize::from(
+                            properties.contains_key("quota_group")
+                                && !optional.contains(&"quota_group"),
                         );
                         assert_eq!(
                             required.len()
@@ -1196,6 +1203,7 @@ mod tests {
                                 required.iter().any(|required| required == field),
                                 !(optional.contains(&field.as_str())
                                     || (nullable_account && field == "account_id")
+                                    || field == "quota_group"
                                     || field == "limit_closed"
                                     || field == "soft_reached"),
                                 "{path}/{field}"

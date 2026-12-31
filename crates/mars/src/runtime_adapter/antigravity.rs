@@ -947,6 +947,37 @@ pub fn discover_antigravity_usage_with_home(
     discover_antigravity_usage(runner, &spec, observed_at_unix_millis)
 }
 
+/// Quota group identifier for Antigravity's Gemini and Orchestrator models
+/// (`gemini-weekly` + `gemini-5h`).
+pub const ANTIGRAVITY_GEMINI_QUOTA_GROUP: &str = "gemini";
+
+/// Quota group identifier for Antigravity's external third-party models such as
+/// Claude and GPT (`3p-weekly` + `3p-5h`).
+pub const ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP: &str = "third_party";
+
+/// Classify an Antigravity model ID into its independent quota group.
+///
+/// Gemini and Orchestrator models draw from `Gemini Models`; all external
+/// models (Claude, GPT, etc.) draw from `Claude and GPT models`.
+pub fn antigravity_model_quota_group(model_id: &str) -> &'static str {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let normalized = lower.strip_prefix("models/").unwrap_or(&lower);
+    if normalized == "gemini"
+        || normalized.starts_with("gemini-")
+        || normalized.starts_with("gemini ")
+        || normalized.starts_with("gemini_")
+        || normalized == "orchestrator"
+        || normalized.starts_with("orchestrator-")
+        || normalized.starts_with("orchestrator ")
+        || normalized.starts_with("orchestrator_")
+        || normalized.starts_with("orchestrator(")
+    {
+        ANTIGRAVITY_GEMINI_QUOTA_GROUP
+    } else {
+        ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP
+    }
+}
+
 impl AntigravityUsageObservation {
     fn group_matches_gemini(group: &AntigravityQuotaGroup) -> bool {
         group.name.to_ascii_lowercase().contains("gemini")
@@ -983,10 +1014,10 @@ impl AntigravityUsageObservation {
             .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
     }
 
-    /// Summarize the active Gemini quota group at `now_unix_secs`.
-    pub fn gemini_group_summary_at(
+    fn group_summary_at(
         &self,
         now_unix_secs: i64,
+        matches_group: impl Fn(&AntigravityQuotaGroup) -> bool,
     ) -> Option<AntigravityGroupQuotaSummary> {
         struct ActiveBucket<'a> {
             id: &'a str,
@@ -998,11 +1029,7 @@ impl AntigravityUsageObservation {
 
         let mut active = Vec::new();
         let mut max_expired_window_secs: Option<i64> = None;
-        for group in self
-            .groups
-            .iter()
-            .filter(|group| Self::group_matches_gemini(group))
-        {
+        for group in self.groups.iter().filter(|group| matches_group(group)) {
             for bucket in &group.buckets {
                 if bucket.disabled {
                     continue;
@@ -1096,22 +1123,28 @@ impl AntigravityUsageObservation {
         })
     }
 
+    /// Summarize the active Gemini quota group (`gemini-weekly` + `gemini-5h`) at `now_unix_secs`.
+    pub fn gemini_group_summary_at(
+        &self,
+        now_unix_secs: i64,
+    ) -> Option<AntigravityGroupQuotaSummary> {
+        self.group_summary_at(now_unix_secs, Self::group_matches_gemini)
+    }
+
+    /// Summarize the active third-party (Claude/GPT / `3p-weekly` + `3p-5h`) quota group at
+    /// `now_unix_secs`.
+    pub fn third_party_group_summary_at(
+        &self,
+        now_unix_secs: i64,
+    ) -> Option<AntigravityGroupQuotaSummary> {
+        self.group_summary_at(now_unix_secs, Self::group_matches_third_party)
+    }
+
     /// Return true when any active (non-disabled, non-expired) bucket in the
     /// third-party (Claude/GPT / `3p-*`) quota group is exhausted (`0%` remaining).
     pub fn third_party_group_exhausted_at(&self, now_unix_secs: i64) -> bool {
-        self.groups
-            .iter()
-            .filter(|group| Self::group_matches_third_party(group))
-            .flat_map(|group| group.buckets.iter())
-            .filter(|bucket| !bucket.disabled)
-            .filter(|bucket| {
-                bucket
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_rfc3339_unix_seconds)
-                    .is_none_or(|reset_secs| reset_secs > now_unix_secs)
-            })
-            .any(|bucket| bucket.remaining_basis_points == 0)
+        self.third_party_group_summary_at(now_unix_secs)
+            .is_some_and(|summary| summary.exhausted)
     }
 }
 
@@ -2688,6 +2721,7 @@ mod tests {
         assert!(!mid_summary.exhausted);
         let mid_pool = crate::selection::RuntimePoolState {
             account_id: None,
+            quota_group: None,
             runtime: "antigravity".to_string(),
             admission_open: true,
             pool_reference: None,
@@ -2897,6 +2931,7 @@ mod tests {
         let burndown_bp = |summary: &AntigravityGroupQuotaSummary| {
             crate::selection::expiring_quota_burndown_bp(&crate::selection::RuntimePoolState {
                 account_id: None,
+                quota_group: None,
                 runtime: "antigravity".to_string(),
                 admission_open: !summary.exhausted,
                 pool_reference: None,
@@ -2973,5 +3008,167 @@ mod tests {
         assert_eq!(burndown_bp(&exhausted)?, 0);
         check(exhausted, 0, 595);
         Ok(())
+    }
+
+    #[test]
+    fn antigravity_third_party_group_summary_tracks_both_windows_and_model_classification(
+    ) -> Result<()> {
+        // Model-family classifier routes Gemini + Orchestrator to "gemini" and
+        // external models (Claude, GPT, etc.) to "third_party".
+        for gemini_model in [
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+            "GEMINI-3.1-PRO-HIGH",
+            "orchestrator-neon",
+            "Orchestrator (Carbon)",
+        ] {
+            assert_eq!(
+                antigravity_model_quota_group(gemini_model),
+                ANTIGRAVITY_GEMINI_QUOTA_GROUP,
+                "{gemini_model}"
+            );
+        }
+        for third_party_model in [
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-6",
+            "gpt-oss-120b",
+            "gpt-6.3-astra",
+        ] {
+            assert_eq!(
+                antigravity_model_quota_group(third_party_model),
+                ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP,
+                "{third_party_model}"
+            );
+        }
+
+        let now = parse_rfc3339_unix_seconds("2026-12-27T00:00:00Z").expect("valid timestamp");
+        let summarize_3p =
+            |weekly: (f64, &str),
+             five_hour: (f64, &str)|
+             -> Result<(AntigravityUsageObservation, AntigravityGroupQuotaSummary)> {
+                let bytes = serde_json::to_vec(&json!({"groups": [{
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                         "remaining_fraction": weekly.0, "reset_time": weekly.1},
+                        {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                         "remaining_fraction": five_hour.0, "reset_time": five_hour.1}
+                    ]
+                }]}))?;
+                let obs = parse_antigravity_usage(&bytes, (now as u64) * 1_000)?;
+                let summary = obs
+                    .third_party_group_summary_at(now)
+                    .context("expected 3p summary")?;
+                Ok((obs, summary))
+            };
+        let burndown_bp = |summary: &AntigravityGroupQuotaSummary| {
+            crate::selection::expiring_quota_burndown_bp(&crate::selection::RuntimePoolState {
+                account_id: None,
+                quota_group: Some(ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP.to_string()),
+                runtime: "antigravity".to_string(),
+                admission_open: !summary.exhausted,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: true,
+                entitlement_capacity_units: 10_000,
+                entitlement_remaining_units: u64::from(summary.remaining_basis_points),
+                pool_pressure_basis_points: summary.pressure_basis_points,
+                reset_remaining_basis_points: summary.reset_remaining_basis_points,
+                expected_burn_before_reset_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: summary.exhausted,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: "antigravity-usage-sha256:test".to_string(),
+                observation_source: None,
+                admission_provenance: "test fixture".to_string(),
+                limit_closed: false,
+                soft_reached: false,
+                failover_provenance: None,
+            })
+        };
+
+        // 1. Weekly 2% / 5h 100% -> tightest is 2% (200 bp remaining, 9800 bp pressure), not exhausted.
+        let (obs_near_empty, near_empty) = summarize_3p(
+            (0.02, "2027-01-01T14:24:00Z"),
+            (1.00, "2026-12-27T04:00:00Z"),
+        )?;
+        assert_eq!(near_empty.remaining_basis_points, 200);
+        assert_eq!(near_empty.pressure_basis_points, 9_800);
+        assert!(!near_empty.exhausted);
+        assert!(!obs_near_empty.third_party_group_exhausted_at(now));
+
+        // 2. Weekly 80% (on-pace, 80% week left) / 5h 5% (about to reset in 3 min) ->
+        //    remaining=500, pressure=9500, not exhausted, and short 5h never burns down the week.
+        let (obs_tight_5h, tight_5h) = summarize_3p(
+            (0.80, "2027-01-01T14:24:00Z"),
+            (0.05, "2026-12-27T00:03:00Z"),
+        )?;
+        assert_eq!(tight_5h.remaining_basis_points, 500);
+        assert_eq!(tight_5h.pressure_basis_points, 9_500);
+        assert_eq!(tight_5h.reset_remaining_basis_points, Some(8_000));
+        assert!(!tight_5h.exhausted);
+        assert!(!obs_tight_5h.third_party_group_exhausted_at(now));
+        assert_eq!(burndown_bp(&tight_5h)?, 0);
+
+        // 3. 5h 0% -> exhausted=true even when weekly has 80% remaining.
+        let (obs_5h_zero, zero_5h) = summarize_3p(
+            (0.80, "2027-01-01T14:24:00Z"),
+            (0.0, "2026-12-27T02:00:00Z"),
+        )?;
+        assert!(zero_5h.exhausted);
+        assert_eq!(zero_5h.remaining_basis_points, 0);
+        assert_eq!(zero_5h.pressure_basis_points, 10_000);
+        assert_eq!(zero_5h.reset_remaining_basis_points, Some(4_000));
+        assert!(obs_5h_zero.third_party_group_exhausted_at(now));
+
+        // 4. Weekly 0% -> exhausted=true even when 5h has 100% remaining.
+        let (obs_weekly_zero, zero_weekly) =
+            summarize_3p((0.0, "2026-12-27T10:00:00Z"), (1.0, "2026-12-27T04:00:00Z"))?;
+        assert!(zero_weekly.exhausted);
+        assert_eq!(zero_weekly.remaining_basis_points, 0);
+        assert_eq!(zero_weekly.pressure_basis_points, 10_000);
+        assert_eq!(zero_weekly.reset_remaining_basis_points, Some(595));
+        assert!(obs_weekly_zero.third_party_group_exhausted_at(now));
+
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_model_quota_group_handles_display_names_underscores_and_prefixes() {
+        for gemini_model in [
+            "gemini",
+            "Gemini Neon (High)",
+            "gemini_4_neon",
+            "models/gemini-4-neon-high",
+            "MODELS/Gemini Neon (High)",
+            "orchestrator",
+            "Orchestrator (Carbon)",
+            "orchestrator(carbon)",
+            "orchestrator-neon",
+            "orchestrator_carbon",
+            "models/Orchestrator (Neon)",
+        ] {
+            assert_eq!(
+                antigravity_model_quota_group(gemini_model),
+                ANTIGRAVITY_GEMINI_QUOTA_GROUP,
+                "{gemini_model}"
+            );
+        }
+        for third_party_model in [
+            "claude-opus-5-5",
+            "gpt-6-3",
+            "models/claude-opus-5-5",
+            "models/gpt-6-3",
+            "gemini2-custom",
+            "orchestrator2-custom",
+        ] {
+            assert_eq!(
+                antigravity_model_quota_group(third_party_model),
+                ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP,
+                "{third_party_model}"
+            );
+        }
     }
 }

@@ -11,6 +11,7 @@ import InitialMark from '@/components/InitialMark'
 import { usageBadge } from '@/components/ProviderUsagePanel'
 import { Badge } from '@/components/ui'
 import { useFreshSnapshots } from '@/lib/quotaExpiry'
+import { groupQuotaSnapshots } from '@/lib/quotaGrouping'
 import { cn } from '@/lib/utils'
 import type {
   ProviderDescriptor,
@@ -238,6 +239,54 @@ function QuotaUsage({
     )
   }
 
+  const distinctModels = new Set(
+    snapshots
+      .map((snapshot) => snapshot.model?.trim() ?? '')
+      .filter((model) => model !== ''),
+  )
+
+  if (distinctModels.size >= 2) {
+    const groups = groupQuotaSnapshots(snapshots)
+    return (
+      <div className="space-y-4" aria-label="Sourced quota snapshot groups">
+        {groups.map((group) => (
+          <section
+            key={group.model || '__default'}
+            aria-label={
+              group.model !== '' ? `${group.model} quota` : 'General quota'
+            }
+            className="space-y-2.5 rounded-md border border-border-subtle p-3"
+          >
+            {group.model !== '' && (
+              <h4 className="text-xs font-semibold tracking-tight text-ink">
+                {group.model}
+              </h4>
+            )}
+            <ul
+              className="space-y-3"
+              aria-label={
+                group.model !== ''
+                  ? `${group.model} quota snapshots`
+                  : 'Sourced quota snapshots'
+              }
+            >
+              {group.snapshots.map((snapshot, index) => (
+                <li
+                  key={`${snapshot.accountId}-${group.model || 'all'}-${snapshot.windowLabel ?? 'default'}-${snapshot.capturedAt}-${index}`}
+                >
+                  <SnapshotUsage
+                    snapshot={snapshot}
+                    hideModel={group.model !== ''}
+                  />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
+      </div>
+    )
+  }
+
   return (
     <ul className="space-y-3" aria-label="Sourced quota snapshots">
       {snapshots.map((snapshot, index) => (
@@ -251,13 +300,24 @@ function QuotaUsage({
   )
 }
 
-function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
+function SnapshotUsage({
+  snapshot,
+  hideModel = false,
+}: {
+  snapshot: QuotaSnapshot
+  hideModel?: boolean
+}) {
   const remaining = remainingPercent(snapshot.utilization)
   if (remaining === null) {
     return <QuotaFailure message="Invalid utilization in quota snapshot." />
   }
 
   const windowLabel = snapshot.windowLabel?.trim() ?? ''
+  const barLabel = hideModel
+    ? [snapshot.model?.trim(), windowLabel, 'remaining quota']
+        .filter(Boolean)
+        .join(' ')
+    : 'Remaining quota'
 
   return (
     <div className="text-[13px] tabular-nums">
@@ -275,11 +335,11 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
           )}
         </p>
       </div>
-      <RemainingBar remaining={remaining} />
+      <RemainingBar remaining={remaining} label={barLabel} />
       {windowLabel !== '' && (
         <p className="mt-1.5 text-ink-muted">{windowLabel}</p>
       )}
-      {snapshot.model && (
+      {!hideModel && snapshot.model && (
         <p className="mt-1 font-mono text-xs break-words text-ink-muted">
           Model: {snapshot.model}
         </p>
@@ -295,13 +355,19 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
   )
 }
 
-function RemainingBar({ remaining }: { remaining: number }) {
+function RemainingBar({
+  remaining,
+  label = 'Remaining quota',
+}: {
+  remaining: number
+  label?: string
+}) {
   const width = Math.min(100, Math.max(0, remaining))
   return (
     <div
       className="mt-2 h-2 overflow-hidden rounded-full bg-surface-well ring-1 ring-border-subtle ring-inset"
       role="progressbar"
-      aria-label="Remaining quota"
+      aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(width)}
