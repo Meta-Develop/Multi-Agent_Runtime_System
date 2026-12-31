@@ -525,7 +525,9 @@ fn validate_secret_header_value(raw: &[u8]) -> bool {
     !raw.is_empty()
         && !raw.first().is_some_and(u8::is_ascii_whitespace)
         && !raw.last().is_some_and(u8::is_ascii_whitespace)
-        && !raw.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        && raw
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
 }
 
 fn read_private_api_key_file(
@@ -706,16 +708,28 @@ struct VibeOidcGrant {
 }
 
 fn parse_vibe_token_object(object: &Map<String, Value>) -> Option<VibeOidcGrant> {
-    let (token, expiry_value) = match object
-        .get("id_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(id_token) => {
-            if !validate_secret_header_value(id_token.as_bytes()) {
+    let selected_id_token = match object.get("id_token") {
+        Some(Value::String(raw)) => {
+            if !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
                 return None;
             }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if validate_secret_header_value(trimmed.as_bytes()) {
+                Some(trimmed)
+            } else {
+                return None;
+            }
+        }
+        None | Some(Value::Null) => None,
+        Some(_) => return None,
+    };
+    let (token, expiry_value) = match selected_id_token {
+        Some(id_token) => {
             let expiry = match object.get("id_token_expires_at") {
                 None | Some(Value::Null) => object.get("expires_at"),
                 some => some,
@@ -723,11 +737,23 @@ fn parse_vibe_token_object(object: &Map<String, Value>) -> Option<VibeOidcGrant>
             (id_token, expiry)
         }
         None => {
-            let access_token = object
-                .get("access_token")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| validate_secret_header_value(value.as_bytes()))?;
+            let access_token = match object.get("access_token") {
+                Some(Value::String(raw)) => {
+                    if !raw
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+                    {
+                        return None;
+                    }
+                    let trimmed = raw.trim();
+                    if validate_secret_header_value(trimmed.as_bytes()) {
+                        trimmed
+                    } else {
+                        return None;
+                    }
+                }
+                None | Some(_) => return None,
+            };
             (access_token, object.get("expires_at"))
         }
     };

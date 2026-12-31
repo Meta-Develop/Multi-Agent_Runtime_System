@@ -1550,3 +1550,124 @@ fn vibe_host_relay_forwards_oidc_id_token_with_tenant_headers_and_rejects_expire
     let _ = shutdown_tx.send(());
     upstream_thread.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn vibe_host_relay_fails_closed_on_malformed_or_header_unsafe_id_token_and_expiry() {
+    use coding_agent_manager_lib::account_authority::claude_credential::now_unix_millis;
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        open_host_session, preflight_relay, VmHostRelay, VmRelayError, MAX_RELAY_LIFETIME_MILLIS,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            "vibe-cli",
+            "vibe-malformed",
+            "Vibe Malformed",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add("vibe-cli", "vibe-malformed").unwrap();
+    registry
+        .select_complete("vibe-cli", "vibe-malformed")
+        .unwrap();
+
+    let (session, binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), "vibe-cli", "vibe-malformed");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+    let tokens_path = home.join("oidc_tokens.json");
+    let future_secs = (now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS) / 1000;
+
+    let write_tokens = |doc: &Value| {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tokens_path)
+            .unwrap();
+        serde_json::to_writer(file, doc).unwrap();
+    };
+
+    // 1. Non-string and header-unsafe id_token must fail closed without falling back to access_token.
+    for bad_id_token in [
+        json!(12345),
+        json!(true),
+        json!({}),
+        json!([]),
+        json!("FAKE-id\r\nX-Injected: 1"),
+        json!("FAKE-id\u{0000}null"),
+        json!("FAKE-id\r\n"),
+        json!("FAKE-id\u{0007}ctl"),
+    ] {
+        let envelope = json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": json!({
+                    "access_token": "FAKE-vibe-valid-access",
+                    "expires_at": future_secs,
+                    "id_token": bad_id_token,
+                    "id_token_expires_at": future_secs
+                }).to_string()
+            }
+        });
+        write_tokens(&envelope);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad id_token={bad_id_token}"
+        );
+        assert!(
+            matches!(
+                VmHostRelay::start_for_provider(&session, &registry, catalog.clone()),
+                Err(VmRelayError::HostCredentialUnavailable)
+            ),
+            "start_for_provider must reject bad id_token={bad_id_token}"
+        );
+    }
+
+    // 2. Malformed non-null id_token_expires_at or expires_at must fail closed.
+    for bad_expiry in [json!("not-a-number"), json!(0), json!(-1), json!({})] {
+        let bad_id_expiry = json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": json!({
+                    "access_token": "FAKE-vibe-valid-access",
+                    "expires_at": future_secs,
+                    "id_token": "FAKE-vibe-valid-id",
+                    "id_token_expires_at": bad_expiry
+                }).to_string()
+            }
+        });
+        write_tokens(&bad_id_expiry);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad id_token_expires_at={bad_expiry}"
+        );
+
+        let bad_access_expiry = json!({
+            "access_token": "FAKE-vibe-valid-access",
+            "expires_at": bad_expiry
+        });
+        write_tokens(&bad_access_expiry);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad expires_at={bad_expiry}"
+        );
+    }
+}

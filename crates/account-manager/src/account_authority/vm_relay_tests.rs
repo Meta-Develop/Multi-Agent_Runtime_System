@@ -610,3 +610,92 @@ fn production_catalog_leaves_the_auxiliary_unset_without_a_designating_cache_ent
     assert_eq!(catalog.auxiliary_model_id(), None);
     assert_eq!(relay_models(&catalog).unwrap(), vec!["claude-main-fixture"]);
 }
+
+#[test]
+fn vibe_oidc_parser_fails_closed_on_malformed_or_header_unsafe_tokens_and_expiry() {
+    // Non-string and header-unsafe id_token values must fail closed without falling back to access_token.
+    for bad_id_token in [
+        serde_json::json!(12345),
+        serde_json::json!(true),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!("FAKE-id\r\nX-Injected: 1"),
+        serde_json::json!("FAKE-id\u{0000}null"),
+        serde_json::json!("FAKE-id\r\n"),
+        serde_json::json!("\r\n"),
+        serde_json::json!("FAKE-id\u{0007}ctl"),
+        serde_json::json!("FAKE-id\u{007f}del"),
+        serde_json::json!("FAKE-id日本語"),
+    ] {
+        let flat = serde_json::json!({
+            "access_token": "FAKE-vibe-valid-access",
+            "expires_at": 4_102_444_800.0,
+            "id_token": bad_id_token,
+            "id_token_expires_at": 4_102_444_800.0
+        });
+        assert!(
+            extract_vibe_oidc_grant(&flat).is_none(),
+            "flat doc must fail closed for bad id_token={bad_id_token}"
+        );
+        let envelope = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": flat.to_string()
+            }
+        });
+        assert!(
+            extract_vibe_oidc_grant(&envelope).is_none(),
+            "envelope must fail closed for bad id_token={bad_id_token}"
+        );
+    }
+
+    // Header-unsafe or non-string access_token in access_token-only mode also fails closed.
+    for bad_access_token in [
+        serde_json::json!(12345),
+        serde_json::json!(true),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!("FAKE-acc\r\nX-Injected: 1"),
+        serde_json::json!("FAKE-acc\u{0000}null"),
+        serde_json::json!("FAKE-acc\u{0007}ctl"),
+        serde_json::json!("FAKE-acc日本語"),
+    ] {
+        let doc = serde_json::json!({
+            "access_token": bad_access_token,
+            "expires_at": 4_102_444_800.0
+        });
+        assert!(
+            extract_vibe_oidc_grant(&doc).is_none(),
+            "must fail closed for bad access_token={bad_access_token}"
+        );
+    }
+
+    // Non-null malformed expiry fails closed in both id_token and access_token-only modes.
+    for bad_expiry in [
+        serde_json::json!("not-a-number"),
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!(true),
+    ] {
+        let id_token_doc = serde_json::json!({
+            "access_token": "FAKE-vibe-access",
+            "expires_at": 4_102_444_800.0,
+            "id_token": "FAKE-vibe-id",
+            "id_token_expires_at": bad_expiry
+        });
+        assert!(
+            extract_vibe_oidc_grant(&id_token_doc).is_none(),
+            "must fail closed for bad id_token_expires_at={bad_expiry}"
+        );
+        let access_only_doc = serde_json::json!({
+            "access_token": "FAKE-vibe-access",
+            "expires_at": bad_expiry
+        });
+        assert!(
+            extract_vibe_oidc_grant(&access_only_doc).is_none(),
+            "must fail closed for bad expires_at={bad_expiry}"
+        );
+    }
+}
