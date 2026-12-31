@@ -235,7 +235,9 @@ pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
     match provider_id {
         "claude-code" => VmCamExecutionSupport::HostBrokerRequired,
         "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli" | "vibe-cli"
-        | "github-copilot" | "deepseek-cli" => VmCamExecutionSupport::GuestLoginRequired,
+        | "github-copilot" | "deepseek-cli" | "opencode-cli" => {
+            VmCamExecutionSupport::GuestLoginRequired
+        }
         _ => VmCamExecutionSupport::UnsupportedProvider,
     }
 }

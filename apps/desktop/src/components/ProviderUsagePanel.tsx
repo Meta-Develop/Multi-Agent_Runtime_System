@@ -7,7 +7,7 @@ import {
 } from '@/components/AccountUsageDetail'
 import ManualResetControl from '@/components/ManualResetControl'
 import SelectionPolicyControl from '@/components/SelectionPolicyControl'
-import { sortProviderUsages } from '@/lib/providerOrdering'
+import { isRetiredProvider, sortProviderUsages } from '@/lib/providerOrdering'
 import { partitionFreshSnapshots } from '@/lib/quotaExpiry'
 import { groupQuotaSnapshots } from '@/lib/quotaGrouping'
 import {
@@ -978,7 +978,11 @@ export function MultiAccountUsage({
         .then(run)
         .then((next) => {
           if (generation.current !== mine) return
-          const rows = Array.isArray(next) ? next : []
+          const rawRows = Array.isArray(next) ? next : []
+          const rows =
+            providerId === undefined
+              ? rawRows.filter((usage) => !isRetiredProvider(usage.providerId))
+              : rawRows
           const scoped = rows.find((usage) => usage.providerId === scopedId)
           const combined =
             scopedId === undefined
@@ -1015,7 +1019,7 @@ export function MultiAccountUsage({
       inFlight.current = request
       return request
     },
-    [],
+    [providerId],
   )
 
   useEffect(() => {
@@ -1047,8 +1051,14 @@ export function MultiAccountUsage({
 
   const visible = useMemo(
     () =>
-      sortProviderUsages(usages.filter((usage) => usage.accounts.length > 0)),
-    [usages],
+      sortProviderUsages(
+        usages.filter(
+          (usage) =>
+            usage.accounts.length > 0 &&
+            (providerId !== undefined || !isRetiredProvider(usage.providerId)),
+        ),
+      ),
+    [usages, providerId],
   )
   const nameOf = (id: string) => providerNames?.[id] ?? id
 

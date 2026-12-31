@@ -22,6 +22,7 @@ import {
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import {
+  isRetiredProvider,
   sortProvidersForAccounts,
   sortProviderUsages,
 } from '@/lib/providerOrdering'
@@ -107,7 +108,7 @@ export default function Dashboard() {
     if (!mounted.current || generation !== dependencyCheck.current) return
     setDependencies(
       Array.isArray(result)
-        ? result.filter((dep) => dep.id !== 'gemini-cli')
+        ? result.filter((dep) => !isRetiredProvider(dep.id))
         : null,
     )
   }, [])
@@ -150,7 +151,7 @@ export default function Dashboard() {
       if (providerResult.status === 'fulfilled') {
         setProviders(
           providerResult.value.filter(
-            (provider) => provider.id !== 'gemini-cli',
+            (provider) => !isRetiredProvider(provider.id),
           ),
         )
       } else {
@@ -159,7 +160,7 @@ export default function Dashboard() {
       if (listingResult.status === 'fulfilled') {
         setListings(
           listingResult.value.filter(
-            (listing) => listing.providerId !== 'gemini-cli',
+            (listing) => !isRetiredProvider(listing.providerId),
           ),
         )
       } else {
@@ -173,7 +174,9 @@ export default function Dashboard() {
       .then(listQuota)
       .then((nextQuota) => {
         if (cancelled) return
-        setQuota(nextQuota)
+        setQuota(
+          nextQuota.filter((item) => !isRetiredProvider(item.providerId)),
+        )
       })
       .catch((cause: unknown) => {
         if (cancelled) return

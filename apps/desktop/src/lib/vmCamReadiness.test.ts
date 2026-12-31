@@ -125,6 +125,7 @@ describe('provider VM execution contracts', () => {
       'vibe-cli',
       'github-copilot',
       'deepseek-cli',
+      'opencode-cli',
     ])
     for (const provider of GUEST_LOGIN_PROVIDERS) {
       expect(vmExecutionRequirement(provider)).toContain(

@@ -277,4 +277,33 @@ describe('AddAccountForm multi-account providers', () => {
     )
     expect(onAdd).toHaveBeenLastCalledWith('ds-work', 'api-key')
   })
+
+  it('imports OPENCODE_API_KEY as the primary flow for OpenCode', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    const opencode = provider({
+      id: 'opencode-cli',
+      displayName: 'OpenCode',
+      vendor: 'OpenCode',
+      authKinds: ['api-key'],
+      capabilities: ['add-account', 'delete-account', 'launch-tool'],
+    })
+
+    render(
+      <AddAccountForm provider={opencode} disabled={false} onAdd={onAdd} />,
+    )
+
+    expect(screen.getByText('OPENCODE_API_KEY')).toBeVisible()
+    expect(screen.getByText('0600')).toBeVisible()
+    expect(screen.getByText(/never stored in Keychain/i)).toBeVisible()
+    expect(screen.queryByText('Other sign-in options')).toBeNull()
+
+    await user.type(screen.getByLabelText('Nickname'), 'oc-work')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Import API key for OpenCode',
+      }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('oc-work', 'api-key')
+  })
 })

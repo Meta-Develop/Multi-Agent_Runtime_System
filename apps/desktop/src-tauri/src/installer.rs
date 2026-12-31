@@ -284,22 +284,12 @@ const CATALOG: &[Spec] = &[
     },
     Spec {
         id: "grok-cli",
-        display_name: "Grok CLI",
+        display_name: "Grok Build",
         category: DependencyCategory::ProviderCli,
         binaries: &["grok"],
         macos_only: false,
         kind: InstallKind::Manual(
             "Follow the Grok Build terminal installation instructions for your OS at https://docs.grok.com/build/overview#install and verify with grok --version.",
-        ),
-    },
-    Spec {
-        id: "cursor",
-        display_name: "Cursor",
-        category: DependencyCategory::ProviderCli,
-        binaries: &["cursor-agent", "cursor"],
-        macos_only: false,
-        kind: InstallKind::Manual(
-            "Follow the official Cursor Agent CLI setup at https://prod.cursor.com/blog/cli#get-started-with-the-cli, or install the Cursor desktop app from https://cursor.com/download and add the cursor command to PATH.",
         ),
     },
     // The provider adapter detects the `copilot` binary only (not `gh copilot`),
@@ -1865,6 +1855,13 @@ mod tests {
             }
         }
         assert_eq!(listed[0].id, "git");
+        assert!(listed.iter().all(|status| status.id != "cursor"));
+        assert!(listed.iter().all(|status| status.id != "gemini-cli"));
+        let grok = listed
+            .iter()
+            .find(|status| status.id == "grok-cli")
+            .expect("grok-cli dependency entry");
+        assert_eq!(grok.display_name, "Grok Build");
     }
 
     #[test]
@@ -1905,10 +1902,11 @@ mod tests {
         let only_node = fake_bin_dir(&["node"]);
         let node = find_spec(Os::Linux, "node").expect("node spec");
         assert!(resolve_installed(node, &path_of(&only_node)).is_none());
-        let both = fake_bin_dir(&["node", "npm", "cursor"]);
+        let both = fake_bin_dir(&["node", "npm", "grok"]);
         assert!(resolve_installed(node, &path_of(&both)).is_some());
-        let cursor = find_spec(Os::Linux, "cursor").expect("cursor spec");
-        assert!(resolve_installed(cursor, &path_of(&both)).is_some());
+        let grok = find_spec(Os::Linux, "grok-cli").expect("grok-cli spec");
+        assert!(resolve_installed(grok, &path_of(&both)).is_some());
+        assert!(find_spec(Os::Linux, "cursor").is_none());
         let copilot = find_spec(Os::Linux, "github-copilot").expect("copilot spec");
         let only_gh = fake_bin_dir(&["gh"]);
         assert!(resolve_installed(copilot, &path_of(&only_gh)).is_none());
@@ -1953,7 +1951,6 @@ mod tests {
             for (id, official_site) in [
                 ("antigravity-cli", "https://antigravity.google/"),
                 ("grok-cli", "https://docs.grok.com/"),
-                ("cursor", "https://prod.cursor.com/"),
             ] {
                 let spec = find_spec(os, id).expect(id);
                 assert!(matches!(plan_for(spec, os, &path), Plan::Manual(_)));
@@ -1965,6 +1962,7 @@ mod tests {
                     .is_some_and(|note| note.contains(official_site)));
                 assert!(!automatic.iter().any(|spec| spec.id == id));
             }
+            assert!(find_spec(os, "cursor").is_none());
         }
     }
 

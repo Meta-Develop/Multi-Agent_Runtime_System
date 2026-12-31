@@ -29,6 +29,7 @@ import {
   supportsGuiOAuth,
   type HostPlatform,
 } from '@/lib/onboarding'
+import { isRetiredProvider } from '@/lib/providerOrdering'
 import { installDependency, listDependencies, listProviders } from '@/lib/tauri'
 import type { DependencyStatus, ProviderDescriptor } from '@/types'
 
@@ -153,7 +154,9 @@ export default function Providers() {
     if (!mounted.current || generation !== detection.current) return
     if (providerResult.status === 'fulfilled') {
       setProviders(
-        providerResult.value.filter((provider) => provider.id !== 'gemini-cli'),
+        providerResult.value.filter(
+          (provider) => !isRetiredProvider(provider.id),
+        ),
       )
       setError(null)
     } else {
@@ -162,7 +165,7 @@ export default function Providers() {
     setDependencies(
       dependencyResult.status === 'fulfilled' &&
         Array.isArray(dependencyResult.value)
-        ? dependencyResult.value.filter((dep) => dep.id !== 'gemini-cli')
+        ? dependencyResult.value.filter((dep) => !isRetiredProvider(dep.id))
         : null,
     )
     setRefreshing(false)

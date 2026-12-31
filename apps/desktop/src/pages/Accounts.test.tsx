@@ -291,18 +291,18 @@ describe('Accounts page', () => {
     stubInvoke({
       providers: [
         provider({
-          id: 'cursor',
-          displayName: 'Cursor',
-          vendor: 'Anysphere',
+          id: 'custom-tool',
+          displayName: 'Custom Tool',
+          vendor: 'Custom',
           capabilities: [],
         }),
       ],
       listings: [
-        listing('cursor', {
+        listing('custom-tool', {
           accounts: [
             account({
               id: 'work',
-              providerId: 'cursor',
+              providerId: 'custom-tool',
               label: 'Work',
               isStored: true,
             }),
@@ -312,7 +312,7 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    await screen.findByRole('heading', { name: 'Cursor' })
+    await screen.findByRole('heading', { name: 'Custom Tool' })
     expect(
       screen.queryByRole('button', {
         name: /Add account|Sign in|Import API key/i,
@@ -1116,7 +1116,7 @@ describe('Accounts page', () => {
     })
   })
 
-  it('opens the top Add account panel from the header or per-provider button and filters out retired Gemini CLI', async () => {
+  it('opens the top Add account panel from the header or per-provider button and filters out retired Gemini CLI and Cursor', async () => {
     const user = userEvent.setup()
     const loginStart = vi.fn(async () =>
       loginStatusFixture('waiting-for-user', {
@@ -1128,20 +1128,74 @@ describe('Accounts page', () => {
         provider(),
         launchProviderDescriptor('antigravity-cli', 'Antigravity CLI'),
         launchProviderDescriptor('gemini-cli', 'Gemini CLI'),
+        launchProviderDescriptor('cursor', 'Cursor'),
       ],
       listings: [
         listing('codex-cli'),
         listing('antigravity-cli'),
         listing('gemini-cli'),
+        listing('cursor'),
+      ],
+      usage: [
+        {
+          providerId: 'gemini-cli',
+          selectionMode: 'auto',
+          pinnedAccountId: null,
+          autoSelectedAccountId: 'g1',
+          accounts: [
+            {
+              accountId: 'g1',
+              label: 'G1',
+              rank: 1,
+              eligibility: 'eligible',
+              nearExhaustion: false,
+              isAutoSelected: true,
+              isPinned: false,
+              isSelected: true,
+              throttledUntil: null,
+              quota: [],
+              refreshFailed: false,
+            },
+          ],
+        },
+        {
+          providerId: 'cursor',
+          selectionMode: 'auto',
+          pinnedAccountId: null,
+          autoSelectedAccountId: 'cur1',
+          accounts: [
+            {
+              accountId: 'cur1',
+              label: 'Cur1',
+              rank: 1,
+              eligibility: 'eligible',
+              nearExhaustion: false,
+              isAutoSelected: true,
+              isPinned: false,
+              isSelected: true,
+              throttledUntil: null,
+              quota: [],
+              refreshFailed: false,
+            },
+          ],
+        },
       ],
       loginStart,
     })
     renderApp()
 
-    // Retired Gemini CLI is never shown in the GUI.
+    // Retired Gemini CLI and Cursor are never shown in the GUI.
     await screen.findByRole('heading', { name: 'Codex CLI' })
     expect(screen.queryByRole('heading', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Cursor' })).toBeNull()
     expect(screen.queryByTestId('top-add-account-panel')).toBeNull()
+
+    // Usage tab also hides retired Gemini CLI and Cursor.
+    await user.click(screen.getByRole('tab', { name: 'Usage' }))
+    expect(await screen.findByText(/No accounts connected yet/i)).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
+    await user.click(screen.getByRole('tab', { name: 'Credentials' }))
 
     // Per-provider + Add button opens the Add account modal dialog pre-selected to that provider.
     await user.click(
@@ -1157,9 +1211,16 @@ describe('Accounts page', () => {
         name: 'Sign in to Antigravity CLI',
       }),
     ).toBeVisible()
+    const providerSelect = within(panel).getByRole('combobox', {
+      name: 'Provider for new account',
+    })
+    expect(providerSelect).toHaveValue('antigravity-cli')
     expect(
-      within(panel).getByRole('combobox', { name: 'Provider for new account' }),
-    ).toHaveValue('antigravity-cli')
+      within(providerSelect).queryByRole('option', { name: 'Gemini CLI' }),
+    ).toBeNull()
+    expect(
+      within(providerSelect).queryByRole('option', { name: 'Cursor' }),
+    ).toBeNull()
     expect(
       within(panel).getByRole('textbox', { name: 'Nickname' }),
     ).toHaveFocus()
@@ -1241,11 +1302,11 @@ describe('Accounts page', () => {
     })
   })
 
-  it('warns that forgetting Grok metadata retains the vendor home and credential', async () => {
+  it('warns that forgetting Grok Build metadata retains the vendor home and credential', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
-      providers: [launchProviderDescriptor('grok-cli', 'Grok CLI')],
+      providers: [launchProviderDescriptor('grok-cli', 'Grok Build')],
       listings: [
         listing('grok-cli', {
           accounts: [
@@ -1262,14 +1323,14 @@ describe('Accounts page', () => {
     renderApp()
 
     expect(
-      await screen.findByRole('button', { name: 'Add Grok CLI account' }),
+      await screen.findByRole('button', { name: 'Add Grok Build account' }),
     ).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Forget Work' }))
     expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
       /credential deliberately remain on disk/i,
     )
     expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out Grok CLI or destroy its credential/i,
+      /does not sign out Grok Build or destroy its credential/i,
     )
     await user.click(
       screen.getByRole('button', { name: 'Confirm forgetting Work' }),
@@ -1437,6 +1498,166 @@ describe('Accounts page', () => {
     )
   })
 
+  it('warns that forgetting OpenCode metadata retains the isolated file and uses Forget copy', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn(async () => undefined)
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'opencode-cli',
+          displayName: 'OpenCode',
+          vendor: 'OpenCode',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [
+        listing('opencode-cli', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'opencode-cli',
+              label: 'Work',
+              authKind: 'api-key',
+            }),
+          ],
+        }),
+      ],
+      remove,
+    })
+    renderApp()
+
+    expect(
+      await screen.findByRole('button', { name: 'Add OpenCode account' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Delete Work' }),
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Forget Work' }))
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /credential deliberately remain on disk/i,
+    )
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /does not sign out OpenCode or destroy its credential/i,
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+    )
+    expect(remove).toHaveBeenCalledWith('opencode-cli', 'work')
+    expect(
+      await screen.findByText(
+        /Forgot Work from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+      ),
+    ).toBeVisible()
+  })
+
+  it('shows isolated 0600 local file API-key import notices for OpenCode without OAuth or CredentialStore copy', async () => {
+    const user = userEvent.setup()
+    let resolveAdd: (() => void) | undefined
+    const add = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAdd = resolve
+        }),
+    )
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'opencode-cli',
+          displayName: 'OpenCode',
+          vendor: 'OpenCode',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [listing('opencode-cli')],
+      add,
+    })
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Add OpenCode account' }),
+    )
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    await user.click(
+      screen.getByRole('button', { name: 'Import API key for OpenCode' }),
+    )
+
+    const progressNotice = await screen.findByText(
+      /Importing OPENCODE_API_KEY for work/i,
+    )
+    expect(progressNotice).toHaveTextContent(/isolated local file \(0600\)/i)
+    expect(progressNotice).toHaveTextContent(/without touching OS Keychain/i)
+    expect(progressNotice.textContent).not.toMatch(
+      /OAuth|Signing in|CredentialStore/i,
+    )
+
+    await act(async () => {
+      resolveAdd?.()
+    })
+
+    const successNotice = await screen.findByText(
+      /Imported OPENCODE_API_KEY for work/i,
+    )
+    expect(successNotice).toHaveTextContent(/isolated local file \(0600\)/i)
+    expect(successNotice).toHaveTextContent(/without touching OS Keychain/i)
+    expect(successNotice.textContent).not.toMatch(
+      /OAuth|Signed in|CredentialStore/i,
+    )
+    expect(add).toHaveBeenCalledWith('opencode-cli', 'work', 'api-key')
+  })
+
+  it('shows API-key import failure copy for OpenCode without OAuth or CredentialStore copy', async () => {
+    const user = userEvent.setup()
+    const add = vi.fn(async () => {
+      throw new Error('OPENCODE_API_KEY is not set')
+    })
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'opencode-cli',
+          displayName: 'OpenCode',
+          vendor: 'OpenCode',
+          authKinds: ['api-key'],
+          capabilities: [
+            'add-account',
+            'switch-account',
+            'delete-account',
+            'launch-tool',
+          ],
+        }),
+      ],
+      listings: [listing('opencode-cli')],
+      add,
+    })
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Add OpenCode account' }),
+    )
+    await user.type(screen.getByRole('textbox', { name: 'Nickname' }), 'work')
+    await user.click(
+      screen.getByRole('button', { name: 'Import API key for OpenCode' }),
+    )
+
+    const failureNotice = await screen.findByText(
+      /Could not import OPENCODE_API_KEY for work: OPENCODE_API_KEY is not set/i,
+    )
+    expect(failureNotice.textContent).not.toMatch(
+      /OAuth|sign in|CredentialStore/i,
+    )
+  })
+
   it('tucks a live Antigravity OAuth on-disk row inside the collapsed Local CLI session disclosure', async () => {
     stubInvoke({
       providers: [
@@ -1532,7 +1753,7 @@ describe('Accounts page', () => {
 
   describe.each([
     ['codex-cli', 'Codex CLI'],
-    ['grok-cli', 'Grok CLI'],
+    ['grok-cli', 'Grok Build'],
     ['antigravity-cli', 'Antigravity CLI'],
   ])('%s OAuth login lifecycle', (providerId, displayName) => {
     function boundStatus(

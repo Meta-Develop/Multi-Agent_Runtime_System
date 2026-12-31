@@ -121,4 +121,80 @@ describe('RouterRules page FR-9 per-route reasoning override', () => {
       await screen.findByText(/ranks all registered Claude Code accounts/),
     ).toBeVisible()
   })
+
+  it('filters retired cursor and gemini-cli from selectable providers while preserving legacy rule fallback display', async () => {
+    mockListProviders.mockResolvedValue([
+      {
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        vendor: 'Anthropic',
+        authKinds: ['oauth', 'api-key'],
+        maturity: 'experimental',
+        installState: 'installed',
+        capabilities: ['add-account', 'switch-account', 'delete-account'],
+      },
+      {
+        id: 'cursor',
+        displayName: 'Cursor',
+        vendor: 'Cursor',
+        authKinds: ['oauth'],
+        maturity: 'experimental',
+        installState: 'installed',
+        capabilities: ['add-account'],
+      },
+      {
+        id: 'gemini-cli',
+        displayName: 'Gemini CLI',
+        vendor: 'Google',
+        authKinds: ['oauth'],
+        maturity: 'experimental',
+        installState: 'installed',
+        capabilities: ['add-account'],
+      },
+    ])
+    mockListRouteRules.mockResolvedValue([
+      {
+        matchModel: 'legacy-cursor-*',
+        providerId: 'cursor',
+        targetModel: 'cursor-small',
+        maxUtilization: null,
+      },
+      {
+        matchModel: 'claude-*',
+        providerId: 'claude-code',
+        targetModel: 'claude-sonnet-4-6',
+        maxUtilization: 0.8,
+      },
+    ])
+
+    render(<RouterRules />)
+
+    const providerSelects = (await screen.findAllByLabelText(
+      'Provider',
+    )) as HTMLSelectElement[]
+    expect(providerSelects).toHaveLength(2)
+
+    const legacySelect = providerSelects[0]!
+    const activeSelect = providerSelects[1]!
+
+    // Legacy rule referencing retired 'cursor' falls back safely to Unavailable provider display.
+    expect(legacySelect.value).toBe('cursor')
+    expect(
+      Array.from(legacySelect.options).map((opt) => ({
+        value: opt.value,
+        label: opt.textContent,
+      })),
+    ).toEqual([
+      { value: '', label: 'Choose a provider' },
+      { value: 'cursor', label: 'Unavailable provider (cursor)' },
+      { value: 'claude-code', label: 'Claude Code' },
+    ])
+
+    // Active rule dropdown never exposes retired 'cursor' or 'gemini-cli' as selectable options.
+    expect(activeSelect.value).toBe('claude-code')
+    expect(Array.from(activeSelect.options).map((opt) => opt.value)).toEqual([
+      '',
+      'claude-code',
+    ])
+  })
 })

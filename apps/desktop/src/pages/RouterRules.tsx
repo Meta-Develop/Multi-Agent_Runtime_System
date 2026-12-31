@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, Plus, Save, Trash2 } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
 import { Button, Input, Select } from '@/components/ui'
+import { isRetiredProvider } from '@/lib/providerOrdering'
 import {
   getSelectionPolicy,
   listProviders,
@@ -77,7 +78,9 @@ export default function RouterRules() {
     ])
       .then(([nextProviders, nextRules]) => {
         if (cancelled) return
-        setProviders(nextProviders)
+        setProviders(
+          nextProviders.filter((provider) => !isRetiredProvider(provider.id)),
+        )
         setRules(nextRules.map(toDraftRule))
         setSaveError(null)
         setSaveStatus(null)

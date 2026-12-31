@@ -52,6 +52,15 @@ const SAMPLE_PROVIDERS: ProviderDescriptor[] = [
     capabilities: ['add-account'],
   },
   {
+    id: 'cursor',
+    displayName: 'Cursor',
+    vendor: 'Anysphere',
+    authKinds: ['oauth'],
+    maturity: 'experimental',
+    installState: 'installed',
+    capabilities: ['add-account'],
+  },
+  {
     id: 'custom/unknown',
     displayName: 'Custom Tool',
     vendor: 'Custom',
@@ -105,8 +114,9 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       screen.getByText('No automated setup instructions for this provider.'),
     ).toBeInTheDocument()
 
-    // Retired Gemini CLI is filtered out and never shown in the GUI
+    // Retired Gemini CLI and Cursor are filtered out and never shown in the GUI
     expect(screen.queryByText('Gemini CLI')).not.toBeInTheDocument()
+    expect(screen.queryByText('Cursor')).not.toBeInTheDocument()
     expect(
       screen.queryByRole('link', { name: 'Manage accounts' }),
     ).not.toBeInTheDocument()

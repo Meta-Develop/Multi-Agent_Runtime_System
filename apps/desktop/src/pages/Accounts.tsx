@@ -43,7 +43,10 @@ import {
   type PendingConfirmation,
 } from '@/lib/accountMutation'
 import { isActiveLoginState } from '@/lib/oauthLoginLifecycle'
-import { sortProvidersForAccounts } from '@/lib/providerOrdering'
+import {
+  isRetiredProvider,
+  sortProvidersForAccounts,
+} from '@/lib/providerOrdering'
 import { listAccounts, listProviders } from '@/lib/tauri'
 import type {
   Account,
@@ -53,7 +56,6 @@ import type {
   ProviderDescriptor,
 } from '@/types'
 
-const RETIRED_PROVIDER_IDS = new Set(['gemini-cli'])
 const CODEX_PROVIDER_ID = 'codex-cli'
 const AUTO_REFRESH_MIN_INTERVAL_MS = 1500
 
@@ -144,11 +146,9 @@ export default function Accounts() {
     Promise.all([listProviders(), listAccounts()])
       .then(([nextProviders, nextListings]) => {
         if (cancelled) return
-        setProviders(
-          nextProviders.filter((p) => !RETIRED_PROVIDER_IDS.has(p.id)),
-        )
+        setProviders(nextProviders.filter((p) => !isRetiredProvider(p.id)))
         setListings(
-          nextListings.filter((l) => !RETIRED_PROVIDER_IDS.has(l.providerId)),
+          nextListings.filter((l) => !isRetiredProvider(l.providerId)),
         )
         setError(null)
       })
@@ -249,8 +249,9 @@ export default function Accounts() {
     handleTabSelect(nextTab)
     tabRefs.current[nextTab]?.focus()
   }
-  const addableProviders = providers.filter((provider) =>
-    hasCapability(provider, 'add-account'),
+  const addableProviders = providers.filter(
+    (provider) =>
+      !isRetiredProvider(provider.id) && hasCapability(provider, 'add-account'),
   )
   const activeModalProvider =
     modal === null
@@ -1742,6 +1743,7 @@ function retainsVendorHome(
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
     provider.id === 'deepseek-cli' ||
+    provider.id === 'opencode-cli' ||
     (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
     (provider.id === 'github-copilot' && account.authKind === 'oauth')
   )

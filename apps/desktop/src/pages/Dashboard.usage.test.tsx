@@ -330,4 +330,80 @@ describe('Dashboard multi-account usage', () => {
     expect(within(panelGroups[1]!).getByText('0%')).toBeVisible()
     expect(within(panelGroups[1]!).getByText('98%')).toBeVisible()
   })
+
+  it('hides both retired Gemini CLI and Cursor from Dashboard quota cards and usage panels', async () => {
+    const retiredGemini: ProviderDescriptor = {
+      id: 'gemini-cli',
+      displayName: 'Gemini CLI',
+      vendor: 'Google',
+      authKinds: ['oauth'],
+      maturity: 'experimental',
+      installState: 'installed',
+      capabilities: ['add-account'],
+    }
+    const retiredCursor: ProviderDescriptor = {
+      id: 'cursor',
+      displayName: 'Cursor',
+      vendor: 'Anysphere',
+      authKinds: ['oauth'],
+      maturity: 'experimental',
+      installState: 'installed',
+      capabilities: ['add-account'],
+    }
+    vi.mocked(tauri.listProviders).mockResolvedValue([
+      PROVIDER,
+      retiredGemini,
+      retiredCursor,
+    ])
+    vi.mocked(tauri.listAccounts).mockResolvedValue([
+      LISTING,
+      {
+        providerId: 'gemini-cli',
+        outcome: { kind: 'listed' },
+        accounts: [
+          {
+            ...account('g1'),
+            providerId: 'gemini-cli',
+            label: 'Gemini Work',
+          },
+        ],
+      },
+      {
+        providerId: 'cursor',
+        outcome: { kind: 'listed' },
+        accounts: [
+          {
+            ...account('cur1'),
+            providerId: 'cursor',
+            label: 'Cursor Work',
+          },
+        ],
+      },
+    ])
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([
+      usage('b'),
+      {
+        ...usage('a'),
+        providerId: 'gemini-cli',
+      },
+      {
+        ...usage('a'),
+        providerId: 'cursor',
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    expect(
+      await screen.findByRole('region', { name: 'Mistral Vibe' }),
+    ).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
+    expect(
+      screen.queryByRole('article', { name: 'Gemini Work quota' }),
+    ).toBeNull()
+    expect(
+      screen.queryByRole('article', { name: 'Cursor Work quota' }),
+    ).toBeNull()
+  })
 })

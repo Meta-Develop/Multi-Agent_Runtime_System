@@ -9,6 +9,7 @@ import {
   computeRunAndReviewOutcomes,
   computeRuntimeSelectionShare,
 } from '@/lib/analytics'
+import { isRetiredProvider } from '@/lib/providerOrdering'
 import { useQuotaListsExpiryClock } from '@/lib/quotaExpiry'
 import {
   discoverSessionRoutes,
@@ -68,7 +69,9 @@ export default function Analytics() {
     Promise.resolve()
       .then(listQuota)
       .then((items) => {
-        if (!cancelled) setQuota(items)
+        if (!cancelled) {
+          setQuota(items.filter((item) => !isRetiredProvider(item.providerId)))
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) {

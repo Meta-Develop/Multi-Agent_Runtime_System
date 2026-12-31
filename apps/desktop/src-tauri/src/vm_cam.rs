@@ -444,6 +444,7 @@ mod tests {
             "vibe-cli",
             "github-copilot",
             "deepseek-cli",
+            "opencode-cli",
         ] {
             let view = readiness(provider, None, &state, no_store, |_| {
                 panic!("no guest probe")

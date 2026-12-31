@@ -26,6 +26,7 @@ const PROVIDER_ALIASES: &[(&str, &str)] = &[
     ("vibe", "vibe-cli"),
     ("vibe-cli", "vibe-cli"),
     ("grok", "grok-cli"),
+    ("grok-build", "grok-cli"),
     ("grok-cli", "grok-cli"),
     ("gemini", "gemini-cli"),
     ("gemini-cli", "gemini-cli"),
@@ -35,6 +36,8 @@ const PROVIDER_ALIASES: &[(&str, &str)] = &[
     ("deepseek", "deepseek-cli"),
     ("dsh", "deepseek-cli"),
     ("deepseek-cli", "deepseek-cli"),
+    ("opencode", "opencode-cli"),
+    ("opencode-cli", "opencode-cli"),
 ];
 
 /// Resolve a provider id or alias (case-insensitive) to its canonical id.
@@ -303,6 +306,7 @@ mod imp {
         GithubCopilotAdapter, TOKEN_IMPORT_ENV as COPILOT_TOKEN_ENV,
     };
     use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
+    use coding_agent_manager_lib::providers::opencode_cli::OpencodeCliAdapter;
     use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
     use coding_agent_manager_lib::providers::{
         self, observe::observe_all_accounts_with_deadline, ObservationOutcome, ObserveCategory,
@@ -320,6 +324,9 @@ mod imp {
     const REFRESH_DEADLINE: Duration = Duration::from_secs(45);
     const LOGIN_POLL: Duration = Duration::from_millis(500);
     const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+    /// Retired providers hidden from unfiltered `mars account list` when they have no stored accounts.
+    const RETIRED_PROVIDER_IDS: &[&str] = &["cursor", "gemini-cli"];
 
     /// Providers whose OAuth account enrollment runs through the managed login service.
     const LOGIN_SERVICE_PROVIDERS: &[&str] = &[
@@ -396,6 +403,7 @@ mod imp {
                 }
                 "vibe-cli" => Box::new(VibeCliAdapter::default().with_data_dir(dir)),
                 "deepseek-cli" => Box::new(DeepSeekCliAdapter::default().with_data_dir(dir)),
+                "opencode-cli" => Box::new(OpencodeCliAdapter::default().with_data_dir(dir)),
                 "github-copilot" => Box::new(GithubCopilotAdapter::default().with_data_dir(dir)),
                 other => bail!(
                     "provider `{other}` cannot be re-rooted at a custom --data-dir; use the default account directory"
@@ -464,14 +472,35 @@ mod imp {
 
     // ---- list ----------------------------------------------------------
 
+    fn collect_list_entries(
+        context: &AccountContext,
+        policies: &SelectionPolicyStore,
+        filter: Option<&str>,
+    ) -> Result<Vec<(String, ProviderSelectionPolicy, Vec<StoredAccountMetadata>)>> {
+        let explicit_filter = filter.is_some();
+        let mut entries = Vec::new();
+        for provider in provider_ids(filter) {
+            let accounts = context.accounts(&provider)?;
+            if !explicit_filter
+                && RETIRED_PROVIDER_IDS.contains(&provider.as_str())
+                && accounts.is_empty()
+            {
+                continue;
+            }
+            let policy = policies.policy_for(&provider);
+            entries.push((provider, policy, accounts));
+        }
+        Ok(entries)
+    }
+
     fn list(args: ListArgs) -> Result<()> {
         let context = AccountContext::resolve(&args.common)?;
         let policies = context.policy_store()?;
         let mut providers_json = Vec::new();
         let mut text = String::new();
-        for provider in provider_ids(args.provider.as_deref()) {
-            let policy = policies.policy_for(&provider);
-            let accounts = context.accounts(&provider)?;
+        for (provider, policy, accounts) in
+            collect_list_entries(&context, &policies, args.provider.as_deref())?
+        {
             let pinned = policy.pinned_account_id.as_deref();
             text.push_str(&format!(
                 "{provider}  mode={}{}\n",
@@ -528,6 +557,7 @@ mod imp {
             "gemini-cli" => Some("GEMINI_API_KEY"),
             "vibe-cli" => Some("MISTRAL_API_KEY"),
             "deepseek-cli" => Some("DEEPSEEK_API_KEY"),
+            "opencode-cli" => Some("OPENCODE_API_KEY"),
             "github-copilot" => Some(COPILOT_TOKEN_ENV[0]),
             _ => None,
         }
@@ -1750,6 +1780,62 @@ mod imp {
             assert_eq!(derive_account_id(Some("Work Laptop!"), &[]), "work-laptop");
             assert_eq!(derive_account_id(None, &[]), "account");
         }
+
+        #[test]
+        fn list_hides_retired_providers_when_empty_and_keeps_them_when_explicit_or_populated() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let common = CommonArgs {
+                data_dir: Some(dir.path().to_path_buf()),
+                json: false,
+            };
+            let context = AccountContext::resolve(&common).expect("resolve context");
+            let policies = context.policy_store().expect("policy store");
+
+            // Unfiltered empty list omits retired providers and includes opencode-cli & grok-cli.
+            let default_ids: Vec<String> = collect_list_entries(&context, &policies, None)
+                .expect("collect default list")
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            assert!(!default_ids.iter().any(|id| id == "cursor"));
+            assert!(!default_ids.iter().any(|id| id == "gemini-cli"));
+            assert!(default_ids.iter().any(|id| id == "grok-cli"));
+            assert!(default_ids.iter().any(|id| id == "opencode-cli"));
+
+            // Explicit filter still returns retired providers even when empty.
+            for retired in RETIRED_PROVIDER_IDS {
+                let filtered: Vec<String> =
+                    collect_list_entries(&context, &policies, Some(retired))
+                        .expect("collect filtered list")
+                        .into_iter()
+                        .map(|(id, _, _)| id)
+                        .collect();
+                assert_eq!(filtered, vec![(*retired).to_owned()]);
+            }
+
+            // Storing an account under a retired provider brings it back in unfiltered list.
+            context
+                .registry
+                .begin_add(
+                    "cursor",
+                    "legacy",
+                    "Legacy",
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin add");
+            context
+                .registry
+                .complete_add("cursor", "legacy")
+                .expect("complete add");
+            let populated_ids: Vec<String> = collect_list_entries(&context, &policies, None)
+                .expect("collect populated list")
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            assert!(populated_ids.iter().any(|id| id == "cursor"));
+            assert!(!populated_ids.iter().any(|id| id == "gemini-cli"));
+        }
     }
 }
 
@@ -1766,6 +1852,7 @@ mod tests {
             ("antigravity", "antigravity-cli"),
             ("vibe", "vibe-cli"),
             ("grok", "grok-cli"),
+            ("grok-build", "grok-cli"),
             ("gemini", "gemini-cli"),
             ("cursor", "cursor"),
             ("copilot", "github-copilot"),
@@ -1773,6 +1860,8 @@ mod tests {
             ("deepseek", "deepseek-cli"),
             ("dsh", "deepseek-cli"),
             ("deepseek-cli", "deepseek-cli"),
+            ("opencode", "opencode-cli"),
+            ("opencode-cli", "opencode-cli"),
         ] {
             assert_eq!(resolve_provider(alias).as_deref(), Ok(canonical));
         }
