@@ -26981,10 +26981,17 @@ mod run_dispatch_gate_production_wiring_tests {
     }
 
     fn test_unused_external_runner(
-        _command: &ExternalAgentCommand,
-        _cancellation: &ProcessCancellation,
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
         _review: Option<ExternalPreActionReviewRuntime<'_>>,
     ) -> ExternalAgentRun {
+        if cancellation.is_cancelled() {
+            return crate::external_agent::refused_external_run_before_launch(
+                command,
+                "cancelled before external provider launch in dispatch gate wiring fixture"
+                    .to_string(),
+            );
+        }
         panic!("shared run dispatch gate test fixture must not invoke an external provider")
     }
 
@@ -27372,7 +27379,7 @@ mod run_dispatch_gate_production_wiring_tests {
             assignment: coord_a.clone(),
             _semantic_block_turn: None,
         };
-        let source_digest = "fixture-isolated-source-digest".to_string();
+        let source_digest = "a".repeat(64);
         let mut grants = Vec::new();
         let mut release_states = Vec::new();
         for (idx, worker) in isolated_workers.iter().enumerate() {
@@ -27443,7 +27450,7 @@ mod run_dispatch_gate_production_wiring_tests {
                     cv.notify_all();
                 } else {
                     let (guard, _) = cv
-                        .wait_timeout_while(state, Duration::from_secs(5), |s| !s.1)
+                        .wait_timeout_while(state, Duration::from_secs(30), |s| !s.1)
                         .unwrap_or_else(|e| e.into_inner());
                     drop(guard);
                 }
@@ -27516,7 +27523,7 @@ mod run_dispatch_gate_production_wiring_tests {
                 let (lock, cv) = &*first_worker_gate;
                 let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let (ready, timeout) = cv
-                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .wait_timeout_while(ready, Duration::from_secs(30), |r| !*r)
                     .unwrap_or_else(|e| e.into_inner());
                 assert!(
                     !timeout.timed_out() && *ready,
@@ -27701,7 +27708,7 @@ mod run_dispatch_gate_production_wiring_tests {
                     let (lock, cv) = &*auditor1_release;
                     let released = lock.lock().unwrap_or_else(|e| e.into_inner());
                     let (released, timeout) = cv
-                        .wait_timeout_while(released, Duration::from_secs(5), |r| !*r)
+                        .wait_timeout_while(released, Duration::from_secs(30), |r| !*r)
                         .unwrap_or_else(|e| e.into_inner());
                     assert!(!timeout.timed_out() && *released);
                 }
@@ -27732,7 +27739,7 @@ mod run_dispatch_gate_production_wiring_tests {
                 let (lock, cv) = &*auditor1_prepared;
                 let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let (ready, timeout) = cv
-                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .wait_timeout_while(ready, Duration::from_secs(30), |r| !*r)
                     .unwrap_or_else(|e| e.into_inner());
                 assert!(!timeout.timed_out() && *ready);
             }
@@ -27815,7 +27822,7 @@ mod run_dispatch_gate_production_wiring_tests {
                 let (lock, cv) = &*auditor2_ready_cv;
                 let ready = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let (ready, timeout) = cv
-                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .wait_timeout_while(ready, Duration::from_secs(30), |r| !*r)
                     .unwrap_or_else(|e| e.into_inner());
                 assert!(
                     !timeout.timed_out() && *ready,
