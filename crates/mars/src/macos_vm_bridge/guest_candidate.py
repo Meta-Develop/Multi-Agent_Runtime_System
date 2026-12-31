@@ -544,6 +544,8 @@ def retire_if_untouched(root_fd, session_fd, record, head):
             lock_fd = open_session_lock(session_fd, exclusive=True, nonblocking=True, create=False)
         except BlockingIOError:
             return dict(retired=False, status='retained', reason='active')
+        if lock_fd is None:
+            return dict(retired=False, status='retained', reason='missing_lock')
         os.fchdir(root_fd)
         held = os.fstat(session_fd)
         require(held.st_uid == os.getuid() and stat.S_IMODE(held.st_mode) == 0o700,

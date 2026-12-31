@@ -640,8 +640,9 @@ fn read_trusted_operator_input(path: &Path, max_bytes: u64) -> anyhow::Result<Ve
     }
 
     anyhow::ensure!(path.is_absolute(), "host input path must be absolute");
+    let raw_bytes = path.as_os_str().as_bytes();
     anyhow::ensure!(
-        !path.as_os_str().as_bytes().ends_with(b"/"),
+        !raw_bytes.ends_with(b"/") && !raw_bytes.ends_with(b"/."),
         "host input must name a regular file, not a directory"
     );
 

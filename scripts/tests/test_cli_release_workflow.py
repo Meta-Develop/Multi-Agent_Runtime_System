@@ -65,7 +65,9 @@ class CliReleaseWorkflowTests(unittest.TestCase):
             ],
         )
         self.assertIn('cargo build --locked --release --bin mars --target "$TARGET"', job)
+        self.assertIn("len(lines) != 5", job)
         self.assertIn('"source_state=clean"', job)
+        self.assertIn('r"cli_tree_sha256=(?:[0-9a-f]{64}|unknown)"', job)
         self.assertIn('"staging-receipt.json"', job)
         self.assertIn('generate-checksums --dir "$stage" --output SHA256SUMS', job)
         self.assertIn('verify-checksums --dir "$stage" --manifest SHA256SUMS', job)

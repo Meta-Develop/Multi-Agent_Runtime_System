@@ -3199,7 +3199,7 @@ fn run_supervise_command(
             #[cfg(target_os = "linux")]
             if let Some(catalog) = supervise::vm_cam_catalog_for_selection()? {
                 let (bound_runtime, _) = supervise::vm_cam_observation_from_catalog(&catalog)?;
-                if runtime != bound_runtime {
+                if crate::macos_vm_cam::active_catalog_is_exclusive() && runtime != bound_runtime {
                     bail!("run runtime differs from the attached VM CAM runtime");
                 }
             }
@@ -5224,6 +5224,11 @@ fn is_valid_deepseek_api_key(raw: &std::ffi::OsStr) -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
+    if crate::macos_vm_cam::active_catalog()
+        .is_some_and(|catalog| catalog.binding.provider_id == provider_id)
+    {
+        return true;
+    }
     match crate::account_authority::cam_socket_for_run_selection(run_id, provider_id) {
         Ok(Some(socket)) => {
             return crate::account_authority::selected_binding_via_authority_socket(

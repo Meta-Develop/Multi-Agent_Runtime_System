@@ -854,10 +854,16 @@ fn require_available(runtime: Option<SupervisorRuntime>) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         if effective == SupervisorRuntime::Codex {
-            ensure!(
-                scheduler::vm_cam_catalog_for_selection()?.is_none(),
-                "the attached VM account has no Codex launch authority for the live planner"
-            );
+            let Some(catalog) = scheduler::vm_cam_catalog_for_selection()? else {
+                return Ok(());
+            };
+            if scheduler::vm_cam_catalog_is_exclusive() {
+                let (bound_runtime, _) = scheduler::vm_cam_observation_from_catalog(&catalog)?;
+                ensure!(
+                    bound_runtime == SupervisorRuntime::Codex,
+                    "the attached VM account has no Codex launch authority for the live planner"
+                );
+            }
         }
         Ok(())
     }

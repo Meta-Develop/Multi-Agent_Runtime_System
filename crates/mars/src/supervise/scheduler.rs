@@ -12789,7 +12789,7 @@ fn vm_cam_selection_observation(
 #[cfg(target_os = "linux")]
 pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
     #[cfg(test)]
-    if let Some((bound, catalog)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
+    if let Some((bound, catalog, _)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
         return validate_vm_cam_selection_catalog(bound, catalog);
     }
     let relay = crate::macos_vm_cam::active_relay();
@@ -12797,10 +12797,12 @@ pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_ca
 }
 
 #[cfg(target_os = "linux")]
-fn vm_cam_catalog_is_exclusive() -> bool {
+pub(super) fn vm_cam_catalog_is_exclusive() -> bool {
     #[cfg(test)]
-    if TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().is_some()) {
-        return true;
+    if let Some(exclusive) = TEST_VM_CAM_ATTACHMENT
+        .with(|slot| slot.borrow().as_ref().map(|(_, _, exclusive)| *exclusive))
+    {
+        return exclusive;
     }
     crate::macos_vm_cam::active_catalog_is_exclusive()
 }
@@ -12869,9 +12871,18 @@ fn validate_vm_cam_intake_receipt(
     selected: &crate::selection::routing_policy::SelectedLaunchRequest,
     revalidated: &crate::selection::routing_policy::SelectedLaunchRequest,
 ) -> Result<()> {
-    if vm_cam_catalog_for_selection()?.is_some()
-        && (selected.catalog_digest != revalidated.catalog_digest
-            || selected.catalog_revision != revalidated.catalog_revision)
+    let Some(catalog) = vm_cam_catalog_for_selection()? else {
+        return Ok(());
+    };
+    let (bound_runtime, _) = vm_cam_observation_from_catalog(&catalog)?;
+    if !vm_cam_catalog_is_exclusive()
+        && selected.candidate().runtime != bound_runtime.as_str()
+        && revalidated.candidate().runtime != bound_runtime.as_str()
+    {
+        return Ok(());
+    }
+    if selected.catalog_digest != revalidated.catalog_digest
+        || selected.catalog_revision != revalidated.catalog_revision
     {
         bail!("normal intake receipt differs from the frozen VM CAM catalog");
     }
@@ -12880,7 +12891,7 @@ fn validate_vm_cam_intake_receipt(
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
-    static TEST_VM_CAM_ATTACHMENT: RefCell<Option<(bool, Option<crate::macos_vm_cam::VmCamCatalog>)>> = const { RefCell::new(None) };
+    static TEST_VM_CAM_ATTACHMENT: RefCell<Option<(bool, Option<crate::macos_vm_cam::VmCamCatalog>, bool)>> = const { RefCell::new(None) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -12889,8 +12900,18 @@ pub(super) struct TestVmCamAttachmentGuard;
 #[cfg(all(test, target_os = "linux"))]
 impl TestVmCamAttachmentGuard {
     pub(super) fn bind(catalog: Option<crate::macos_vm_cam::VmCamCatalog>) -> Self {
+        Self::bind_with_exclusivity(catalog, true)
+    }
+
+    pub(super) fn bind_with_exclusivity(
+        catalog: Option<crate::macos_vm_cam::VmCamCatalog>,
+        exclusive: bool,
+    ) -> Self {
         TEST_VM_CAM_ATTACHMENT.with(|slot| {
-            assert!(slot.borrow_mut().replace((true, catalog)).is_none());
+            assert!(slot
+                .borrow_mut()
+                .replace((true, catalog, exclusive))
+                .is_none());
         });
         Self
     }
@@ -23792,6 +23813,130 @@ mod selection_policy_tests {
                 options.run_id.as_str(),
                 None,
             );
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_revision_metadata_allows_additive_guest_provider_and_fails_closed_otherwise(
+        ) -> Result<()> {
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let (_, expected_claude) = vm_cam_observation_from_catalog(&catalog)?;
+            let guest_codex = account_observation_fixture("codex-cli", "guest-codex");
+            let mismatched_claude = account_observation_fixture("claude-code", "guest-claude");
+
+            {
+                let _attached =
+                    TestVmCamAttachmentGuard::bind_with_exclusivity(Some(catalog.clone()), false);
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)?,
+                    ""
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &expected_claude
+                    )?,
+                    format!(";vm-cam-catalog-sha256={}", catalog.sha256)
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &mismatched_claude
+                    )
+                    .is_err()
+                );
+            }
+
+            {
+                let _attached = TestVmCamAttachmentGuard::bind(Some(catalog));
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)
+                        .is_err()
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &mismatched_claude
+                    )
+                    .is_err()
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_intake_receipt_allows_additive_guest_runtime_and_fails_closed_when_exclusive(
+        ) -> Result<()> {
+            use coding_agent_manager_lib::account_authority::{
+                ModelAccessBasis, ModelAccessOutcome, ModelCatalogProvenance,
+                ModelCatalogSourceKind,
+            };
+            let catalog = vm_cam_catalog_fixture("claude-code")?;
+            let mut guest_codex = account_observation_fixture("codex-cli", "guest-codex");
+            guest_codex.models = Some(CategoryObservation::observed(ModelsObservation {
+                models: vec![ObservedModel {
+                    model_id: "gpt-5.4".into(),
+                    supported_efforts: Some(vec!["high".into()]),
+                    default_effort: Some("high".into()),
+                    access: ModelAccessOutcome::Available,
+                }],
+                provenance: Some(ModelCatalogProvenance {
+                    source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
+                    fetched_at: Some(guest_codex.observed_at.clone()),
+                    client_version: None,
+                    stale: false,
+                    principal_binding: Some(guest_codex.binding.clone()),
+                    access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
+                }),
+            }));
+            let root = tempfile::tempdir()?;
+            let policy = crate::selection::routing_policy::load_routing_policy(root.path())?;
+            let features = super::super::super::selection_bridge::routing_features_from_plan(
+                &super::test_plan(),
+            );
+            let codex_candidate = crate::selection::CandidateKey {
+                runtime: "codex".into(),
+                account_id: None,
+                model: "gpt-5.4".into(),
+                effort: crate::selection::ReasoningEffort::High,
+            };
+
+            let selected_codex =
+                crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+                    codex_candidate,
+                    &guest_codex,
+                    &policy,
+                    features.clone(),
+                    None,
+                )?;
+            let mut changed_codex = selected_codex.clone();
+            changed_codex.catalog_digest = "different-guest-observation".into();
+
+            let (_, host_claude) = vm_cam_observation_from_catalog(&catalog)?;
+            let selected_claude =
+                crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+                    crate::selection::CandidateKey {
+                        runtime: "claude-code".into(),
+                        account_id: None,
+                        model: "claude-sonnet-4-6".into(),
+                        effort: crate::selection::ReasoningEffort::High,
+                    },
+                    &host_claude,
+                    &policy,
+                    features,
+                    None,
+                )?;
+            let mut changed_claude = selected_claude.clone();
+            changed_claude.catalog_digest = "different-host-observation".into();
+
+            {
+                let _attached =
+                    TestVmCamAttachmentGuard::bind_with_exclusivity(Some(catalog.clone()), false);
+                validate_vm_cam_intake_receipt(&selected_codex, &changed_codex)?;
+                assert!(validate_vm_cam_intake_receipt(&selected_claude, &changed_claude).is_err());
+            }
+
+            {
+                let _attached = TestVmCamAttachmentGuard::bind(Some(catalog));
+                assert!(validate_vm_cam_intake_receipt(&selected_codex, &changed_codex).is_err());
+            }
             Ok(())
         }
 
