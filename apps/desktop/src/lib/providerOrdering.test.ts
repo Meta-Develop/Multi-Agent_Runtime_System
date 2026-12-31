@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  CANONICAL_PROVIDER_ORDER,
   RETIRED_PROVIDER_IDS,
   compareProviderIds,
+  compareProviderNames,
   isRetiredProvider,
   sortProvidersForAccounts,
   sortProviderUsages,
@@ -20,11 +20,12 @@ const HOUR = 3_600_000
 
 function provider(
   id: string,
+  displayName: string,
   installState: ProviderDescriptor['installState'] = 'installed',
 ): ProviderDescriptor {
   return {
     id,
-    displayName: id,
+    displayName,
     vendor: 'Vendor',
     authKinds: ['oauth'],
     maturity: 'supported',
@@ -114,16 +115,13 @@ describe('providerOrdering', () => {
     expect(isRetiredProvider('cursor')).toBe(true)
     expect(isRetiredProvider('grok-cli')).toBe(false)
     expect(isRetiredProvider('opencode-cli')).toBe(false)
-    expect(CANONICAL_PROVIDER_ORDER).not.toContain('gemini-cli')
-    expect(CANONICAL_PROVIDER_ORDER).not.toContain('cursor')
-    expect(CANONICAL_PROVIDER_ORDER).toContain('opencode-cli')
   })
 
-  it('orders canonical provider IDs first and unknown IDs alphabetically after', () => {
+  it('compares provider IDs deterministically in case-insensitive alphabetical order', () => {
     const shuffled = [
       'zeta-cli',
       'opencode-cli',
-      'alpha-cli',
+      'Alpha-CLI',
       'vibe-cli',
       'deepseek-cli',
       'claude-code',
@@ -133,22 +131,49 @@ describe('providerOrdering', () => {
       'codex-cli',
     ]
     expect([...shuffled].sort(compareProviderIds)).toEqual([
-      ...CANONICAL_PROVIDER_ORDER,
-      'alpha-cli',
+      'Alpha-CLI',
+      'antigravity-cli',
+      'claude-code',
+      'codex-cli',
+      'deepseek-cli',
+      'github-copilot',
+      'grok-cli',
+      'opencode-cli',
+      'vibe-cli',
       'zeta-cli',
     ])
   })
 
-  it('sorts connected providers before installed-unconnected, and not-installed last', () => {
+  it('compares provider names case-insensitively and tie-breaks by provider ID', () => {
+    const items = [
+      { id: 'vibe-cli', displayName: 'Mistral Vibe' },
+      { id: 'claude-code', displayName: 'claude code' },
+      { id: 'codex-b', displayName: 'Codex CLI' },
+      { id: 'codex-a', displayName: 'codex cli' },
+      { id: 'antigravity-cli', displayName: 'Antigravity CLI' },
+    ]
+    const sorted = [...items].sort((a, b) =>
+      compareProviderNames(a.displayName, b.displayName, a.id, b.id),
+    )
+    expect(sorted.map((item) => item.id)).toEqual([
+      'antigravity-cli',
+      'claude-code',
+      'codex-a',
+      'codex-b',
+      'vibe-cli',
+    ])
+  })
+
+  it('sorts connected providers before installed-unconnected, and not-installed last, A-Z by displayName within each tier', () => {
     const providers = [
-      provider('opencode-cli', 'not-installed'),
-      provider('grok-cli', 'not-installed'),
-      provider('claude-code', 'installed'),
-      provider('vibe-cli', 'not-installed'),
-      provider('github-copilot', 'installed'),
-      provider('antigravity-cli', 'installed'),
-      provider('codex-cli', 'installed'),
-      provider('deepseek-cli', 'not-installed'),
+      provider('opencode-cli', 'OpenCode', 'not-installed'),
+      provider('grok-cli', 'Grok Build', 'not-installed'),
+      provider('codex-cli', 'Codex CLI', 'installed'),
+      provider('vibe-cli', 'Mistral Vibe', 'not-installed'),
+      provider('github-copilot', 'GitHub Copilot', 'installed'),
+      provider('antigravity-cli', 'Antigravity CLI', 'installed'),
+      provider('claude-code', 'Claude Code', 'installed'),
+      provider('deepseek-cli', 'DeepSeek CLI', 'not-installed'),
     ]
     const listings = [
       // Connected via stored accounts
@@ -165,28 +190,38 @@ describe('providerOrdering', () => {
 
     const sorted = sortProvidersForAccounts(providers, listings)
     expect(sorted.map((p) => p.id)).toEqual([
-      // Tier 0: connected (canonical order)
+      // Tier 0: connected (A-Z by displayName: Antigravity CLI, GitHub Copilot, Mistral Vibe)
       'antigravity-cli',
       'github-copilot',
       'vibe-cli',
-      // Tier 1: installed, 0 stored accounts (canonical order)
+      // Tier 1: installed, 0 stored accounts (A-Z by displayName: Claude Code, Codex CLI)
       'claude-code',
       'codex-cli',
-      // Tier 2: not-installed, 0 stored accounts (canonical order)
-      'grok-cli',
+      // Tier 2: not-installed, 0 stored accounts (A-Z by displayName: DeepSeek CLI, Grok Build, OpenCode)
       'deepseek-cli',
+      'grok-cli',
       'opencode-cli',
     ])
   })
 
-  it('sorts provider usages by headroom descending, then no-signal, then constrained', () => {
+  it('sorts provider usages by headroom descending, then no-signal, then constrained, tie-breaking A-Z by displayName', () => {
     const nowMs = Date.parse('2026-12-31T00:00:00Z')
+    const displayNames = new Map<string, string>([
+      ['claude-code', 'Claude Code'],
+      ['codex-cli', 'Codex CLI'],
+      ['github-copilot', 'GitHub Copilot'],
+      ['antigravity-cli', 'Antigravity CLI'],
+      ['vibe-cli', 'Mistral Vibe'],
+      ['deepseek-cli', 'DeepSeek CLI'],
+      ['grok-cli', 'Grok Build'],
+      ['opencode-cli', 'OpenCode'],
+    ])
     const usages = [
       // Exhausted (Tier 2)
-      providerUsage('claude-code', [
-        usageRow('c1', {
-          eligibility: 'exhausted',
-          quota: [snapshot('c1', 1.0, nowMs)],
+      providerUsage('opencode-cli', [
+        usageRow('oc1', {
+          eligibility: 'throttled',
+          throttledUntil: new Date(nowMs + HOUR).toISOString(),
         }),
       ]),
       // Near limit (Tier 2)
@@ -196,14 +231,27 @@ describe('providerOrdering', () => {
           quota: [snapshot('x1', 0.94, nowMs)],
         }),
       ]),
+      // Exhausted (Tier 2)
+      providerUsage('claude-code', [
+        usageRow('c1', {
+          eligibility: 'exhausted',
+          quota: [snapshot('c1', 1.0, nowMs)],
+        }),
+      ]),
       // No signal (Tier 1)
       providerUsage('github-copilot', [usageRow('gh1')]),
-      // No signal (Tier 1, earlier canonical rank than github-copilot)
+      // No signal (Tier 1, alphabetically before GitHub Copilot)
       providerUsage('antigravity-cli', [usageRow('agy1')]),
       // Eligible with 60% used -> 40% remaining (Tier 0)
       providerUsage('vibe-cli', [
         usageRow('v1', {
           quota: [snapshot('v1', 0.6, nowMs)],
+        }),
+      ]),
+      // Eligible with 20% used (ties with deepseek-cli, loses A-Z displayName tie-breaker: DeepSeek CLI < Grok Build) (Tier 0)
+      providerUsage('grok-cli', [
+        usageRow('g1', {
+          quota: [snapshot('g1', 0.2, nowMs)],
         }),
       ]),
       // Eligible with 20% used on best account (even though another is exhausted) -> 80% remaining (Tier 0)
@@ -216,35 +264,37 @@ describe('providerOrdering', () => {
           quota: [snapshot('d2', 0.2, nowMs)],
         }),
       ]),
-      // Eligible with 20% used (ties with deepseek-cli, wins on canonical priority) (Tier 0)
-      providerUsage('grok-cli', [
-        usageRow('g1', {
-          quota: [snapshot('g1', 0.2, nowMs)],
-        }),
-      ]),
-      // Throttled (Tier 2)
-      providerUsage('opencode-cli', [
-        usageRow('oc1', {
-          eligibility: 'throttled',
-          throttledUntil: new Date(nowMs + HOUR).toISOString(),
-        }),
-      ]),
     ]
 
-    const sorted = sortProviderUsages(usages, nowMs)
+    const sorted = sortProviderUsages(usages, nowMs, displayNames)
     expect(sorted.map((u) => u.providerId)).toEqual([
-      // Tier 0: 0.20 peak utilization (grok-cli beats deepseek-cli on canonical tie-breaker)
-      'grok-cli',
+      // Tier 0: 0.20 peak utilization (DeepSeek CLI before Grok Build A-Z)
       'deepseek-cli',
+      'grok-cli',
       // Tier 0: 0.60 peak utilization
       'vibe-cli',
-      // Tier 1: No signal (canonical order)
+      // Tier 1: No signal (Antigravity CLI before GitHub Copilot A-Z)
       'antigravity-cli',
       'github-copilot',
-      // Tier 2: Constrained (canonical order)
+      // Tier 2: Constrained (Claude Code, Codex CLI, OpenCode A-Z)
       'claude-code',
       'codex-cli',
       'opencode-cli',
     ])
+
+    // Without displayNames map, falls back to alphabetical providerId tie-breaking
+    // (where vibe-cli sorts after grok-cli, and displayNames can reorder Mistral Vibe vs OpenCode)
+    const fallbackUsages = [
+      providerUsage('vibe-cli', [usageRow('v1')]),
+      providerUsage('opencode-cli', [usageRow('oc1')]),
+    ]
+    expect(
+      sortProviderUsages(fallbackUsages, nowMs).map((u) => u.providerId),
+    ).toEqual(['opencode-cli', 'vibe-cli'])
+    expect(
+      sortProviderUsages(fallbackUsages, nowMs, displayNames).map(
+        (u) => u.providerId,
+      ),
+    ).toEqual(['vibe-cli', 'opencode-cli'])
   })
 })

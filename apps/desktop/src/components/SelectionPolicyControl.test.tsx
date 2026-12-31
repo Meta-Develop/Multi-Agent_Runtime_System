@@ -35,7 +35,29 @@ function usage(
 }
 
 describe('SelectionPolicyControl', () => {
-  it('presents Auto (Usage + Reset) as the default mode', () => {
+  it('renders nothing when there are 0 or 1 accounts and no missing pin', () => {
+    const { container, rerender } = render(
+      <SelectionPolicyControl
+        usage={usage({ accounts: [], autoSelectedAccountId: null })}
+        providerName="Codex CLI"
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    )
+    expect(container).toBeEmptyDOMElement()
+
+    rerender(
+      <SelectionPolicyControl
+        usage={usage({ accounts: [row('a')], autoSelectedAccountId: 'a' })}
+        providerName="Codex CLI"
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    )
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('renders a single fixed-width select with Auto as default when >= 2 accounts', () => {
     render(
       <SelectionPolicyControl
         usage={usage()}
@@ -44,64 +66,25 @@ describe('SelectionPolicyControl', () => {
         onChange={vi.fn()}
       />,
     )
-    const group = screen.getByRole('radiogroup', {
-      name: 'Codex CLI account selection',
+    const select = screen.getByRole('combobox', {
+      name: 'Account selection for Codex CLI',
     })
-    expect(group).toBeVisible()
-    expect(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    ).toBeChecked()
-    expect(screen.getByRole('radio', { name: 'Pin account' })).not.toBeChecked()
-    expect(
-      screen.queryByText(/ranked by verified usage and reset timing/),
-    ).toBeNull()
+    expect(select).toBeVisible()
+    expect(select).toHaveValue('__auto__')
+    expect(screen.queryByRole('radiogroup')).toBeNull()
+    expect(screen.queryByRole('button')).toBeNull()
+    const options = Array.from(select.querySelectorAll('option')).map((o) => ({
+      value: o.value,
+      label: o.textContent,
+    }))
+    expect(options).toEqual([
+      { value: '__auto__', label: 'Auto' },
+      { value: 'pin:a', label: 'Pin: Label a' },
+      { value: 'pin:b', label: 'Pin: Label b' },
+    ])
   })
 
-  it('pins the chosen account only after an explicit confirmation', async () => {
-    const user = userEvent.setup()
-    const onChange = vi.fn()
-    render(
-      <SelectionPolicyControl
-        usage={usage()}
-        providerName="Codex CLI"
-        disabled={false}
-        onChange={onChange}
-      />,
-    )
-    await user.click(screen.getByRole('radio', { name: 'Pin account' }))
-    expect(onChange).not.toHaveBeenCalled()
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Account to pin' }),
-      'b',
-    )
-    await user.click(
-      screen.getByRole('button', { name: 'Pin selected account' }),
-    )
-    expect(onChange).toHaveBeenCalledWith('pinned', 'b')
-    expect(screen.queryByRole('combobox')).toBeNull()
-  })
-
-  it('defaults the picker to the first account and can be cancelled', async () => {
-    const user = userEvent.setup()
-    const onChange = vi.fn()
-    render(
-      <SelectionPolicyControl
-        usage={usage()}
-        providerName="Codex CLI"
-        disabled={false}
-        onChange={onChange}
-      />,
-    )
-    await user.click(screen.getByRole('radio', { name: 'Pin account' }))
-    expect(
-      screen.getByRole('combobox', { name: 'Account to pin' }),
-    ).toHaveValue('a')
-    await user.click(screen.getByRole('button', { name: 'Cancel' }))
-    expect(screen.queryByRole('combobox')).toBeNull()
-    expect(onChange).not.toHaveBeenCalled()
-  })
-
-  it('returns from a pin to Auto in one click and ignores Auto when already Auto', async () => {
+  it('pins an account in one step and switches back to Auto in one step', async () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     const { rerender } = render(
@@ -112,10 +95,12 @@ describe('SelectionPolicyControl', () => {
         onChange={onChange}
       />,
     )
-    await user.click(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    )
-    expect(onChange).not.toHaveBeenCalled()
+    const select = screen.getByRole('combobox', {
+      name: 'Account selection for Codex CLI',
+    })
+    await user.selectOptions(select, 'pin:b')
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange).toHaveBeenLastCalledWith('pinned', 'b')
 
     rerender(
       <SelectionPolicyControl
@@ -130,16 +115,16 @@ describe('SelectionPolicyControl', () => {
         onChange={onChange}
       />,
     )
-    expect(screen.getByRole('radio', { name: 'Pin account' })).toBeChecked()
-    await user.click(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
-    )
-    expect(onChange).toHaveBeenCalledTimes(1)
-    expect(onChange).toHaveBeenCalledWith('auto')
+    expect(select).toHaveValue('pin:b')
+    await user.selectOptions(select, '__auto__')
+    expect(onChange).toHaveBeenCalledTimes(2)
+    expect(onChange).toHaveBeenLastCalledWith('auto')
   })
 
-  it('warns when the pinned account is no longer registered', () => {
-    render(
+  it('shows recovery alert with 1-click Switch to Auto when pinned account is missing', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const { rerender } = render(
       <SelectionPolicyControl
         usage={usage({
           selectionMode: 'pinned',
@@ -148,35 +133,60 @@ describe('SelectionPolicyControl', () => {
         })}
         providerName="Codex CLI"
         disabled={false}
-        onChange={vi.fn()}
+        onChange={onChange}
       />,
     )
     expect(screen.getByRole('alert')).toHaveTextContent(
       'The pinned account is no longer registered.',
     )
+    expect(
+      screen.getByRole('combobox', {
+        name: 'Account selection for Codex CLI',
+      }),
+    ).toHaveValue('__auto__')
+    await user.click(screen.getByRole('button', { name: 'Switch to Auto' }))
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange).toHaveBeenCalledWith('auto')
+
+    // With <= 1 account and pinnedMissing, still show recovery alert without the select
+    rerender(
+      <SelectionPolicyControl
+        usage={usage({
+          selectionMode: 'pinned',
+          pinnedAccountId: 'gone',
+          autoSelectedAccountId: null,
+          accounts: [row('a')],
+        })}
+        providerName="Codex CLI"
+        disabled={false}
+        onChange={onChange}
+      />,
+    )
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Switch to Auto' })).toBeVisible()
+    expect(screen.queryByRole('combobox')).toBeNull()
   })
 
-  it('disables every control while busy and Pin without accounts', () => {
-    const { rerender } = render(
+  it('disables the select and recovery button while busy', () => {
+    render(
       <SelectionPolicyControl
-        usage={usage()}
+        usage={usage({
+          selectionMode: 'pinned',
+          pinnedAccountId: 'gone',
+          autoSelectedAccountId: null,
+        })}
         providerName="Codex CLI"
         disabled
         onChange={vi.fn()}
       />,
     )
-    expect(screen.getByRole('radio', { name: 'Pin account' })).toBeDisabled()
     expect(
-      screen.getByRole('radio', { name: 'Auto (Usage + Reset)' }),
+      screen.getByRole('combobox', {
+        name: 'Account selection for Codex CLI',
+      }),
     ).toBeDisabled()
-    rerender(
-      <SelectionPolicyControl
-        usage={usage({ accounts: [], autoSelectedAccountId: null })}
-        providerName="Codex CLI"
-        disabled={false}
-        onChange={vi.fn()}
-      />,
-    )
-    expect(screen.getByRole('radio', { name: 'Pin account' })).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Switch to Auto' }),
+    ).toBeDisabled()
   })
 })

@@ -21,37 +21,27 @@ export function isRetiredProvider(providerId: string): boolean {
   return RETIRED_PROVIDER_IDS.has(providerId)
 }
 
-/**
- * Canonical tie-breaker priority for well-known providers:
- * daily coding agents first, experimental/less-common providers last.
- * Unknown IDs sort alphabetically after all known IDs.
- */
-export const CANONICAL_PROVIDER_ORDER: readonly string[] = [
-  'claude-code',
-  'codex-cli',
-  'antigravity-cli',
-  'github-copilot',
-  'grok-cli',
-  'vibe-cli',
-  'deepseek-cli',
-  'opencode-cli',
-]
-
-const CANONICAL_RANK = new Map<string, number>(
-  CANONICAL_PROVIDER_ORDER.map((id, index) => [id, index]),
-)
-
 const NEAR_EXHAUSTION_UTILIZATION = 0.9
 
 export function compareProviderIds(a: string, b: string): number {
-  const rankA = CANONICAL_RANK.get(a)
-  const rankB = CANONICAL_RANK.get(b)
-  if (rankA !== undefined && rankB !== undefined) {
-    return rankA - rankB
-  }
-  if (rankA !== undefined) return -1
-  if (rankB !== undefined) return 1
+  const aLower = a.toLowerCase()
+  const bLower = b.toLowerCase()
+  if (aLower < bLower) return -1
+  if (aLower > bLower) return 1
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+export function compareProviderNames(
+  aName: string,
+  bName: string,
+  aId: string,
+  bId: string,
+): number {
+  const aLower = aName.toLowerCase()
+  const bLower = bName.toLowerCase()
+  if (aLower < bLower) return -1
+  if (aLower > bLower) return 1
+  return compareProviderIds(aId, bId)
 }
 
 function accountsTier(
@@ -67,9 +57,9 @@ function accountsTier(
 
 /**
  * Orders providers on the Accounts Credentials tab:
- * 1. Connected providers (>= 1 managed stored account), by canonical priority.
- * 2. Installed-but-unconnected providers, by canonical priority.
- * 3. Not-installed providers, by canonical priority.
+ * 1. Connected providers (>= 1 managed stored account), alphabetically A-Z by display name.
+ * 2. Installed-but-unconnected providers, alphabetically A-Z by display name.
+ * 3. Not-installed providers, alphabetically A-Z by display name.
  */
 export function sortProvidersForAccounts(
   providers: readonly ProviderDescriptor[],
@@ -83,7 +73,7 @@ export function sortProvidersForAccounts(
       accountsTier(a, listingById.get(a.id)) -
       accountsTier(b, listingById.get(b.id))
     if (tierDiff !== 0) return tierDiff
-    return compareProviderIds(a.id, b.id)
+    return compareProviderNames(a.displayName, b.displayName, a.id, b.id)
   })
 }
 
@@ -247,15 +237,16 @@ function providerUsageSortKey(
  * Orders providers on usage surfaces:
  * 1. Providers with >= 1 eligible account with verified headroom, ordered by
  *    best available remaining quota descending (lowest best-account peak
- *    utilization first), with canonical priority tie-breaker.
+ *    utilization first), with alphabetical A-Z tie-breaker by display name.
  * 2. Providers with eligible accounts that currently have no verified signal,
- *    by canonical priority.
+ *    alphabetically A-Z by display name.
  * 3. Providers where all accounts are Near limit / Throttled / Limit reached /
- *    Exhausted / Limit unverifiable, by canonical priority.
+ *    Exhausted / Limit unverifiable, alphabetically A-Z by display name.
  */
 export function sortProviderUsages(
   usages: readonly ProviderAccountUsage[],
   nowMs: number = Date.now(),
+  displayNames?: ReadonlyMap<string, string>,
 ): ProviderAccountUsage[] {
   const keyed = usages.map((usage) => ({
     usage,
@@ -269,7 +260,12 @@ export function sortProviderUsages(
       const utilDiff = a.key.bestPeakUtilization - b.key.bestPeakUtilization
       if (utilDiff !== 0) return utilDiff
     }
-    return compareProviderIds(a.usage.providerId, b.usage.providerId)
+    return compareProviderNames(
+      displayNames?.get(a.usage.providerId) ?? a.usage.providerId,
+      displayNames?.get(b.usage.providerId) ?? b.usage.providerId,
+      a.usage.providerId,
+      b.usage.providerId,
+    )
   })
   return keyed.map((entry) => entry.usage)
 }
