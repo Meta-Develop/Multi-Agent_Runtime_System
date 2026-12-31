@@ -171,6 +171,12 @@ impl LaunchSpec {
             .any(|entry| matches!(entry, LaunchEnvironment::SetSecret { .. }))
     }
 
+    pub fn has_private_file_secret(&self) -> bool {
+        self.environment
+            .iter()
+            .any(|entry| matches!(entry, LaunchEnvironment::SetPrivateFileSecret { .. }))
+    }
+
     /// Declare inherited credential inputs that must be removed or replaced
     /// from the selected store. Values are never read from the parent process.
     pub fn credential_environment_inputs(
@@ -618,7 +624,7 @@ fn spawn_launch_with(
                 command.env(name, value);
             }
             LaunchEnvironment::SetPrivateFileSecret { name, path } => {
-                let secret = read_launch_private_secret_file(&account.provider_id, &path)?;
+                let secret = read_launch_private_secret_file(account, &path)?;
                 let value = std::str::from_utf8(&secret).map_err(|_| {
                     metadata_write_error(
                         &account.provider_id,
@@ -952,6 +958,137 @@ fn environment_name_is_safe(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
 }
 
+struct ManagedPrivateSecretPath {
+    data_dir: PathBuf,
+    accounts_dir: PathBuf,
+    provider_dir: PathBuf,
+    account_dir: PathBuf,
+}
+
+fn private_secret_file_name_is_safe(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && file_name.len() <= 128
+        && file_name != "."
+        && file_name != ".."
+        && !file_name.contains(['/', '\\', '\0'])
+        && file_name.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn parse_managed_private_secret_path(
+    path: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<ManagedPrivateSecretPath> {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    if account.material != StoredAccountMaterial::VendorHome {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret requires a vendor-home account",
+        ));
+    }
+    if !account_id_is_safe(&account.id) || account.provider_id.is_empty() {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret requires a safe managed account identity",
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path must be absolute",
+        ));
+    }
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+    if raw_bytes.ends_with(b"/") || (cfg!(windows) && raw_bytes.ends_with(b"\\")) {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path must name a file, not a directory",
+        ));
+    }
+    if raw_bytes
+        .split(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
+        .any(|segment| segment == b"." || segment == b"..")
+    {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path must not contain '.' or '..' segments",
+        ));
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components
+        .iter()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path must not contain traversal components",
+        ));
+    }
+    if components.len() < 5 {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path is outside the selected account's managed layout",
+        ));
+    }
+    let split_index = components.len() - 4;
+    let (prefix, tail) = components.split_at(split_index);
+    if !prefix
+        .iter()
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path must reside under a non-empty managed data directory",
+        ));
+    }
+    let [Component::Normal(accounts_seg), Component::Normal(provider_seg), Component::Normal(account_seg), Component::Normal(file_seg)] =
+        tail
+    else {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path does not match the managed account layout",
+        ));
+    };
+    if *accounts_seg != OsStr::new("accounts")
+        || *provider_seg != OsStr::new(account.provider_id.as_str())
+        || *account_seg != OsStr::new(account.id.as_str())
+    {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret path does not match the selected account's managed directory",
+        ));
+    }
+    let Some(file_name) = file_seg.to_str() else {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret filename must be valid UTF-8",
+        ));
+    };
+    if !private_secret_file_name_is_safe(file_name) {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret filename is not a safe single path component",
+        ));
+    }
+    let data_dir: PathBuf = prefix.iter().collect();
+    if !data_dir.is_absolute() {
+        return Err(metadata_write_error(
+            &account.provider_id,
+            "private file secret data directory must be absolute",
+        ));
+    }
+    let accounts_dir = data_dir.join("accounts");
+    let provider_dir = accounts_dir.join(&account.provider_id);
+    let account_dir = provider_dir.join(&account.id);
+    Ok(ManagedPrivateSecretPath {
+        data_dir,
+        accounts_dir,
+        provider_dir,
+        account_dir,
+    })
+}
+
 fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadata) -> Result<()> {
     if !spec
         .working_directory
@@ -970,12 +1107,7 @@ fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadat
             | LaunchEnvironment::SetSecret { name }
             | LaunchEnvironment::Remove { name } => name,
             LaunchEnvironment::SetPrivateFileSecret { name, path } => {
-                if !path.is_absolute() || account.material != StoredAccountMaterial::VendorHome {
-                    return Err(metadata_write_error(
-                        &account.provider_id,
-                        "private file secret requires an absolute path on a vendor-home account",
-                    ));
-                }
+                parse_managed_private_secret_path(path, account)?;
                 name
             }
         };
@@ -1014,44 +1146,44 @@ fn validate_launch_environment(spec: &LaunchSpec, account: &StoredAccountMetadat
 }
 
 fn read_launch_private_secret_file(
-    provider_id: &str,
+    account: &StoredAccountMetadata,
     path: &Path,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     use std::io::Read as _;
 
     const MAX_SECRET_BYTES: usize = 4096;
-    if !path.is_absolute() {
-        return Err(metadata_write_error(
-            provider_id,
-            "private token file path is not absolute",
-        ));
-    }
-    let parent = path.parent().ok_or_else(|| {
-        metadata_write_error(provider_id, "private token file has no parent directory")
-    })?;
-    let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
-        metadata_write_error(
-            provider_id,
-            format!(
-                "private token parent directory cannot be inspected ({})",
-                error.kind()
-            ),
-        )
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(metadata_write_error(
-            provider_id,
-            "private token parent directory is not a non-symlink directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if parent_meta.permissions().mode() & 0o077 != 0 {
+    let provider_id = account.provider_id.as_str();
+    let layout = parse_managed_private_secret_path(path, account)?;
+    for (directory, label) in [
+        (layout.data_dir.as_path(), "application data directory"),
+        (layout.accounts_dir.as_path(), "managed accounts directory"),
+        (layout.provider_dir.as_path(), "provider accounts directory"),
+        (layout.account_dir.as_path(), "managed account directory"),
+    ] {
+        let dir_meta = std::fs::symlink_metadata(directory).map_err(|error| {
+            metadata_write_error(
+                provider_id,
+                format!(
+                    "private token {label} cannot be inspected ({})",
+                    error.kind()
+                ),
+            )
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err(metadata_write_error(
                 provider_id,
-                "private token parent directory is not owner-only",
+                format!("private token {label} is not a non-symlink directory"),
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if dir_meta.permissions().mode() & 0o077 != 0 {
+                return Err(metadata_write_error(
+                    provider_id,
+                    format!("private token {label} is not owner-only"),
+                ));
+            }
         }
     }
     let link_meta = std::fs::symlink_metadata(path).map_err(|error| {
@@ -1120,6 +1252,36 @@ fn read_launch_private_secret_file(
             return Err(metadata_write_error(
                 provider_id,
                 "private token file is not owner-only",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let file_identity = file
+            .try_clone()
+            .and_then(same_file::Handle::from_file)
+            .map_err(|error| {
+                metadata_write_error(
+                    provider_id,
+                    format!(
+                        "private token file identity cannot be verified ({})",
+                        error.kind()
+                    ),
+                )
+            })?;
+        let path_identity = same_file::Handle::from_path(path).map_err(|error| {
+            metadata_write_error(
+                provider_id,
+                format!(
+                    "private token file identity cannot be rechecked ({})",
+                    error.kind()
+                ),
+            )
+        })?;
+        if file_identity != path_identity {
+            return Err(metadata_write_error(
+                provider_id,
+                "private token file changed while opening",
             ));
         }
     }
@@ -1851,5 +2013,321 @@ mod tests {
         let quota = payload.quota.expect("quota category");
         assert_eq!(quota.outcome, ObservationOutcome::Unknown);
         assert!(quota.content.is_none());
+    }
+
+    #[test]
+    fn private_file_secret_rejects_arbitrary_traversal_and_cross_account_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("cam-data");
+        let cwd = dir.path().to_path_buf();
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "github-copilot".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+
+        let make_spec = |path: PathBuf| {
+            LaunchSpec::new("copilot")
+                .current_dir(&cwd)
+                .credential_environment_inputs(["COPILOT_GITHUB_TOKEN"])
+                .set_private_file_secret_env("COPILOT_GITHUB_TOKEN", path)
+        };
+
+        let valid_path =
+            managed_account_dir(&data_dir, "github-copilot", "work").join("oauth-token");
+        let valid_spec = make_spec(valid_path.clone());
+        assert!(!valid_spec.requires_credential());
+        assert!(valid_spec.has_private_file_secret());
+        validate_launch_environment(&valid_spec, &account)
+            .expect("valid managed private file path must pass");
+
+        let rejected_paths = [
+            (
+                "relative path",
+                PathBuf::from("accounts/github-copilot/work/oauth-token"),
+            ),
+            ("arbitrary absolute file", dir.path().join("secret-token")),
+            (
+                "outside accounts tree",
+                data_dir.join("other/github-copilot/work/oauth-token"),
+            ),
+            (
+                "cross-account path",
+                managed_account_dir(&data_dir, "github-copilot", "other").join("oauth-token"),
+            ),
+            (
+                "cross-provider path",
+                managed_account_dir(&data_dir, "codex-cli", "work").join("oauth-token"),
+            ),
+            (
+                "parent-dir traversal out of account",
+                data_dir.join("accounts/github-copilot/work/../other/oauth-token"),
+            ),
+            (
+                "parent-dir traversal before accounts",
+                data_dir.join("accounts/../accounts/github-copilot/work/oauth-token"),
+            ),
+            (
+                "cur-dir segment inside account",
+                data_dir.join("accounts/github-copilot/work/./oauth-token"),
+            ),
+            (
+                "cur-dir segment before accounts",
+                data_dir.join("./accounts/github-copilot/work/oauth-token"),
+            ),
+            (
+                "root-only prefix without data_dir",
+                PathBuf::from("/accounts/github-copilot/work/oauth-token"),
+            ),
+        ];
+
+        for (label, bad_path) in rejected_paths {
+            let spec = make_spec(bad_path);
+            assert!(
+                validate_launch_environment(&spec, &account).is_err(),
+                "{label}: validate_launch_environment must reject"
+            );
+        }
+
+        let mut credential_store_account = account.clone();
+        credential_store_account.material = StoredAccountMaterial::CredentialStore;
+        assert!(
+            validate_launch_environment(&valid_spec, &credential_store_account).is_err(),
+            "CredentialStore account must reject SetPrivateFileSecret"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_launch_private_secret_file_rejects_symlinked_or_non_private_managed_ancestors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "github-copilot".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+
+        let build_valid_tree = |root: &Path| -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+            let data_dir = root.join("data");
+            let accounts_dir = data_dir.join("accounts");
+            let provider_dir = accounts_dir.join("github-copilot");
+            let account_dir = provider_dir.join("work");
+            std::fs::create_dir_all(&account_dir).expect("mkdir managed tree");
+            for dir in [&data_dir, &accounts_dir, &provider_dir, &account_dir] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod 0700");
+            }
+            let token_path = account_dir.join("oauth-token");
+            std::fs::write(&token_path, b"FAKE-copilot-private-token").expect("write token");
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+            (
+                data_dir,
+                accounts_dir,
+                provider_dir,
+                account_dir,
+                token_path,
+            )
+        };
+
+        // Baseline valid tree succeeds.
+        let base_dir = tempfile::tempdir().expect("tempdir");
+        let (data_dir, accounts_dir, provider_dir, account_dir, token_path) =
+            build_valid_tree(base_dir.path());
+        let secret = read_launch_private_secret_file(&account, &token_path)
+            .expect("valid managed tree must succeed");
+        assert_eq!(secret.as_slice(), b"FAKE-copilot-private-token");
+
+        // Non-owner-only permissions on any of the 4 managed ancestors must fail closed.
+        for (label, ancestor) in [
+            ("data_dir", &data_dir),
+            ("accounts", &accounts_dir),
+            ("provider_dir", &provider_dir),
+            ("account_dir", &account_dir),
+        ] {
+            std::fs::set_permissions(ancestor, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755");
+            assert!(
+                read_launch_private_secret_file(&account, &token_path).is_err(),
+                "{label} with 0755 permissions must be rejected"
+            );
+            std::fs::set_permissions(ancestor, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0700");
+        }
+
+        // Symlinked data_dir must fail closed.
+        let sym_data_root = tempfile::tempdir().expect("tempdir");
+        let (real_data, _, _, _, _) = build_valid_tree(sym_data_root.path());
+        let linked_data = sym_data_root.path().join("linked-data");
+        symlink(&real_data, &linked_data).expect("symlink data_dir");
+        let linked_token =
+            managed_account_dir(&linked_data, "github-copilot", "work").join("oauth-token");
+        assert!(
+            read_launch_private_secret_file(&account, &linked_token).is_err(),
+            "symlinked data_dir must be rejected"
+        );
+
+        // Symlinked accounts directory must fail closed.
+        let sym_accounts_root = tempfile::tempdir().expect("tempdir");
+        let (_, real_accounts, _, _, _) = build_valid_tree(sym_accounts_root.path());
+        let alt_data = sym_accounts_root.path().join("alt-data");
+        std::fs::create_dir(&alt_data).expect("mkdir alt_data");
+        std::fs::set_permissions(&alt_data, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        symlink(&real_accounts, alt_data.join("accounts")).expect("symlink accounts");
+        let linked_token =
+            managed_account_dir(&alt_data, "github-copilot", "work").join("oauth-token");
+        assert!(
+            read_launch_private_secret_file(&account, &linked_token).is_err(),
+            "symlinked accounts ancestor must be rejected"
+        );
+
+        // Symlinked provider directory must fail closed.
+        let sym_provider_root = tempfile::tempdir().expect("tempdir");
+        let (_, _, real_provider, _, _) = build_valid_tree(sym_provider_root.path());
+        let alt_data = sym_provider_root.path().join("alt-data");
+        let alt_accounts = alt_data.join("accounts");
+        std::fs::create_dir_all(&alt_accounts).expect("mkdir alt_accounts");
+        for dir in [&alt_data, &alt_accounts] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        symlink(&real_provider, alt_accounts.join("github-copilot")).expect("symlink provider_dir");
+        let linked_token =
+            managed_account_dir(&alt_data, "github-copilot", "work").join("oauth-token");
+        assert!(
+            read_launch_private_secret_file(&account, &linked_token).is_err(),
+            "symlinked provider ancestor must be rejected"
+        );
+
+        // Symlinked account directory must fail closed.
+        let sym_account_root = tempfile::tempdir().expect("tempdir");
+        let (_, _, _, real_account, _) = build_valid_tree(sym_account_root.path());
+        let alt_data = sym_account_root.path().join("alt-data");
+        let alt_accounts = alt_data.join("accounts");
+        let alt_provider = alt_accounts.join("github-copilot");
+        std::fs::create_dir_all(&alt_provider).expect("mkdir alt_provider");
+        for dir in [&alt_data, &alt_accounts, &alt_provider] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        symlink(&real_account, alt_provider.join("work")).expect("symlink account_dir");
+        let linked_token =
+            managed_account_dir(&alt_data, "github-copilot", "work").join("oauth-token");
+        assert!(
+            read_launch_private_secret_file(&account, &linked_token).is_err(),
+            "symlinked account ancestor must be rejected"
+        );
+    }
+
+    #[test]
+    fn prepare_external_rejects_private_file_secret_fail_closed() {
+        struct PrivateFileSecretAdapter {
+            data_dir: PathBuf,
+            cwd: PathBuf,
+        }
+        impl ProviderAdapter for PrivateFileSecretAdapter {
+            fn id(&self) -> &'static str {
+                "github-copilot"
+            }
+            fn activation_mechanism(&self) -> ActivationMechanism {
+                ActivationMechanism::LaunchEnvironment
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Installed
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+                let token_path =
+                    managed_account_dir(&self.data_dir, self.id(), &account.id).join("oauth-token");
+                Ok(LaunchSpec::new("copilot")
+                    .current_dir(&self.cwd)
+                    .credential_environment_inputs(["COPILOT_GITHUB_TOKEN"])
+                    .set_private_file_secret_env("COPILOT_GITHUB_TOKEN", token_path))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("cam-data");
+        let registry = StoredAccountRegistry::new(data_dir.join("stored-accounts.json"));
+        registry
+            .begin_add(
+                "github-copilot",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin add");
+        registry
+            .complete_add("github-copilot", "work")
+            .expect("complete add");
+        registry
+            .select_complete("github-copilot", "work")
+            .expect("select");
+        let (selected, selection_revision) = registry
+            .selected_with_revision("github-copilot")
+            .expect("selected");
+        let selected = selected.expect("some");
+        let binding = SelectedAccountBinding {
+            provider_id: selected.provider_id.clone(),
+            account_id: selected.id.clone(),
+            account_incarnation: selected.account_incarnation.clone(),
+            selection_revision,
+        };
+        let adapter = PrivateFileSecretAdapter {
+            data_dir,
+            cwd: dir.path().to_path_buf(),
+        };
+        let spec = launch_spec_for(&adapter, &selected).expect("launch spec");
+        assert!(
+            !spec.requires_credential(),
+            "SetPrivateFileSecret must not open CredentialStore"
+        );
+        assert!(spec.has_private_file_secret());
+
+        let lifecycle = launch_lifecycle::LaunchLifecycle::new(
+            "run-external-private-secret",
+            "op-1",
+            binding,
+            None,
+        )
+        .expect("lifecycle");
+        let mut constructed = false;
+        let result: Result<(launch_lifecycle::ExternalLaunchCustody, ())> = lifecycle
+            .prepare_external(&registry, &adapter, |_| {
+                constructed = true;
+                Ok(())
+            });
+        assert!(
+            result.is_err(),
+            "prepare_external must reject LaunchSpec with SetPrivateFileSecret fail-closed"
+        );
+        assert!(
+            !constructed,
+            "prepare_external must not invoke construct when rejecting SetPrivateFileSecret"
+        );
     }
 }

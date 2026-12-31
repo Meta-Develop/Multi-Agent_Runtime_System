@@ -1736,6 +1736,7 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
-    (provider.id === 'vibe-cli' && account.authKind === 'oauth')
+    (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
+    (provider.id === 'github-copilot' && account.authKind === 'oauth')
   )
 }

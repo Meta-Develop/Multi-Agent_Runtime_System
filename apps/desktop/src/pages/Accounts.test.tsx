@@ -1996,6 +1996,89 @@ describe('Accounts page', () => {
     expect(callsOf('login_start')).toHaveLength(0)
   })
 
+  it('uses Forget (retains vendor home) for GitHub Copilot OAuth rows and Delete for API-key rows', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn(async () => undefined)
+    stubInvoke({
+      providers: [launchProviderDescriptor('github-copilot', 'GitHub Copilot')],
+      listings: [
+        listing('github-copilot', {
+          accounts: [
+            account({
+              id: 'copilot-oauth',
+              providerId: 'github-copilot',
+              label: 'Copilot OAuth',
+              authKind: 'oauth',
+              isStored: true,
+            }),
+            account({
+              id: 'copilot-token',
+              providerId: 'github-copilot',
+              label: 'Copilot Token',
+              authKind: 'api-key',
+              isStored: true,
+            }),
+          ],
+        }),
+      ],
+      remove,
+    })
+    renderApp()
+
+    const oauthRow = await screen.findByRole('row', { name: /Copilot OAuth/ })
+    const tokenRow = screen.getByRole('row', { name: /Copilot Token/ })
+
+    expect(
+      within(oauthRow).getByRole('button', { name: 'Forget Copilot OAuth' }),
+    ).toBeInTheDocument()
+    expect(
+      within(oauthRow).queryByRole('button', { name: 'Delete Copilot OAuth' }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(tokenRow).getByRole('button', { name: 'Delete Copilot Token' }),
+    ).toBeInTheDocument()
+    expect(
+      within(tokenRow).queryByRole('button', { name: 'Forget Copilot Token' }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      within(oauthRow).getByRole('button', { name: 'Forget Copilot OAuth' }),
+    )
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /credential deliberately remain on disk/i,
+    )
+    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
+      /does not sign out GitHub Copilot or destroy its credential/i,
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm forgetting Copilot OAuth' }),
+    )
+    expect(remove).toHaveBeenCalledWith('github-copilot', 'copilot-oauth')
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Forgot Copilot OAuth from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+    )
+
+    const deleteTokenButton = await screen.findByRole('button', {
+      name: 'Delete Copilot Token',
+    })
+    expect(deleteTokenButton).toBeEnabled()
+    await user.click(deleteTokenButton)
+    const deleteCopy = screen.getByText(
+      /Forget this application's stored copy of Copilot Token\?/,
+    )
+    expect(deleteCopy).toHaveTextContent(/GitHub Copilot is not signed out/i)
+    expect(deleteCopy).not.toHaveTextContent(/vendor-written isolated home/i)
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Confirm deletion of Copilot Token',
+      }),
+    )
+    expect(remove).toHaveBeenCalledWith('github-copilot', 'copilot-token')
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Deleted this application's stored copy of Copilot Token\./i,
+    )
+  })
+
   it('shows live OAuth error with Try again and renders Success state with Done button on ready', async () => {
     let statusCalls = 0
     stubInvoke({
