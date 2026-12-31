@@ -141,10 +141,7 @@ describe('selected account observation', () => {
       'antigravity-cli',
       'a separately authenticated, CAM-managed guest account is required',
     ],
-    [
-      'vibe-cli',
-      'a separately authenticated, CAM-managed guest account is required',
-    ],
+    ['vibe-cli', 'VM execution is brokered from this host account'],
     [
       'github-copilot',
       'a separately authenticated, CAM-managed guest account is required',
@@ -320,6 +317,8 @@ describe('selected account observation', () => {
           providerId: 'claude-code',
           state,
           executionSupport: 'host-broker-required',
+          hostSignedIn: state !== 'host-sign-in-required',
+          vmExecutionReady: state === 'vm-execution-ready',
           reason: 'Host account, catalog and relay custody are verified.',
           routeKind: 'lima',
           brokerRouteReady: routeReady,

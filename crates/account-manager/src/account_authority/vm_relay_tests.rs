@@ -217,7 +217,6 @@ fn assessment_classifies_providers_without_touching_host_state() {
         "grok-cli",
         "cursor",
         "antigravity-cli",
-        "vibe-cli",
         "github-copilot",
     ] {
         let assessment = assess_host_broker(&registry, provider, "egress");
@@ -247,7 +246,23 @@ fn assessment_classifies_providers_without_touching_host_state() {
             VmExecutionState::Unsupported
         );
     }
+    assert_eq!(
+        execution_support("vibe-cli"),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
     assert!(!data.path().join("missing").exists());
+
+    // Host-brokerable providers (claude-code and vibe-cli) require a selected host sign-in.
+    let vibe_assessment = assess_host_broker(&registry, "vibe-cli", "egress");
+    assert_eq!(
+        vibe_assessment.execution_support,
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(vibe_assessment.state, VmHostBrokerState::HostSignInRequired);
+    assert_eq!(
+        vibe_assessment.execution_state(true),
+        VmExecutionState::HostSignInRequired
+    );
 }
 
 #[test]
@@ -259,11 +274,6 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
             "antigravity-cli",
             AuthKind::OAuth,
             StoredAccountMaterial::VendorHome,
-        ),
-        (
-            "vibe-cli",
-            AuthKind::ApiKey,
-            StoredAccountMaterial::CredentialStore,
         ),
         (
             "github-copilot",
@@ -300,6 +310,42 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
         assert!(!report.contains(&binding.account_incarnation));
         session.revoke();
     }
+
+    // vibe-cli is host-brokerable; without stored credentials it reports HostSignInRequired.
+    registry
+        .begin_add(
+            "vibe-cli",
+            ACCOUNT,
+            "Test account",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .unwrap();
+    registry.complete_add("vibe-cli", ACCOUNT).unwrap();
+    registry
+        .select_complete_revision("vibe-cli", ACCOUNT, None)
+        .unwrap();
+    let (vibe_session, vibe_binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
+    let vibe_assessment = assess_session(&vibe_session, &registry);
+    assert_eq!(
+        vibe_assessment.execution_support,
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(vibe_assessment.state, VmHostBrokerState::HostSignInRequired);
+    assert_eq!(
+        vibe_assessment.execution_state(true),
+        VmExecutionState::HostSignInRequired
+    );
+    assert_eq!(
+        vibe_assessment.selection_revision,
+        Some(vibe_binding.selection_revision)
+    );
+    assert!(vibe_assessment.binding_sha256.is_some());
+    assert!(vibe_assessment.relay_deadline_unix_millis.is_none());
+    let vibe_report = serde_json::to_string(&vibe_assessment).unwrap();
+    assert!(!vibe_report.contains(ACCOUNT));
+    assert!(!vibe_report.contains(&vibe_binding.account_incarnation));
+    vibe_session.revoke();
 }
 
 #[test]

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::account_authority::vm_bridge::{execution_support, VmCamExecutionSupport};
+use crate::account_authority::vm_bridge::{
+    execution_support, guest_login_guidance, VmCamExecutionSupport,
+};
 use crate::account_authority::vm_relay::{
     assess_host_broker, open_host_session, vm_binding_sha256, VmExecutionState,
     VmHostBrokerAssessment, VmHostBrokerState, VmHostRelay, VmRelayError, VmRunPacket,
@@ -21,7 +23,8 @@ use crate::account_authority::{authority_id_for, StoredAccountRegistry};
 use crate::session_client::{failure, SessionError, SessionRun};
 use crate::session_routes::{Execution, Identity, RouteHandle, RouteKind, SessionState};
 
-const BROKERED_PROVIDER: &str = "claude-code";
+const BROKERED_PROVIDERS: [&str; 2] = ["claude-code", "vibe-cli"];
+const KEYCHAIN_CUSTODY_REASON: &str = "Host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account.";
 
 /// Renderer-selected host broker for a Start. It carries no account id: the
 /// binding digest fences the launch to the selection the operator reviewed.
@@ -34,7 +37,7 @@ pub struct HostBrokerSelection {
 
 impl HostBrokerSelection {
     pub(crate) fn valid(&self) -> bool {
-        self.provider_id == BROKERED_PROVIDER
+        BROKERED_PROVIDERS.contains(&self.provider_id.as_str())
             && self.binding_sha256.len() == 64
             && self
                 .binding_sha256
@@ -157,7 +160,7 @@ pub(crate) fn attach_start(
     if !selection.valid() {
         return Err(failure(
             "host_broker_invalid",
-            "Only the claude-code host account can be brokered into a Lima VM.",
+            "Only claude-code and vibe-cli host accounts can be brokered into a Lima VM.",
             false,
         ));
     }
@@ -179,7 +182,7 @@ pub(crate) fn attach_start(
     let catalog = session
         .catalog()
         .map_err(|error| relay_failure(error.into()))?;
-    VmHostRelay::start(&session, &registry, catalog).map_err(relay_failure)
+    VmHostRelay::start_for_provider(&session, &registry, catalog).map_err(relay_failure)
 }
 
 /// Route-side facts for one readiness check.
@@ -198,7 +201,11 @@ pub struct VmCamReadinessView {
     pub provider_id: String,
     pub state: VmExecutionState,
     pub execution_support: VmCamExecutionSupport,
+    pub host_signed_in: bool,
+    pub vm_execution_ready: bool,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_login_guidance: Option<String>,
     pub route_kind: Option<RouteKind>,
     pub broker_route_ready: bool,
     pub route_reason: Option<String>,
@@ -217,12 +224,36 @@ fn view(
     relays: (usize, Option<u64>),
 ) -> VmCamReadinessView {
     let brokered = assessment.execution_support == VmCamExecutionSupport::HostBrokerRequired;
-    let broker_route_ready = brokered && route.broker_ready;
+    let broker_route_ready =
+        brokered && route.broker_ready && assessment.state == VmHostBrokerState::HostReady;
+    let state = assessment.execution_state(broker_route_ready);
+    let host_signed_in = matches!(
+        assessment.state,
+        VmHostBrokerState::HostReady
+            | VmHostBrokerState::CatalogUnobserved
+            | VmHostBrokerState::HostRelayCustodyRequired
+    );
+    let vm_execution_ready = state == VmExecutionState::VmExecutionReady;
+    let guidance = (assessment.state == VmHostBrokerState::GuestLoginRequired)
+        .then(|| guest_login_guidance(&assessment.provider_id).map(str::to_owned))
+        .flatten();
+    let reason = if assessment.state == VmHostBrokerState::HostRelayCustodyRequired {
+        if assessment.reason.contains("Keychain") {
+            assessment.reason
+        } else {
+            KEYCHAIN_CUSTODY_REASON.to_owned()
+        }
+    } else {
+        assessment.reason
+    };
     VmCamReadinessView {
-        state: assessment.execution_state(broker_route_ready),
+        state,
         provider_id: assessment.provider_id,
         execution_support: assessment.execution_support,
-        reason: assessment.reason,
+        host_signed_in,
+        vm_execution_ready,
+        reason,
+        guest_login_guidance: guidance,
         route_kind: route.kind,
         broker_route_ready,
         route_reason: route.reason.filter(|_| brokered),
@@ -301,9 +332,14 @@ pub(crate) fn readiness(
             VmHostBrokerState::Unsupported
         };
         let reason = if state == VmHostBrokerState::GuestLoginRequired {
-            "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account."
+            match guest_login_guidance(provider_id) {
+                Some(guidance) => format!(
+                    "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account. {guidance}"
+                ),
+                None => "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account.".to_owned(),
+            }
         } else {
-            "VM execution is unsupported for this provider."
+            "VM execution is unsupported for this provider.".to_owned()
         };
         return view(
             VmHostBrokerAssessment::new(provider_id, state, reason),
@@ -380,8 +416,10 @@ pub async fn vm_cam_readiness(
 mod tests {
     use super::*;
 
+    const CLAUDE_PROVIDER: &str = "claude-code";
+
     fn assessment(state: VmHostBrokerState) -> VmHostBrokerAssessment {
-        let mut assessment = VmHostBrokerAssessment::new(BROKERED_PROVIDER, state, "fixture");
+        let mut assessment = VmHostBrokerAssessment::new(CLAUDE_PROVIDER, state, "fixture");
         assessment.binding_sha256 = Some("a".repeat(64));
         assessment
     }
@@ -404,6 +442,8 @@ mod tests {
             (0, None),
         );
         assert_eq!(ready.state, VmExecutionState::VmExecutionReady);
+        assert!(ready.host_signed_in);
+        assert!(ready.vm_execution_ready);
         assert!(ready.broker_route_ready);
         let unrouted = view(
             assessment(VmHostBrokerState::HostReady),
@@ -411,6 +451,8 @@ mod tests {
             (0, None),
         );
         assert_eq!(unrouted.state, VmExecutionState::HostSignedIn);
+        assert!(unrouted.host_signed_in);
+        assert!(!unrouted.vm_execution_ready);
         for (host, expected) in [
             (
                 VmHostBrokerState::CatalogUnobserved,
@@ -422,11 +464,25 @@ mod tests {
             ),
             (VmHostBrokerState::Offline, VmExecutionState::Offline),
         ] {
-            assert_eq!(
-                view(assessment(host), lima_route(true), (0, None)).state,
-                expected
-            );
+            let result = view(assessment(host), lima_route(true), (0, None));
+            assert_eq!(result.state, expected);
+            assert!(!result.vm_execution_ready);
         }
+    }
+
+    #[test]
+    fn keychain_custody_required_reports_host_signed_in_but_not_vm_ready() {
+        let custody = view(
+            assessment(VmHostBrokerState::HostRelayCustodyRequired),
+            lima_route(true),
+            (0, None),
+        );
+        assert_eq!(custody.state, VmExecutionState::HostSignedIn);
+        assert!(custody.host_signed_in);
+        assert!(!custody.vm_execution_ready);
+        assert!(!custody.broker_route_ready);
+        assert!(custody.reason.contains("Keychain"));
+        assert!(custody.reason.contains("file-backed relay custody"));
     }
 
     #[test]
@@ -441,7 +497,6 @@ mod tests {
             "grok-cli",
             "cursor",
             "antigravity-cli",
-            "vibe-cli",
             "github-copilot",
             "deepseek-cli",
             "opencode-cli",
@@ -459,6 +514,7 @@ mod tests {
                 VmCamExecutionSupport::GuestLoginRequired,
                 "{provider}"
             );
+            assert!(!view.host_signed_in && !view.vm_execution_ready);
             assert!(
                 !view.broker_route_ready && view.route_reason.is_none(),
                 "{provider}"
@@ -469,7 +525,28 @@ mod tests {
                 "{provider}: {}",
                 view.reason
             );
+            assert!(
+                view.guest_login_guidance.is_some(),
+                "expected guest login guidance for {provider}"
+            );
         }
+        let agy = readiness("antigravity-cli", None, &state, no_store, |_| {
+            panic!("no guest probe")
+        });
+        assert!(agy
+            .guest_login_guidance
+            .as_deref()
+            .unwrap()
+            .contains("mars account add agy"));
+        let codex = readiness("codex-cli", None, &state, no_store, |_| {
+            panic!("no guest probe")
+        });
+        assert!(codex
+            .guest_login_guidance
+            .as_deref()
+            .unwrap()
+            .contains("mars account add codex"));
+
         let other = readiness("future-runtime", None, &state, no_store, |_| {
             panic!("no guest probe")
         });
@@ -478,6 +555,27 @@ mod tests {
             other.execution_support,
             VmCamExecutionSupport::UnsupportedProvider
         );
+        assert!(other.guest_login_guidance.is_none());
+    }
+
+    #[test]
+    fn vibe_cli_is_host_brokerable_in_readiness_and_selection() {
+        let state = SessionState::for_test(Vec::new());
+        let data = tempfile::tempdir().unwrap();
+        let metadata = crate::paths::stored_accounts_path(data.path());
+        let view = readiness(
+            "vibe-cli",
+            None,
+            &state,
+            || Ok(StoredAccountRegistry::new(&metadata)),
+            |_| panic!("no guest probe without a route"),
+        );
+        assert_eq!(
+            view.execution_support,
+            VmCamExecutionSupport::HostBrokerRequired
+        );
+        assert_eq!(view.state, VmExecutionState::HostSignInRequired);
+        assert!(view.guest_login_guidance.is_none());
     }
 
     #[test]
@@ -490,6 +588,8 @@ mod tests {
         .unwrap();
         assert_eq!(report["state"], "vm-execution-ready");
         assert_eq!(report["executionSupport"], "host-broker-required");
+        assert_eq!(report["hostSignedIn"], true);
+        assert_eq!(report["vmExecutionReady"], true);
         assert_eq!(report["activeRelays"], 1);
         assert_eq!(report["bindingSha256"], "a".repeat(64));
         let keys: Vec<_> = report.as_object().unwrap().keys().cloned().collect();
@@ -504,24 +604,34 @@ mod tests {
     }
 
     #[test]
-    fn broker_selection_accepts_only_claude_with_a_digest_fence() {
-        let valid = HostBrokerSelection {
-            provider_id: BROKERED_PROVIDER.into(),
+    fn broker_selection_accepts_host_brokerable_providers_with_a_digest_fence() {
+        for provider in ["claude-code", "vibe-cli"] {
+            let valid = HostBrokerSelection {
+                provider_id: provider.into(),
+                binding_sha256: "0123456789abcdef".repeat(4),
+            };
+            assert!(valid.valid(), "{provider}");
+        }
+        let base = HostBrokerSelection {
+            provider_id: CLAUDE_PROVIDER.into(),
             binding_sha256: "0123456789abcdef".repeat(4),
         };
-        assert!(valid.valid());
         for invalid in [
             HostBrokerSelection {
                 provider_id: "codex-cli".into(),
-                ..valid.clone()
+                ..base.clone()
+            },
+            HostBrokerSelection {
+                provider_id: "antigravity-cli".into(),
+                ..base.clone()
             },
             HostBrokerSelection {
                 binding_sha256: "A".repeat(64),
-                ..valid.clone()
+                ..base.clone()
             },
             HostBrokerSelection {
                 binding_sha256: "a".repeat(63),
-                ..valid.clone()
+                ..base.clone()
             },
         ] {
             assert!(!invalid.valid());
@@ -531,7 +641,7 @@ mod tests {
     #[test]
     fn non_lima_routes_refuse_broker_attachment_before_account_access() {
         let selection = HostBrokerSelection {
-            provider_id: BROKERED_PROVIDER.into(),
+            provider_id: CLAUDE_PROVIDER.into(),
             binding_sha256: "a".repeat(64),
         };
         for identity in [
@@ -555,7 +665,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let metadata = crate::paths::stored_accounts_path(data.path());
         let view = readiness(
-            BROKERED_PROVIDER,
+            CLAUDE_PROVIDER,
             None,
             &state,
             || Ok(StoredAccountRegistry::new(&metadata)),
@@ -565,7 +675,7 @@ mod tests {
         assert_eq!(view.state, VmExecutionState::HostSignInRequired);
         assert!(view.route_reason.is_some());
         let refused = readiness(
-            BROKERED_PROVIDER,
+            CLAUDE_PROVIDER,
             None,
             &state,
             || {

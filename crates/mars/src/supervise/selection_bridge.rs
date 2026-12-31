@@ -1203,7 +1203,14 @@ fn live_catalog_selection_input(
         if !allowed_runtimes.insert(runtime_id.to_string()) {
             bail!("{selector} selector received duplicate runtime catalog '{runtime_id}'");
         }
-        let runtime_catalog = runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?;
+        let runtime_catalog = match catalog {
+            RuntimeModelCatalog::Codex(codex)
+                if role == AgentRole::Researcher && priors.models.is_empty() =>
+            {
+                codex_unpriored_runtime_catalog(runtime_id, codex)?
+            }
+            _ => runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?,
+        };
         let catalog_revision = runtime_catalog.revision.clone();
         runtime_catalogs.push(runtime_catalog);
         pools.push(RuntimePoolState {
@@ -1474,15 +1481,25 @@ pub(super) fn select_executable_researcher_codex(
             candidate.runtime
         );
     }
+    if provenance.normalized_task.authority_role == AuthorityRole::UnknownJudgment {
+        bail!("Codex Researcher selector returned unknown judgment authority");
+    }
+    if model_is_policy_prohibited(model) {
+        bail!("selected model '{model}' is prohibited by the active model capability policy");
+    }
     super::model_policy::reject_static_tier_override_of_measured(role, model)
         .with_context(|| format!("selected model '{model}' cannot receive Researcher authority"))?;
-    let capability = trusted_model_capability(model).with_context(|| {
-        format!("selected Researcher model '{model}' lost its trusted capability evidence")
-    })?;
-    validate_phase_model_binding(role, OrchestrationPhase::Planning, None, capability)
-        .with_context(|| {
-            format!("selected model '{model}' is below the Researcher planning floor")
+    let cold_start_empty_baseline =
+        input.priors.models.is_empty() && effective_model_capability_policy_is_empty();
+    if !cold_start_empty_baseline {
+        let capability = trusted_model_capability(model).with_context(|| {
+            format!("selected Researcher model '{model}' lost its trusted capability evidence")
         })?;
+        validate_phase_model_binding(role, OrchestrationPhase::Planning, None, capability)
+            .with_context(|| {
+                format!("selected model '{model}' is below the Researcher planning floor")
+            })?;
+    }
     crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &provenance)?;
     Ok(ExecutableResearcherSelection {
         model: model.to_string(),
@@ -7771,14 +7788,19 @@ fn catalogs_from_account_observation(
 /// The separate envelope digest also binds the authenticated host authority.
 #[cfg(target_os = "linux")]
 pub(super) fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
-    let Some(catalog) = super::scheduler::vm_cam_catalog_for_selection()? else {
-        return Ok(String::new());
-    };
-    if !super::scheduler::vm_cam_catalog_is_exclusive()
-        && observation.binding.provider_id != catalog.binding.provider_id
-    {
+    let catalogs = super::scheduler::vm_cam_catalogs_for_selection()?;
+    if catalogs.is_empty() {
         return Ok(String::new());
     }
+    let Some(catalog) = catalogs
+        .into_iter()
+        .find(|catalog| catalog.binding.provider_id == observation.binding.provider_id)
+    else {
+        if super::scheduler::vm_cam_catalog_is_exclusive() {
+            bail!("selection observation differs from the frozen VM CAM catalog");
+        }
+        return Ok(String::new());
+    };
     let (_, expected) = super::scheduler::vm_cam_observation_from_catalog(&catalog)?;
     if observation != &expected {
         bail!("selection observation differs from the frozen VM CAM catalog");
@@ -10201,6 +10223,93 @@ fn catalog_model_from_prior(
             capabilities
         },
     }))
+}
+
+fn effective_model_capability_policy_is_empty() -> bool {
+    #[cfg(test)]
+    if TEST_USE_PRODUCTION_EMPTY_BASELINE_PRIORS.with(Cell::get)
+        && super::prior_input::current_capability_policy().is_none()
+    {
+        return true;
+    }
+    current_model_capability_policy().models.is_empty()
+}
+
+fn codex_unpriored_runtime_catalog(
+    runtime_name: &str,
+    codex: &CodexRuntimeModelCatalog,
+) -> Result<RuntimeCatalog> {
+    let mut models = Vec::new();
+    for (slug, metadata) in codex.advertised_entries() {
+        if model_is_policy_prohibited(slug) {
+            continue;
+        }
+        let Some(raw_efforts) = metadata.and_then(|entry| entry.supported.as_ref()) else {
+            continue;
+        };
+        let mut supported_efforts = Vec::new();
+        let mut unknown_effort = false;
+        for raw in raw_efforts {
+            if raw == "persistent" {
+                continue;
+            }
+            let Some(effort) = selector_effort_from_str(raw) else {
+                unknown_effort = true;
+                break;
+            };
+            supported_efforts.push(effort);
+        }
+        if unknown_effort {
+            continue;
+        }
+        supported_efforts.sort();
+        supported_efforts.dedup();
+        if supported_efforts.is_empty() {
+            continue;
+        }
+        let mut capabilities = CandidateCapabilities {
+            task_classes: BTreeSet::new(),
+            authority_roles: BTreeSet::new(),
+            boundedness: [
+                Boundedness::TightlyBounded,
+                Boundedness::Bounded,
+                Boundedness::CrossCutting,
+            ]
+            .into_iter()
+            .collect(),
+            maximum_risk: RiskLevel::Critical,
+            maximum_context: ContextSize::Long,
+            maximum_horizon: TaskHorizon::Long,
+            long_context: true,
+        };
+        selection::effective_task_shape_ceiling(runtime_name, slug, None)?
+            .constrain(&mut capabilities);
+        models.push(CatalogModel {
+            model: slug.to_string(),
+            available: true,
+            access: None,
+            supported_efforts,
+            capabilities,
+        });
+    }
+    models.sort_by(|left, right| left.model.cmp(&right.model));
+    let revision_material =
+        serde_json::to_vec(&models).context("failed to normalize runtime catalog membership")?;
+    let revision_digest = crate::artifacts::state_auth::sha256_hex(&revision_material);
+    let cli_version =
+        crate::codex_catalog::current_trusted_version().or_else(|| codex.client_version.clone());
+    let revision = match cli_version {
+        Some(version) => {
+            format!("live-advertised-unpriored-sha256:{revision_digest};client_version={version}")
+        }
+        None => format!("live-advertised-unpriored-sha256:{revision_digest}"),
+    };
+    Ok(RuntimeCatalog {
+        runtime: runtime_name.to_string(),
+        revision,
+        advertised_at: "live-membership-observation-undated".to_string(),
+        models,
+    })
 }
 
 pub(super) fn runtime_catalog_from_priors(
@@ -13222,6 +13331,147 @@ pub(super) mod tests {
         assert_eq!(effort(&default_routing_policy()?)?, "low");
         assert_eq!(effort(&policy)?, "high");
         Ok(())
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_admits_live_advertised_efforts_on_empty_baseline(
+    ) -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations, validate_selected_launch,
+        };
+
+        with_production_empty_baseline_priors_for_test(|| -> Result<()> {
+            let policy = default_routing_policy()?;
+            assert!(selector_priors_with_terminal_worker_economics()?
+                .models
+                .is_empty());
+            assert!(effective_model_capability_policy_is_empty());
+
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let catalog = crate::external_agent::parse_codex_runtime_model_catalog(
+                &serde_json::to_vec(&json!({
+                    "client_version": "0.179.0",
+                    "models": [{
+                        "slug": "cold-start-live-codex",
+                        "supported_reasoning_levels": [
+                            {"effort": "medium"},
+                            {"effort": "high"},
+                            {"effort": "persistent"}
+                        ],
+                        "default_reasoning_level": "medium"
+                    }],
+                }))?,
+            )?;
+            let selected = select_executable_researcher_codex(&catalog, &policy)?;
+            assert_eq!(selected.model, "cold-start-live-codex");
+            assert!(
+                matches!(selected.effort.as_str(), "medium" | "high"),
+                "selected effort must come from advertised supported efforts, got '{}'",
+                selected.effort
+            );
+            validate_selected_launch("researcher", "codex", &selected.model, &selected.effort)?;
+            assert_eq!(captured_selected_authorizations().len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_fails_closed_for_bare_slugs_on_empty_baseline(
+    ) -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations,
+        };
+
+        with_production_empty_baseline_priors_for_test(|| -> Result<()> {
+            let policy = default_routing_policy()?;
+            assert!(selector_priors_with_terminal_worker_economics()?
+                .models
+                .is_empty());
+            assert!(effective_model_capability_policy_is_empty());
+
+            let _policy = bind_routing_policy(Some(policy.clone()))?;
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(["cold-start-bare-slug"])?;
+            catalog.client_version = Some("0.179.0".to_string());
+            let error = select_executable_researcher_codex(&catalog, &policy)
+                .expect_err("bare from_slugs catalog without effort metadata must fail closed");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("embedded model priors are empty")
+                    && message.contains("--prior-data"),
+                "expected --prior-data guidance, got: {message}"
+            );
+            assert!(captured_selected_authorizations().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn select_executable_researcher_codex_rejects_prohibited_models_and_unlisted_efforts_on_empty_priors(
+    ) -> Result<()> {
+        use crate::selection::routing_policy::{
+            bind_routing_policy, captured_selected_authorizations,
+        };
+
+        with_production_empty_baseline_priors_for_test(|| -> Result<()> {
+            // 1. Prohibited model fails closed even with empty priors and explicit efforts.
+            {
+                let policy = default_routing_policy()?;
+                assert!(selector_priors_with_terminal_worker_economics()?
+                    .models
+                    .is_empty());
+                assert!(model_is_policy_prohibited("gpt-5.6-terra"));
+                let _policy = bind_routing_policy(Some(policy.clone()))?;
+                let catalog = crate::external_agent::parse_codex_runtime_model_catalog(
+                    &serde_json::to_vec(&json!({
+                        "client_version": "0.179.0",
+                        "models": [{
+                            "slug": "gpt-5.6-terra",
+                            "supported_reasoning_levels": ["low", "high"],
+                        }],
+                    }))?,
+                )?;
+                let error = select_executable_researcher_codex(&catalog, &policy)
+                    .expect_err("prohibited model must fail closed even with empty priors");
+                assert!(
+                    error.to_string().contains("failed closed"),
+                    "unexpected error: {error:#}"
+                );
+                assert!(captured_selected_authorizations().is_empty());
+            }
+
+            // 2. Unlisted efforts fail closed when policy minimum_effort exceeds listed efforts.
+            {
+                let repo = tempfile::tempdir()?;
+                let mut document: Value =
+                    serde_json::from_str(include_str!("../selection/data/routing-policy.json"))?;
+                let mut researcher = document["default_role"].clone();
+                researcher["minimum_effort"] = json!("high");
+                document["role_preferences"]["researcher"] = researcher;
+                std::fs::write(
+                    repo.path().join("mars-routing-policy.json"),
+                    serde_json::to_vec(&document)?,
+                )?;
+                let policy = crate::selection::routing_policy::load_routing_policy(repo.path())?;
+                let _policy = bind_routing_policy(Some(policy.clone()))?;
+                let catalog = crate::external_agent::parse_codex_runtime_model_catalog(
+                    &serde_json::to_vec(&json!({
+                        "client_version": "0.179.0",
+                        "models": [{
+                            "slug": "cold-start-low-only-codex",
+                            "supported_reasoning_levels": ["low"],
+                        }],
+                    }))?,
+                )?;
+                let error = select_executable_researcher_codex(&catalog, &policy)
+                    .expect_err("unlisted high effort must fail closed even with empty priors");
+                assert!(
+                    error.to_string().contains("failed closed"),
+                    "unexpected error: {error:#}"
+                );
+                assert!(captured_selected_authorizations().is_empty());
+            }
+            Ok(())
+        })
     }
 
     #[test]

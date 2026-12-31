@@ -1437,6 +1437,15 @@ pub(super) fn stage(
     staging_root: &mut SecureOutputRoot,
     staged_output: &Path,
 ) -> Result<VibeStaging> {
+    #[cfg(target_os = "linux")]
+    let host_relayed = if let Some(relay) = crate::macos_vm_cam::active_relay_for("vibe-cli") {
+        relay.verify_ready()?;
+        true
+    } else {
+        false
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let host_relayed = false;
     let model = crate::runtime_adapter::vibe::validate_model(spec.model.as_deref())?;
     let document = crate::runtime_adapter::vibe::config_document(model)?;
     let export_name = export_dir_name(staged_output)?;
@@ -1491,19 +1500,21 @@ pub(super) fn stage(
     #[cfg(unix)]
     let mut staging = staging;
     #[cfg(unix)]
-    if let Some(session) = match load_oidc_session() {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = staging.cleanup();
-            return Err(error);
+    if !host_relayed {
+        if let Some(session) = match load_oidc_session() {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = staging.cleanup();
+                return Err(error);
+            }
+        } {
+            if let Err(error) = write_staged_oidc_session(&staging.home, &session) {
+                let _ = staging.cleanup();
+                return Err(error);
+            }
+            staging.oidc_staged = true;
+            staging.oidc_redaction_tokens = session.redaction_tokens;
         }
-    } {
-        if let Err(error) = write_staged_oidc_session(&staging.home, &session) {
-            let _ = staging.cleanup();
-            return Err(error);
-        }
-        staging.oidc_staged = true;
-        staging.oidc_redaction_tokens = session.redaction_tokens;
     }
     Ok(staging)
 }
@@ -1793,6 +1804,9 @@ pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
 /// Selection and staging both refresh stale OIDC credentials in the parent.
 #[cfg(target_os = "linux")]
 pub(crate) fn has_usable_credential() -> bool {
+    if let Some(relay) = crate::macos_vm_cam::active_relay_for("vibe-cli") {
+        return relay.verify_ready().is_ok();
+    }
     if load_credential().ok().flatten().is_some() {
         return true;
     }
@@ -1800,13 +1814,24 @@ pub(crate) fn has_usable_credential() -> bool {
 }
 
 /// Applies the private Vibe environment to the sanitized child environment map.
-/// When `MARS_VIBE_CREDENTIAL_FILE` is configured, the API key travels only as
-/// `MISTRAL_API_KEY`. Otherwise, a staged owner-only OAuth/OIDC session in
-/// `VIBE_HOME` authenticates the child. When neither is present, launch fails closed.
+/// On Linux with an active Lima host relay for `vibe-cli`, verifies relay
+/// readiness fail-closed and authenticates via the ephemeral host relay token
+/// (`MISTRAL_API_KEY`) with an empty isolated `VIBE_HOME` (zero guest credentials).
+/// Otherwise, when `MARS_VIBE_CREDENTIAL_FILE` is configured, the API key travels
+/// only as `MISTRAL_API_KEY`; or a staged owner-only OAuth/OIDC session in
+/// `VIBE_HOME` authenticates the child. When none is present, launch fails closed.
 pub(super) fn apply_environment(
     staging: &VibeStaging,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if crate::macos_vm_cam::active_relay_for("vibe-cli").is_some() {
+        apply_base_environment(staging, environment)?;
+        if !crate::runtime_adapter::vibe::apply_host_relay_environment(environment)? {
+            bail!("Lima host Vibe relay disappeared before environment staging");
+        }
+        return Ok(());
+    }
     // A staged OIDC session (always the managed home when one is assigned)
     // is authoritative: the operator credential file is never consulted.
     let credential = if staging.oidc_staged {
@@ -1815,6 +1840,19 @@ pub(super) fn apply_environment(
         load_credential()?
     };
     apply_environment_with_optional_credential(staging, environment, credential.as_deref())
+}
+
+/// Pure host-relay token variant for testing host-relayed Vibe environment staging
+/// without ambient credentials or live Lima host sockets.
+#[cfg(test)]
+pub(super) fn apply_environment_with_host_relay_token(
+    staging: &VibeStaging,
+    environment: &mut BTreeMap<String, String>,
+    token: &str,
+) -> Result<()> {
+    apply_base_environment(staging, environment)?;
+    crate::runtime_adapter::vibe::apply_host_relay_token_environment(environment, token);
+    Ok(())
 }
 
 /// Pure credential-selection variant of [`apply_environment`] so tests never
@@ -1983,6 +2021,58 @@ mod managed_account_home_tests {
         std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600))?;
         let _assigned = assign_managed_account_home(home.path())?;
         assert!(load_oidc_session().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_relayed_vibe_staging_uses_ephemeral_token_and_empty_vibe_home() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let staging_dir = temp.path().join("staging");
+        fs::create_dir(&staging_dir)?;
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
+        let mut root = SecureOutputRoot::open_private(&staging_dir)?;
+        let staged_output = staging_dir.join("last-message.raw");
+        let mut spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/vibe",
+            temp.path(),
+            temp.path().join("prompt.md"),
+            temp.path().join("events.jsonl"),
+            &staged_output,
+            Duration::from_secs(10),
+        );
+        spec.model = Some("devstral-2".to_string());
+
+        let staging = stage(&spec, &mut root, &staged_output)?;
+        assert!(!staging.oidc_staged);
+        assert!(!staging.home.path().join(OIDC_TOKENS_FILE).exists());
+        assert!(!staging.home.path().join(AUTH_MECHANISM_FILE).exists());
+        assert!(staging.home.path().join("config.toml").is_file());
+
+        let mut env = BTreeMap::from([(
+            "VIBE_TOKEN_STORE".to_string(),
+            "/tmp/ambient-token-store".to_string(),
+        )]);
+        apply_environment_with_host_relay_token(&staging, &mut env, "ephemeral-host-relay-token")?;
+        assert_eq!(
+            env.get(CREDENTIAL_ENV).map(String::as_str),
+            Some("ephemeral-host-relay-token")
+        );
+        assert_eq!(
+            env.get("VIBE_TEST_DISABLE_KEYRING").map(String::as_str),
+            Some("1")
+        );
+        assert!(!env.contains_key("VIBE_TOKEN_STORE"));
+        assert_eq!(
+            env.get("VIBE_HOME").map(String::as_str),
+            staging.home.path().to_str()
+        );
+        assert_eq!(
+            env.get("VIBE_ACTIVE_MODEL").map(String::as_str),
+            Some("devstral-2")
+        );
+        staging.cleanup()?;
         Ok(())
     }
 }

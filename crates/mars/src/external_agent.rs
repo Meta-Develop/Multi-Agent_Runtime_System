@@ -339,6 +339,14 @@ impl CodexRuntimeModelCatalog {
         self.effort_metadata.get(slug)
     }
 
+    pub(crate) fn advertised_entries(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&CodexModelEffortMetadata>)> {
+        self.slugs
+            .iter()
+            .map(|slug| (slug.as_str(), self.effort_metadata.get(slug)))
+    }
+
     #[cfg(test)]
     pub(crate) fn supports_effort(&self, slug: &str, effort: &str) -> bool {
         self.effort_metadata(slug)
@@ -10211,6 +10219,56 @@ fn assign_managed_launch_home_from(
     spec: &ExternalAgentCommand,
     data_dir: Option<&Path>,
 ) -> Result<ManagedHomeAssignment> {
+    #[cfg(target_os = "linux")]
+    let vibe_relay = if spec.invocation == ExternalAgentInvocation::Vibe {
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::VIBE_CLI_PROVIDER_ID)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    {
+        assign_managed_launch_home_from_with_relay(spec, data_dir, vibe_relay.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assign_managed_launch_home_from_inner(spec, data_dir)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assign_managed_launch_home_from_with_relay(
+    spec: &ExternalAgentCommand,
+    data_dir: Option<&Path>,
+    vibe_relay: Option<&crate::macos_vm_cam::GuestRelay>,
+) -> Result<ManagedHomeAssignment> {
+    if spec.invocation == ExternalAgentInvocation::Vibe {
+        if let Some(relay) = vibe_relay {
+            let Some(frozen) = spec.managed_home_run_account_binding.as_ref() else {
+                return Ok(None);
+            };
+            let catalog = &relay.catalog;
+            let binding = &catalog.binding;
+            if frozen.authority_socket.is_some()
+                || frozen.authority_id.as_deref() != Some(catalog.authority_id.as_str())
+                || frozen.provider_id != binding.provider_id
+                || frozen.account_id != binding.account_id
+                || frozen.account_incarnation != binding.account_incarnation
+                || frozen.selection_revision != binding.selection_revision
+            {
+                bail!("Lima Vibe launch authority disagrees with the host catalog binding");
+            }
+            relay.verify_ready()?;
+            return Ok(None);
+        }
+    }
+    assign_managed_launch_home_from_inner(spec, data_dir)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assign_managed_launch_home_from_inner(
+    spec: &ExternalAgentCommand,
+    data_dir: Option<&Path>,
+) -> Result<ManagedHomeAssignment> {
     let provider = match spec.invocation {
         ExternalAgentInvocation::Vibe => crate::account_authority::VIBE_CLI_PROVIDER_ID,
         ExternalAgentInvocation::Antigravity => {
@@ -12435,7 +12493,7 @@ fn run_external_agent_runtime_inner(
             .auxiliary_model()
             .map(str::to_owned)
             .or_else(|| {
-                crate::macos_vm_cam::active_catalog()
+                crate::macos_vm_cam::active_catalog_for("claude-code")
                     .and_then(|catalog| catalog.auxiliary_model_id().map(str::to_owned))
             });
         let launch_digest = sha256_hex(
@@ -18475,6 +18533,123 @@ mod preflight_quiescence_regression {
             .is_err());
 
         drop(server);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assign_managed_launch_home_allows_matching_host_relayed_vibe_and_fails_closed_on_mismatch(
+    ) -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogProvenance,
+            ModelCatalogSourceKind, ModelsObservation, ObservedModel, SelectedAccountBinding,
+        };
+        use coding_agent_manager_lib::storage::Secret;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let binding = SelectedAccountBinding {
+            provider_id: crate::account_authority::VIBE_CLI_PROVIDER_ID.to_string(),
+            account_id: "host-vibe-account".to_string(),
+            account_incarnation: "inc-vibe-1".to_string(),
+            selection_revision: 7,
+        };
+        let catalog = crate::macos_vm_cam::VmCamCatalog::from_observation(
+            "host-authority-vibe",
+            &binding,
+            &AccountObserveResult {
+                binding: binding.clone(),
+                observed_at: "2026-12-24T00:00:00Z".to_string(),
+                auth: None,
+                models: Some(CategoryObservation::observed(ModelsObservation {
+                    models: vec![ObservedModel {
+                        model_id: "devstral-latest".to_string(),
+                        supported_efforts: Some(vec!["medium".to_string(), "high".to_string()]),
+                        default_effort: Some("high".to_string()),
+                        access: ModelAccessOutcome::UnknownAccess,
+                    }],
+                    provenance: Some(ModelCatalogProvenance {
+                        source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                        fetched_at: Some("2026-12-24T00:00:00Z".to_string()),
+                        client_version: Some("fixture".to_string()),
+                        stale: false,
+                        principal_binding: None,
+                        access_basis: None,
+                    }),
+                })),
+                quota: None,
+            },
+        )?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+            }
+        });
+
+        let relay = crate::macos_vm_cam::GuestRelay {
+            catalog: catalog.clone(),
+            address,
+            token: Secret::new(b"vibe-relay-token".to_vec()),
+            deadline_unix_millis: u64::MAX,
+        };
+
+        let scratch = tempfile::tempdir()?;
+        let mut spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/vibe",
+            scratch.path(),
+            scratch.path().join("prompt.md"),
+            scratch.path().join("events.jsonl"),
+            scratch.path().join("last-message.raw"),
+            Duration::from_secs(10),
+        );
+        spec.invocation = ExternalAgentInvocation::Vibe;
+        spec.model = Some("devstral-latest".to_string());
+        let frozen =
+            crate::account_authority::FrozenManagedHomeSelectedBinding::from_selected_binding(
+                Some(catalog.authority_id.clone()),
+                &binding,
+                None,
+            );
+        spec.managed_home_run_account_binding = Some(frozen.clone());
+
+        // Matching binding + ready relay succeeds without a guest-local data_dir.
+        assert!(assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay))?.is_none());
+        let _ = server.join();
+
+        // Mismatched account_id fails closed.
+        let mut wrong_account = frozen.clone();
+        wrong_account.account_id = "other-vibe-account".to_string();
+        spec.managed_home_run_account_binding = Some(wrong_account);
+        assert!(assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay)).is_err());
+
+        // Mismatched authority_id fails closed.
+        let mut wrong_authority = frozen.clone();
+        wrong_authority.authority_id = Some("wrong-authority".to_string());
+        spec.managed_home_run_account_binding = Some(wrong_authority);
+        assert!(assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay)).is_err());
+
+        // Non-empty authority_socket fails closed.
+        let mut with_socket = frozen.clone();
+        with_socket.authority_socket = Some(PathBuf::from("/tmp/cam.sock"));
+        spec.managed_home_run_account_binding = Some(with_socket);
+        assert!(assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay)).is_err());
+
+        // Expired relay fails closed even when binding matches.
+        spec.managed_home_run_account_binding = Some(frozen);
+        let expired_relay = crate::macos_vm_cam::GuestRelay {
+            catalog,
+            address,
+            token: Secret::new(b"vibe-relay-token".to_vec()),
+            deadline_unix_millis: 1,
+        };
+        assert!(
+            assign_managed_launch_home_from_with_relay(&spec, None, Some(&expired_relay)).is_err()
+        );
         Ok(())
     }
 }

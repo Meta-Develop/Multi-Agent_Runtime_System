@@ -64,6 +64,7 @@ const TOKEN_STORE_ENV: &str = "VIBE_TOKEN_STORE";
 const TOKEN_STORE_FILE: &str = "file";
 const CLI_OIDC_ENABLED_ENV: &str = "VIBE_CLI_OIDC_ENABLED";
 const MAX_SHEBANG_BYTES: usize = 1024;
+const REFRESH_OIDC_SCRIPT: &str = "import asyncio; from vibe.setup.auth._oidc_service import OidcService; asyncio.run(OidcService.from_env().access_tokens())";
 const HEADLESS_OIDC_SCRIPT: &str = r#"import asyncio, os, pathlib, signal, sys, webbrowser
 webbrowser.open = lambda *a, **kw: True
 from vibe.setup.auth._oidc_service import OidcService
@@ -553,15 +554,65 @@ impl VibeCliAdapter {
         Ok(self.probe_budget(&home, timeout))
     }
 
+    fn refresh_oidc_tokens(&self, vibe_home: &Path, timeout: Duration) -> bool {
+        if self.home.is_some() || self.billing_probe.is_some() || timeout.is_zero() {
+            return false;
+        }
+        let Some(python) = resolve_vibe_python_interpreter(&self.program()) else {
+            return false;
+        };
+        let Ok(mut child) = Command::new(python)
+            .args(["-c", REFRESH_OIDC_SCRIPT])
+            .current_dir(vibe_home)
+            .env(HOME_ENV, vibe_home)
+            .env(TOKEN_STORE_ENV, TOKEN_STORE_FILE)
+            .env(CLI_OIDC_ENABLED_ENV, "1")
+            .env_remove(API_KEY_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout.min(PROBE_TIMEOUT);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    };
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+
     fn probe_budget(&self, vibe_home: &Path, timeout: Duration) -> Option<VibeBudget> {
-        let token_bytes =
-            read_bounded_regular_file(&vibe_home.join(TOKENS_FILE), MAX_PROBE_BYTES).ok()??;
-        let token_root: Value = serde_json::from_slice(&token_bytes).ok()?;
-        drop(token_bytes);
-        let bearer = extract_bearer(&token_root)?;
-        drop(token_root);
-        if let Some(expires_at) = bearer.expires_at_secs {
-            if expires_at <= OffsetDateTime::now_utc().unix_timestamp() as f64 {
+        let deadline = Instant::now() + timeout;
+        let can_refresh = self.home.is_none() && self.billing_probe.is_none();
+        let mut bearer = read_bearer(vibe_home)?;
+        let mut refreshed = false;
+
+        if bearer_is_expired(&bearer) {
+            if !can_refresh || !bearer.has_refresh_token {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() || !self.refresh_oidc_tokens(vibe_home, remaining) {
+                return None;
+            }
+            refreshed = true;
+            bearer = read_bearer(vibe_home)?;
+            if bearer_is_expired(&bearer) {
                 return None;
             }
         }
@@ -577,9 +628,46 @@ impl VibeCliAdapter {
                 None => DEFAULT_API_BASE.to_string(),
             };
         let (budget, subscription) = match &self.billing_probe {
-            Some(probe) => probe(&api_base, bearer.token.as_str(), timeout)?,
+            Some(probe) => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                probe(&api_base, bearer.token.as_str(), remaining)?
+            }
             None if self.home.is_some() => return None,
-            None => http_billing_probe(&api_base, &bearer, timeout)?,
+            None => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                match http_billing_probe(&api_base, &bearer, remaining) {
+                    HttpProbeOutcome::Ok(bodies) => bodies,
+                    HttpProbeOutcome::Unauthorized if !refreshed && bearer.has_refresh_token => {
+                        let refresh_remaining = deadline.checked_duration_since(Instant::now())?;
+                        if refresh_remaining.is_zero()
+                            || !self.refresh_oidc_tokens(vibe_home, refresh_remaining)
+                        {
+                            return None;
+                        }
+                        let refreshed_bearer = read_bearer(vibe_home)?;
+                        if bearer_is_expired(&refreshed_bearer) {
+                            return None;
+                        }
+                        let retry_remaining = deadline.checked_duration_since(Instant::now())?;
+                        if retry_remaining.is_zero() {
+                            return None;
+                        }
+                        match http_billing_probe(&api_base, &refreshed_bearer, retry_remaining) {
+                            HttpProbeOutcome::Ok(bodies) => bodies,
+                            HttpProbeOutcome::Unauthorized | HttpProbeOutcome::Failed => {
+                                return None
+                            }
+                        }
+                    }
+                    HttpProbeOutcome::Unauthorized | HttpProbeOutcome::Failed => return None,
+                }
+            }
         };
         parse_vibe_billing_budget(&budget, subscription.as_deref())
     }
@@ -941,8 +1029,23 @@ const WORKSPACE_ID_HEADER: &str = "x-external-workspace-id";
 struct Bearer {
     token: Zeroizing<String>,
     expires_at_secs: Option<f64>,
+    has_refresh_token: bool,
     organization_id: Option<String>,
     workspace_id: Option<String>,
+}
+
+fn read_bearer(vibe_home: &Path) -> Option<Bearer> {
+    let token_bytes =
+        read_bounded_regular_file(&vibe_home.join(TOKENS_FILE), MAX_PROBE_BYTES).ok()??;
+    let token_root: Value = serde_json::from_slice(&token_bytes).ok()?;
+    drop(token_bytes);
+    extract_bearer(&token_root)
+}
+
+fn bearer_is_expired(bearer: &Bearer) -> bool {
+    bearer
+        .expires_at_secs
+        .is_some_and(|expires_at| expires_at <= OffsetDateTime::now_utc().unix_timestamp() as f64)
 }
 
 fn validate_tenant_header(value: Option<&Value>) -> Option<String> {
@@ -974,12 +1077,18 @@ fn bearer_from_token_object(object: &Map<String, Value>) -> Option<Bearer> {
                 value
             }
         });
+    let has_refresh_token = object
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
     let tenant = object.get("tenant").and_then(Value::as_object);
     let organization_id = tenant.and_then(|map| validate_tenant_header(map.get("organization_id")));
     let workspace_id = tenant.and_then(|map| validate_tenant_header(map.get("workspace_id")));
     Some(Bearer {
         token: Zeroizing::new(token.to_string()),
         expires_at_secs,
+        has_refresh_token,
         organization_id,
         workspace_id,
     })
@@ -1057,13 +1166,25 @@ pub fn validate_api_base(raw: &str) -> Option<String> {
         .map(|origin| (*origin).to_string())
 }
 
+enum BoundedGetOutcome {
+    Ok(Vec<u8>),
+    Unauthorized,
+    Failed,
+}
+
+enum HttpProbeOutcome {
+    Ok(BillingBodies),
+    Unauthorized,
+    Failed,
+}
+
 async fn get_bounded(
     client: &reqwest::Client,
     url: &str,
     authorization: &reqwest::header::HeaderValue,
     organization_id: Option<&reqwest::header::HeaderValue>,
     workspace_id: Option<&reqwest::header::HeaderValue>,
-) -> Option<Vec<u8>> {
+) -> BoundedGetOutcome {
     let mut request = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, authorization.clone())
@@ -1074,18 +1195,26 @@ async fn get_bounded(
     if let Some(ws_id) = workspace_id {
         request = request.header(WORKSPACE_ID_HEADER, ws_id.clone());
     }
-    let mut response = request.send().await.ok()?;
+    let Ok(mut response) = request.send().await else {
+        return BoundedGetOutcome::Failed;
+    };
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return BoundedGetOutcome::Unauthorized;
+    }
     if response.status() != reqwest::StatusCode::OK {
-        return None;
+        return BoundedGetOutcome::Failed;
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = match response.chunk().await {
+        Ok(chunk) => chunk,
+        Err(_) => return BoundedGetOutcome::Failed,
+    } {
         if body.len().saturating_add(chunk.len()) > MAX_PROBE_BYTES {
-            return None;
+            return BoundedGetOutcome::Failed;
         }
         body.extend_from_slice(&chunk);
     }
-    Some(body)
+    BoundedGetOutcome::Ok(body)
 }
 
 async fn fetch_billing(
@@ -1093,9 +1222,11 @@ async fn fetch_billing(
     token: Zeroizing<String>,
     organization_id: Option<String>,
     workspace_id: Option<String>,
-) -> Option<BillingBodies> {
+) -> HttpProbeOutcome {
     let header = Zeroizing::new(format!("Bearer {}", token.as_str()));
-    let mut authorization = reqwest::header::HeaderValue::from_str(&header).ok()?;
+    let Ok(mut authorization) = reqwest::header::HeaderValue::from_str(&header) else {
+        return HttpProbeOutcome::Failed;
+    };
     authorization.set_sensitive(true);
     let org_header = organization_id
         .as_deref()
@@ -1103,63 +1234,78 @@ async fn fetch_billing(
     let ws_header = workspace_id
         .as_deref()
         .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
-    let client = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
-        .ok()?;
-    let budget = get_bounded(
+    else {
+        return HttpProbeOutcome::Failed;
+    };
+    let budget = match get_bounded(
         &client,
         &format!("{api_base}/v1/billing/budget"),
         &authorization,
         org_header.as_ref(),
         ws_header.as_ref(),
     )
-    .await?;
-    let subscription = get_bounded(
+    .await
+    {
+        BoundedGetOutcome::Ok(body) => body,
+        BoundedGetOutcome::Unauthorized => return HttpProbeOutcome::Unauthorized,
+        BoundedGetOutcome::Failed => return HttpProbeOutcome::Failed,
+    };
+    let subscription = match get_bounded(
         &client,
         &format!("{api_base}/v1/billing/subscription"),
         &authorization,
         org_header.as_ref(),
         ws_header.as_ref(),
     )
-    .await;
-    Some((budget, subscription))
+    .await
+    {
+        BoundedGetOutcome::Ok(body) => Some(body),
+        BoundedGetOutcome::Unauthorized | BoundedGetOutcome::Failed => None,
+    };
+    HttpProbeOutcome::Ok((budget, subscription))
 }
 
 /// Production billing transport. Runs on a dedicated thread with a private
 /// current-thread runtime so it is safe to call from any context.
-fn http_billing_probe(api_base: &str, bearer: &Bearer, timeout: Duration) -> Option<BillingBodies> {
+fn http_billing_probe(api_base: &str, bearer: &Bearer, timeout: Duration) -> HttpProbeOutcome {
     let api_base = api_base.to_string();
     let token = Zeroizing::new(bearer.token.as_str().to_string());
     let organization_id = bearer.organization_id.clone();
     let workspace_id = bearer.workspace_id.clone();
     let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("vibe-usage-probe".into())
         .spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
+            let result = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .ok()
-                .and_then(|runtime| {
-                    runtime.block_on(async {
-                        tokio::time::timeout(
-                            timeout,
-                            fetch_billing(api_base, token, organization_id, workspace_id),
-                        )
-                        .await
-                        .ok()
-                        .flatten()
-                    })
-                });
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    match tokio::time::timeout(
+                        timeout,
+                        fetch_billing(api_base, token, organization_id, workspace_id),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => HttpProbeOutcome::Failed,
+                    }
+                }),
+                Err(_) => HttpProbeOutcome::Failed,
+            };
             let _ = sender.send(result);
         })
-        .ok()?;
+        .is_err()
+    {
+        return HttpProbeOutcome::Failed;
+    }
     receiver
         .recv_timeout(timeout + Duration::from_millis(500))
-        .ok()
-        .flatten()
+        .unwrap_or(HttpProbeOutcome::Failed)
 }
 
 /// One parsed monthly Vibe subscription budget.
@@ -1240,6 +1386,39 @@ fn plan_label(budget: &VibeBudget) -> Option<String> {
     })
 }
 
+fn normalize_reset_at(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if OffsetDateTime::parse(trimmed, &Rfc3339).is_ok() {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.len() == 10
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && trimmed
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+    {
+        let candidate = format!("{trimmed}T00:00:00Z");
+        return OffsetDateTime::parse(&candidate, &Rfc3339)
+            .ok()
+            .map(|_| candidate);
+    }
+    if trimmed.len() >= 19
+        && matches!(trimmed.as_bytes()[10], b'T' | b't')
+        && !trimmed.ends_with(['Z', 'z'])
+    {
+        let candidate = format!("{trimmed}Z");
+        if OffsetDateTime::parse(&candidate, &Rfc3339).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn budget_snapshot(account: &StoredAccountMetadata, budget: &VibeBudget) -> Option<QuotaSnapshot> {
     let captured_at = OffsetDateTime::now_utc().format(&Rfc3339).ok()?;
     let used = 1.0 - f32::from(budget.remaining_basis_points) / 10_000.0;
@@ -1250,10 +1429,7 @@ fn budget_snapshot(account: &StoredAccountMetadata, budget: &VibeBudget) -> Opti
         // this signal can express; it is surfaced through the plan label.
         utilization: used.clamp(0.0, 1.0),
         window_label: Some("monthly".to_string()),
-        resets_at: budget
-            .reset_time
-            .clone()
-            .filter(|reset| OffsetDateTime::parse(reset, &Rfc3339).is_ok()),
+        resets_at: budget.reset_time.as_deref().and_then(normalize_reset_at),
         captured_at,
         source: QuotaSource::Api,
         account_incarnation: Some(account.account_incarnation.clone()),
@@ -2192,6 +2368,151 @@ mod tests {
         assert_eq!(
             resolve_vibe_python_interpreter_in(&oversized_wrapper, Some(path_env.as_os_str())),
             None
+        );
+    }
+
+    #[test]
+    fn budget_snapshot_normalizes_reset_at_formats_and_rejects_invalid() {
+        let account = StoredAccountMetadata {
+            id: "work".to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            label: "Work".to_string(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: "inc-1".to_string(),
+        };
+
+        let cases = [
+            ("2027-02-01", Some("2027-02-01T00:00:00Z")),
+            ("2027-02-01T12:34:56", Some("2027-02-01T12:34:56Z")),
+            ("2027-02-01T12:34:56.789", Some("2027-02-01T12:34:56.789Z")),
+            ("2027-02-01T00:00:00Z", Some("2027-02-01T00:00:00Z")),
+            (
+                "2027-02-01T09:00:00+09:00",
+                Some("2027-02-01T09:00:00+09:00"),
+            ),
+            ("", None),
+            ("not-a-date", None),
+            ("2027-02-30", None),
+            ("2027-13-01", None),
+            ("2027-02-01T25:00:00", None),
+            ("2027-02-01 12:34:56", None),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(normalize_reset_at(raw).as_deref(), expected, "raw={raw:?}");
+            let budget = VibeBudget {
+                remaining_basis_points: 7_500,
+                reset_time: Some(raw.to_string()),
+                payg_enabled: false,
+                plan_name: None,
+            };
+            let snapshot = budget_snapshot(&account, &budget).expect("snapshot");
+            assert_eq!(
+                snapshot.resets_at.as_deref(),
+                expected,
+                "snapshot raw={raw:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hermetic_expired_token_with_refresh_stays_offline_while_valid_token_probes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let home = managed_account_dir(&data, PROVIDER_ID, "work");
+        for path in [
+            data.as_path(),
+            &data.join("accounts"),
+            &data.join("accounts").join(PROVIDER_ID),
+            home.as_path(),
+        ] {
+            fs::create_dir_all(path).expect("mkdir");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+
+        // Fake python interpreter that would leave a marker if ever spawned.
+        let marker = dir.path().join("refresh-spawned");
+        let fake_python = dir.path().join("python3");
+        fs::write(
+            &fake_python,
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+        )
+        .expect("write fake python");
+        fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let fake_vibe = dir.path().join("vibe");
+        fs::write(&fake_vibe, format!("#!{}\n", fake_python.display())).expect("write fake vibe");
+        fs::set_permissions(&fake_vibe, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls_clone = Arc::clone(&probe_calls);
+        let probe: BillingProbe = Arc::new(move |_api_base, _bearer, _timeout| {
+            probe_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Some((budget("25", "2027-02-01", None), None))
+        });
+
+        let account = StoredAccountMetadata {
+            id: "work".to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            label: "Work".to_string(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: "inc-1".to_string(),
+        };
+
+        let adapter = VibeCliAdapter::with_home(dir.path().join("user"))
+            .with_data_dir(&data)
+            .with_program(&fake_vibe)
+            .with_billing_probe(probe);
+
+        let tokens_path = home.join(TOKENS_FILE);
+        // Expired access token with a non-empty refresh_token must stay offline in hermetic mode.
+        fs::write(
+            &tokens_path,
+            br#"{"access_token":"FAKE-expired","refresh_token":"FAKE-refresh","expires_at":1000000.0}"#,
+        )
+        .expect("write expired tokens");
+        fs::set_permissions(&tokens_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        let expired_snapshots = adapter
+            .quota_for_account(&account)
+            .expect("expired quota call");
+        assert!(expired_snapshots.is_empty());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !marker.exists(),
+            "hermetic mode must never spawn refresh helper"
+        );
+
+        // Valid non-expired token probes normally and normalizes date-only reset_at.
+        fs::write(
+            &tokens_path,
+            br#"{"access_token":"FAKE-valid","refresh_token":"FAKE-refresh","expires_at":4102444800.0}"#,
+        )
+        .expect("write valid tokens");
+        fs::set_permissions(&tokens_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        let valid_snapshots = adapter
+            .quota_for_account(&account)
+            .expect("valid quota call");
+        assert_eq!(valid_snapshots.len(), 1);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !marker.exists(),
+            "hermetic mode must never spawn refresh helper"
+        );
+        assert!((valid_snapshots[0].utilization - 0.25).abs() < 1e-5);
+        assert_eq!(
+            valid_snapshots[0].resets_at.as_deref(),
+            Some("2027-02-01T00:00:00Z")
         );
     }
 }

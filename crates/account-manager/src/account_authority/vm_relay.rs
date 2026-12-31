@@ -6,33 +6,51 @@
 //! Refresh tokens, cookies, passwords and vendor homes never leave the host, and
 //! nothing here refreshes, copies or writes a login.
 
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use axum::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::claude_credential::{
     now_unix_millis, open_credential_file, read_oauth_grant, require_private_managed_home,
     safe_account_component, verify_credential_source, CredentialIdentity,
 };
 use super::vm_bridge::{
-    execution_support, prepare_session, VmCamCatalog, VmCamError, VmCamExecutionSupport,
-    VmCamSession,
+    execution_support, execution_support_for, guest_login_guidance, prepare_session, VmCamCatalog,
+    VmCamError, VmCamExecutionSupport, VmCamSession,
 };
 use super::{authority_id_for, AuthorityContext, SelectedAccountBinding, StoredAccountRegistry};
 use crate::account_selection::{
     AccountSelectionMode, ProviderSelectionPolicy, SelectionPolicyStore,
 };
-use crate::model::{AuthKind, StoredAccountMaterial};
-use crate::relay::RelayServer;
-use crate::storage::Secret;
+use crate::model::{AuthKind, StoredAccountMaterial, StoredAccountMetadata};
+use crate::relay::{RelayServer, RelayUpstreamAuth, WireFormat};
+use crate::storage::{default_store, Secret, SecretRef};
 
 /// A relay capability never outlives one hour, bounded further by OAuth expiry.
 pub const MAX_RELAY_LIFETIME_MILLIS: u64 = 3_600_000;
+pub const VM_RUN_PACKET_V2_SCHEMA_VERSION: u32 = 2;
 const GRANT_MARGIN_MILLIS: u64 = 30_000;
+const MAX_PRIVATE_CREDENTIAL_BYTES: usize = 1024 * 1024;
+const MAX_WHOAMI_CACHE_BYTES: usize = 64 * 1024;
+const MAX_TENANT_HEADER_BYTES: usize = 256;
+const OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
 const CLAUDE_CODE: &str = "claude-code";
+const VIBE_CLI: &str = "vibe-cli";
+const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com/";
+const DEFAULT_VIBE_API_ORIGIN: &str = "https://api.mistral.ai";
+const CLAUDE_ALLOWED_PATHS: &[&str] = &["/v1/messages", "/v1/messages?beta=true"];
+const VIBE_ALLOWED_PATHS: &[&str] = &["/v1/chat/completions"];
+const ORGANIZATION_ID_HEADER: &str = "x-external-organization-id";
+const WORKSPACE_ID_HEADER: &str = "x-external-workspace-id";
 
 fn default_exclusive() -> bool {
     true
@@ -67,19 +85,147 @@ impl std::fmt::Debug for VmRunPacket {
     }
 }
 
+impl VmRunPacket {
+    pub fn into_attachment(self) -> VmRelayAttachment {
+        VmRelayAttachment {
+            catalog: self.catalog,
+            relay_port: self.relay_port,
+            relay_token: self.relay_token,
+            relay_deadline_unix_millis: self.relay_deadline_unix_millis,
+        }
+    }
+}
+
+impl From<VmRunPacket> for VmRelayAttachment {
+    fn from(packet: VmRunPacket) -> Self {
+        packet.into_attachment()
+    }
+}
+
+/// One provider relay attachment inside [`VmRunPacketV2`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmRelayAttachment {
+    pub catalog: VmCamCatalog,
+    pub relay_port: u16,
+    pub relay_token: String,
+    pub relay_deadline_unix_millis: u64,
+}
+
+impl std::fmt::Debug for VmRelayAttachment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VmRelayAttachment")
+            .field("provider_id", &self.catalog.binding.provider_id)
+            .field("catalog_sha256", &self.catalog.sha256)
+            .field("relay_port", &self.relay_port)
+            .field("relay_token", &"<redacted>")
+            .field(
+                "relay_deadline_unix_millis",
+                &self.relay_deadline_unix_millis,
+            )
+            .finish()
+    }
+}
+
+/// Multi-provider private packet for one fresh guest run.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmRunPacketV2 {
+    pub schema_version: u32,
+    pub relays: Vec<VmRelayAttachment>,
+    #[serde(default = "default_exclusive")]
+    pub exclusive: bool,
+}
+
+impl std::fmt::Debug for VmRunPacketV2 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VmRunPacketV2")
+            .field("schema_version", &self.schema_version)
+            .field("relays", &self.relays)
+            .field("exclusive", &self.exclusive)
+            .finish()
+    }
+}
+
+/// Decode and validate either a v2 multi-relay packet or a legacy single-relay
+/// [`VmRunPacket`], normalizing both to [`VmRunPacketV2`].
+pub fn decode_vm_run_packet(bytes: &[u8]) -> Result<VmRunPacketV2, VmRelayError> {
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| VmRelayError::InvalidRunPacket)?;
+    let object = raw.as_object().ok_or(VmRelayError::InvalidRunPacket)?;
+    let packet = if object.contains_key("schema_version") || object.contains_key("relays") {
+        let v2: VmRunPacketV2 =
+            serde_json::from_slice(bytes).map_err(|_| VmRelayError::InvalidRunPacket)?;
+        if v2.schema_version != VM_RUN_PACKET_V2_SCHEMA_VERSION {
+            return Err(VmRelayError::InvalidRunPacket);
+        }
+        v2
+    } else {
+        let legacy: VmRunPacket =
+            serde_json::from_slice(bytes).map_err(|_| VmRelayError::InvalidRunPacket)?;
+        VmRunPacketV2 {
+            schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+            exclusive: legacy.exclusive,
+            relays: vec![legacy.into_attachment()],
+        }
+    };
+    validate_vm_run_packet_v2(&packet)?;
+    Ok(packet)
+}
+
+fn validate_vm_run_packet_v2(packet: &VmRunPacketV2) -> Result<(), VmRelayError> {
+    if packet.schema_version != VM_RUN_PACKET_V2_SCHEMA_VERSION || packet.relays.is_empty() {
+        return Err(VmRelayError::InvalidRunPacket);
+    }
+    let mut providers = HashSet::with_capacity(packet.relays.len());
+    let mut ports = HashSet::with_capacity(packet.relays.len());
+    let mut tokens = HashSet::with_capacity(packet.relays.len());
+    for attachment in &packet.relays {
+        if attachment.relay_port == 0
+            || attachment.relay_deadline_unix_millis == 0
+            || attachment.relay_token.len() != 64
+            || !attachment
+                .relay_token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(VmRelayError::InvalidRunPacket);
+        }
+        attachment
+            .catalog
+            .validate(
+                &attachment.catalog.authority_id,
+                &attachment.catalog.binding,
+            )
+            .map_err(|_| VmRelayError::InvalidRunPacket)?;
+        if !providers.insert(attachment.catalog.binding.provider_id.as_str())
+            || !ports.insert(attachment.relay_port)
+            || !tokens.insert(attachment.relay_token.as_str())
+        {
+            return Err(VmRelayError::InvalidRunPacket);
+        }
+    }
+    Ok(())
+}
+
 /// Closed, secret-free relay failures for operator diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VmRelayError {
     #[error(transparent)]
     Cam(#[from] VmCamError),
-    #[error("host CAM account is not a complete managed Claude OAuth sign-in; sign in again in MARS Desktop")]
+    #[error("host CAM account is not a complete managed sign-in for host brokering; sign in again in MARS Desktop")]
     HostSignInRequired,
-    #[error("host Claude OAuth access is unavailable, not privately held, or expires too soon; refresh the sign-in in MARS Desktop")]
+    #[error("host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account")]
+    HostKeychainBackedOAuth,
+    #[error("host credential is unavailable, not privately held, or expires too soon; refresh the sign-in in MARS Desktop")]
     HostCredentialUnavailable,
     #[error("host CAM catalog admits no selectable model for the VM relay")]
     NoSelectableModel,
     #[error("host CAM relay could not start")]
     RelayUnavailable,
+    #[error("VM run packet is malformed or violates relay invariants")]
+    InvalidRunPacket,
 }
 
 /// Stable binding digest shared by `mars doctor` and MARS Desktop. It proves
@@ -243,12 +389,517 @@ pub fn open_host_session(
     Ok((Arc::new(session), binding))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrivateFileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    length: u64,
+    modified: Option<SystemTime>,
+    digest: String,
+}
+
+fn private_file_identity(metadata: &fs::Metadata, digest: String) -> PrivateFileIdentity {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    PrivateFileIdentity {
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+        length: metadata.len(),
+        modified: metadata.modified().ok(),
+        digest,
+    }
+}
+
+fn private_file_identity_without_digest(identity: &PrivateFileIdentity) -> PrivateFileIdentity {
+    PrivateFileIdentity {
+        #[cfg(unix)]
+        device: identity.device,
+        #[cfg(unix)]
+        inode: identity.inode,
+        length: identity.length,
+        modified: identity.modified,
+        digest: String::new(),
+    }
+}
+
+fn read_private_file_bytes(
+    file: &mut File,
+) -> Result<(Vec<u8>, PrivateFileIdentity), VmRelayError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PRIVATE_CREDENTIAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if bytes.len() > MAX_PRIVATE_CREDENTIAL_BYTES {
+        bytes.fill(0);
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let metadata = file.metadata().map_err(|_| {
+        bytes.fill(0);
+        VmRelayError::HostCredentialUnavailable
+    })?;
+    Ok((bytes, private_file_identity(&metadata, digest)))
+}
+
+fn verify_private_file(
+    mut held: &File,
+    path: &Path,
+    expected: &PrivateFileIdentity,
+) -> Result<(), VmRelayError> {
+    let observed =
+        open_credential_file(path).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let observed_meta = observed
+        .metadata()
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if private_file_identity(&observed_meta, String::new())
+        != private_file_identity_without_digest(expected)
+    {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    held.seek(SeekFrom::Start(0))
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let mut bytes = Vec::new();
+    held.take((MAX_PRIVATE_CREDENTIAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let unchanged = bytes.len() <= MAX_PRIVATE_CREDENTIAL_BYTES
+        && format!("{:x}", Sha256::digest(&bytes)) == expected.digest;
+    bytes.fill(0);
+    if !unchanged {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    Ok(())
+}
+
+enum CustodyFileGuard {
+    Claude {
+        path: PathBuf,
+        file: Mutex<File>,
+        identity: CredentialIdentity,
+    },
+    PrivateFile {
+        path: PathBuf,
+        file: Mutex<File>,
+        identity: PrivateFileIdentity,
+    },
+}
+
+impl CustodyFileGuard {
+    fn verify(&self) -> bool {
+        match self {
+            Self::Claude {
+                path,
+                file,
+                identity,
+            } => file
+                .lock()
+                .is_ok_and(|file| verify_credential_source(&file, path, identity).is_ok()),
+            Self::PrivateFile {
+                path,
+                file,
+                identity,
+            } => file
+                .lock()
+                .is_ok_and(|file| verify_private_file(&file, path, identity).is_ok()),
+        }
+    }
+}
+
 struct Custody {
-    credential_path: std::path::PathBuf,
-    file: File,
-    bearer: Secret,
-    identity: CredentialIdentity,
+    upstream_base_url: String,
+    dialect: WireFormat,
+    upstream_auth: RelayUpstreamAuth,
+    allowed_paths: &'static [&'static str],
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
     deadline_unix_millis: u64,
+    file_guard: Option<CustodyFileGuard>,
+}
+
+fn validate_secret_header_value(raw: &[u8]) -> bool {
+    !raw.is_empty()
+        && !raw.first().is_some_and(u8::is_ascii_whitespace)
+        && !raw.last().is_some_and(u8::is_ascii_whitespace)
+        && !raw.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+}
+
+fn read_private_api_key_file(
+    path: &Path,
+) -> Result<(Secret, File, PrivateFileIdentity), VmRelayError> {
+    let mut file =
+        open_credential_file(path).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let (raw_bytes, identity) = read_private_file_bytes(&mut file)?;
+    let bytes = Zeroizing::new(raw_bytes);
+    let text = std::str::from_utf8(&bytes).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let mut key = Zeroizing::new(text.trim().as_bytes().to_vec());
+    if !validate_secret_header_value(&key) {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    Ok((Secret::new(std::mem::take(&mut *key)), file, identity))
+}
+
+fn read_credential_store_api_key(
+    provider_id: &str,
+    account_id: &str,
+) -> Result<Secret, VmRelayError> {
+    let store = default_store().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let secret = store
+        .get(&SecretRef::for_account(provider_id, account_id))
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    if !validate_secret_header_value(secret.expose()) {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    Ok(secret)
+}
+
+fn try_private_api_key_in_home(
+    data: &Path,
+    home: &Path,
+    candidates: &[&str],
+) -> Result<Option<(Secret, PathBuf, File, PrivateFileIdentity)>, VmRelayError> {
+    match fs::symlink_metadata(home) {
+        Ok(_) => {
+            require_private_managed_home(data, home)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+    }
+    for name in candidates {
+        let candidate = home.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                let (secret, file, identity) = read_private_api_key_file(&candidate)?;
+                return Ok(Some((secret, candidate, file, identity)));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+        }
+    }
+    Ok(None)
+}
+
+fn claude_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    match (account.auth_kind, account.material) {
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            require_private_managed_home(data, &home)
+                .map_err(|_| VmRelayError::HostSignInRequired)?;
+            let primary = home.join(".credentials.json");
+            let fallback = home.join(".relay-oauth.json");
+            let credential_path = match fs::symlink_metadata(&primary) {
+                Ok(_) => primary,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    match fs::symlink_metadata(&fallback) {
+                        Ok(_) => fallback,
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let claude_json = home.join(".claude.json");
+                                let has_claude_json =
+                                    fs::symlink_metadata(&claude_json).is_ok_and(|meta| {
+                                        !meta.file_type().is_symlink() && meta.is_file()
+                                    });
+                                if has_claude_json
+                                    && crate::providers::claude_code::ClaudeCodeAdapter::default()
+                                        .has_oauth_material(&home)
+                                {
+                                    return Err(VmRelayError::HostKeychainBackedOAuth);
+                                }
+                            }
+                            return Err(VmRelayError::HostCredentialUnavailable);
+                        }
+                        Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+                    }
+                }
+                Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+            };
+            let mut file = open_credential_file(&credential_path)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let (bearer, identity, expires) =
+                read_oauth_grant(&mut file, now + GRANT_MARGIN_MILLIS)
+                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            session.verify_active()?;
+            Ok(Custody {
+                upstream_base_url: ANTHROPIC_API_BASE_URL.to_owned(),
+                dialect: WireFormat::AnthropicMessages,
+                upstream_auth: RelayUpstreamAuth::bearer(bearer),
+                allowed_paths: CLAUDE_ALLOWED_PATHS,
+                extra_headers: Vec::new(),
+                deadline_unix_millis: expires.min(now + MAX_RELAY_LIFETIME_MILLIS),
+                file_guard: Some(CustodyFileGuard::Claude {
+                    path: credential_path,
+                    file: Mutex::new(file),
+                    identity,
+                }),
+            })
+        }
+        (
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore,
+        ) => {
+            let (secret, file_guard) = if let Some((secret, path, file, identity)) =
+                try_private_api_key_in_home(data, &home, &["api_key", ".api-key"])?
+            {
+                (
+                    secret,
+                    Some(CustodyFileGuard::PrivateFile {
+                        path,
+                        file: Mutex::new(file),
+                        identity,
+                    }),
+                )
+            } else if account.material == StoredAccountMaterial::CredentialStore {
+                (
+                    read_credential_store_api_key(&binding.provider_id, &binding.account_id)?,
+                    None,
+                )
+            } else {
+                return Err(VmRelayError::HostCredentialUnavailable);
+            };
+            let upstream_auth = RelayUpstreamAuth::header("x-api-key", secret)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            session.verify_active()?;
+            Ok(Custody {
+                upstream_base_url: ANTHROPIC_API_BASE_URL.to_owned(),
+                dialect: WireFormat::AnthropicMessages,
+                upstream_auth,
+                allowed_paths: CLAUDE_ALLOWED_PATHS,
+                extra_headers: Vec::new(),
+                deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+                file_guard,
+            })
+        }
+        _ => Err(VmRelayError::HostSignInRequired),
+    }
+}
+
+fn validate_tenant_header(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_str)?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_TENANT_HEADER_BYTES
+        || !raw.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+struct VibeOidcGrant {
+    bearer: Secret,
+    expires_at_millis: Option<u64>,
+    organization_id: Option<String>,
+    workspace_id: Option<String>,
+}
+
+fn parse_vibe_token_object(object: &Map<String, Value>) -> Option<VibeOidcGrant> {
+    let token = object
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| validate_secret_header_value(value.as_bytes()))?;
+    let expires_at_millis = match object.get("expires_at") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let value = raw.as_f64().filter(|v| v.is_finite() && *v > 0.0)?;
+            let millis = if value > 1.0e11 {
+                value
+            } else {
+                value * 1000.0
+            };
+            if !millis.is_finite() || millis < 0.0 || millis > u64::MAX as f64 {
+                return None;
+            }
+            Some(millis as u64)
+        }
+    };
+    let tenant = object.get("tenant").and_then(Value::as_object);
+    let organization_id = tenant.and_then(|map| validate_tenant_header(map.get("organization_id")));
+    let workspace_id = tenant.and_then(|map| validate_tenant_header(map.get("workspace_id")));
+    Some(VibeOidcGrant {
+        bearer: Secret::new(token.as_bytes().to_vec()),
+        expires_at_millis,
+        organization_id,
+        workspace_id,
+    })
+}
+
+fn parse_vibe_oidc_candidate(value: &Value) -> Option<VibeOidcGrant> {
+    match value {
+        Value::Object(object) => parse_vibe_token_object(object),
+        Value::String(text) => match serde_json::from_str::<Value>(text).ok()? {
+            Value::Object(object) => parse_vibe_token_object(&object),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_vibe_oidc_grant(root: &Value) -> Option<VibeOidcGrant> {
+    if let Some(grant) = root.as_object().and_then(parse_vibe_token_object) {
+        return Some(grant);
+    }
+    root.get(OIDC_TOKENS_ENTRY)
+        .and_then(parse_vibe_oidc_candidate)
+        .or_else(|| {
+            root.get("entries")
+                .and_then(|entries| entries.get(OIDC_TOKENS_ENTRY))
+                .and_then(parse_vibe_oidc_candidate)
+        })
+}
+
+fn resolve_vibe_api_base(home: &Path) -> String {
+    let whoami_path = home.join("whoami_cache.json");
+    let Ok(file) = open_credential_file(&whoami_path) else {
+        return format!("{DEFAULT_VIBE_API_ORIGIN}/");
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_WHOAMI_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_WHOAMI_CACHE_BYTES
+    {
+        return format!("{DEFAULT_VIBE_API_ORIGIN}/");
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
+        return format!("{DEFAULT_VIBE_API_ORIGIN}/");
+    };
+    let raw_base = root
+        .get("payload")
+        .and_then(|payload| payload.get("api_base"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            root.as_object()?
+                .iter()
+                .filter_map(|(key, entry)| {
+                    let base = entry.get("payload")?.get("api_base")?.as_str()?;
+                    let stored_at = entry
+                        .get("stored_at_timestamp")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(i64::MIN);
+                    Some((stored_at, key.as_str(), base))
+                })
+                .max()
+                .map(|(_, _, base)| base)
+        });
+    let origin = raw_base
+        .and_then(crate::providers::vibe_cli::validate_api_base)
+        .unwrap_or_else(|| DEFAULT_VIBE_API_ORIGIN.to_owned());
+    format!("{origin}/")
+}
+
+fn vibe_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    match (account.auth_kind, account.material) {
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            require_private_managed_home(data, &home)
+                .map_err(|_| VmRelayError::HostSignInRequired)?;
+            let tokens_path = home.join("oidc_tokens.json");
+            let mut file = open_credential_file(&tokens_path)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let (mut bytes, identity) = read_private_file_bytes(&mut file)?;
+            let parsed = serde_json::from_slice::<Value>(&bytes);
+            bytes.fill(0);
+            let root = parsed.map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let grant =
+                extract_vibe_oidc_grant(&root).ok_or(VmRelayError::HostCredentialUnavailable)?;
+            let deadline = match grant.expires_at_millis {
+                Some(expires_at) => {
+                    if expires_at <= now + GRANT_MARGIN_MILLIS {
+                        return Err(VmRelayError::HostCredentialUnavailable);
+                    }
+                    expires_at.min(now + MAX_RELAY_LIFETIME_MILLIS)
+                }
+                None => now + MAX_RELAY_LIFETIME_MILLIS,
+            };
+            let mut extra_headers = Vec::new();
+            if let Some(org_id) = grant.organization_id {
+                let value = HeaderValue::from_str(&org_id)
+                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                extra_headers.push((HeaderName::from_static(ORGANIZATION_ID_HEADER), value));
+            }
+            if let Some(ws_id) = grant.workspace_id {
+                let value = HeaderValue::from_str(&ws_id)
+                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                extra_headers.push((HeaderName::from_static(WORKSPACE_ID_HEADER), value));
+            }
+            let upstream_base_url = resolve_vibe_api_base(&home);
+            session.verify_active()?;
+            Ok(Custody {
+                upstream_base_url,
+                dialect: WireFormat::OpenAiChatCompletions,
+                upstream_auth: RelayUpstreamAuth::bearer(grant.bearer),
+                allowed_paths: VIBE_ALLOWED_PATHS,
+                extra_headers,
+                deadline_unix_millis: deadline,
+                file_guard: Some(CustodyFileGuard::PrivateFile {
+                    path: tokens_path,
+                    file: Mutex::new(file),
+                    identity,
+                }),
+            })
+        }
+        (
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore,
+        ) => {
+            let (secret, file_guard) = if let Some((secret, path, file, identity)) =
+                try_private_api_key_in_home(
+                    data,
+                    &home,
+                    &["mistral_api_key", "api_key", ".api-key"],
+                )? {
+                (
+                    secret,
+                    Some(CustodyFileGuard::PrivateFile {
+                        path,
+                        file: Mutex::new(file),
+                        identity,
+                    }),
+                )
+            } else if account.material == StoredAccountMaterial::CredentialStore {
+                (
+                    read_credential_store_api_key(&binding.provider_id, &binding.account_id)?,
+                    None,
+                )
+            } else {
+                return Err(VmRelayError::HostCredentialUnavailable);
+            };
+            let upstream_base_url = resolve_vibe_api_base(&home);
+            session.verify_active()?;
+            Ok(Custody {
+                upstream_base_url,
+                dialect: WireFormat::OpenAiChatCompletions,
+                upstream_auth: RelayUpstreamAuth::bearer(secret),
+                allowed_paths: VIBE_ALLOWED_PATHS,
+                extra_headers: Vec::new(),
+                deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+                file_guard,
+            })
+        }
+        _ => Err(VmRelayError::HostSignInRequired),
+    }
 }
 
 /// Verify the bound account's private managed home and current access grant
@@ -258,15 +909,17 @@ fn account_custody(
     registry: &StoredAccountRegistry,
 ) -> Result<Custody, VmRelayError> {
     let binding = session.binding();
-    if binding.provider_id != CLAUDE_CODE || !safe_account_component(&binding.account_id) {
+    if !safe_account_component(&binding.account_id) {
         return Err(VmRelayError::HostSignInRequired);
     }
     let account = registry
         .complete(&binding.provider_id, &binding.account_id)
         .map_err(|_| VmRelayError::HostSignInRequired)?;
-    if account.account_incarnation != binding.account_incarnation
-        || account.auth_kind != AuthKind::OAuth
-        || account.material != StoredAccountMaterial::VendorHome
+    if account.account_incarnation != binding.account_incarnation {
+        return Err(VmRelayError::HostSignInRequired);
+    }
+    if execution_support_for(&binding.provider_id, Some(account.auth_kind))
+        != VmCamExecutionSupport::HostBrokerRequired
     {
         return Err(VmRelayError::HostSignInRequired);
     }
@@ -274,23 +927,11 @@ fn account_custody(
         .metadata_path()
         .parent()
         .ok_or(VmRelayError::HostSignInRequired)?;
-    let home =
-        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
-    require_private_managed_home(data, &home).map_err(|_| VmRelayError::HostSignInRequired)?;
-    let credential_path = home.join(".credentials.json");
-    let mut file = open_credential_file(&credential_path)
-        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let (bearer, identity, expires) = read_oauth_grant(&mut file, now + GRANT_MARGIN_MILLIS)
-        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    session.verify_active()?;
-    Ok(Custody {
-        credential_path,
-        file,
-        bearer,
-        identity,
-        deadline_unix_millis: expires.min(now + MAX_RELAY_LIFETIME_MILLIS),
-    })
+    match binding.provider_id.as_str() {
+        CLAUDE_CODE => claude_custody(session, data, &account),
+        VIBE_CLI => vibe_custody(session, data, &account),
+        _ => Err(VmRelayError::HostSignInRequired),
+    }
 }
 
 fn relay_models(catalog: &VmCamCatalog) -> Result<Vec<String>, VmRelayError> {
@@ -345,8 +986,9 @@ pub struct VmHostRelay {
 }
 
 impl VmHostRelay {
-    /// Start the relay on a private runtime. Call from a blocking context.
-    pub fn start(
+    /// Start a host relay for any host-brokerable provider (`claude-code` or
+    /// `vibe-cli`) on a private runtime.
+    pub fn start_for_provider(
         session: &Arc<VmCamSession>,
         registry: &StoredAccountRegistry,
         catalog: VmCamCatalog,
@@ -357,11 +999,13 @@ impl VmHostRelay {
         )?;
         let models = relay_models(&catalog)?;
         let Custody {
-            credential_path,
-            file,
-            bearer,
-            identity,
+            upstream_base_url,
+            dialect,
+            upstream_auth,
+            allowed_paths,
+            extra_headers,
             deadline_unix_millis: deadline,
+            file_guard,
         } = account_custody(session, registry)?;
         let relay_token = relay_token()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -370,18 +1014,19 @@ impl VmHostRelay {
             .build()
             .map_err(|_| VmRelayError::RelayUnavailable)?;
         let lease = Arc::clone(session);
-        let credential = Mutex::new(file);
         let server = runtime
-            .block_on(RelayServer::start_vm_claude(
+            .block_on(RelayServer::start_vm_provider(
                 relay_token.clone(),
-                bearer,
+                &upstream_base_url,
+                dialect,
+                upstream_auth,
+                allowed_paths,
+                extra_headers,
                 models,
                 move || {
                     now_unix_millis().is_ok_and(|now| now < deadline)
                         && lease.verify_active().is_ok()
-                        && credential.lock().is_ok_and(|file| {
-                            verify_credential_source(&file, &credential_path, &identity).is_ok()
-                        })
+                        && file_guard.as_ref().is_none_or(CustodyFileGuard::verify)
                 },
             ))
             .map_err(|_| VmRelayError::RelayUnavailable)?;
@@ -401,6 +1046,24 @@ impl VmHostRelay {
                 exclusive: true,
             },
         ))
+    }
+
+    /// Wrapper kept for existing Claude relay callers.
+    pub fn start_claude_relay(
+        session: &Arc<VmCamSession>,
+        registry: &StoredAccountRegistry,
+        catalog: VmCamCatalog,
+    ) -> Result<(Self, VmRunPacket), VmRelayError> {
+        Self::start_for_provider(session, registry, catalog)
+    }
+
+    /// Start the relay on a private runtime. Call from a blocking context.
+    pub fn start(
+        session: &Arc<VmCamSession>,
+        registry: &StoredAccountRegistry,
+        catalog: VmCamCatalog,
+    ) -> Result<(Self, VmRunPacket), VmRelayError> {
+        Self::start_for_provider(session, registry, catalog)
     }
 
     pub fn deadline_unix_millis(&self) -> u64 {
@@ -437,6 +1100,9 @@ impl Drop for VmHostRelay {
 pub enum VmHostBrokerState {
     /// Selected, signed in, catalog observed and relay custody verified.
     HostReady,
+    /// Host account is signed in (e.g. macOS Keychain-backed Claude OAuth),
+    /// but file-backed relay custody or an API key is required for Lima brokering.
+    HostRelayCustodyRequired,
     HostSignInRequired,
     CatalogUnobserved,
     GuestLoginRequired,
@@ -494,13 +1160,24 @@ impl VmHostBrokerAssessment {
             VmHostBrokerState::HostReady if broker_route_ready => {
                 VmExecutionState::VmExecutionReady
             }
-            VmHostBrokerState::HostReady => VmExecutionState::HostSignedIn,
+            VmHostBrokerState::HostReady | VmHostBrokerState::HostRelayCustodyRequired => {
+                VmExecutionState::HostSignedIn
+            }
             VmHostBrokerState::HostSignInRequired => VmExecutionState::HostSignInRequired,
             VmHostBrokerState::CatalogUnobserved => VmExecutionState::CatalogUnobserved,
             VmHostBrokerState::GuestLoginRequired => VmExecutionState::GuestLoginRequired,
             VmHostBrokerState::Unsupported => VmExecutionState::Unsupported,
             VmHostBrokerState::Offline => VmExecutionState::Offline,
         }
+    }
+}
+
+fn guest_login_reason(provider_id: &str) -> String {
+    match guest_login_guidance(provider_id) {
+        Some(guidance) => format!(
+            "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account. {guidance}"
+        ),
+        None => "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account.".to_owned(),
     }
 }
 
@@ -518,10 +1195,12 @@ fn cam_state(error: VmCamError) -> VmHostBrokerState {
 fn relay_state(error: VmRelayError) -> VmHostBrokerState {
     match error {
         VmRelayError::Cam(error) => cam_state(error),
+        VmRelayError::HostKeychainBackedOAuth => VmHostBrokerState::HostRelayCustodyRequired,
         VmRelayError::NoSelectableModel => VmHostBrokerState::CatalogUnobserved,
         VmRelayError::HostSignInRequired
         | VmRelayError::HostCredentialUnavailable
-        | VmRelayError::RelayUnavailable => VmHostBrokerState::HostSignInRequired,
+        | VmRelayError::RelayUnavailable
+        | VmRelayError::InvalidRunPacket => VmHostBrokerState::HostSignInRequired,
     }
 }
 
@@ -551,7 +1230,8 @@ pub fn assess_host_broker(
             )
         }
     }
-    match execution_support(provider_id) {
+    let support = execution_support(provider_id);
+    match support {
         VmCamExecutionSupport::UnsupportedProvider => {
             return VmHostBrokerAssessment::new(
                 provider_id,
@@ -563,7 +1243,7 @@ pub fn assess_host_broker(
             return VmHostBrokerAssessment::new(
                 provider_id,
                 VmHostBrokerState::GuestLoginRequired,
-                "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account.",
+                guest_login_reason(provider_id),
             )
         }
         VmCamExecutionSupport::HostBrokerRequired => {}
@@ -571,13 +1251,20 @@ pub fn assess_host_broker(
     let (session, _) = match open_host_session(registry, provider_id, network_profile) {
         Ok(opened) => opened,
         Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable)) => {
-            return VmHostBrokerAssessment::new(
+            let mut assessment = VmHostBrokerAssessment::new(
                 provider_id,
                 VmHostBrokerState::HostSignInRequired,
                 "Select a signed-in host account for this provider in MARS Desktop; ambient guest login is refused.",
-            )
+            );
+            assessment.execution_support = support;
+            return assessment;
         }
-        Err(error) => return VmHostBrokerAssessment::new(provider_id, relay_state(error), error),
+        Err(error) => {
+            let mut assessment =
+                VmHostBrokerAssessment::new(provider_id, relay_state(error), error);
+            assessment.execution_support = support;
+            return assessment;
+        }
     };
     let assessment = assess_session(&session, registry);
     session.revoke();
@@ -592,17 +1279,23 @@ pub fn assess_session(
 ) -> VmHostBrokerAssessment {
     let binding = session.binding();
     let authority_id = authority_id_for(registry.metadata_path());
+    let auth_kind = registry
+        .complete(&binding.provider_id, &binding.account_id)
+        .ok()
+        .map(|account| account.auth_kind);
+    let support = execution_support_for(&binding.provider_id, auth_kind);
     let mut assessment = VmHostBrokerAssessment::new(
         &binding.provider_id,
         VmHostBrokerState::HostReady,
         "Host account, catalog and relay custody are verified.",
     );
+    assessment.execution_support = support;
     assessment.selection_revision = Some(binding.selection_revision);
     assessment.binding_sha256 = Some(vm_binding_sha256(&authority_id, binding));
     match assessment.execution_support {
         VmCamExecutionSupport::GuestLoginRequired => {
             assessment.state = VmHostBrokerState::GuestLoginRequired;
-            assessment.reason = "This provider is not brokered from the host; sign in to a separately authenticated, CAM-managed guest account.".into();
+            assessment.reason = guest_login_reason(&binding.provider_id);
             return assessment;
         }
         VmCamExecutionSupport::UnsupportedProvider => {

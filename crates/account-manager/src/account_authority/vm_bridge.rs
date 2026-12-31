@@ -20,6 +20,7 @@ use super::{
     ModelsObservation, ObservationOutcome, ObserveCategory, SelectedAccountBinding,
     SelectedUseLease, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
 };
+use crate::model::AuthKind;
 
 const CATALOG_VERSION: u32 = 1;
 const OPERATIONS: [&str; 4] = [
@@ -222,8 +223,8 @@ fn validate_catalog_models(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmCamExecutionSupport {
-    /// Claude runs only through a host-owned relay (`vm_relay`) attached to one
-    /// fresh guest run; this metadata session alone never grants execution.
+    /// Runs only through a host-owned relay (`vm_relay`) attached to one fresh
+    /// guest run; this metadata session alone never grants execution.
     HostBrokerRequired,
     /// These CLIs are not host-brokered and require separately authenticated,
     /// CAM-managed guest session material.
@@ -231,14 +232,46 @@ pub enum VmCamExecutionSupport {
     UnsupportedProvider,
 }
 
-pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
+pub fn execution_support_for(
+    provider_id: &str,
+    _auth_kind: Option<AuthKind>,
+) -> VmCamExecutionSupport {
     match provider_id {
-        "claude-code" => VmCamExecutionSupport::HostBrokerRequired,
-        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli" | "vibe-cli"
+        "claude-code" | "vibe-cli" => VmCamExecutionSupport::HostBrokerRequired,
+        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli"
         | "github-copilot" | "deepseek-cli" | "opencode-cli" => {
             VmCamExecutionSupport::GuestLoginRequired
         }
         _ => VmCamExecutionSupport::UnsupportedProvider,
+    }
+}
+
+pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
+    execution_support_for(provider_id, None)
+}
+
+/// Crisp setup instructions for providers that require a CAM-managed guest login.
+pub fn guest_login_guidance(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "antigravity-cli" => {
+            Some("Run `mars account add agy --label <name>` inside the Linux guest.")
+        }
+        "codex-cli" => Some("Run `mars account add codex --label <name>` inside the Linux guest."),
+        "gemini-cli" => {
+            Some("Run `mars account add gemini --label <name>` inside the Linux guest.")
+        }
+        "grok-cli" => Some("Run `mars account add grok --label <name>` inside the Linux guest."),
+        "cursor" => Some("Run `mars account add cursor --label <name>` inside the Linux guest."),
+        "github-copilot" => {
+            Some("Run `mars account add copilot --label <name>` inside the Linux guest.")
+        }
+        "deepseek-cli" => {
+            Some("Run `mars account add deepseek --label <name>` inside the Linux guest.")
+        }
+        "opencode-cli" => {
+            Some("Run `mars account add opencode --label <name>` inside the Linux guest.")
+        }
+        _ => None,
     }
 }
 

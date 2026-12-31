@@ -16,7 +16,10 @@ export interface VmCamReadiness {
   state: VmExecutionState
   executionSupport:
     'host-broker-required' | 'guest-login-required' | 'unsupported-provider'
+  hostSignedIn: boolean
+  vmExecutionReady: boolean
   reason: string
+  guestLoginGuidance?: string
   routeKind: 'ssh' | 'wsl' | 'lima' | null
   brokerRouteReady: boolean
   routeReason: string | null
@@ -31,11 +34,12 @@ export interface VmCamReadiness {
 
 /** Explicit Start selection; the digest fences the launch to the reviewed binding. */
 export interface HostBrokerSelection {
-  provider_id: 'claude-code'
+  provider_id: 'claude-code' | 'vibe-cli'
   binding_sha256: string
 }
 
 export const BROKERED_PROVIDER = 'claude-code'
+export const HOST_BROKERED_PROVIDERS = ['claude-code', 'vibe-cli'] as const
 const DIGEST = /^[0-9a-f]{64}$/
 
 /** Read-only. May verify the selected Lima route; never starts a relay or run. */
@@ -56,7 +60,8 @@ export function validHostBrokerSelection(
   const v = value as Record<string, unknown>
   return (
     Object.keys(v).length === 2 &&
-    v.provider_id === BROKERED_PROVIDER &&
+    typeof v.provider_id === 'string' &&
+    (HOST_BROKERED_PROVIDERS as readonly string[]).includes(v.provider_id) &&
     typeof v.binding_sha256 === 'string' &&
     DIGEST.test(v.binding_sha256)
   )
@@ -68,7 +73,9 @@ export function hostBrokerSelection(
 ): HostBrokerSelection | null {
   if (
     readiness === null ||
-    readiness.providerId !== BROKERED_PROVIDER ||
+    !(HOST_BROKERED_PROVIDERS as readonly string[]).includes(
+      readiness.providerId,
+    ) ||
     readiness.state !== 'vm-execution-ready' ||
     !readiness.brokerRouteReady ||
     readiness.bindingSha256 === null ||
@@ -76,7 +83,7 @@ export function hostBrokerSelection(
   )
     return null
   return {
-    provider_id: BROKERED_PROVIDER,
+    provider_id: readiness.providerId as HostBrokerSelection['provider_id'],
     binding_sha256: readiness.bindingSha256,
   }
 }
@@ -131,7 +138,6 @@ export const GUEST_LOGIN_PROVIDERS = [
   'grok-cli',
   'cursor',
   'antigravity-cli',
-  'vibe-cli',
   'github-copilot',
   'deepseek-cli',
   'opencode-cli',
@@ -139,7 +145,7 @@ export const GUEST_LOGIN_PROVIDERS = [
 
 /** Before an explicit check, state only the provider's execution contract. */
 export function vmExecutionRequirement(providerId: string): string {
-  if (providerId === BROKERED_PROVIDER) {
+  if ((HOST_BROKERED_PROVIDERS as readonly string[]).includes(providerId)) {
     return 'VM execution is brokered from this host account; check VM readiness to verify the selected account, catalog and Lima route.'
   }
   if ((GUEST_LOGIN_PROVIDERS as readonly string[]).includes(providerId)) {

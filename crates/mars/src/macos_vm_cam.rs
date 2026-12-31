@@ -5,8 +5,8 @@
 //! A metadata bridge alone never establishes provider execution readiness.
 
 pub use coding_agent_manager_lib::account_authority::vm_bridge::{
-    execution_support, prepare_session, VmCamCatalog, VmCamError, VmCamExecutionSupport,
-    VmCamReadiness, VmCamSession,
+    execution_support, execution_support_for, guest_login_guidance, prepare_session, VmCamCatalog,
+    VmCamError, VmCamExecutionSupport, VmCamReadiness, VmCamSession,
 };
 
 mod route;
@@ -16,6 +16,6 @@ pub(crate) use route::prepare_bridge_observation;
 pub(crate) use route::DoctorObservation;
 #[cfg(target_os = "linux")]
 pub(crate) use route::{
-    active_catalog, active_catalog_is_exclusive, active_relay, bind_run_from_stdin,
-    read_doctor_observation, GuestRelay,
+    active_catalog_for, active_catalog_is_exclusive, active_catalogs, active_relay,
+    active_relay_for, bind_run_from_stdin, read_doctor_observation, GuestRelay,
 };

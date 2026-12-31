@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use coding_agent_manager_lib::account_authority::vm_bridge::{
-    execution_support, prepare_session, VmCamCatalog, VmCamError, VmCamExecutionSupport,
+    execution_support, execution_support_for, guest_login_guidance, prepare_session, VmCamCatalog,
+    VmCamError, VmCamExecutionSupport,
 };
 use coding_agent_manager_lib::account_authority::{
     AccountObserveResult, AuthorityContext, CategoryObservation, ErrorCode, ModelAccessOutcome,
@@ -460,17 +461,20 @@ fn malformed_duplicate_and_oversized_requests_fail_without_provider_access() {
 
 #[test]
 fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
-    assert_eq!(
-        execution_support("claude-code"),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
+    for brokered in ["claude-code", "vibe-cli"] {
+        assert_eq!(
+            execution_support(brokered),
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{brokered}"
+        );
+        assert_eq!(guest_login_guidance(brokered), None, "{brokered}");
+    }
     for provider in [
         "codex-cli",
         "gemini-cli",
         "grok-cli",
         "cursor",
         "antigravity-cli",
-        "vibe-cli",
         "github-copilot",
         "deepseek-cli",
         "opencode-cli",
@@ -480,6 +484,10 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
             VmCamExecutionSupport::GuestLoginRequired,
             "{provider}"
         );
+        assert!(
+            guest_login_guidance(provider).is_some(),
+            "expected guidance for {provider}"
+        );
     }
     for unknown in ["future-runtime", "unknown-provider", ""] {
         assert_eq!(
@@ -487,6 +495,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
             VmCamExecutionSupport::UnsupportedProvider,
             "{unknown}"
         );
+        assert_eq!(guest_login_guidance(unknown), None, "{unknown}");
     }
     // Every registered CAM provider adapter must have an explicit VM contract.
     for adapter in coding_agent_manager_lib::providers::registry() {
@@ -497,6 +506,52 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
             adapter.id()
         );
     }
+}
+
+#[test]
+fn execution_support_for_distinguishes_codex_api_key_vs_oauth_and_vibe_and_agy() {
+    assert_eq!(
+        execution_support_for("claude-code", None),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        execution_support_for("claude-code", Some(AuthKind::ApiKey)),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        execution_support_for("vibe-cli", None),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        execution_support_for("vibe-cli", Some(AuthKind::OAuth)),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        execution_support_for("vibe-cli", Some(AuthKind::ApiKey)),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        execution_support_for("codex-cli", Some(AuthKind::ApiKey)),
+        VmCamExecutionSupport::GuestLoginRequired
+    );
+    assert_eq!(
+        execution_support_for("codex-cli", Some(AuthKind::OAuth)),
+        VmCamExecutionSupport::GuestLoginRequired
+    );
+    assert_eq!(
+        execution_support_for("codex-cli", None),
+        VmCamExecutionSupport::GuestLoginRequired
+    );
+    assert_eq!(
+        execution_support_for("antigravity-cli", Some(AuthKind::OAuth)),
+        VmCamExecutionSupport::GuestLoginRequired
+    );
+    assert!(guest_login_guidance("antigravity-cli")
+        .unwrap()
+        .contains("mars account add agy"));
+    assert!(guest_login_guidance("codex-cli")
+        .unwrap()
+        .contains("mars account add codex"));
 }
 
 #[test]
@@ -695,4 +750,586 @@ fn open_host_session_honors_auto_and_pinned_selection_policies_and_fails_closed_
     });
     let additive_packet: VmRunPacket = serde_json::from_value(additive_json).unwrap();
     assert!(!additive_packet.exclusive);
+}
+
+#[test]
+fn vm_run_packet_v2_roundtrip_legacy_compat_and_duplicate_provider_refusal() {
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        decode_vm_run_packet, VmRelayAttachment, VmRelayError, VmRunPacket, VmRunPacketV2,
+        VM_RUN_PACKET_V2_SCHEMA_VERSION,
+    };
+
+    let claude_binding = SelectedAccountBinding {
+        provider_id: "claude-code".into(),
+        account_id: "work".into(),
+        account_incarnation: "0".repeat(32),
+        selection_revision: 1,
+    };
+    let vibe_binding = SelectedAccountBinding {
+        provider_id: "vibe-cli".into(),
+        account_id: "mistral".into(),
+        account_incarnation: "1".repeat(32),
+        selection_revision: 2,
+    };
+    let claude_catalog = VmCamCatalog::from_observation(
+        "authority-1",
+        &claude_binding,
+        &observation(claude_binding.clone()),
+    )
+    .unwrap();
+    let vibe_catalog = VmCamCatalog::from_observation(
+        "authority-1",
+        &vibe_binding,
+        &observation(vibe_binding.clone()),
+    )
+    .unwrap();
+
+    // 1. V2 multi-relay roundtrip.
+    let v2 = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: vec![
+            VmRelayAttachment {
+                catalog: claude_catalog.clone(),
+                relay_port: 41001,
+                relay_token: "a".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+            VmRelayAttachment {
+                catalog: vibe_catalog.clone(),
+                relay_port: 41002,
+                relay_token: "b".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+        ],
+        exclusive: false,
+    };
+    assert!(!format!("{v2:?}").contains(&"a".repeat(64)));
+    let encoded_v2 = serde_json::to_vec(&v2).unwrap();
+    let decoded_v2 = decode_vm_run_packet(&encoded_v2).unwrap();
+    assert_eq!(decoded_v2.schema_version, VM_RUN_PACKET_V2_SCHEMA_VERSION);
+    assert!(!decoded_v2.exclusive);
+    assert_eq!(decoded_v2.relays.len(), 2);
+    assert_eq!(
+        decoded_v2.relays[0].catalog.binding.provider_id,
+        "claude-code"
+    );
+    assert_eq!(decoded_v2.relays[1].catalog.binding.provider_id, "vibe-cli");
+
+    // 2. Legacy single-relay VmRunPacket decodes cleanly to VmRunPacketV2.
+    let legacy = VmRunPacket {
+        catalog: claude_catalog.clone(),
+        relay_port: 41003,
+        relay_token: "c".repeat(64),
+        relay_deadline_unix_millis: 9_999_999_999_999,
+        exclusive: true,
+    };
+    let decoded_legacy = decode_vm_run_packet(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        decoded_legacy.schema_version,
+        VM_RUN_PACKET_V2_SCHEMA_VERSION
+    );
+    assert!(decoded_legacy.exclusive);
+    assert_eq!(decoded_legacy.relays.len(), 1);
+    assert_eq!(decoded_legacy.relays[0].relay_port, 41003);
+
+    // 3. Duplicate provider_id is refused.
+    let dup_provider = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: vec![
+            VmRelayAttachment {
+                catalog: claude_catalog.clone(),
+                relay_port: 41001,
+                relay_token: "a".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+            VmRelayAttachment {
+                catalog: claude_catalog.clone(),
+                relay_port: 41002,
+                relay_token: "b".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+        ],
+        exclusive: true,
+    };
+    assert_eq!(
+        decode_vm_run_packet(&serde_json::to_vec(&dup_provider).unwrap()).unwrap_err(),
+        VmRelayError::InvalidRunPacket
+    );
+
+    // 4. Duplicate port or token, or empty relays, are refused.
+    let dup_port = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: vec![
+            VmRelayAttachment {
+                catalog: claude_catalog.clone(),
+                relay_port: 41001,
+                relay_token: "a".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+            VmRelayAttachment {
+                catalog: vibe_catalog,
+                relay_port: 41001,
+                relay_token: "b".repeat(64),
+                relay_deadline_unix_millis: 9_999_999_999_999,
+            },
+        ],
+        exclusive: true,
+    };
+    assert_eq!(
+        decode_vm_run_packet(&serde_json::to_vec(&dup_port).unwrap()).unwrap_err(),
+        VmRelayError::InvalidRunPacket
+    );
+    let empty_relays = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: Vec::new(),
+        exclusive: true,
+    };
+    assert_eq!(
+        decode_vm_run_packet(&serde_json::to_vec(&empty_relays).unwrap()).unwrap_err(),
+        VmRelayError::InvalidRunPacket
+    );
+}
+
+#[test]
+fn host_relay_custody_required_maps_to_host_signed_in_never_vm_ready() {
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        VmExecutionState, VmHostBrokerAssessment, VmHostBrokerState,
+    };
+
+    let assessment = VmHostBrokerAssessment::new(
+        "claude-code",
+        VmHostBrokerState::HostRelayCustodyRequired,
+        "macOS Keychain-backed Claude OAuth requires file-backed relay custody",
+    );
+    assert_eq!(
+        assessment.state,
+        VmHostBrokerState::HostRelayCustodyRequired
+    );
+    assert_eq!(
+        assessment.execution_state(false),
+        VmExecutionState::HostSignedIn
+    );
+    assert_eq!(
+        assessment.execution_state(true),
+        VmExecutionState::HostSignedIn
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_host_relay_custody_and_expired_oidc_refusal_and_claude_relay_oauth_fallback() {
+    use coding_agent_manager_lib::account_authority::claude_credential::now_unix_millis;
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        open_host_session, preflight_relay, VmHostRelay, VmRelayError, MAX_RELAY_LIFETIME_MILLIS,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            "vibe-cli",
+            "vibe-acct",
+            "Vibe",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add("vibe-cli", "vibe-acct").unwrap();
+    registry.select_complete("vibe-cli", "vibe-acct").unwrap();
+
+    let (session, binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), "vibe-cli", "vibe-acct");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+
+    // Expired OIDC token is refused fail-closed.
+    let tokens_path = home.join("oidc_tokens.json");
+    let expired = json!({
+        "access_token": "FAKE-vibe-expired-token",
+        "expires_at": (now_unix_millis().unwrap() / 1000).saturating_sub(60),
+        "tenant": {
+            "organization_id": "org-123",
+            "workspace_id": "ws-456"
+        }
+    });
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tokens_path)
+            .unwrap();
+        serde_json::to_writer(file, &expired).unwrap();
+    }
+    assert_eq!(
+        preflight_relay(&session, &registry, &catalog),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+
+    // Fresh OIDC token succeeds and starts a live Vibe host relay.
+    let future_secs = (now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS) / 1000;
+    let valid = json!({
+        "access_token": "FAKE-vibe-live-token",
+        "expires_at": future_secs,
+        "tenant": {
+            "organization_id": "org-123",
+            "workspace_id": "ws-456"
+        }
+    });
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tokens_path)
+            .unwrap();
+        serde_json::to_writer(file, &valid).unwrap();
+    }
+    let (relay, packet) = VmHostRelay::start_for_provider(&session, &registry, catalog).unwrap();
+    assert!(relay.is_live());
+    assert_eq!(packet.catalog.binding.provider_id, "vibe-cli");
+    assert_eq!(packet.relay_token.len(), 64);
+    drop(relay);
+
+    // Claude `.relay-oauth.json` file-backed custody fallback works when `.credentials.json` is absent.
+    add_account(&registry, "claude-relay-fallback");
+    registry
+        .select_complete("claude-code", "claude-relay-fallback")
+        .unwrap();
+    let (claude_session, claude_binding) =
+        open_host_session(&registry, "claude-code", "egress").unwrap();
+    let claude_home =
+        providers::managed_account_dir(data.path(), "claude-code", "claude-relay-fallback");
+    fs::create_dir_all(&claude_home).unwrap();
+    fs::set_permissions(&claude_home, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(claude_home.join(".relay-oauth.json"))
+            .unwrap();
+        serde_json::to_writer(
+            file,
+            &json!({
+                "claudeAiOauth": {
+                    "accessToken": "FAKE-claude-relay-token",
+                    "expiresAt": now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS
+                }
+            }),
+        )
+        .unwrap();
+    }
+    let claude_catalog = VmCamCatalog::from_observation(
+        &authority_id,
+        &claude_binding,
+        &observation(claude_binding.clone()),
+    )
+    .unwrap();
+    assert!(preflight_relay(&claude_session, &registry, &claude_catalog).is_ok());
+}
+
+#[test]
+fn start_vm_provider_injects_extra_headers_and_enforces_path_allowlist() {
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::relay::{RelayServer, RelayUpstreamAuth, WireFormat};
+    use coding_agent_manager_lib::storage::Secret;
+    use std::sync::Mutex;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    let mut guard = seen.lock().unwrap();
+                    for (k, v) in &headers {
+                        if let Ok(val) = v.to_str() {
+                            guard.push((k.as_str().to_owned(), val.to_owned()));
+                        }
+                    }
+                    let payload = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "mistral-large-latest",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .unwrap();
+                    axum::http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream_app).await.unwrap();
+        });
+
+        let token = "d".repeat(64);
+        let server = RelayServer::start_vm_provider(
+            token.clone(),
+            &format!("http://127.0.0.1:{upstream_port}/"),
+            WireFormat::OpenAiChatCompletions,
+            RelayUpstreamAuth::bearer(Secret::new(b"FAKE-upstream-mistral-bearer".to_vec())),
+            &["/v1/chat/completions"],
+            vec![
+                (
+                    HeaderName::from_static("x-external-organization-id"),
+                    HeaderValue::from_static("org-injected"),
+                ),
+                (
+                    HeaderName::from_static("x-external-workspace-id"),
+                    HeaderValue::from_static("ws-injected"),
+                ),
+            ],
+            ["mistral-large-latest".to_owned()],
+            || true,
+        )
+        .await
+        .unwrap();
+
+        let base = format!("http://127.0.0.1:{}", server.status().port);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Disallowed paths are rejected with 404.
+        for disallowed in ["/v1/messages", "/v1/responses"] {
+            let status = client
+                .post(format!("{base}{disallowed}"))
+                .bearer_auth(&token)
+                .json(&json!({"model": "mistral-large-latest"}))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{disallowed}");
+        }
+
+        // Allowed path succeeds and injects host tenant headers, overriding any guest attempt.
+        let ok = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .header("x-external-organization-id", "spoofed-org")
+            .json(&json!({
+                "model": "mistral-large-latest",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let captured = seen_headers.lock().unwrap().clone();
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k == "x-external-organization-id" && v == "org-injected"));
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k == "x-external-workspace-id" && v == "ws-injected"));
+        assert!(!captured.iter().any(|(_, v)| v == "spoofed-org"));
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer FAKE-upstream-mistral-bearer"));
+
+        server.stop().await.unwrap();
+        upstream_task.abort();
+    });
+}
+
+#[test]
+fn start_vm_provider_strips_spoofed_guest_tenant_headers_when_empty_or_partial() {
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::relay::{RelayServer, RelayUpstreamAuth, WireFormat};
+    use coding_agent_manager_lib::storage::Secret;
+    use std::sync::Mutex;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        type CapturedHeaderBatch = Vec<Vec<(String, String)>>;
+        let seen_headers: Arc<Mutex<CapturedHeaderBatch>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    let captured = headers
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                        })
+                        .collect();
+                    seen.lock().unwrap().push(captured);
+                    let payload = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "mistral-large-latest",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .unwrap();
+                    axum::http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream_app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = "e".repeat(64);
+        let tenant_headers = [
+            ("x-external-organization-id", "spoofed-org"),
+            ("x-external-workspace-id", "spoofed-ws"),
+            ("openai-organization", "spoofed-openai-org"),
+            ("openai-project", "spoofed-openai-proj"),
+        ];
+
+        // Case 1: empty extra_headers -> all 4 guest-supplied tenant headers must be stripped.
+        let empty_server = RelayServer::start_vm_provider(
+            token.clone(),
+            &format!("http://127.0.0.1:{upstream_port}/"),
+            WireFormat::OpenAiChatCompletions,
+            RelayUpstreamAuth::bearer(Secret::new(b"FAKE-upstream-bearer".to_vec())),
+            &["/v1/chat/completions"],
+            Vec::new(),
+            ["mistral-large-latest".to_owned()],
+            || true,
+        )
+        .await
+        .unwrap();
+        let mut req = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                empty_server.status().port
+            ))
+            .bearer_auth(&token);
+        for (name, value) in tenant_headers {
+            req = req.header(name, value);
+        }
+        let resp = req
+            .json(&json!({
+                "model": "mistral-large-latest",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        empty_server.stop().await.unwrap();
+
+        // Case 2: partial extra_headers -> configured header is overwritten; unconfigured ones are stripped.
+        let partial_server = RelayServer::start_vm_provider(
+            token.clone(),
+            &format!("http://127.0.0.1:{upstream_port}/"),
+            WireFormat::OpenAiChatCompletions,
+            RelayUpstreamAuth::bearer(Secret::new(b"FAKE-upstream-bearer".to_vec())),
+            &["/v1/chat/completions"],
+            vec![(
+                HeaderName::from_static("x-external-organization-id"),
+                HeaderValue::from_static("org-host-bound"),
+            )],
+            ["mistral-large-latest".to_owned()],
+            || true,
+        )
+        .await
+        .unwrap();
+        let mut req = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                partial_server.status().port
+            ))
+            .bearer_auth(&token);
+        for (name, value) in tenant_headers {
+            req = req.header(name, value);
+        }
+        let resp = req
+            .json(&json!({
+                "model": "mistral-large-latest",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        partial_server.stop().await.unwrap();
+        upstream_task.abort();
+
+        let captured = seen_headers.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        // Verify Case 1 (empty extra_headers): zero tenant headers forwarded.
+        for (name, _) in tenant_headers {
+            assert!(
+                !captured[0].iter().any(|(k, _)| k == name),
+                "empty extra_headers leaked guest header {name}: {:?}",
+                captured[0]
+            );
+        }
+
+        // Verify Case 2 (partial extra_headers): only configured org header forwarded with host value.
+        let org_values: Vec<&str> = captured[1]
+            .iter()
+            .filter(|(k, _)| k == "x-external-organization-id")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(org_values, vec!["org-host-bound"]);
+        for name in [
+            "x-external-workspace-id",
+            "openai-organization",
+            "openai-project",
+        ] {
+            assert!(
+                !captured[1].iter().any(|(k, _)| k == name),
+                "partial extra_headers leaked guest header {name}: {:?}",
+                captured[1]
+            );
+        }
+    });
 }

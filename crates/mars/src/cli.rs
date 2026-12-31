@@ -3197,10 +3197,21 @@ fn run_supervise_command(
                 None => sniff_supervise_runtime_from_plan(&plan_file, &resolved_repo)?,
             };
             #[cfg(target_os = "linux")]
-            if let Some(catalog) = supervise::vm_cam_catalog_for_selection()? {
-                let (bound_runtime, _) = supervise::vm_cam_observation_from_catalog(&catalog)?;
-                if crate::macos_vm_cam::active_catalog_is_exclusive() && runtime != bound_runtime {
-                    bail!("run runtime differs from the attached VM CAM runtime");
+            {
+                let catalogs = crate::macos_vm_cam::active_catalogs();
+                if !catalogs.is_empty() && crate::macos_vm_cam::active_catalog_is_exclusive() {
+                    let mut matches_bound = false;
+                    for catalog in &catalogs {
+                        let (bound_runtime, _) =
+                            supervise::vm_cam_observation_from_catalog(catalog)?;
+                        if runtime == bound_runtime {
+                            matches_bound = true;
+                            break;
+                        }
+                    }
+                    if !matches_bound {
+                        bail!("run runtime differs from the attached VM CAM runtime");
+                    }
                 }
             }
             let json = args.json;
@@ -5224,9 +5235,7 @@ fn is_valid_deepseek_api_key(raw: &std::ffi::OsStr) -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
-    if crate::macos_vm_cam::active_catalog()
-        .is_some_and(|catalog| catalog.binding.provider_id == provider_id)
-    {
+    if crate::macos_vm_cam::active_catalog_for(provider_id).is_some() {
         return true;
     }
     match crate::account_authority::cam_socket_for_run_selection(run_id, provider_id) {

@@ -1266,23 +1266,35 @@ mod imp {
 
     // ---- usage ---------------------------------------------------------
 
+    const CACHE_ONLY_UNKNOWN_QUOTA_HINT: &str =
+        "hint: showing cached ledger only; pass --refresh to probe live quotas";
+
+    fn cache_only_unknown_quota_hint(
+        refreshed: bool,
+        has_unknown_quota: bool,
+    ) -> Option<&'static str> {
+        (!refreshed && has_unknown_quota).then_some(CACHE_ONLY_UNKNOWN_QUOTA_HINT)
+    }
+
+    fn filter_account_snapshots(
+        snapshots: Vec<QuotaSnapshot>,
+        account_id: &str,
+        account_incarnation: &str,
+    ) -> Vec<QuotaSnapshot> {
+        snapshots
+            .into_iter()
+            .filter(|snapshot| snapshot.account_id == account_id)
+            .map(|mut snapshot| {
+                snapshot.account_incarnation = Some(account_incarnation.to_owned());
+                snapshot
+            })
+            .collect()
+    }
+
     struct ObservedWindow {
         utilization: f32,
         window_label: Option<String>,
         resets_at_unix: Option<i64>,
-    }
-
-    /// The most constraining non-expired window of one account; never invented.
-    fn binding_window(snapshots: &[QuotaSnapshot]) -> Option<ObservedWindow> {
-        snapshots
-            .iter()
-            .filter(|snapshot| snapshot.utilization.is_finite())
-            .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
-            .map(|snapshot| ObservedWindow {
-                utilization: snapshot.utilization,
-                window_label: snapshot.window_label.clone(),
-                resets_at_unix: snapshot.resets_at.as_deref().and_then(parse_rfc3339_unix),
-            })
     }
 
     fn usage(args: UsageArgs) -> Result<()> {
@@ -1307,6 +1319,7 @@ mod imp {
         let mut refresh_notes: Vec<(String, String, String)> = Vec::new();
         let mut providers_json = Vec::new();
         let mut text = String::new();
+        let mut has_unknown_quota = false;
 
         for provider in provider_ids(args.provider.as_deref()) {
             let complete: Vec<StoredAccountMetadata> = context
@@ -1346,7 +1359,23 @@ mod imp {
                     incarnation,
                     now,
                 );
-                let window = binding_window(&snapshots);
+                let window = usage_ledger
+                    .governing_window(
+                        &provider,
+                        &account.id,
+                        &account.account_incarnation,
+                        &snapshots,
+                        now,
+                    )
+                    .map(|governing| ObservedWindow {
+                        utilization: governing.utilization,
+                        window_label: governing.snapshot.window_label.clone(),
+                        resets_at_unix: governing
+                            .snapshot
+                            .resets_at
+                            .as_deref()
+                            .and_then(parse_rfc3339_unix),
+                    });
                 let account_limits =
                     limit_store.limits_for(&provider, &account.id, &account.account_incarnation);
                 let throttled = cache.throttle_until_for_incarnation_at(
@@ -1437,6 +1466,9 @@ mod imp {
                     AccountEligibility::Eligible if entry.near_exhaustion => "near_exhaustion",
                     AccountEligibility::Eligible => "eligible",
                 };
+                if eligibility == "unknown_quota" {
+                    has_unknown_quota = true;
+                }
                 let effective_reset = entry.resets_at.map(unix_from_instant);
                 let resets_at = window.and_then(|w| w.resets_at_unix);
                 let throttled_until = entry.throttled_until.map(unix_from_instant);
@@ -1552,6 +1584,10 @@ mod imp {
         } else {
             for (provider, account, message) in &refresh_notes {
                 text.push_str(&format!("note: {provider}/{account}: {message}\n"));
+            }
+            if let Some(hint) = cache_only_unknown_quota_hint(args.refresh, has_unknown_quota) {
+                text.push_str(hint);
+                text.push('\n');
             }
             if text.is_empty() {
                 text.push_str("no accounts registered\n");
@@ -1719,16 +1755,22 @@ mod imp {
                 Ok(result) => match result.quota {
                     Some(quota) => match (quota.outcome, quota.content) {
                         (ObservationOutcome::Observed, Some(content)) => {
-                            if content.snapshots.is_empty() {
+                            let snapshots = filter_account_snapshots(
+                                content.snapshots,
+                                &outcome.account_id,
+                                &outcome.account_incarnation,
+                            );
+                            if snapshots.is_empty() {
                                 notes.push(note(
                                     "the provider reported no quota windows".to_owned(),
                                 ));
+                            } else {
+                                cache.record_all_for_incarnation(
+                                    provider,
+                                    Some(outcome.account_incarnation.as_str()),
+                                    snapshots,
+                                );
                             }
-                            cache.record_all_for_incarnation(
-                                provider,
-                                Some(outcome.account_incarnation.as_str()),
-                                content.snapshots,
-                            );
                         }
                         (ObservationOutcome::Failed { error }, _) => {
                             notes
@@ -1835,6 +1877,45 @@ mod imp {
                 .collect();
             assert!(populated_ids.iter().any(|id| id == "cursor"));
             assert!(!populated_ids.iter().any(|id| id == "gemini-cli"));
+        }
+
+        #[test]
+        fn cache_only_hint_appears_only_when_not_refreshed_and_unknown_quota_present() {
+            assert_eq!(
+                cache_only_unknown_quota_hint(false, true),
+                Some("hint: showing cached ledger only; pass --refresh to probe live quotas")
+            );
+            assert_eq!(cache_only_unknown_quota_hint(false, false), None);
+            assert_eq!(cache_only_unknown_quota_hint(true, true), None);
+            assert_eq!(cache_only_unknown_quota_hint(true, false), None);
+        }
+
+        #[test]
+        fn filter_account_snapshots_keeps_only_matching_account_and_stamps_incarnation() {
+            let make_snapshot = |account_id: &str, util: f32| QuotaSnapshot {
+                account_id: account_id.to_owned(),
+                model: None,
+                utilization: util,
+                window_label: Some("monthly".to_owned()),
+                resets_at: Some("2027-02-01T00:00:00Z".to_owned()),
+                captured_at: "2027-01-01T00:00:00Z".to_owned(),
+                source: coding_agent_manager_lib::model::QuotaSource::Api,
+                account_incarnation: Some("stale-inc".to_owned()),
+            };
+            let filtered = filter_account_snapshots(
+                vec![
+                    make_snapshot("acc-a", 0.4),
+                    make_snapshot("acc-b", 0.9),
+                    make_snapshot("acc-a", 0.6),
+                ],
+                "acc-a",
+                "inc-live",
+            );
+            assert_eq!(filtered.len(), 2);
+            assert!(filtered.iter().all(|s| s.account_id == "acc-a"));
+            assert!(filtered
+                .iter()
+                .all(|s| s.account_incarnation.as_deref() == Some("inc-live")));
         }
     }
 }
