@@ -1093,7 +1093,7 @@ fn github_copilot_observe_reports_unknown_quota_and_models_without_invented_util
     assert_eq!(models.outcome, ObservationOutcome::Unknown);
 
     let auth = result.auth.expect("auth category");
-    assert_eq!(auth.outcome, ObservationOutcome::Unavailable);
+    assert_eq!(auth.outcome, ObservationOutcome::Unknown);
 }
 
 #[test]

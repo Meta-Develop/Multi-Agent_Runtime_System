@@ -299,10 +299,11 @@ fn core_sets_and_removes_exact_child_environment_without_mutating_its_own() {
 #[test]
 fn github_copilot_launch_replaces_its_token_and_removes_lower_precedence_variables() {
     let home = tempfile::tempdir().expect("home");
-    let adapter = GithubCopilotAdapter::with_home(home.path());
-    let account = selected_account("github-copilot", StoredAccountMaterial::CredentialStore);
+    let data = home.path().join(".coding-agent-manager");
+    let adapter = GithubCopilotAdapter::with_home(home.path()).with_data_dir(&data);
+    let cred_account = selected_account("github-copilot", StoredAccountMaterial::CredentialStore);
 
-    let spec = launch_spec_for(&adapter, &account).expect("copilot launch spec");
+    let spec = launch_spec_for(&adapter, &cred_account).expect("copilot credential launch spec");
     assert!(spec.requires_credential(), "the token comes from the store");
     assert!(
         spec.plain_environment().is_empty(),
@@ -312,9 +313,30 @@ fn github_copilot_launch_replaces_its_token_and_removes_lower_precedence_variabl
     removed.sort();
     assert_eq!(removed, vec!["GH_TOKEN", "GITHUB_TOKEN"]);
 
-    // A vendor-home binding is never a Copilot lifecycle.
-    let foreign = selected_account("github-copilot", StoredAccountMaterial::VendorHome);
-    assert!(launch_spec_for(&adapter, &foreign).is_err());
+    // OAuth VendorHome launches from its private 0600 file without CredentialStore.
+    let mut oauth_account = selected_account("github-copilot", StoredAccountMaterial::VendorHome);
+    oauth_account.auth_kind = AuthKind::OAuth;
+    let managed = data.join("accounts/github-copilot").join(&oauth_account.id);
+    coding_agent_manager_lib::fsx::create_dir_all_private(&managed).expect("private dir");
+    coding_agent_manager_lib::fsx::write_atomic(&managed.join("oauth-token"), b"FAKE-oauth-token")
+        .expect("private token");
+    let oauth_spec = launch_spec_for(&adapter, &oauth_account).expect("copilot oauth launch spec");
+    assert!(
+        !oauth_spec.requires_credential(),
+        "VendorHome OAuth must not require CredentialStore"
+    );
+    assert!(
+        oauth_spec.plain_environment().is_empty(),
+        "no token text may be declared as plain data"
+    );
+    let mut oauth_removed = oauth_spec.environment_removals();
+    oauth_removed.sort();
+    assert_eq!(oauth_removed, vec!["GH_TOKEN", "GITHUB_TOKEN"]);
+
+    // An ApiKey + VendorHome binding is never a valid Copilot lifecycle.
+    let mut invalid = selected_account("github-copilot", StoredAccountMaterial::VendorHome);
+    invalid.auth_kind = AuthKind::ApiKey;
+    assert!(launch_spec_for(&adapter, &invalid).is_err());
 }
 
 #[test]

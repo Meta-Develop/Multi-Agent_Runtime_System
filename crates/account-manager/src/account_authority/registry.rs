@@ -21,6 +21,20 @@ use super::use_lease::{
 
 static STORED_ACCOUNTS_IN_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+/// Whether re-authenticating `existing` is an in-place migration of a legacy
+/// `CredentialStore`-backed GitHub Copilot OAuth account to `VendorHome`.
+fn is_oauth_vendor_home_upgrade(
+    existing: &StoredAccountMetadata,
+    auth_kind: AuthKind,
+    material: StoredAccountMaterial,
+) -> bool {
+    existing.provider_id == "github-copilot"
+        && existing.auth_kind == AuthKind::OAuth
+        && auth_kind == AuthKind::OAuth
+        && existing.material == StoredAccountMaterial::CredentialStore
+        && material == StoredAccountMaterial::VendorHome
+}
+
 /// Atomically captured live `Complete` accounts and `(account_id, account_incarnation)`
 /// pairs paired with an optional shared [`SelectedUseLease`] on the selected account.
 pub struct QuotaObservationSnapshot {
@@ -456,8 +470,10 @@ impl StoredAccountRegistry {
                 format!("account `{account_id}` is being deleted and cannot be re-authenticated"),
             ));
         }
+        let material_upgrade = is_oauth_vendor_home_upgrade(&existing, auth_kind, material);
         if existing.state == StoredAccountState::Complete
-            && (existing.auth_kind != auth_kind || existing.material != material)
+            && (existing.auth_kind != auth_kind
+                || (existing.material != material && !material_upgrade))
         {
             return Err(metadata_write_error(
                 provider_id,
@@ -478,7 +494,13 @@ impl StoredAccountRegistry {
             },
             auth_kind,
             state: existing.state,
-            material,
+            // Preserve legacy material while re-authentication is in flight so
+            // cancellation never leaves an already-complete account broken.
+            material: if material_upgrade {
+                existing.material
+            } else {
+                material
+            },
             is_selected: existing.is_selected,
             account_incarnation: new_account_incarnation(),
         };
@@ -697,12 +719,15 @@ impl StoredAccountRegistry {
                     "login completion cannot change account selection",
                 ));
             }
-            if account.auth_kind != auth_kind || account.material != material {
+            let material_upgrade = is_oauth_vendor_home_upgrade(account, auth_kind, material);
+            if account.auth_kind != auth_kind || (account.material != material && !material_upgrade)
+            {
                 return Err(metadata_write_error(
                     provider_id,
                     "stored account metadata does not match the login attempt",
                 ));
             }
+            account.material = material;
             account.state = StoredAccountState::Complete;
             Ok(())
         })
@@ -750,12 +775,15 @@ impl StoredAccountRegistry {
                     ));
                 }
             }
-            if account.auth_kind != auth_kind || account.material != material {
+            let material_upgrade = is_oauth_vendor_home_upgrade(account, auth_kind, material);
+            if account.auth_kind != auth_kind || (account.material != material && !material_upgrade)
+            {
                 return Err(metadata_write_error(
                     provider_id,
                     "stored account metadata does not match the login attempt",
                 ));
             }
+            account.material = material;
             account.state = StoredAccountState::Complete;
             Ok(())
         })

@@ -186,7 +186,8 @@ impl LaunchLifecycle {
                 .environment
                 .iter()
                 .filter_map(|entry| match entry {
-                    LaunchEnvironment::SetSecret { name } => {
+                    LaunchEnvironment::SetSecret { name }
+                    | LaunchEnvironment::SetPrivateFileSecret { name, .. } => {
                         Some(CredentialEnvironmentInput::SelectedCredential(name.clone()))
                     }
                     LaunchEnvironment::Remove { name } => {

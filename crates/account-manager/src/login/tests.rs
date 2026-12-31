@@ -816,7 +816,7 @@ fn stale_incarnation_commit_with_material_is_outcome_unknown() {
     assert_ne!(second.account_incarnation, first.account_incarnation);
 
     assert!(matches!(
-        super::commit_managed_login_after_oauth(&registry, &adapter, &home, &first),
+        super::commit_managed_login_after_oauth(&registry, &adapter, &home, &first, first.material),
         super::ManagedLoginCommitOutcome::OutcomeUnknown
     ));
     assert_eq!(
@@ -1905,55 +1905,23 @@ fn github_copilot_authorization_url_and_user_code_fail_closed() {
 #[test]
 fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
     use crate::account_authority::{GeminiLoginPort, LoginPort};
+    use crate::model::StoredAccountMaterial;
     use crate::providers::github_copilot::GithubCopilotAdapter;
-    use crate::storage::{CredentialStore, Secret, SecretRef};
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Clone, Default)]
-    struct MemoryStore(Arc<Mutex<HashMap<SecretRef, Vec<u8>>>>);
-
-    impl CredentialStore for MemoryStore {
-        fn id(&self) -> &'static str {
-            "memory-test"
-        }
-        fn is_available(&self) -> bool {
-            true
-        }
-        fn put(&self, key: &SecretRef, secret: &Secret) -> crate::error::Result<()> {
-            self.0
-                .lock()
-                .expect("store lock")
-                .insert(key.clone(), secret.expose().to_vec());
-            Ok(())
-        }
-        fn get(&self, key: &SecretRef) -> crate::error::Result<Option<Secret>> {
-            Ok(self
-                .0
-                .lock()
-                .expect("store lock")
-                .get(key)
-                .map(|bytes| Secret::new(bytes.clone())))
-        }
-        fn delete(&self, key: &SecretRef) -> crate::error::Result<()> {
-            self.0.lock().expect("store lock").remove(key);
-            Ok(())
-        }
-    }
 
     let dir = tempfile::tempdir().expect("tempdir");
     let data = dir.path().join("data");
     let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
-    let store = MemoryStore::default();
-    let store_factory_store = store.clone();
 
     let call_count = Arc::new(AtomicUsize::new(0));
     let transport_calls = Arc::clone(&call_count);
     let copilot = GithubCopilotAdapter::with_home(dir.path().join("home"))
         .with_data_dir(&data)
-        .with_credential_store_factory(Arc::new(move || {
-            Ok(Box::new(store_factory_store.clone()) as Box<dyn CredentialStore>)
+        .with_credential_store_factory(Arc::new(|| {
+            Err(crate::error::Error::CredentialStoreUnavailable(
+                "GitHub Copilot OAuth must not touch CredentialStore".to_string(),
+            ))
         }))
         .with_device_flow_transport(Arc::new(move |url, _fields| {
             let n = transport_calls.fetch_add(1, Ordering::SeqCst);
@@ -2021,26 +1989,34 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
         .authorization(&started.handle, &started.binding)
         .expect("cleared after ready")
         .is_none());
+    let row = registry
+        .account("github-copilot", "copilot-work")
+        .expect("row");
+    assert_eq!(row.state, StoredAccountState::Complete);
+    assert_eq!(row.material, StoredAccountMaterial::VendorHome);
+    let token_path = data.join("accounts/github-copilot/copilot-work/oauth-token");
     assert_eq!(
-        registry
-            .account("github-copilot", "copilot-work")
-            .expect("row")
-            .state,
-        StoredAccountState::Complete
+        std::fs::read(&token_path).expect("token file"),
+        b"FAKE-copilot-oauth-token"
     );
-    let saved = store
-        .get(&SecretRef::for_account("github-copilot", "copilot-work"))
-        .expect("store get")
-        .expect("token stored");
-    assert_eq!(saved.expose(), b"FAKE-copilot-oauth-token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_path)
+            .expect("token metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "oauth-token must be 0600");
+    }
 
     // Verify cancellation stops polling promptly without storing a token.
-    let cancel_store = MemoryStore::default();
-    let cancel_store_clone = cancel_store.clone();
     let cancel_copilot = GithubCopilotAdapter::with_home(dir.path().join("home-cancel"))
         .with_data_dir(&data)
-        .with_credential_store_factory(Arc::new(move || {
-            Ok(Box::new(cancel_store_clone.clone()) as Box<dyn CredentialStore>)
+        .with_credential_store_factory(Arc::new(|| {
+            Err(crate::error::Error::CredentialStoreUnavailable(
+                "GitHub Copilot OAuth must not touch CredentialStore".to_string(),
+            ))
         }))
         .with_device_flow_transport(Arc::new(move |url, _fields| {
             if url.ends_with("/login/device/code") {
@@ -2108,10 +2084,12 @@ fn github_copilot_pending_oauth_publishes_user_code_stores_token_and_cancels() {
         cancel_start.elapsed() < Duration::from_secs(2),
         "cancellation must not block on the 30s poll interval"
     );
-    assert!(cancel_store
-        .get(&SecretRef::for_account("github-copilot", "copilot-cancel"))
-        .expect("store get")
-        .is_none());
+    assert!(
+        !data
+            .join("accounts/github-copilot/copilot-cancel/oauth-token")
+            .exists(),
+        "cancelled login must not write oauth-token"
+    );
 }
 
 #[test]
@@ -2531,48 +2509,11 @@ fn reauthenticate_pending_account_transitions_to_complete_including_auth_kind_up
         assert_eq!(row.auth_kind, AuthKind::OAuth);
     }
 
-    // 2. Pending ApiKey Copilot slot upgrades to OAuth in place via reauthenticate: true.
+    // 2. Pending ApiKey Copilot slot upgrades to OAuth VendorHome in place via reauthenticate: true.
     {
-        use crate::storage::{CredentialStore, Secret, SecretRef};
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct ReauthMemoryStore(Arc<Mutex<HashMap<SecretRef, Vec<u8>>>>);
-
-        impl CredentialStore for ReauthMemoryStore {
-            fn id(&self) -> &'static str {
-                "memory-reauth-test"
-            }
-            fn is_available(&self) -> bool {
-                true
-            }
-            fn put(&self, key: &SecretRef, secret: &Secret) -> crate::error::Result<()> {
-                self.0
-                    .lock()
-                    .expect("store lock")
-                    .insert(key.clone(), secret.expose().to_vec());
-                Ok(())
-            }
-            fn get(&self, key: &SecretRef) -> crate::error::Result<Option<Secret>> {
-                Ok(self
-                    .0
-                    .lock()
-                    .expect("store lock")
-                    .get(key)
-                    .map(|bytes| Secret::new(bytes.clone())))
-            }
-            fn delete(&self, key: &SecretRef) -> crate::error::Result<()> {
-                self.0.lock().expect("store lock").remove(key);
-                Ok(())
-            }
-        }
-
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path().join("data");
         let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
-        let store = ReauthMemoryStore::default();
-        let store_factory_store = store.clone();
         let initial = registry
             .begin_add(
                 "github-copilot",
@@ -2584,8 +2525,10 @@ fn reauthenticate_pending_account_transitions_to_complete_including_auth_kind_up
             .expect("begin pending api-key");
         let adapter = GithubCopilotAdapter::with_home(dir.path().join("home"))
             .with_data_dir(&data)
-            .with_credential_store_factory(Arc::new(move || {
-                Ok(Box::new(store_factory_store.clone()) as Box<dyn CredentialStore>)
+            .with_credential_store_factory(Arc::new(|| {
+                Err(crate::error::Error::CredentialStoreUnavailable(
+                    "GitHub Copilot OAuth re-auth must not touch CredentialStore".to_string(),
+                ))
             }))
             .with_device_flow_transport(Arc::new(move |url, _fields| {
                 if url.ends_with("/login/device/code") {
@@ -2620,6 +2563,142 @@ fn reauthenticate_pending_account_transitions_to_complete_including_auth_kind_up
             .expect("row");
         assert_eq!(row.state, StoredAccountState::Complete);
         assert_eq!(row.auth_kind, AuthKind::OAuth);
+        assert_eq!(row.material, StoredAccountMaterial::VendorHome);
+        assert_eq!(
+            std::fs::read(data.join("accounts/github-copilot/copilot-slot/oauth-token"))
+                .expect("token file"),
+            b"gho_FAKEreauth0123456789"
+        );
+    }
+}
+
+#[test]
+fn reauthenticate_legacy_credential_store_copilot_oauth_upgrades_to_vendor_home() {
+    use crate::model::StoredAccountMaterial;
+    use crate::providers::github_copilot::GithubCopilotAdapter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+    registry
+        .begin_add(
+            "github-copilot",
+            "legacy-oauth",
+            "Legacy OAuth",
+            AuthKind::OAuth,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .expect("begin legacy oauth");
+    registry
+        .complete_add("github-copilot", "legacy-oauth")
+        .expect("complete legacy oauth");
+    registry
+        .select_complete("github-copilot", "legacy-oauth")
+        .expect("select legacy oauth");
+
+    // 1. Cancelling re-auth preserves the Complete + selected legacy CredentialStore binding.
+    {
+        let cancel_adapter = GithubCopilotAdapter::with_home(dir.path().join("home"))
+            .with_data_dir(&data)
+            .with_credential_store_factory(Arc::new(|| {
+                Err(crate::error::Error::CredentialStoreUnavailable(
+                    "re-auth must not touch CredentialStore".to_string(),
+                ))
+            }))
+            .with_device_flow_transport(Arc::new(move |url, _fields| {
+                if url.ends_with("/login/device/code") {
+                    Ok(br#"{"device_code":"FAKE-cancel-legacy","user_code":"CANC-5678","verification_uri":"https://github.com/login/device","expires_in":900,"interval":30}"#.to_vec())
+                } else {
+                    Ok(br#"{"error":"authorization_pending"}"#.to_vec())
+                }
+            }));
+        let (rt, svc) = service(&registry);
+        let started = svc
+            .start_pending_oauth_with_browser_mode(
+                LoginStartRequest {
+                    provider_id: "github-copilot".into(),
+                    account_id: "legacy-oauth".into(),
+                    label: "Legacy OAuth".into(),
+                    auth_kind: AuthKind::OAuth,
+                    idempotency_key: "reauth-legacy-cancel".into(),
+                    device_auth: false,
+                    reauthenticate: true,
+                },
+                &cancel_adapter,
+                LoginBrowserMode::CallerManaged,
+            )
+            .expect("start cancel reauth");
+        svc.cancel(&started.handle, &started.binding)
+            .expect("cancel");
+        wait_for_state(&rt, &svc, &started, LoginState::Cancelled);
+        let row = registry
+            .account("github-copilot", "legacy-oauth")
+            .expect("row after cancel");
+        assert_eq!(row.state, StoredAccountState::Complete);
+        assert!(row.is_selected, "selection must be preserved on cancel");
+        assert_eq!(
+            row.material,
+            StoredAccountMaterial::CredentialStore,
+            "cancelled re-auth must not prematurely flip material"
+        );
+    }
+
+    // 2. Completing re-auth writes 0600 oauth-token in VendorHome without opening CredentialStore
+    //    and upgrades material to VendorHome while preserving Complete + is_selected.
+    {
+        let upgrade_adapter = GithubCopilotAdapter::with_home(dir.path().join("home"))
+            .with_data_dir(&data)
+            .with_credential_store_factory(Arc::new(|| {
+                Err(crate::error::Error::CredentialStoreUnavailable(
+                    "re-auth must not touch CredentialStore".to_string(),
+                ))
+            }))
+            .with_device_flow_transport(Arc::new(move |url, _fields| {
+                if url.ends_with("/login/device/code") {
+                    Ok(br#"{"device_code":"FAKE-upgrade-legacy","user_code":"UPGR-9999","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#.to_vec())
+                } else {
+                    Ok(br#"{"access_token":"gho_FAKEupgraded0123456789","token_type":"bearer"}"#.to_vec())
+                }
+            }));
+        let (rt, svc) = service(&registry);
+        let started = svc
+            .start_pending_oauth_with_browser_mode(
+                LoginStartRequest {
+                    provider_id: "github-copilot".into(),
+                    account_id: "legacy-oauth".into(),
+                    label: "Legacy OAuth".into(),
+                    auth_kind: AuthKind::OAuth,
+                    idempotency_key: "reauth-legacy-upgrade".into(),
+                    device_auth: false,
+                    reauthenticate: true,
+                },
+                &upgrade_adapter,
+                LoginBrowserMode::CallerManaged,
+            )
+            .expect("start upgrade reauth");
+        wait_for_state(&rt, &svc, &started, LoginState::Ready);
+        let row = registry
+            .account("github-copilot", "legacy-oauth")
+            .expect("row after upgrade");
+        assert_eq!(row.state, StoredAccountState::Complete);
+        assert!(row.is_selected, "selection must be preserved on upgrade");
+        assert_eq!(row.auth_kind, AuthKind::OAuth);
+        assert_eq!(row.material, StoredAccountMaterial::VendorHome);
+        let token_path = data.join("accounts/github-copilot/legacy-oauth/oauth-token");
+        assert_eq!(
+            std::fs::read(&token_path).expect("upgraded token file"),
+            b"gho_FAKEupgraded0123456789"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path)
+                .expect("token metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
 

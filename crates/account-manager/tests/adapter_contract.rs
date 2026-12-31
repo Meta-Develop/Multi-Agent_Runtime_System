@@ -464,10 +464,11 @@ fn listed_is_stored_matches_delete_account() {
     }
 }
 
-/// GitHub Copilot manages only credential-store tokens. It must not read or
-/// list Copilot's own plaintext state, and an unsupported auth kind has no plan.
+/// GitHub Copilot uses `VendorHome` for OAuth and `CredentialStore` for API keys.
+/// It must not read or list Copilot's own plaintext state, and an unsupported
+/// auth kind has no plan.
 #[test]
-fn github_copilot_plans_are_credential_store_only_and_never_read_vendor_state() {
+fn github_copilot_plans_match_auth_kind_and_never_read_vendor_state() {
     let home = TempDir::new().expect("home");
     let state = home.path().join(".copilot");
     fs::create_dir_all(&state).expect("state directory");
@@ -480,13 +481,21 @@ fn github_copilot_plans_are_credential_store_only_and_never_read_vendor_state() 
     let before = tree_digest(home.path());
 
     assert_eq!(adapter.descriptor().maturity, Maturity::Experimental);
-    for kind in [AuthKind::OAuth, AuthKind::ApiKey] {
-        let plan = adapter
-            .managed_account_plan_for(kind)
-            .unwrap_or_else(|| panic!("github-copilot must manage {kind:?} accounts"));
-        assert_eq!(plan.auth_kind, kind);
-        assert_eq!(plan.material, StoredAccountMaterial::CredentialStore);
-    }
+    let oauth_plan = adapter
+        .managed_account_plan_for(AuthKind::OAuth)
+        .expect("github-copilot must manage OAuth accounts");
+    assert_eq!(oauth_plan.auth_kind, AuthKind::OAuth);
+    assert_eq!(oauth_plan.material, StoredAccountMaterial::VendorHome);
+
+    let api_key_plan = adapter
+        .managed_account_plan_for(AuthKind::ApiKey)
+        .expect("github-copilot must manage ApiKey accounts");
+    assert_eq!(api_key_plan.auth_kind, AuthKind::ApiKey);
+    assert_eq!(
+        api_key_plan.material,
+        StoredAccountMaterial::CredentialStore
+    );
+
     assert!(adapter
         .managed_account_plan_for(AuthKind::Unknown)
         .is_none());

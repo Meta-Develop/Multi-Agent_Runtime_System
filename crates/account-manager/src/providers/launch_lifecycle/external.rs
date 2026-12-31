@@ -91,7 +91,7 @@ impl LaunchLifecycle {
 
     /// Adopt an adapter declaration under a fresh exact-selection lease. Resolve
     /// vendor-home capabilities only in `construct`, while admission is pending.
-    /// Credential-store launches use [`Self::spawn`] instead.
+    /// Credential-store and private-file-secret launches use [`Self::spawn`] instead.
     pub fn prepare_external<T, E: From<Error>>(
         self,
         registry: &StoredAccountRegistry,
@@ -109,8 +109,11 @@ impl LaunchLifecycle {
         }
         let (lease, account) = registry.acquire_launch_use_snapshot(&binding)?;
         let spec = launch_spec_for(adapter, &account)?;
-        if spec.requires_credential() {
-            return Err(refused("external runner requires a vendor-home declaration").into());
+        if spec.requires_credential() || spec.has_private_file_secret() {
+            return Err(refused(
+                "external runner requires a vendor-home declaration without secret injection",
+            )
+            .into());
         }
         {
             let mut view = self.handle.0.lock().expect("launch lifecycle lock");
@@ -125,7 +128,8 @@ impl LaunchLifecycle {
                     LaunchEnvironment::SetPlain { name, .. } => {
                         Some(CredentialEnvironmentInput::SelectedCredential(name.clone()))
                     }
-                    LaunchEnvironment::SetSecret { .. } => None,
+                    LaunchEnvironment::SetSecret { .. }
+                    | LaunchEnvironment::SetPrivateFileSecret { .. } => None,
                 })
                 .collect();
         }

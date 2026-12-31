@@ -1688,7 +1688,8 @@ mod tests {
             match entry {
                 LaunchEnvironment::SetSecret { name } => secret.push(name),
                 LaunchEnvironment::Remove { name } => removed.push(name),
-                LaunchEnvironment::SetPlain { name, .. } => {
+                LaunchEnvironment::SetPlain { name, .. }
+                | LaunchEnvironment::SetPrivateFileSecret { name, .. } => {
                     panic!("unexpected public environment {name}")
                 }
             }
@@ -2125,7 +2126,8 @@ mod tests {
                     plain.push((name, value));
                 }
                 LaunchEnvironment::Remove { name } => removed.push(name),
-                LaunchEnvironment::SetSecret { name } => {
+                LaunchEnvironment::SetSecret { name }
+                | LaunchEnvironment::SetPrivateFileSecret { name, .. } => {
                     panic!("unexpected secret environment {name}")
                 }
             }

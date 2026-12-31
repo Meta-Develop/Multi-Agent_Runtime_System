@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::account_authority::PendingLoginLease;
 use crate::error::{Error, Result};
-use crate::model::{AuthKind, StoredAccountMetadata};
+use crate::model::{AuthKind, StoredAccountMaterial, StoredAccountMetadata};
 use crate::providers::{
     antigravity_cli::AntigravityCliAdapter, claude_code::ClaudeCodeAdapter,
     codex_cli::CodexCliAdapter, complete_managed_login_account, cursor::CursorAdapter,
@@ -1794,6 +1794,9 @@ async fn run_pending_oauth_task<A: PendingOAuthLogin>(
         path: home,
         plan: oauth_plan,
     } = prepared;
+    let target_material = adapter
+        .managed_account_plan_for(account.auth_kind)
+        .map_or(account.material, |plan| plan.material);
     operation.mark_in_progress();
     let handoff = (operation.browser_mode == LoginBrowserMode::CallerManaged)
         .then(|| operation.url_handoff());
@@ -1815,7 +1818,13 @@ async fn run_pending_oauth_task<A: PendingOAuthLogin>(
                 return;
             }
             drop(pending_lease);
-            match commit_managed_login_after_oauth(&registry, &adapter, &home, &account) {
+            match commit_managed_login_after_oauth(
+                &registry,
+                &adapter,
+                &home,
+                &account,
+                target_material,
+            ) {
                 ManagedLoginCommitOutcome::Ready => operation.mark_ready(),
                 ManagedLoginCommitOutcome::OutcomeUnknown => {
                     operation.mark_commit_outcome_unknown();
@@ -1845,6 +1854,7 @@ fn oauth_material_present(provider_id: &str, home: &Path) -> bool {
             .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
             .is_file(),
         "vibe-cli" => home.join("oidc_tokens.json").is_file(),
+        "github-copilot" => home.join("oauth-token").is_file(),
         _ => false,
     }
 }
@@ -1862,6 +1872,7 @@ fn commit_managed_login_after_oauth<A: PendingOAuthLogin>(
     adapter: &A,
     home: &Path,
     account: &StoredAccountMetadata,
+    target_material: StoredAccountMaterial,
 ) -> ManagedLoginCommitOutcome {
     match complete_managed_login_account(
         registry,
@@ -1869,7 +1880,7 @@ fn commit_managed_login_after_oauth<A: PendingOAuthLogin>(
         &account.id,
         &account.account_incarnation,
         account.auth_kind,
-        account.material,
+        target_material,
     ) {
         Ok(()) => ManagedLoginCommitOutcome::Ready,
         Err(Error::StaleAccount { .. }) if adapter.has_oauth_material(home, account) => {

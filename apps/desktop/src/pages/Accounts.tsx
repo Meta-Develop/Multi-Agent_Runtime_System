@@ -14,13 +14,14 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
   type ReactNode,
 } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import AccountWindow from '@/components/AccountWindow'
 import AccountActions, {
   Confirmation,
   accountDisplayName,
@@ -42,19 +43,25 @@ import {
   type PendingConfirmation,
 } from '@/lib/accountMutation'
 import { isActiveLoginState } from '@/lib/oauthLoginLifecycle'
-import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
+import { listAccounts, listProviders } from '@/lib/tauri'
 import type {
   Account,
   AuthKind,
   ProviderAccountList,
   ProviderCapability,
   ProviderDescriptor,
-  ProviderQuotaList,
 } from '@/types'
 
 const RETIRED_PROVIDER_IDS = new Set(['gemini-cli'])
 const CODEX_PROVIDER_ID = 'codex-cli'
 const AUTO_REFRESH_MIN_INTERVAL_MS = 1500
+
+type AccountsTab = 'credentials' | 'usage'
+
+const ACCOUNTS_TABS: readonly { id: AccountsTab; label: string }[] = [
+  { id: 'credentials', label: 'Credentials' },
+  { id: 'usage', label: 'Usage' },
+]
 
 type AuthModalState =
   | {
@@ -81,6 +88,8 @@ type AuthModalState =
 export default function Accounts() {
   const [params, setParams] = useSearchParams()
   const providerFilter = params.get('provider')
+  const activeTab: AccountsTab =
+    params.get('tab') === 'usage' ? 'usage' : 'credentials'
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -92,6 +101,10 @@ export default function Accounts() {
   const [modalFailureDismissed, setModalFailureDismissed] = useState(false)
   const modalStartedCompletionIdRef = useRef(0)
   const modalPanelRef = useRef<HTMLDivElement | null>(null)
+  const tabRefs = useRef<Record<AccountsTab, HTMLButtonElement | null>>({
+    credentials: null,
+    usage: null,
+  })
   const listingInFlightRef = useRef(false)
   const lastRefreshAtRef = useRef(0)
   const {
@@ -113,11 +126,12 @@ export default function Accounts() {
     setSuppressGlobalNotice,
   } = useAccountMutation()
 
-  // Unconfirmed actions belong to this provider view. Leaving the page or
-  // changing the filter via Back/Forward must not hide a pending confirmation.
+  // Unconfirmed actions belong to this provider view. Leaving the page,
+  // switching tabs, or changing the filter via Back/Forward must not hide
+  // a pending confirmation.
   useEffect(() => {
     return () => cancelPending()
-  }, [cancelPending, providerFilter])
+  }, [cancelPending, providerFilter, activeTab])
 
   useEffect(() => {
     let cancelled = false
@@ -188,31 +202,48 @@ export default function Accounts() {
     }
   }, [refreshListings])
 
-  const [quota, setQuota] = useState<ProviderQuotaList[]>([])
-  const [quotaState, setQuotaState] = useState<'loading' | 'ready' | 'failed'>(
-    'loading',
-  )
-  useEffect(() => {
-    let current = true
-    setQuotaState('loading')
-    listQuota().then(
-      (rows) => {
-        if (current) {
-          setQuota(rows.filter((r) => !RETIRED_PROVIDER_IDS.has(r.providerId)))
-          setQuotaState('ready')
-        }
-      },
-      () => {
-        if (current) setQuotaState('failed')
-      },
-    )
-    return () => {
-      current = false
-    }
-  }, [listingEpoch])
-
   const selected = providers.find((p) => p.id === providerFilter)
   const visibleProviders = selected ? [selected] : providers
+  const providerNames = useMemo(
+    () =>
+      Object.fromEntries(
+        providers.map((provider) => [provider.id, provider.displayName]),
+      ),
+    [providers],
+  )
+
+  function handleTabSelect(nextTab: AccountsTab) {
+    if (nextTab === activeTab) return
+    const next = new URLSearchParams(params)
+    if (nextTab === 'usage') {
+      next.set('tab', 'usage')
+    } else {
+      next.delete('tab')
+    }
+    setParams(next)
+  }
+
+  function handleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    current: AccountsTab,
+  ) {
+    const index = ACCOUNTS_TABS.findIndex((tab) => tab.id === current)
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') {
+      nextIndex = (index + 1) % ACCOUNTS_TABS.length
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + ACCOUNTS_TABS.length) % ACCOUNTS_TABS.length
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = ACCOUNTS_TABS.length - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextTab = ACCOUNTS_TABS[nextIndex]!.id
+    handleTabSelect(nextTab)
+    tabRefs.current[nextTab]?.focus()
+  }
   const addableProviders = providers.filter((provider) =>
     hasCapability(provider, 'add-account'),
   )
@@ -600,73 +631,139 @@ export default function Accounts() {
       )}
       {!loading && error === null && (
         <div className="space-y-6" aria-busy={busy}>
-          {providers.length === 0 && (
-            <p className="text-[13px] text-ink-muted">
-              No providers were returned.
-            </p>
-          )}
-          {providers.length > 1 && (
-            <label className="flex items-center gap-3 text-[13px] font-medium">
-              Provider
-              <Select
-                className="w-auto min-w-44"
-                value={selected?.id ?? ''}
-                disabled={busy || pending !== null}
-                onChange={(event) => {
-                  const next = new URLSearchParams(params)
-                  if (event.target.value) {
-                    next.set('provider', event.target.value)
-                  } else {
-                    next.delete('provider')
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Accounts view"
+              className="inline-flex rounded-control bg-ink/[0.05] p-0.5 text-[13px]"
+            >
+              {ACCOUNTS_TABS.map((tab) => {
+                const isSelected = activeTab === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    ref={(node) => {
+                      tabRefs.current[tab.id] = node
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`accounts-tab-${tab.id}`}
+                    aria-selected={isSelected}
+                    aria-controls={`accounts-panel-${tab.id}`}
+                    tabIndex={isSelected ? 0 : -1}
+                    onClick={() => handleTabSelect(tab.id)}
+                    onKeyDown={(event) => handleTabKeyDown(event, tab.id)}
+                    className={
+                      isSelected
+                        ? 'rounded-[5px] bg-surface-card px-3 py-1.5 font-medium text-ink shadow-card'
+                        : 'rounded-[5px] px-3 py-1.5 text-ink-muted hover:text-ink'
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+            {providers.length > 1 && (
+              <label className="flex items-center gap-3 text-[13px] font-medium">
+                Provider
+                <Select
+                  className="w-auto min-w-44"
+                  value={selected?.id ?? ''}
+                  disabled={busy || pending !== null}
+                  onChange={(event) => {
+                    const next = new URLSearchParams(params)
+                    if (event.target.value) {
+                      next.set('provider', event.target.value)
+                    } else {
+                      next.delete('provider')
+                    }
+                    setParams(next)
+                  }}
+                >
+                  <option value="">All providers</option>
+                  {providers.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.displayName}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            )}
+          </div>
+          {activeTab === 'credentials' ? (
+            <div
+              role="tabpanel"
+              id="accounts-panel-credentials"
+              aria-labelledby="accounts-tab-credentials"
+              className="space-y-6"
+            >
+              {providers.length === 0 && (
+                <p className="text-[13px] text-ink-muted">
+                  No providers were returned.
+                </p>
+              )}
+              {visibleProviders.map((provider) => (
+                <ProviderAccounts
+                  key={`${provider.id}:${listingEpoch}`}
+                  provider={provider}
+                  listing={listingFor(listings, provider.id)}
+                  busy={busy}
+                  pending={
+                    pending !== null && pending.providerId === provider.id
+                      ? pending
+                      : null
                   }
-                  setParams(next)
-                }}
-              >
-                <option value="">All providers</option>
-                {providers.map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.displayName}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          )}
-          {visibleProviders.map((provider) => (
-            <ProviderAccounts
-              key={`${provider.id}:${listingEpoch}`}
-              provider={provider}
-              quota={quota.find((result) => result.providerId === provider.id)}
-              quotaState={quotaState}
-              listing={listingFor(listings, provider.id)}
-              busy={busy}
-              pending={
-                pending !== null && pending.providerId === provider.id
-                  ? pending
-                  : null
-              }
-              onOpenAdd={() => openAddPanel(provider.id)}
-              onReauthenticate={(account) => openReauthPanel(provider, account)}
-              onRequest={(accountId, kind, authKind, expectedIncarnation) =>
-                requestPending({
-                  providerId: provider.id,
-                  accountId,
-                  kind,
-                  ...(authKind === undefined ? {} : { authKind }),
-                  ...(expectedIncarnation ? { expectedIncarnation } : {}),
-                })
-              }
-              onCancelPending={cancelPending}
-              onConfirmPending={handleConfirmPending}
-            />
-          ))}
-          {cannotSelectOrSwitch.length > 0 && (
-            <NotImplemented requirement="FR-1">
-              {cannotSelectOrSwitch
-                .map((provider) => provider.displayName)
-                .join(', ')}{' '}
-              cannot switch accounts or select an account for app launch yet.
-              This page only lists what those adapters can see.
-            </NotImplemented>
+                  onOpenAdd={() => openAddPanel(provider.id)}
+                  onReauthenticate={(account) =>
+                    openReauthPanel(provider, account)
+                  }
+                  onRequest={(accountId, kind, authKind, expectedIncarnation) =>
+                    requestPending({
+                      providerId: provider.id,
+                      accountId,
+                      kind,
+                      ...(authKind === undefined ? {} : { authKind }),
+                      ...(expectedIncarnation ? { expectedIncarnation } : {}),
+                    })
+                  }
+                  onCancelPending={cancelPending}
+                  onConfirmPending={handleConfirmPending}
+                />
+              ))}
+              {cannotSelectOrSwitch.length > 0 && (
+                <NotImplemented requirement="FR-1">
+                  {cannotSelectOrSwitch
+                    .map((provider) => provider.displayName)
+                    .join(', ')}{' '}
+                  cannot switch accounts or select an account for app launch
+                  yet. This page only lists what those adapters can see.
+                </NotImplemented>
+              )}
+            </div>
+          ) : (
+            <div
+              role="tabpanel"
+              id="accounts-panel-usage"
+              aria-labelledby="accounts-tab-usage"
+            >
+              <MultiAccountUsage
+                key={`${selected?.id ?? 'all'}:${listingEpoch}`}
+                {...(selected !== undefined ? { providerId: selected.id } : {})}
+                providerNames={providerNames}
+                heading={
+                  selected
+                    ? `${selected.displayName} usage & selection`
+                    : 'Account usage & selection'
+                }
+                description="Ranked by verified usage and reset timing. Auto is the default; pin one account to opt out."
+                emptyMessage={
+                  selected
+                    ? `No ${selected.displayName} accounts connected yet. Switch to Credentials or click Add account to connect one.`
+                    : 'No accounts connected yet. Switch to Credentials or click Add account to connect one.'
+                }
+              />
+            </div>
           )}
         </div>
       )}
@@ -910,8 +1007,6 @@ function SignInFailureStep({
 }
 
 function ProviderAccounts({
-  quota,
-  quotaState,
   provider,
   listing,
   busy,
@@ -922,8 +1017,6 @@ function ProviderAccounts({
   onCancelPending,
   onConfirmPending,
 }: {
-  quota: ProviderQuotaList | undefined
-  quotaState: 'loading' | 'ready' | 'failed'
   provider: ProviderDescriptor
   listing: ProviderAccountList | undefined
   busy: boolean
@@ -992,8 +1085,6 @@ function ProviderAccounts({
         )}
       </div>
       {listingBody({
-        quota,
-        quotaState,
         headingId,
         listing,
         storedAccounts,
@@ -1009,15 +1100,6 @@ function ProviderAccounts({
         onCancelPending,
         onConfirmPending,
       })}
-      {storedAccounts.length > 0 && (
-        <MultiAccountUsage
-          providerId={provider.id}
-          providerNames={{ [provider.id]: provider.displayName }}
-          heading={`${provider.displayName} usage & selection`}
-          description="Ranked by verified usage and reset timing. Auto is the default; pin one account to opt out."
-          hideWhenEmpty
-        />
-      )}
       {unstoredAccounts.length > 0 &&
         listing !== undefined &&
         listing.outcome.kind !== 'failed' &&
@@ -1104,8 +1186,6 @@ function accountSummaryBadge(
 }
 
 function listingBody({
-  quota,
-  quotaState,
   headingId,
   listing,
   storedAccounts,
@@ -1121,8 +1201,6 @@ function listingBody({
   onCancelPending,
   onConfirmPending,
 }: {
-  quota: ProviderQuotaList | undefined
-  quotaState: 'loading' | 'ready' | 'failed'
   headingId: string
   listing: ProviderAccountList | undefined
   storedAccounts: Account[]
@@ -1153,8 +1231,6 @@ function listingBody({
 
   const table = (accounts: Account[]) => (
     <AccountTable
-      quota={quota}
-      quotaState={quotaState}
       headingId={headingId}
       accounts={accounts}
       provider={provider}
@@ -1268,8 +1344,6 @@ function LimitationNote({ children }: { children: React.ReactNode }) {
 }
 
 function AccountTable({
-  quota,
-  quotaState,
   headingId,
   accounts,
   provider,
@@ -1284,8 +1358,6 @@ function AccountTable({
   onCancelPending,
   onConfirmPending,
 }: {
-  quota: ProviderQuotaList | undefined
-  quotaState: 'loading' | 'ready' | 'failed'
   headingId: string
   accounts: Account[]
   provider: ProviderDescriptor
@@ -1318,7 +1390,7 @@ function AccountTable({
       rowCanReauth(account) ||
       (canDelete && account.isStored),
   )
-  const columnCount = 5 + (showExpires ? 1 : 0) + (showActions ? 1 : 0)
+  const columnCount = 3 + (showExpires ? 1 : 0) + (showActions ? 1 : 0)
 
   return (
     <div className="table-frame mt-3 w-0 min-w-full overflow-x-auto">
@@ -1329,31 +1401,23 @@ function AccountTable({
         <colgroup>
           <col className="col-label" />
           <col className="col-identity" />
-          <col className="col-auth" />
           <col className="col-status" />
-          <col />
           {showExpires && <col className="col-expires" />}
           {showActions && <col className="col-actions" />}
         </colgroup>
         <thead className="text-[11px] font-medium tracking-[0.05em] text-ink-muted uppercase">
           <tr>
             <th scope="col" className="py-2 pr-3 pl-3">
-              Label
+              Account
             </th>
             <th scope="col" className="py-2 pr-3">
               Identity
-            </th>
-            <th scope="col" className="py-2 pr-3">
-              Auth
             </th>
             <th
               scope="col"
               className={showExpires || showActions ? 'py-2 pr-3' : 'py-2'}
             >
               Status
-            </th>
-            <th scope="col" className="py-2 pr-3">
-              Quota used
             </th>
             {showExpires && (
               <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>
@@ -1403,9 +1467,6 @@ function AccountTable({
                           'Not established',
                         )}
                   </td>
-                  <td className="py-2 pr-3 whitespace-nowrap text-ink-muted">
-                    {account.authKind}
-                  </td>
                   <td
                     className={
                       showExpires || showActions
@@ -1414,14 +1475,6 @@ function AccountTable({
                     }
                   >
                     {statusCell(account, activeKnown)}
-                  </td>
-                  <td className="py-2 pr-3">
-                    <AccountWindow
-                      accountId={account.id}
-                      accountIncarnation={account.accountIncarnation}
-                      result={quota}
-                      state={quotaState}
-                    />
                   </td>
                   {showExpires && (
                     <td
@@ -1615,6 +1668,7 @@ function statusCell(account: Account, activeKnown: boolean): ReactNode {
         <span className="chip chip-warn" title={detail}>
           Incomplete
         </span>
+        {account.authKind !== 'unknown' && <Badge>{account.authKind}</Badge>}
         <span className="text-xs text-ink-muted">Sign-in not finished</span>
       </span>
     )
@@ -1626,6 +1680,7 @@ function statusCell(account: Account, activeKnown: boolean): ReactNode {
       ) : (
         <span className="chip chip-ok">Ready</span>
       )}
+      {account.authKind !== 'unknown' && <Badge>{account.authKind}</Badge>}
     </span>
   )
 }
@@ -1681,6 +1736,7 @@ function retainsVendorHome(
   return (
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
-    (provider.id === 'vibe-cli' && account.authKind === 'oauth')
+    (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
+    (provider.id === 'github-copilot' && account.authKind === 'oauth')
   )
 }

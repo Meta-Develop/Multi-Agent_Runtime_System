@@ -14,16 +14,23 @@
 //!
 //! # Managed accounts
 //!
-//! Every managed account is a GitHub token held **only** in the credential
-//! store (`SecretRef::for_account("github-copilot", id)`); no vendor file is
-//! written and no secret reaches the metadata registry, an error or a log:
+//! Managed accounts are isolated per account; no secret reaches the metadata
+//! registry, an error or a log:
 //!
-//! - **OAuth** — a GitHub OAuth device flow ([`run_github_device_flow`]) run
-//!   natively; the verification URI and user code go to stderr and the token
-//!   goes straight to the store.
-//! - **API key** — a token (OAuth or fine-grained PAT) imported from the
-//!   native process environment (`COPILOT_GITHUB_TOKEN`, then `GH_TOKEN`, then
-//!   `GITHUB_TOKEN`). Raw tokens are never accepted as arguments.
+//! - **OAuth (`VendorHome`)** — a GitHub OAuth device flow
+//!   ([`run_github_device_flow`]) run natively; the verification URI and user
+//!   code go to stderr (or caller-managed handoff) and the token is written
+//!   atomically with `0600` permissions to `{data_dir}/accounts/github-copilot/{id}/oauth-token`
+//!   inside a private `0700` managed directory (no OS keychain access).
+//! - **API key (`CredentialStore`)** — a token (OAuth or fine-grained PAT)
+//!   imported from the native process environment (`COPILOT_GITHUB_TOKEN`,
+//!   then `GH_TOKEN`, then `GITHUB_TOKEN`) and stored in the credential store
+//!   (`SecretRef::for_account("github-copilot", id)`). Raw tokens are never
+//!   accepted as arguments.
+//!
+//! Legacy `CredentialStore`-backed OAuth accounts remain readable, observable,
+//! launchable, deletable, and can be upgraded in place to `VendorHome` via
+//! re-authentication without touching the keychain.
 //!
 //! A launch runs `copilot` with the stored token injected as
 //! `COPILOT_GITHUB_TOKEN` (highest documented precedence `[verified-docs]`)
@@ -40,7 +47,7 @@
 //! zeroizing memory and contacts only the pinned GitHub API origin.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -51,12 +58,13 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::{
-    account_id_is_safe, binary_on_path, home_dir, ActivationMechanism, LaunchSpec,
-    ManagedAccountPlan, OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome,
-    ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
+    account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
+    LaunchSpec, ManagedAccountPlan, OAuthLoginRunError, PendingOAuthHomePlan,
+    PreparedPendingOAuthHome, ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
 };
 use crate::account_authority::{AuthObservation, CategoryObservation};
 use crate::error::{Error, Result};
+use crate::fsx;
 use crate::login::{
     valid_device_user_code, vendor_authorization_url, ActiveLoginAuthorization, LoginAuthorization,
     LoginUrlHandoff,
@@ -69,6 +77,8 @@ use crate::paths;
 use crate::storage::{CredentialStore, Secret, SecretRef};
 
 const PROVIDER_ID: &str = "github-copilot";
+/// Owner-only (`0600`) token file stored inside a `VendorHome` managed directory.
+const OAUTH_TOKEN_FILE: &str = "oauth-token";
 /// Official Copilot CLI token variable (highest documented precedence).
 const TOKEN_ENV: &str = "COPILOT_GITHUB_TOKEN";
 const GH_TOKEN_ENV: &str = "GH_TOKEN";
@@ -130,6 +140,7 @@ pub struct GithubCopilotAdapter {
     device_flow: Option<DeviceFlowRunner>,
     device_flow_transport: Option<DeviceFlowTransport>,
     quota_runner: Option<QuotaRunner>,
+    #[allow(dead_code)]
     credential_store_factory: Option<CredentialStoreFactory>,
 }
 
@@ -223,18 +234,6 @@ impl GithubCopilotAdapter {
         }
     }
 
-    fn open_credential_store(&self) -> Result<Box<dyn CredentialStore>> {
-        if let Some(factory) = &self.credential_store_factory {
-            return factory();
-        }
-        if self.home.is_some() {
-            return Err(Error::CredentialStoreUnavailable(
-                "credential store is unavailable in a hermetic context".to_string(),
-            ));
-        }
-        crate::storage::default_store()
-    }
-
     fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
         validate_metadata(account)?;
         if account.state != StoredAccountState::Pending || account.is_selected {
@@ -242,36 +241,39 @@ impl GithubCopilotAdapter {
                 "only an unselected pending GitHub Copilot account can begin OAuth login",
             ));
         }
-        if account.auth_kind != AuthKind::OAuth {
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
             return Err(config_write(
-                "GitHub Copilot OAuth login requires an OAuth pending account",
+                "GitHub Copilot OAuth login requires a VendorHome OAuth pending account",
             ));
         }
         Ok(())
     }
 
-    /// Prepare a pending GitHub Copilot OAuth login (credential-store backed; no vendor home dir).
+    /// Prepare a pending GitHub Copilot OAuth login in an isolated `0700` `VendorHome`
+    /// directory (never touching the OS credential store / keychain).
     pub(crate) fn prepare_pending_oauth_home(
         &self,
         account: &StoredAccountMetadata,
     ) -> Result<PreparedPendingOAuthHome> {
         self.validate_pending_oauth_account(account)?;
-        let store = self.open_credential_store()?;
-        let key = SecretRef::for_account(PROVIDER_ID, &account.id);
-        let plan = match store.get(&key)? {
-            Some(secret) if validate_token_bytes(secret.expose()).is_ok() => {
-                PendingOAuthHomePlan::RecoveredExistingMarker
-            }
-            _ => PendingOAuthHomePlan::NeedsInteractiveOAuth,
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        ensure_private_managed_home(&data_dir, &home)?;
+        let plan = match read_private_oauth_token(&data_dir, &home)? {
+            Some(_) => PendingOAuthHomePlan::RecoveredExistingMarker,
+            None => PendingOAuthHomePlan::NeedsInteractiveOAuth,
         };
-        Ok(PreparedPendingOAuthHome {
-            path: PathBuf::new(),
-            plan,
-        })
+        Ok(PreparedPendingOAuthHome { path: home, plan })
     }
 
     /// Prepare an existing GitHub Copilot account for in-place OAuth
-    /// re-authentication, always running a fresh device flow.
+    /// re-authentication, always running a fresh device flow and storing the
+    /// token in `VendorHome` without opening the OS credential store.
+    ///
+    /// Accepts both `VendorHome` and legacy `CredentialStore` OAuth accounts so
+    /// legacy accounts upgrade cleanly on re-authentication.
     pub(crate) fn prepare_reauth_oauth_home(
         &self,
         account: &StoredAccountMetadata,
@@ -287,36 +289,47 @@ impl GithubCopilotAdapter {
                 "GitHub Copilot OAuth login requires an OAuth account",
             ));
         }
-        let _ = self.open_credential_store()?;
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        ensure_private_managed_home(&data_dir, &home)?;
+        validate_existing_token_slot(&home)?;
         Ok(PreparedPendingOAuthHome {
-            path: PathBuf::new(),
+            path: home,
             plan: PendingOAuthHomePlan::NeedsInteractiveOAuth,
         })
     }
 
-    /// Verify that a valid OAuth token is stored for the pending account.
+    /// Verify that a valid `0600` OAuth token file is stored in `VendorHome`.
     pub(crate) fn finish_pending_oauth_login(&self, account: &StoredAccountMetadata) -> Result<()> {
         validate_metadata(account)?;
-        let store = self.open_credential_store()?;
-        let key = SecretRef::for_account(PROVIDER_ID, &account.id);
-        let secret = store.get(&key)?.ok_or_else(|| {
-            config_write("GitHub Copilot OAuth login finished without storing a token")
-        })?;
-        validate_token_bytes(secret.expose())
+        if account.auth_kind != AuthKind::OAuth {
+            return Err(config_write(
+                "GitHub Copilot OAuth login requires an OAuth account",
+            ));
+        }
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        read_private_oauth_token(&data_dir, &home)?
+            .ok_or_else(|| {
+                config_write("GitHub Copilot OAuth login finished without storing a token")
+            })
+            .map(|_| ())
     }
 
-    /// Whether credential material is already present in the store for this account.
+    /// Whether valid OAuth token material is present in `VendorHome` for this account.
     pub(crate) fn has_oauth_material(&self, account: &StoredAccountMetadata) -> bool {
-        let Ok(store) = self.open_credential_store() else {
+        let Ok(data_dir) = self.require_data_dir() else {
             return false;
         };
-        matches!(
-            store.get(&SecretRef::for_account(PROVIDER_ID, &account.id)),
-            Ok(Some(_))
-        )
+        if !account_id_is_safe(&account.id) {
+            return false;
+        }
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        matches!(read_private_oauth_token(&data_dir, &home), Ok(Some(_)))
     }
 
-    /// Run cancellable GitHub OAuth device flow and persist the token in the credential store.
+    /// Run cancellable GitHub OAuth device flow and persist the token atomically
+    /// with `0600` permissions in `VendorHome` (never touching `CredentialStore`).
     pub(crate) async fn run_pending_oauth_login(
         &self,
         account: &StoredAccountMetadata,
@@ -397,16 +410,15 @@ impl GithubCopilotAdapter {
             return Err(OAuthLoginRunError::Cancelled);
         }
         let adapter = self.clone_for_login_task();
-        let secret_ref = SecretRef::for_account(PROVIDER_ID, &account.id);
+        let account_id = account.id.clone();
         tokio::task::spawn_blocking(move || {
-            let store = adapter.open_credential_store()?;
-            store.put(&secret_ref, &secret)
+            let data_dir = adapter.require_data_dir()?;
+            let home = managed_account_dir(&data_dir, PROVIDER_ID, &account_id);
+            write_private_oauth_token(&data_dir, &home, secret.expose())
         })
         .await
         .map_err(|_| {
-            OAuthLoginRunError::Failed(config_write(
-                "GitHub Copilot credential storage task failed",
-            ))
+            OAuthLoginRunError::Failed(config_write("GitHub Copilot token storage task failed"))
         })?
         .map_err(OAuthLoginRunError::Failed)?;
         Ok(())
@@ -450,6 +462,58 @@ impl GithubCopilotAdapter {
                 paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
             }
         })
+    }
+
+    fn require_data_dir(&self) -> Result<PathBuf> {
+        let directory = self
+            .resolved_data_dir()
+            .ok_or_else(|| config_write("application data directory unavailable"))?;
+        if !directory.is_absolute() {
+            return Err(config_write(
+                "application data directory is not an absolute path",
+            ));
+        }
+        Ok(directory)
+    }
+
+    fn load_account_token(
+        &self,
+        account: &StoredAccountMetadata,
+        credential_store: Option<&dyn CredentialStore>,
+    ) -> Result<Option<Zeroizing<String>>> {
+        validate_metadata(account)?;
+        match account.material {
+            StoredAccountMaterial::VendorHome => {
+                let data_dir = self.require_data_dir()?;
+                let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+                let Some(bytes) = read_private_oauth_token(&data_dir, &home)? else {
+                    return Ok(None);
+                };
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    config_read("the stored GitHub Copilot OAuth token is not valid UTF-8")
+                })?;
+                Ok(Some(Zeroizing::new(text.to_string())))
+            }
+            StoredAccountMaterial::CredentialStore => {
+                let Some(store) = credential_store else {
+                    return Ok(None);
+                };
+                let Some(secret) = store.get(&SecretRef::for_account(PROVIDER_ID, &account.id))?
+                else {
+                    return Ok(None);
+                };
+                let token = Zeroizing::new(
+                    std::str::from_utf8(secret.expose())
+                        .map_err(|_| {
+                            Error::CredentialStoreUnavailable(
+                                "the stored GitHub token is not valid UTF-8".to_string(),
+                            )
+                        })?
+                        .to_string(),
+                );
+                Ok(Some(token))
+            }
+        }
     }
 
     fn resolved_working_directory(&self) -> Result<PathBuf> {
@@ -576,8 +640,12 @@ fn validate_metadata(account: &StoredAccountMetadata) -> Result<()> {
             "account id is not a safe managed path component",
         ));
     }
-    let matches_lifecycle = matches!(account.auth_kind, AuthKind::OAuth | AuthKind::ApiKey)
-        && account.material == StoredAccountMaterial::CredentialStore;
+    let matches_lifecycle = matches!(
+        (account.auth_kind, account.material),
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome)
+            | (AuthKind::OAuth, StoredAccountMaterial::CredentialStore)
+            | (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore)
+    );
     if !matches_lifecycle {
         return Err(config_write(
             "stored account metadata does not match a GitHub Copilot lifecycle",
@@ -586,20 +654,203 @@ fn validate_metadata(account: &StoredAccountMetadata) -> Result<()> {
     Ok(())
 }
 
-/// Whether `account` is a credential-store account this adapter observes.
-///
-/// A foreign provider or an unsafe id is an error. Metadata with another
-/// material (such as a vendor home, which this adapter never creates) simply
-/// has nothing to observe, rather than being reported as a failure.
-fn observes_credential_store(account: &StoredAccountMetadata) -> Result<bool> {
-    if account.provider_id != PROVIDER_ID {
-        return Err(Error::UnknownProvider(account.provider_id.clone()));
+fn validate_directory(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| config_write(format!("{label} cannot be inspected ({})", error.kind())))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(config_write(format!(
+            "{label} is not a non-symlink directory"
+        )));
     }
-    if account.material != StoredAccountMaterial::CredentialStore {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(config_write(format!("{label} is not owner-only")));
+        }
     }
-    validate_metadata(account)?;
-    Ok(true)
+    Ok(())
+}
+
+fn ensure_private_managed_home(data_dir: &Path, home: &Path) -> Result<()> {
+    let accounts = data_dir.join("accounts");
+    let provider = accounts.join(PROVIDER_ID);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider.as_path(), "GitHub Copilot provider directory"),
+        (home, "managed GitHub Copilot home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_directory(directory, label)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fsx::create_dir_all_private(directory)?;
+                validate_directory(directory, label)?;
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "{label} cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_managed_home_ancestors(data_dir: &Path, home: &Path) -> Result<()> {
+    let accounts = data_dir.join("accounts");
+    let provider = accounts.join(PROVIDER_ID);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider.as_path(), "GitHub Copilot provider directory"),
+        (home, "managed GitHub Copilot home"),
+    ] {
+        validate_directory(directory, label)?;
+    }
+    Ok(())
+}
+
+fn validate_existing_token_slot(home: &Path) -> Result<()> {
+    let token_path = home.join(OAUTH_TOKEN_FILE);
+    match fs::symlink_metadata(&token_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(config_write(
+                    "managed GitHub Copilot OAuth token is not a regular non-symlink file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(config_write(
+                        "managed GitHub Copilot OAuth token is not owner-only",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(config_write(format!(
+            "managed GitHub Copilot OAuth token cannot be inspected ({})",
+            error.kind()
+        ))),
+    }
+}
+
+fn write_private_oauth_token(data_dir: &Path, home: &Path, token: &[u8]) -> Result<()> {
+    validate_token_bytes(token)?;
+    ensure_private_managed_home(data_dir, home)?;
+    validate_existing_token_slot(home)?;
+    fsx::write_atomic(&home.join(OAUTH_TOKEN_FILE), token)
+}
+
+fn read_private_oauth_token(data_dir: &Path, home: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let accounts = data_dir.join("accounts");
+    let provider = accounts.join(PROVIDER_ID);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider.as_path(), "GitHub Copilot provider directory"),
+        (home, "managed GitHub Copilot home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_directory(directory, label)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(config_read(format!(
+                    "{label} cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    let path = home.join(OAUTH_TOKEN_FILE);
+    let link_meta = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_read(format!(
+                "managed GitHub Copilot OAuth token cannot be inspected ({})",
+                error.kind()
+            )))
+        }
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(config_read(
+            "managed GitHub Copilot OAuth token is not a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if link_meta.permissions().mode() & 0o077 != 0 {
+            return Err(config_read(
+                "managed GitHub Copilot OAuth token is not owner-only",
+            ));
+        }
+    }
+    if usize::try_from(link_meta.len()).map_or(true, |len| len > MAX_TOKEN_BYTES) {
+        return Err(config_read(
+            "managed GitHub Copilot OAuth token exceeds size limit",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(|error| {
+        config_read(format!(
+            "managed GitHub Copilot OAuth token cannot be opened ({})",
+            error.kind()
+        ))
+    })?;
+    let fd_meta = file.metadata().map_err(|error| {
+        config_read(format!(
+            "managed GitHub Copilot OAuth token cannot be verified ({})",
+            error.kind()
+        ))
+    })?;
+    if !fd_meta.is_file() {
+        return Err(config_read(
+            "managed GitHub Copilot OAuth token is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(config_read(
+                "managed GitHub Copilot OAuth token changed while opening",
+            ));
+        }
+        if fd_meta.permissions().mode() & 0o077 != 0 {
+            return Err(config_read(
+                "managed GitHub Copilot OAuth token is not owner-only",
+            ));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_TOKEN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            config_read(format!(
+                "managed GitHub Copilot OAuth token cannot be read ({})",
+                error.kind()
+            ))
+        })?;
+    if bytes.len() > MAX_TOKEN_BYTES {
+        return Err(config_read(
+            "managed GitHub Copilot OAuth token exceeds size limit",
+        ));
+    }
+    validate_token_bytes(&bytes)?;
+    Ok(Some(bytes))
 }
 
 fn injected_binary(home: &Path, binary: &str) -> Option<PathBuf> {
@@ -1370,10 +1621,22 @@ impl ProviderAdapter for GithubCopilotAdapter {
     }
 
     fn config_paths(&self) -> Vec<PathBuf> {
-        let Some(home) = self.resolved_home() else {
-            return Vec::new();
-        };
-        Self::documented_config_files(&home).to_vec()
+        let mut config_paths = Vec::new();
+        if let Some(home) = self.resolved_home() {
+            config_paths.extend(Self::documented_config_files(&home));
+        }
+        if let Some(data_dir) = self.resolved_data_dir() {
+            if let Ok(accounts) = self.stored_accounts() {
+                for account in accounts
+                    .iter()
+                    .filter(|account| account.material == StoredAccountMaterial::VendorHome)
+                {
+                    let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+                    config_paths.push(home.join(OAUTH_TOKEN_FILE));
+                }
+            }
+        }
+        config_paths
     }
 
     fn detect(&self) -> InstallState {
@@ -1391,9 +1654,12 @@ impl ProviderAdapter for GithubCopilotAdapter {
             .stored_accounts()?
             .into_iter()
             .map(|stored| {
-                let binding_matches =
-                    matches!(stored.auth_kind, AuthKind::OAuth | AuthKind::ApiKey)
-                        && stored.material == StoredAccountMaterial::CredentialStore;
+                let binding_matches = matches!(
+                    (stored.auth_kind, stored.material),
+                    (AuthKind::OAuth, StoredAccountMaterial::VendorHome)
+                        | (AuthKind::OAuth, StoredAccountMaterial::CredentialStore)
+                        | (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore)
+                );
                 let complete = stored.state == StoredAccountState::Complete && binding_matches;
                 Account {
                     id: stored.id,
@@ -1423,8 +1689,24 @@ impl ProviderAdapter for GithubCopilotAdapter {
         if account.state != StoredAccountState::Complete {
             return Err(Error::UnknownAccount(account.id.clone()));
         }
+        let cwd = self.resolved_working_directory()?;
+        if account.material == StoredAccountMaterial::VendorHome {
+            let data_dir = self.require_data_dir()?;
+            let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+            if read_private_oauth_token(&data_dir, &home)?.is_none() {
+                return Err(config_write(
+                    "managed GitHub Copilot OAuth token is missing",
+                ));
+            }
+            return Ok(LaunchSpec::new(self.program())
+                .current_dir(cwd)
+                .credential_environment_inputs(TOKEN_IMPORT_ENV)
+                .set_private_file_secret_env(TOKEN_ENV, home.join(OAUTH_TOKEN_FILE))
+                .remove_env(GH_TOKEN_ENV)
+                .remove_env(GITHUB_TOKEN_ENV));
+        }
         Ok(LaunchSpec::new(self.program())
-            .current_dir(self.resolved_working_directory()?)
+            .current_dir(cwd)
             .credential_environment_inputs(TOKEN_IMPORT_ENV)
             // The stored token takes the highest-precedence variable; the
             // lower-precedence ones are removed so no ambient token wins.
@@ -1436,14 +1718,18 @@ impl ProviderAdapter for GithubCopilotAdapter {
     fn managed_account_plan(&self) -> Option<ManagedAccountPlan> {
         Some(ManagedAccountPlan {
             auth_kind: AuthKind::OAuth,
-            material: StoredAccountMaterial::CredentialStore,
+            material: StoredAccountMaterial::VendorHome,
         })
     }
 
     fn managed_account_plan_for(&self, auth_kind: AuthKind) -> Option<ManagedAccountPlan> {
         match auth_kind {
-            AuthKind::OAuth | AuthKind::ApiKey => Some(ManagedAccountPlan {
-                auth_kind,
+            AuthKind::OAuth => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::OAuth,
+                material: StoredAccountMaterial::VendorHome,
+            }),
+            AuthKind::ApiKey => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::ApiKey,
                 material: StoredAccountMaterial::CredentialStore,
             }),
             AuthKind::Unknown => None,
@@ -1457,15 +1743,89 @@ impl ProviderAdapter for GithubCopilotAdapter {
                 "only an unselected pending GitHub Copilot account can be provisioned",
             ));
         }
-        match account.auth_kind {
-            AuthKind::ApiKey => self.import_token().map(Some),
-            _ => self.run_device_flow().map(Some),
+        match (account.auth_kind, account.material) {
+            (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+                self.import_token().map(Some)
+            }
+            (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+                let data_dir = self.require_data_dir()?;
+                let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+                ensure_private_managed_home(&data_dir, &home)?;
+                if read_private_oauth_token(&data_dir, &home)?.is_some() {
+                    return Ok(None);
+                }
+                let secret = self.run_device_flow()?;
+                write_private_oauth_token(&data_dir, &home, secret.expose())?;
+                Ok(None)
+            }
+            (AuthKind::OAuth, StoredAccountMaterial::CredentialStore) => {
+                self.run_device_flow().map(Some)
+            }
+            _ => Err(config_write(
+                "stored account metadata does not match a GitHub Copilot lifecycle",
+            )),
         }
     }
 
     fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
-        // Core deletes the stored secret; there is no vendor file to retain.
-        validate_metadata(account)
+        validate_metadata(account)?;
+        if account.material == StoredAccountMaterial::CredentialStore {
+            return Ok(());
+        }
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        match fs::symlink_metadata(&home) {
+            Ok(_) => {
+                validate_managed_home_ancestors(&data_dir, &home)?;
+                validate_existing_token_slot(&home)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(config_write(format!(
+                "managed GitHub Copilot home cannot be inspected ({})",
+                error.kind()
+            ))),
+        }
+    }
+
+    fn delete_account(&self, account_id: &str) -> Result<()> {
+        if !account_id_is_safe(account_id) {
+            return Err(config_write(
+                "account id is not a safe managed path component; refusing to remove a managed directory",
+            ));
+        }
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, account_id);
+        let accounts_root = data_dir.join("accounts").join(PROVIDER_ID);
+        if home == accounts_root {
+            return Err(config_write(
+                "refusing to remove the GitHub Copilot provider accounts tree",
+            ));
+        }
+        match fs::symlink_metadata(&home) {
+            Ok(_) => validate_managed_home_ancestors(&data_dir, &home)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::UnknownAccount(account_id.to_string()));
+            }
+            Err(error) => {
+                return Err(config_write(format!(
+                    "managed GitHub Copilot home cannot be inspected ({})",
+                    error.kind()
+                )));
+            }
+        }
+        fs::remove_dir_all(&home).map_err(|error| {
+            config_write(format!(
+                "managed GitHub Copilot home could not be removed ({})",
+                error.kind()
+            ))
+        })?;
+        if fs::symlink_metadata(&home).is_ok() {
+            return Err(config_write(
+                "managed GitHub Copilot home still exists after removal",
+            ));
+        }
+        Ok(())
     }
 
     fn activate_account(&self, _account_id: &str) -> Result<()> {
@@ -1486,12 +1846,10 @@ impl ProviderAdapter for GithubCopilotAdapter {
         deadline: Option<Instant>,
     ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
         let none = || Ok((Vec::new(), None));
-        if !observes_credential_store(account)? || account.state != StoredAccountState::Complete {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
             return none();
         }
-        let Some(store) = credential_store else {
-            return none();
-        };
         // A hermetic adapter never touches the network unless it was given a
         // transport.
         if self.home.is_some() && self.quota_runner.is_none() {
@@ -1504,19 +1862,9 @@ impl ProviderAdapter for GithubCopilotAdapter {
                 _ => return none(),
             }
         }
-        let Some(secret) = store.get(&SecretRef::for_account(PROVIDER_ID, &account.id))? else {
+        let Some(token) = self.load_account_token(account, credential_store)? else {
             return none();
         };
-        let token = Zeroizing::new(
-            std::str::from_utf8(secret.expose())
-                .map_err(|_| {
-                    Error::CredentialStoreUnavailable(
-                        "the stored GitHub token is not valid UTF-8".to_string(),
-                    )
-                })?
-                .to_string(),
-        );
-        drop(secret);
         let body = match &self.quota_runner {
             Some(runner) => runner(token.as_str(), timeout),
             None => http_quota_probe(token.as_str(), timeout),
@@ -1536,25 +1884,16 @@ impl ProviderAdapter for GithubCopilotAdapter {
         account: &StoredAccountMetadata,
         credential_store: Option<&dyn CredentialStore>,
     ) -> Result<CategoryObservation<AuthObservation>> {
-        match observes_credential_store(account) {
-            Ok(true) => {}
-            Ok(false) => return Ok(super::observe::auth_category_unavailable()),
-            Err(error) => {
-                return Ok(CategoryObservation::failed(
-                    super::observe::observation_error_from_core(&error),
-                ))
-            }
-        }
-        let Some(store) = credential_store else {
-            return Ok(CategoryObservation::unknown());
-        };
-        match store.get(&SecretRef::for_account(PROVIDER_ID, &account.id))? {
-            Some(_) => Ok(CategoryObservation::observed(AuthObservation {
+        match self.load_account_token(account, credential_store) {
+            Ok(Some(_)) => Ok(CategoryObservation::observed(AuthObservation {
                 auth_kind: account.auth_kind,
                 masked_identity: None,
                 expires_at: None,
             })),
-            None => Ok(CategoryObservation::unknown()),
+            Ok(None) => Ok(CategoryObservation::unknown()),
+            Err(error) => Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            )),
         }
     }
 }
