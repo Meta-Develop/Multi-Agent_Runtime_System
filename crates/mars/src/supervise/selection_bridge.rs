@@ -7918,7 +7918,7 @@ fn catalog_model_from_observed(
             maximum_risk: RiskLevel::Critical,
             maximum_context: ContextSize::Long,
             maximum_horizon: TaskHorizon::Long,
-            long_context: false,
+            long_context: true,
         });
     if let Some(prior) = prior {
         add_public_terminal_capabilities(&mut capabilities, prior, priors, task);

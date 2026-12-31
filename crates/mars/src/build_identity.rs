@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 const REVISION_HEX_LEN: usize = 40;
+const CLI_TREE_SHA256_HEX_LEN: usize = 64;
 
 /// Package version recorded from `CARGO_PKG_VERSION` at compile time.
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,6 +18,9 @@ pub const SOURCE_REVISION: &str = env!("MARS_SOURCE_REVISION");
 /// Source state recorded by the build script: `clean`, `dirty`, or `unknown`.
 pub const SOURCE_STATE: &str = env!("MARS_SOURCE_STATE");
 
+/// Committed Rust/CLI tree digest recorded by the build script, or `unknown`.
+pub const CLI_TREE_SHA256: &str = env!("MARS_CLI_TREE_SHA256");
+
 /// Multi-line identity text. The binary name is not included.
 pub const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -26,6 +30,8 @@ pub const LONG_VERSION: &str = concat!(
     env!("MARS_SOURCE_REVISION"),
     "\nsource_state=",
     env!("MARS_SOURCE_STATE"),
+    "\ncli_tree_sha256=",
+    env!("MARS_CLI_TREE_SHA256"),
 );
 
 /// Whether the recorded source tree matched the recorded revision.
@@ -66,15 +72,55 @@ impl ExecutableBuildIdentity {
 
     /// Same layout as [`LONG_VERSION`], using this value's normalized fields.
     pub fn long_version_text(&self) -> String {
+        let cli_tree = if self.package_version == PACKAGE_VERSION
+            && self.source_revision.as_deref().unwrap_or("") == SOURCE_REVISION
+            && self.source_state.as_label() == SOURCE_STATE
+        {
+            compiled_cli_tree_sha256()
+        } else {
+            None
+        };
+        self.long_version_text_with_cli_tree(cli_tree)
+    }
+
+    /// Same layout as [`LONG_VERSION`], with an explicit optional `cli_tree_sha256` digest.
+    pub fn long_version_text_with_cli_tree(&self, cli_tree_sha256: Option<&str>) -> String {
         let revision = self.source_revision.as_deref().unwrap_or("");
+        let normalized_tree = cli_tree_sha256.and_then(canonical_cli_tree_sha256);
+        let tree_label = normalized_tree.as_deref().unwrap_or("unknown");
         format!(
-            "{}\npackage_version={}\nsource_revision={}\nsource_state={}",
+            "{}\npackage_version={}\nsource_revision={}\nsource_state={}\ncli_tree_sha256={}",
             self.package_version,
             self.package_version,
             revision,
             self.source_state.as_label(),
+            tree_label,
         )
     }
+}
+
+/// Returns the compiled 64-hex `cli_tree_sha256` digest when available.
+pub fn compiled_cli_tree_sha256() -> Option<&'static str> {
+    if CLI_TREE_SHA256.len() == CLI_TREE_SHA256_HEX_LEN
+        && CLI_TREE_SHA256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(CLI_TREE_SHA256)
+    } else {
+        None
+    }
+}
+
+/// Validates and lowercases a 64-hex `cli_tree_sha256` digest.
+pub fn canonical_cli_tree_sha256(value: &str) -> Option<String> {
+    if value.len() != CLI_TREE_SHA256_HEX_LEN {
+        return None;
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 /// Normalizes a recorded package version, revision, and state.
@@ -239,5 +285,29 @@ mod tests {
         );
         assert_eq!(LONG_VERSION, compiled.long_version_text());
         assert_eq!(compiled.executable_sha256, None);
+    }
+
+    #[test]
+    fn cli_tree_sha256_normalization_and_version_text() {
+        let digest = "0123456789abcdef".repeat(4);
+        let upper = digest.to_ascii_uppercase();
+        assert_eq!(
+            super::canonical_cli_tree_sha256(&upper).as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(super::canonical_cli_tree_sha256("unknown"), None);
+        assert_eq!(super::canonical_cli_tree_sha256("abcd"), None);
+        assert_eq!(
+            super::canonical_cli_tree_sha256(&format!("{}g", "a".repeat(63))),
+            None
+        );
+
+        let identity = resolve_recorded_identity(PACKAGE, REVISION, "clean");
+        assert!(identity
+            .long_version_text_with_cli_tree(Some(&digest))
+            .ends_with(&format!("\ncli_tree_sha256={digest}")));
+        assert!(identity
+            .long_version_text_with_cli_tree(None)
+            .ends_with("\ncli_tree_sha256=unknown"));
     }
 }

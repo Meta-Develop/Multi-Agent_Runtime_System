@@ -16,5 +16,6 @@ pub(crate) use route::prepare_bridge_observation;
 pub(crate) use route::DoctorObservation;
 #[cfg(target_os = "linux")]
 pub(crate) use route::{
-    active_catalog, active_relay, bind_run_from_stdin, read_doctor_observation, GuestRelay,
+    active_catalog, active_catalog_is_exclusive, active_relay, bind_run_from_stdin,
+    read_doctor_observation, GuestRelay,
 };

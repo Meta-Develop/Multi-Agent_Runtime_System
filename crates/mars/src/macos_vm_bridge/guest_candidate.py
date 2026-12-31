@@ -502,6 +502,89 @@ def retire_preview(root_fd, session_fd, record, head):
     return dict(retired=True)
 
 
+def _mars_dir_has_only_bridge_inputs(session_fd):
+    """Return True iff `repo/.mars` is absent or contains only a `bridge-inputs` directory.
+    Never follows symlinks; any unexpected entry type or extra file returns False."""
+    repo_fd = os.open('repo', DIRECTORY_FLAGS, dir_fd=session_fd)
+    try:
+        try:
+            mars_fd = os.open('.mars', DIRECTORY_FLAGS, dir_fd=repo_fd)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            with os.scandir(mars_fd) as entries:
+                for entry in entries:
+                    if entry.name != 'bridge-inputs':
+                        return False
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(info.st_mode):
+                        return False
+            return True
+        finally:
+            os.close(mars_fd)
+    finally:
+        os.close(repo_fd)
+
+
+def retire_if_untouched(root_fd, session_fd, record, head):
+    """Acquire nonblocking exclusive `.lock` and retire the session ONLY if:
+    (1) `git rev-parse HEAD == record["head"]`
+    (2) `git status --porcelain` (excluding `.mars`) is empty
+    (3) no extra branches/tags/refs exist beyond initial `refs/heads/candidate` at `head`
+    (4) `.mars/` inside the repo (if present) contains nothing outside `bridge-inputs/`.
+    Otherwise leave the session untouched and report `retained`."""
+    require(record.get('head') == head, 'session head mismatch')
+    require(shutil.rmtree.avoids_symlink_attacks, 'safe guest directory cleanup is unavailable')
+    lock_fd = None
+    previous = os.open('.', DIRECTORY_FLAGS)
+    try:
+        try:
+            lock_fd = open_session_lock(session_fd, exclusive=True, nonblocking=True, create=False)
+        except BlockingIOError:
+            return dict(retired=False, status='retained', reason='active')
+        os.fchdir(root_fd)
+        held = os.fstat(session_fd)
+        require(held.st_uid == os.getuid() and stat.S_IMODE(held.st_mode) == 0o700,
+                'unsafe session directory')
+        repo_rel = f'{record["session"]}/repo'
+        try:
+            current_head = git(repo_rel, 'rev-parse', 'HEAD').decode('ascii', errors='strict').strip()
+            if current_head != record['head']:
+                return dict(retired=False, status='retained', reason='head_changed')
+            sym_head = git(repo_rel, 'symbolic-ref', '-q', 'HEAD').decode('utf-8', errors='strict').strip()
+            if sym_head != 'refs/heads/candidate':
+                return dict(retired=False, status='retained', reason='branch_changed')
+            status_out = git(repo_rel, 'status', '--porcelain', '--', '.', ':(exclude).mars')
+            if status_out.strip():
+                return dict(retired=False, status='retained', reason='working_tree_dirty')
+            refs_out = git(repo_rel, 'for-each-ref', '--format=%(refname) %(objectname)').decode(
+                'utf-8', errors='strict'
+            )
+            refs = [line for line in refs_out.splitlines() if line]
+            if refs != [f'refs/heads/candidate {record["head"]}']:
+                return dict(retired=False, status='retained', reason='refs_changed')
+        except (subprocess.CalledProcessError, UnicodeDecodeError):
+            return dict(retired=False, status='retained', reason='git_check_failed')
+        if not _mars_dir_has_only_bridge_inputs(session_fd):
+            return dict(retired=False, status='retained', reason='mars_evidence_present')
+        live = os.stat(record['session'], dir_fd=root_fd, follow_symlinks=False)
+        require(
+            (live.st_dev, live.st_ino) == (held.st_dev, held.st_ino)
+            and live.st_uid == os.getuid()
+            and stat.S_IMODE(live.st_mode) == 0o700,
+            'session identity changed',
+        )
+        shutil.rmtree(record['session'])
+        return dict(retired=True, status='retired')
+    finally:
+        os.fchdir(previous)
+        os.close(previous)
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
 def main(argv):
     action, home, host_id, *args = argv
     require(re.fullmatch('[0-9a-f]{64}', host_id) is not None, 'invalid host repository identity')
@@ -532,6 +615,9 @@ def main(argv):
                 elif action == 'retire-preview':
                     require(len(args) == 2, 'unexpected preview retirement arguments')
                     result = retire_preview(root_fd, session_fd, record, args[1])
+                elif action == 'retire-if-untouched':
+                    require(len(args) == 2, 'unexpected untouched retirement arguments')
+                    result = retire_if_untouched(root_fd, session_fd, record, args[1])
                 else:
                     raise RuntimeError('unknown bridge operation')
             finally:

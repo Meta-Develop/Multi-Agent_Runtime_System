@@ -540,7 +540,7 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(errors[0]['level'], 'error')
                     self.assertIn('restricted to read-only diagnostics' if extra and
                                   arguments == ['run'] else
-                                  'four-line structured build identity', errors[0]['error'])
+                                  'structured build identity', errors[0]['error'])
         self.run.assert_not_called()
         self.process_mock.assert_not_called()
 
@@ -551,7 +551,7 @@ class LauncherTests(unittest.TestCase):
                                         parity_probe=RUN.probe_parity)
         self.assertEqual(code, 1)
         self.assertEqual(output, '')
-        self.assertIn('four-line structured build identity', errors[0]['error'])
+        self.assertIn('structured build identity', errors[0]['error'])
         self.assertEqual([call.args[0] for call in runner.call_args_list],
                          [['mars.exe', '--version'],
                           ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', GUEST_MARS, '--version']])

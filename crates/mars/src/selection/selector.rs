@@ -1705,12 +1705,16 @@ fn evaluate_loaded_policy_candidate(
 ) -> Result<CandidateEvaluation, SelectionError> {
     let policy = &receipt.frozen.policy;
     let role = policy.role(&receipt.role);
-    // An uncertainty penalty may price an exploratory terminal attempt, but
-    // cannot qualify an unknown model to judge or delegate other work. Preserve
+    // An uncertainty penalty may price an exploratory terminal attempt, or a
+    // cold-start run with empty priors when the loaded role policy does not
+    // require measured quality, but cannot qualify an unpriored model when
+    // dated priors are populated or measured quality is required. Preserve
     // the exact, unused environment fallback declared by the source's prior;
-    // all other gates (including a target's prohibition) still apply.
+    // all other gates (including UnknownJudgment, prohibition, public-benchmark
+    // substitution, and minimum_effort) still apply.
     if prior.is_none()
         && input.task.authority_role.requires_exact_judgment_evidence()
+        && (!input.priors.models.is_empty() || role.require_measured_quality)
         && (input.debug_override.is_some()
             || environment_fallback_transition(input)
                 .is_none_or(|transition| transition.target != candidate))

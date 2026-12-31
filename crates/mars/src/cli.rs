@@ -226,16 +226,7 @@ where
         Some(arg) if arg.starts_with("--state-dir=") => 2,
         _ => 1,
     };
-    let dry_run = match args.get(command_index..) {
-        Some([run, flag, ..]) if run == "run" && flag == "--dry-run" => Some(command_index + 1),
-        Some([run, file, flag, ..])
-            if run == "run" && !is_option_shaped(file) && flag == "--dry-run" =>
-        {
-            Some(command_index + 2)
-        }
-        _ => None,
-    };
-    if let Some(dry_run) = dry_run {
+    if let Some(dry_run) = find_run_dry_run_flag(&args, command_index) {
         args[command_index] = OsString::from("plan");
         args.remove(dry_run);
         return args;
@@ -316,6 +307,68 @@ fn bare_runtime_equals_value(word: &OsStr) -> Option<OsString> {
 
 fn is_option_shaped(argument: &OsStr) -> bool {
     argument.as_encoded_bytes().starts_with(b"-")
+}
+
+fn find_run_dry_run_flag(args: &[OsString], command_index: usize) -> Option<usize> {
+    if args.get(command_index).map(OsString::as_os_str) != Some(OsStr::new("run")) {
+        return None;
+    }
+    if !args[command_index + 1..]
+        .iter()
+        .any(|arg| arg == OsStr::new("--dry-run"))
+    {
+        return None;
+    }
+    let root_cmd = Cli::command();
+    let run_cmd = root_cmd.find_subcommand("run");
+    let plan_cmd = root_cmd.find_subcommand("plan");
+    let long_takes_value = |name: &str| {
+        [Some(&root_cmd), run_cmd, plan_cmd]
+            .into_iter()
+            .flatten()
+            .any(|cmd| {
+                cmd.get_arguments()
+                    .any(|arg| arg.get_long() == Some(name) && arg.get_action().takes_values())
+            })
+    };
+    let short_takes_value = |ch: char| {
+        [Some(&root_cmd), run_cmd, plan_cmd]
+            .into_iter()
+            .flatten()
+            .any(|cmd| {
+                cmd.get_arguments()
+                    .any(|arg| arg.get_short() == Some(ch) && arg.get_action().takes_values())
+            })
+    };
+
+    let mut index = command_index + 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == OsStr::new("--") {
+            break;
+        }
+        if arg == OsStr::new("--dry-run") {
+            return Some(index);
+        }
+        if let Some(text) = arg.to_str() {
+            if let Some(long_name) = text.strip_prefix("--") {
+                if !long_name.contains('=') && long_takes_value(long_name) {
+                    index += 2;
+                    continue;
+                }
+            } else if let Some(short) = text.strip_prefix('-') {
+                let mut chars = short.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if short_takes_value(ch) {
+                        index += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 fn is_explicit_cli_subcommand(argument: &OsStr) -> bool {
@@ -1960,7 +2013,7 @@ enum Command {
     Decision(DecisionCommand),
     /// Start a run from a plan or goal file.
     #[command(
-        after_help = "Pass a plan file or --from-goal <FILE>. Use mars run --dry-run <FILE> to validate without starting a runtime. For a literal instruction, use mars <instruction>."
+        after_help = "Pass a plan file or --from-goal <FILE>. Use mars plan <FILE> or mars plan --from-goal <FILE> (alias: mars run --dry-run) to validate without starting a runtime. For a literal instruction, use mars <instruction>."
     )]
     Run(Box<RunSuperviseArgs>),
     /// Build a validated run plan from a task file or goal specification.
@@ -5728,7 +5781,7 @@ pub(crate) fn discover_installed_non_cam_secondary_runtimes(
     run_id: &str,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
     let _ = run_id;
-    if crate::macos_vm_cam::active_relay().is_some() {
+    if crate::macos_vm_cam::active_catalog_is_exclusive() {
         return Vec::new();
     }
     use supervise::SupervisorRuntime;
@@ -5755,7 +5808,7 @@ fn discover_installed_secondary_runtimes(
     run_id: &str,
     primary_runtime: supervise::SupervisorRuntime,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
-    if crate::macos_vm_cam::active_relay().is_some() {
+    if crate::macos_vm_cam::active_catalog_is_exclusive() {
         return Vec::new();
     }
     use supervise::SupervisorRuntime;
@@ -5766,7 +5819,6 @@ fn discover_installed_secondary_runtimes(
         SupervisorRuntime::DeepSeek,
         SupervisorRuntime::Codex,
         SupervisorRuntime::Grok,
-        SupervisorRuntime::Cursor,
     ];
     let mut discovered = Vec::new();
     for &runtime in CANDIDATES {
@@ -10603,6 +10655,41 @@ mod cli_integration_tests {
         }
         let argv = ["mars", "run", "--dry-run", "plan.json", "--runtime", "fake"];
         assert!(Cli::try_parse_from(route_literal_instruction_args(argv)).is_err());
+
+        // --dry-run at any option position before `--` rewrites cleanly to `mars plan`.
+        let rewritten = route_literal_instruction_args([
+            "mars",
+            "run",
+            "--repo",
+            "/tmp/r",
+            "--from-goal",
+            "goal.md",
+            "--dry-run",
+        ]);
+        assert_eq!(
+            rewritten,
+            vec![
+                OsString::from("mars"),
+                OsString::from("plan"),
+                OsString::from("--repo"),
+                OsString::from("/tmp/r"),
+                OsString::from("--from-goal"),
+                OsString::from("goal.md"),
+            ]
+        );
+        let parsed = Cli::try_parse_from(rewritten)?;
+        let Command::Plan(plan_args) = parsed.command else {
+            panic!("trailing --dry-run must rewrite to Command::Plan");
+        };
+        assert_eq!(plan_args.repo, Path::new("/tmp/r"));
+        assert_eq!(plan_args.from_goal.as_deref(), Some(Path::new("goal.md")));
+
+        // Flag values and arguments after `--` are never misidentified as `--dry-run`.
+        let literal_value =
+            route_literal_instruction_args(["mars", "run", "--literal-goal", "--dry-run"]);
+        assert_eq!(literal_value[1], OsString::from("run"));
+        let after_double_dash = route_literal_instruction_args(["mars", "run", "--", "--dry-run"]);
+        assert_eq!(after_double_dash[1], OsString::from("run"));
         Ok(())
     }
     #[test]

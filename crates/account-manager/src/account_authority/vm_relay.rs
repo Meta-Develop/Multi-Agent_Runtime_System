@@ -22,6 +22,9 @@ use super::vm_bridge::{
     VmCamSession,
 };
 use super::{authority_id_for, AuthorityContext, SelectedAccountBinding, StoredAccountRegistry};
+use crate::account_selection::{
+    AccountSelectionMode, ProviderSelectionPolicy, SelectionPolicyStore,
+};
 use crate::model::{AuthKind, StoredAccountMaterial};
 use crate::relay::RelayServer;
 use crate::storage::Secret;
@@ -30,6 +33,10 @@ use crate::storage::Secret;
 pub const MAX_RELAY_LIFETIME_MILLIS: u64 = 3_600_000;
 const GRANT_MARGIN_MILLIS: u64 = 30_000;
 const CLAUDE_CODE: &str = "claude-code";
+
+fn default_exclusive() -> bool {
+    true
+}
 
 /// Private packet for exactly one fresh guest `mars run --lima-cam-run-stdin`.
 /// Deliver it only over the run's private Lima channel; never persist it.
@@ -40,6 +47,8 @@ pub struct VmRunPacket {
     pub relay_port: u16,
     pub relay_token: String,
     pub relay_deadline_unix_millis: u64,
+    #[serde(default = "default_exclusive")]
+    pub exclusive: bool,
 }
 
 impl std::fmt::Debug for VmRunPacket {
@@ -53,6 +62,7 @@ impl std::fmt::Debug for VmRunPacket {
                 "relay_deadline_unix_millis",
                 &self.relay_deadline_unix_millis,
             )
+            .field("exclusive", &self.exclusive)
             .finish()
     }
 }
@@ -127,6 +137,88 @@ fn authority_context_for_registry(
     context
 }
 
+fn load_selection_policy(
+    registry: &StoredAccountRegistry,
+    provider_id: &str,
+) -> Result<ProviderSelectionPolicy, VmCamError> {
+    let data_dir = registry
+        .metadata_path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or(VmCamError::AuthorityUnavailable)?;
+    let store =
+        SelectionPolicyStore::load(data_dir).map_err(|_| VmCamError::AuthorityUnavailable)?;
+    Ok(store.policy_for(provider_id))
+}
+
+fn resolve_host_binding(
+    registry: &StoredAccountRegistry,
+    provider_id: &str,
+) -> Result<SelectedAccountBinding, VmCamError> {
+    let policy = load_selection_policy(registry, provider_id)?;
+    let (selected, revision) = registry
+        .selected_with_revision(provider_id)
+        .map_err(|_| VmCamError::AuthorityUnavailable)?;
+    match (policy.mode, policy.pinned_account_id) {
+        (AccountSelectionMode::Pinned, Some(pinned_id)) => {
+            let account = registry
+                .complete(provider_id, &pinned_id)
+                .map_err(|_| VmCamError::AuthorityUnavailable)?;
+            if let Some(current) = selected {
+                if current.id == account.id
+                    && current.account_incarnation == account.account_incarnation
+                {
+                    return Ok(SelectedAccountBinding {
+                        provider_id: provider_id.to_owned(),
+                        account_id: current.id,
+                        account_incarnation: current.account_incarnation,
+                        selection_revision: revision,
+                    });
+                }
+            }
+            registry
+                .select_complete_fenced(
+                    provider_id,
+                    &account.id,
+                    Some(&account.account_incarnation),
+                    Some(revision),
+                )
+                .map_err(|_| VmCamError::AuthorityUnavailable)
+        }
+        (AccountSelectionMode::Pinned, None) => Err(VmCamError::AuthorityUnavailable),
+        (AccountSelectionMode::Auto, _) => {
+            if let Some(current) = selected {
+                return Ok(SelectedAccountBinding {
+                    provider_id: provider_id.to_owned(),
+                    account_id: current.id,
+                    account_incarnation: current.account_incarnation,
+                    selection_revision: revision,
+                });
+            }
+            let accounts = registry
+                .list_complete_accounts(provider_id)
+                .map_err(|_| VmCamError::AuthorityUnavailable)?;
+            let account = accounts
+                .iter()
+                .find(|candidate| {
+                    provider_id == CLAUDE_CODE
+                        && candidate.auth_kind == AuthKind::OAuth
+                        && candidate.material == StoredAccountMaterial::VendorHome
+                })
+                .or_else(|| accounts.first())
+                .ok_or(VmCamError::AuthorityUnavailable)?;
+            registry
+                .select_complete_fenced(
+                    provider_id,
+                    &account.id,
+                    Some(&account.account_incarnation),
+                    Some(revision),
+                )
+                .map_err(|_| VmCamError::AuthorityUnavailable)
+        }
+    }
+}
+
 /// Open the selected account's host session over a Desktop-managed local store.
 /// The network profile check precedes every registry operation.
 pub fn open_host_session(
@@ -142,10 +234,7 @@ pub fn open_host_session(
     if execution_support(provider_id) == VmCamExecutionSupport::UnsupportedProvider {
         return Err(VmCamError::UnsupportedProvider.into());
     }
-    let binding = registry
-        .selected_binding(provider_id)
-        .map_err(|_| VmCamError::AuthorityUnavailable)?
-        .ok_or(VmCamError::AuthorityUnavailable)?;
+    let binding = resolve_host_binding(registry, provider_id)?;
     let session = prepare_session(
         network_profile,
         Arc::new(authority_context_for_registry(registry, provider_id)),
@@ -309,6 +398,7 @@ impl VmHostRelay {
                 relay_port,
                 relay_token,
                 relay_deadline_unix_millis: deadline,
+                exclusive: true,
             },
         ))
     }

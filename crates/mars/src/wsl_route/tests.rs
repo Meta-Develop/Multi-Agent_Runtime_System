@@ -1597,6 +1597,26 @@ fn unknown_or_dirty_identities_are_never_bypassed() {
     assert!(version_identity(&(native() + "\r\n")).is_ok());
     assert!(version_identity(&native().replace('\n', "\r\n")).is_ok());
     assert!(version_identity("mars 1.2.3-rc.1+b.5\npackage_version=1.2.3-rc.1+b.5\nsource_revision=0123456789abcdef0123456789abcdef01234567\nsource_state=clean").is_ok());
+    let valid_tree = "0123456789abcdef".repeat(4);
+    assert_eq!(
+        version_identity(&format!("{}\ncli_tree_sha256={valid_tree}", native())),
+        version_identity(&native())
+    );
+    assert_eq!(
+        version_identity(&format!("{}\ncli_tree_sha256=unknown", native())),
+        version_identity(&native())
+    );
+    for bad_tree in [
+        format!("{}\ncli_tree_sha256=invalid", native()),
+        format!(
+            "{}\ncli_tree_sha256={}",
+            native(),
+            valid_tree.to_ascii_uppercase()
+        ),
+        format!("{}\ncli_tree_sha256={valid_tree}\nextra", native()),
+    ] {
+        assert!(version_identity(&bad_tree).is_err(), "{bad_tree:?}");
+    }
     assert!(
         version_identity(&version("0.4.0", REVISION, "clean").replacen("0.4.0", "0.4.1", 1))
             .is_err()

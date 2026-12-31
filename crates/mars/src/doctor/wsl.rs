@@ -615,8 +615,10 @@ def clean_revision(output, version):
     if not 0 < len(output) <= 4096 or not version or not re.fullmatch(semver, version):
         return None
     lines = output.replace('\r\n', '\n').removesuffix('\n').split('\n')
-    if (len(lines) == 4 and lines[0] == 'mars ' + version
+    if (len(lines) in (4, 5) and lines[0] == 'mars ' + version
             and lines[1] == 'package_version=' + version and lines[3] == 'source_state=clean'):
+        if len(lines) == 5 and not re.fullmatch(r'cli_tree_sha256=(?:[0-9a-f]{64}|unknown)', lines[4]):
+            return None
         revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
         if revision:
             return revision[1]
@@ -1491,15 +1493,20 @@ clean_revision = parser['clean_revision']
 version = '0.3.0-rc.1+build.2'
 revision = '0123456789abcdef0123456789abcdef01234567'
 lines = [f'mars {version}', f'package_version={version}', f'source_revision={revision}', 'source_state=clean']
-for ending in ('\n', '\r\n'):
-    output = ending.join(lines)
-    assert clean_revision(output, version) == revision
-    assert clean_revision(output + ending, version) == revision
-    assert clean_revision(output + ending * 2, version) is None
+tree = '0123456789abcdef' * 4
+for valid_lines in (lines, lines + [f'cli_tree_sha256={tree}'], lines + ['cli_tree_sha256=unknown']):
+    for ending in ('\n', '\r\n'):
+        output = ending.join(valid_lines)
+        assert clean_revision(output, version) == revision
+        assert clean_revision(output + ending, version) == revision
+        assert clean_revision(output + ending * 2, version) is None
 assert clean_revision('\r'.join(lines), version) is None
 for variant in (lines[:1], lines[:1] + ['package_version=0.3.1'] + lines[2:],
                 lines[:3] + ['source_state=dirty'], lines[:3] + ['source_state=unknown'],
-                lines[:2] + ['source_revision=' + revision.upper()] + lines[3:]):
+                lines[:2] + ['source_revision=' + revision.upper()] + lines[3:],
+                lines + ['cli_tree_sha256=invalid'],
+                lines + ['cli_tree_sha256=' + tree.upper()],
+                lines + [f'cli_tree_sha256={tree}', 'extra']):
     assert clean_revision('\n'.join(variant), version) is None
 assert clean_revision('\n'.join(lines).replace(version, 'invalid'), 'invalid') is None
 

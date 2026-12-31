@@ -29,11 +29,13 @@ fn recorded_cli_version_text(name: &str) -> String {
     let package_version = env!("CARGO_PKG_VERSION");
     let source_revision = env!("MARS_SOURCE_REVISION");
     let source_state = env!("MARS_SOURCE_STATE");
+    let cli_tree_sha256 = env!("MARS_CLI_TREE_SHA256");
     format!(
         "{name} {package_version}\n\
          package_version={package_version}\n\
          source_revision={source_revision}\n\
-         source_state={source_state}\n"
+         source_state={source_state}\n\
+         cli_tree_sha256={cli_tree_sha256}\n"
     )
 }
 
@@ -41,12 +43,16 @@ struct RecordedCliVersion {
     package_version: String,
     source_revision: String,
     source_state: String,
+    cli_tree_sha256: Option<String>,
 }
 
 fn parse_cli_version(text: &str) -> Result<RecordedCliVersion> {
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() != 4 {
-        anyhow::bail!("expected four version lines, got {}: {text:?}", lines.len());
+    if lines.len() != 4 && lines.len() != 5 {
+        anyhow::bail!(
+            "expected four or five version lines, got {}: {text:?}",
+            lines.len()
+        );
     }
     let package_version = lines[0]
         .strip_prefix("mars ")
@@ -65,10 +71,24 @@ fn parse_cli_version(text: &str) -> Result<RecordedCliVersion> {
         .strip_prefix("source_state=")
         .context("missing source_state")?
         .to_string();
+    let cli_tree_sha256 = if let Some(line) = lines.get(4) {
+        let raw = line
+            .strip_prefix("cli_tree_sha256=")
+            .context("missing cli_tree_sha256")?;
+        if raw != "unknown"
+            && !(raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            anyhow::bail!("invalid cli_tree_sha256 value: {raw:?}");
+        }
+        Some(raw.to_string())
+    } else {
+        None
+    };
     Ok(RecordedCliVersion {
         package_version,
         source_revision,
         source_state,
+        cli_tree_sha256,
     })
 }
 
@@ -537,6 +557,10 @@ fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result
     assert_eq!(recorded.package_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(recorded.source_revision, env!("MARS_SOURCE_REVISION"));
     assert_eq!(recorded.source_state, env!("MARS_SOURCE_STATE"));
+    assert_eq!(
+        recorded.cli_tree_sha256.as_deref(),
+        Some(env!("MARS_CLI_TREE_SHA256"))
+    );
     assert_ne!(recorded.source_revision, head);
     Ok(())
 }

@@ -848,7 +848,8 @@ def version_identity(value):
             'MARS version is missing or too long')
     value = re.sub(r'\r?\n\Z', '', value).replace('\r\n', '\n')
     lines = value.split('\n')
-    require(len(lines) == 4, 'MARS version requires a four-line structured build identity')
+    require(len(lines) in (4, 5),
+            'MARS version requires a four- or five-line structured build identity')
     require(all(clean_text(line) for line in lines),
             'MARS version is missing or contains controls')
     semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
@@ -860,7 +861,9 @@ def version_identity(value):
     package = re.fullmatch(r'package_version=(' + semver + ')', lines[1])
     revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
     state = re.fullmatch(r'source_state=(clean)', lines[3])
-    require(package is not None and revision is not None and state is not None,
+    cli_tree_valid = (len(lines) == 4 or
+                      re.fullmatch(r'cli_tree_sha256=(?:[0-9a-f]{64}|unknown)', lines[4]) is not None)
+    require(package is not None and revision is not None and state is not None and cli_tree_valid,
             'MARS structured version requires valid identity fields, a known '
             'source_revision and clean source_state')
     require(header == package[1], 'MARS header and package_version differ')

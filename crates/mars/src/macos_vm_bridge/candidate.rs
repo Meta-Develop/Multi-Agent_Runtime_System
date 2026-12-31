@@ -121,22 +121,87 @@ pub(super) fn check_session_selection(command: &str, session: Option<&str>) -> a
     Ok(())
 }
 
-/// Both sides must identify the same clean build. Package-version-only parity
-/// would silently admit stale binaries built from another commit.
+/// Both sides must identify a clean build of the same package version, with
+/// either an exact matching `source_revision` or an exact matching valid 64-hex
+/// `cli_tree_sha256` digest. Package-version-only parity would silently admit
+/// stale binaries built from another CLI source tree.
+#[cfg(test)]
 pub(super) fn verify_version_text(
     host: &crate::build_identity::ExecutableBuildIdentity,
     guest: &str,
 ) -> anyhow::Result<()> {
-    use crate::build_identity::SourceState;
+    let host_cli_tree = if host == &crate::build_identity::ExecutableBuildIdentity::compiled() {
+        crate::build_identity::compiled_cli_tree_sha256()
+    } else {
+        None
+    };
+    verify_version_text_with_cli_tree(host, host_cli_tree, guest)
+}
+
+pub(super) fn verify_version_text_with_cli_tree(
+    host: &crate::build_identity::ExecutableBuildIdentity,
+    host_cli_tree_sha256: Option<&str>,
+    guest: &str,
+) -> anyhow::Result<()> {
+    use crate::build_identity::{canonical_cli_tree_sha256, SourceState};
     anyhow::ensure!(
         host.source_state == SourceState::Clean && host.source_revision.is_some(),
         "macOS bridge version parity requires a clean host build with a recorded revision; rebuild from committed source"
     );
+    let mismatch_err = "macOS bridge host/guest MARS build mismatch or unknown/dirty guest identity; re-provision the guest from the same committed source before doctor/run";
+    anyhow::ensure!(guest.len() <= 4096, "{mismatch_err}");
+    let lines: Vec<&str> = guest.lines().collect();
+    anyhow::ensure!(lines.len() == 4 || lines.len() == 5, "{mismatch_err}");
+    let header_version = lines[0]
+        .strip_prefix("mars ")
+        .ok_or_else(|| anyhow::anyhow!("{mismatch_err}"))?;
+    let package_version = lines[1]
+        .strip_prefix("package_version=")
+        .ok_or_else(|| anyhow::anyhow!("{mismatch_err}"))?;
     anyhow::ensure!(
-        guest.len() <= 4096 && guest.strip_prefix("mars ")
-            .is_some_and(|identity| identity.lines().eq(host.long_version_text().lines())),
-        "macOS bridge host/guest MARS build mismatch or unknown/dirty guest identity; re-provision the guest from the same committed source before doctor/run"
+        header_version == package_version && package_version == host.package_version,
+        "{mismatch_err}"
     );
+    let guest_revision = lines[2]
+        .strip_prefix("source_revision=")
+        .ok_or_else(|| anyhow::anyhow!("{mismatch_err}"))?;
+    anyhow::ensure!(
+        guest_revision.len() == 40
+            && guest_revision
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{mismatch_err}"
+    );
+    let guest_state = lines[3]
+        .strip_prefix("source_state=")
+        .ok_or_else(|| anyhow::anyhow!("{mismatch_err}"))?;
+    anyhow::ensure!(guest_state == "clean", "{mismatch_err}");
+    let guest_cli_tree = if let Some(line) = lines.get(4) {
+        let raw = line
+            .strip_prefix("cli_tree_sha256=")
+            .ok_or_else(|| anyhow::anyhow!("{mismatch_err}"))?;
+        if raw == "unknown" {
+            None
+        } else {
+            anyhow::ensure!(
+                raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{mismatch_err}"
+            );
+            Some(raw.to_string())
+        }
+    } else {
+        None
+    };
+
+    let revision_matches = host.source_revision.as_deref() == Some(guest_revision);
+    let cli_tree_matches = match (
+        host_cli_tree_sha256.and_then(canonical_cli_tree_sha256),
+        guest_cli_tree.as_deref(),
+    ) {
+        (Some(host_tree), Some(guest_tree)) => host_tree == guest_tree,
+        _ => false,
+    };
+    anyhow::ensure!(revision_matches || cli_tree_matches, "{mismatch_err}");
     Ok(())
 }
 
@@ -153,8 +218,9 @@ pub(super) fn verify_guest_version(limactl: &Path, vm: &str, binary: &str) -> an
         output.status.success(),
         "failed to query guest MARS build identity"
     );
-    verify_version_text(
+    verify_version_text_with_cli_tree(
         &crate::build_identity::ExecutableBuildIdentity::compiled(),
+        crate::build_identity::compiled_cli_tree_sha256(),
         std::str::from_utf8(&output.stdout)?,
     )
 }
@@ -414,6 +480,310 @@ pub(super) fn retire_preview(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn retire_if_untouched(
+    limactl: &Path,
+    vm: &str,
+    home: &str,
+    session: &Session,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(!session.preview, "preview sessions must use retire_preview");
+    let output = guest_command(
+        limactl,
+        vm,
+        "retire-if-untouched",
+        home,
+        &session.host_repo_id,
+    )
+    .args([&session.session, &session.head])
+    .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Lima untouched session check failed"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(value
+        .get("retired")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MAX_OPERATOR_INPUT_SYMLINK_HOPS: usize = 16;
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_trusted_operator_input(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    use std::collections::VecDeque;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    enum WalkComp {
+        Root,
+        Parent,
+        Normal(OsString),
+    }
+
+    fn c_segment(seg: &OsStr) -> anyhow::Result<CString> {
+        let bytes = seg.as_bytes();
+        anyhow::ensure!(
+            !bytes.is_empty() && !bytes.contains(&b'/'),
+            "invalid path segment"
+        );
+        CString::new(bytes).map_err(|_| anyhow::anyhow!("path segment contains NUL byte"))
+    }
+
+    fn open_root_dir() -> anyhow::Result<File> {
+        let root = CString::new("/").unwrap();
+        // SAFETY: root is a NUL-terminated path literal.
+        let fd = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fd is a newly opened descriptor owned by File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn fstat_fd(fd: RawFd) -> anyhow::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: fd is valid and st points to writable memory.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fstat initialized st on success.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn fstatat_no_follow(dir_fd: RawFd, name: &CString) -> anyhow::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: dir_fd is valid, name is NUL-terminated, st is writable.
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fstatat initialized st on success.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn open_dir_no_follow(dir_fd: RawFd, name: &CString) -> anyhow::Result<File> {
+        // SAFETY: dir_fd is valid and name is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fd is a newly opened descriptor owned by File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn readlinkat_os(dir_fd: RawFd, name: &CString) -> anyhow::Result<OsString> {
+        let mut cap = 256_usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: dir_fd is valid, name is NUL-terminated, buf has length cap.
+            let n = unsafe {
+                libc::readlinkat(
+                    dir_fd,
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let n = n as usize;
+            if n < cap {
+                buf.truncate(n);
+                return Ok(OsString::from_vec(buf));
+            }
+            cap = cap
+                .checked_mul(2)
+                .filter(|&next| next <= 65536)
+                .ok_or_else(|| anyhow::anyhow!("symlink target exceeds maximum length"))?;
+        }
+    }
+
+    fn push_path_front(queue: &mut VecDeque<WalkComp>, p: &Path) {
+        let mut items = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::RootDir => items.push(WalkComp::Root),
+                Component::CurDir => {}
+                Component::ParentDir => items.push(WalkComp::Parent),
+                Component::Normal(seg) => items.push(WalkComp::Normal(seg.to_os_string())),
+                Component::Prefix(_) => {}
+            }
+        }
+        for item in items.into_iter().rev() {
+            queue.push_front(item);
+        }
+    }
+
+    anyhow::ensure!(path.is_absolute(), "host input path must be absolute");
+    anyhow::ensure!(
+        !path.as_os_str().as_bytes().ends_with(b"/"),
+        "host input must name a regular file, not a directory"
+    );
+
+    let mut all_comps = path.components().collect::<Vec<_>>();
+    let leaf_name = match all_comps.pop() {
+        Some(Component::Normal(name)) => name.to_os_string(),
+        _ => anyhow::bail!("host input must end with a regular filename"),
+    };
+    let leaf_c = c_segment(&leaf_name)?;
+
+    let mut queue = VecDeque::new();
+    for comp in all_comps {
+        match comp {
+            Component::RootDir => queue.push_back(WalkComp::Root),
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back(WalkComp::Parent),
+            Component::Normal(seg) => queue.push_back(WalkComp::Normal(seg.to_os_string())),
+            Component::Prefix(_) => {}
+        }
+    }
+
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let mut current_fd = open_root_dir()?;
+    let mut canonical_segments: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            WalkComp::Root => {
+                current_fd = open_root_dir()?;
+                canonical_segments.clear();
+            }
+            WalkComp::Parent => {
+                if !canonical_segments.is_empty() {
+                    canonical_segments.pop();
+                    let dotdot = CString::new("..").unwrap();
+                    current_fd = open_dir_no_follow(current_fd.as_raw_fd(), &dotdot)?;
+                }
+            }
+            WalkComp::Normal(seg) => {
+                let c_seg = c_segment(&seg)?;
+                let st = fstatat_no_follow(current_fd.as_raw_fd(), &c_seg)?;
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFDIR {
+                    let next_fd = open_dir_no_follow(current_fd.as_raw_fd(), &c_seg)?;
+                    let opened_st = fstat_fd(next_fd.as_raw_fd())?;
+                    anyhow::ensure!(
+                        opened_st.st_dev == st.st_dev && opened_st.st_ino == st.st_ino,
+                        "ancestor directory identity changed during traversal"
+                    );
+                    current_fd = next_fd;
+                    canonical_segments.push(seg);
+                } else if kind == libc::S_IFLNK {
+                    hops += 1;
+                    anyhow::ensure!(
+                        hops <= MAX_OPERATOR_INPUT_SYMLINK_HOPS,
+                        "exceeded maximum ancestor symlink hops ({MAX_OPERATOR_INPUT_SYMLINK_HOPS})"
+                    );
+                    anyhow::ensure!(
+                        st.st_uid == euid || st.st_uid == 0,
+                        "refusing ancestor symlink not owned by current user or root"
+                    );
+                    let dir_st = fstat_fd(current_fd.as_raw_fd())?;
+                    let world_writable_non_sticky =
+                        (dir_st.st_mode & 0o002 != 0) && (dir_st.st_mode & 0o1000 == 0);
+                    anyhow::ensure!(
+                        !world_writable_non_sticky,
+                        "refusing ancestor symlink inside world-writable non-sticky directory"
+                    );
+                    let target = readlinkat_os(current_fd.as_raw_fd(), &c_seg)?;
+                    push_path_front(&mut queue, Path::new(&target));
+                } else {
+                    anyhow::bail!("host input ancestor component is not a directory");
+                }
+            }
+        }
+    }
+    drop(current_fd);
+
+    // Open the resolved canonical parent component-wise without following any links.
+    let mut parent_fd = open_root_dir()?;
+    for seg in &canonical_segments {
+        let c_seg = c_segment(seg)?;
+        parent_fd = open_dir_no_follow(parent_fd.as_raw_fd(), &c_seg)?;
+    }
+
+    // NEVER follow a symlink on the final leaf filename.
+    // SAFETY: parent_fd is held and leaf_c is NUL-terminated.
+    let leaf_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if leaf_raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: leaf_raw is a newly opened descriptor owned by File.
+    let mut leaf_file = unsafe { File::from_raw_fd(leaf_raw) };
+
+    let before = fstat_fd(leaf_file.as_raw_fd())?;
+    anyhow::ensure!(
+        (before.st_mode & libc::S_IFMT) == libc::S_IFREG,
+        "host input must be a regular file"
+    );
+    anyhow::ensure!(
+        before.st_nlink == 1,
+        "host input must have a single hard link"
+    );
+    anyhow::ensure!(
+        before.st_size >= 0 && (before.st_size as u64) <= max_bytes,
+        "host input exceeds maximum size of {max_bytes} bytes"
+    );
+
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut leaf_file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        (bytes.len() as u64) <= max_bytes,
+        "host input exceeds maximum size of {max_bytes} bytes"
+    );
+
+    let after = fstat_fd(leaf_file.as_raw_fd())?;
+    anyhow::ensure!(
+        (after.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && after.st_nlink == 1
+            && after.st_dev == before.st_dev
+            && after.st_ino == before.st_ino,
+        "host input file identity changed during read"
+    );
+    let leaf_entry = fstatat_no_follow(parent_fd.as_raw_fd(), &leaf_c)?;
+    anyhow::ensure!(
+        leaf_entry.st_dev == before.st_dev && leaf_entry.st_ino == before.st_ino,
+        "host input entry was replaced during read"
+    );
+
+    Ok(bytes)
+}
+
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn read_host_input(path: &Path, cwd: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let resolved = if path.is_absolute() {
@@ -424,8 +794,12 @@ pub(super) fn read_host_input(path: &Path, cwd: Option<&Path>) -> anyhow::Result
         })?
         .join(path)
     };
-    crate::safe_state::BoundedRegularReader::read_tree_no_follow(&resolved, MAX_INPUT_BYTES)
-        .map_err(|error| anyhow::anyhow!("cannot stage explicit host input {} (regular single-link file, no symlink ancestors, at most 16 MiB required): {error:#}", path.display()))
+    read_trusted_operator_input(&resolved, MAX_INPUT_BYTES).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot stage explicit host input {} (regular single-link file, no leaf symlink, trusted ancestors only, at most 16 MiB required): {error:#}",
+            path.display()
+        )
+    })
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -697,17 +1071,64 @@ mod tests {
     #[test]
     fn version_parity_rejects_stale_unknown_dirty_and_ambiguous_builds() {
         let revision = "a".repeat(40);
+        let other_revision = "b".repeat(40);
+        let tree_a = "1".repeat(64);
+        let tree_b = "2".repeat(64);
         let host = crate::build_identity::resolve_recorded_identity("1.0", &revision, "clean");
-        let text = format!("mars {}", host.long_version_text());
-        verify_version_text(&host, &text).unwrap();
+        let text = format!(
+            "mars {}",
+            host.long_version_text_with_cli_tree(Some(&tree_a))
+        );
+        verify_version_text_with_cli_tree(&host, Some(&tree_a), &text).unwrap();
+
+        // Differing source_revision with identical valid 64-hex cli_tree_sha256 + both clean passes.
+        let docs_only_guest =
+            crate::build_identity::resolve_recorded_identity("1.0", &other_revision, "clean");
+        let docs_only_text = format!(
+            "mars {}",
+            docs_only_guest.long_version_text_with_cli_tree(Some(&tree_a))
+        );
+        verify_version_text_with_cli_tree(&host, Some(&tree_a), &docs_only_text).unwrap();
+
+        // Differing cli_tree_sha256 with differing source_revision fails closed.
+        let diff_tree_text = format!(
+            "mars {}",
+            docs_only_guest.long_version_text_with_cli_tree(Some(&tree_b))
+        );
+        assert!(verify_version_text_with_cli_tree(&host, Some(&tree_a), &diff_tree_text).is_err());
+
+        // Unknown cli_tree_sha256 on both sides with differing source_revision fails closed.
+        let unknown_tree_text = format!(
+            "mars {}",
+            docs_only_guest.long_version_text_with_cli_tree(None)
+        );
+        assert!(verify_version_text_with_cli_tree(&host, None, &unknown_tree_text).is_err());
+
+        // Dirty or unknown source_state ALWAYS fails closed even when cli_tree_sha256 matches.
+        for bad_state in ["dirty", "unknown"] {
+            let bad_guest_text =
+                text.replace("source_state=clean", &format!("source_state={bad_state}"));
+            assert!(
+                verify_version_text_with_cli_tree(&host, Some(&tree_a), &bad_guest_text).is_err(),
+                "{bad_guest_text}"
+            );
+            let bad_host =
+                crate::build_identity::resolve_recorded_identity("1.0", &revision, bad_state);
+            assert!(
+                verify_version_text_with_cli_tree(&bad_host, Some(&tree_a), &text).is_err(),
+                "host state {bad_state} must fail closed"
+            );
+        }
+
         for bad in [
-            text.replace(&revision, &"b".repeat(40)),
+            text.replace(&revision, &other_revision),
             text.replace("clean", "dirty"),
             text.replace(&revision, ""),
             format!("{text}\nsource_state=clean"),
             host.long_version_text(),
             text.replacen("mars ", "other ", 1),
             "mars 1.0".into(),
+            text.replace(&tree_a, "not-a-valid-hex-digest"),
         ] {
             assert!(verify_version_text(&host, &bad).is_err(), "{bad}");
         }
@@ -722,7 +1143,8 @@ mod tests {
         const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const LONG_VERSION: &str = concat!(
             "0.4.0\npackage_version=0.4.0\n",
-            "source_revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsource_state=clean",
+            "source_revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsource_state=clean\n",
+            "cli_tree_sha256=1111111111111111111111111111111111111111111111111111111111111111",
         );
         let host = crate::build_identity::resolve_recorded_identity("0.4.0", REVISION, "clean");
         let output = crate::cli::Cli::command()
@@ -825,7 +1247,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn explicit_inputs_are_bounded_no_follow_and_never_execute_filename_text() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let name = "-goal $(touch marker);'\n.txt";
@@ -836,14 +1258,40 @@ mod tests {
         );
         symlink(root.join(name), root.join("link")).unwrap();
         symlink(&root, root.join("ancestor")).unwrap();
-        for path in [
-            root.join("link"),
-            root.join("ancestor").join(name),
-            root.join("missing"),
-            root.clone(),
-        ] {
+
+        // Owner-created ancestor symlink inside a non-world-writable directory succeeds.
+        assert_eq!(
+            read_host_input(&root.join("ancestor").join(name), None).unwrap(),
+            b"scoped input"
+        );
+
+        // Leaf symlink, missing file, and directory are ALWAYS rejected.
+        for path in [root.join("link"), root.join("missing"), root.clone()] {
             assert!(read_host_input(&path, None).is_err(), "{}", path.display());
         }
+
+        // Ancestor symlink inside a world-writable non-sticky directory (0o777) is ALWAYS rejected.
+        let ww_dir = root.join("world-writable");
+        std::fs::create_dir(&ww_dir).unwrap();
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&root, ww_dir.join("evil-ancestor")).unwrap();
+        assert!(read_host_input(&ww_dir.join("evil-ancestor").join(name), None).is_err());
+
+        // Ancestor symlink inside a sticky world-writable directory (0o1777, like /tmp) succeeds.
+        let sticky_dir = root.join("sticky-tmp");
+        std::fs::create_dir(&sticky_dir).unwrap();
+        std::fs::set_permissions(&sticky_dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        symlink(&root, sticky_dir.join("trusted-ancestor")).unwrap();
+        assert_eq!(
+            read_host_input(&sticky_dir.join("trusted-ancestor").join(name), None).unwrap(),
+            b"scoped input"
+        );
+
+        // Symlink cycle in parent is rejected by bounded hop limit.
+        symlink(root.join("cycle-b"), root.join("cycle-a")).unwrap();
+        symlink(root.join("cycle-a"), root.join("cycle-b")).unwrap();
+        assert!(read_host_input(&root.join("cycle-a").join(name), None).is_err());
+
         std::fs::hard_link(root.join(name), root.join("hardlink")).unwrap();
         assert!(read_host_input(&root.join("hardlink"), None).is_err());
         let large = std::fs::File::create(root.join("large")).unwrap();
@@ -855,7 +1303,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_host_inputs_validates_all_inputs_before_staging() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
 
@@ -886,12 +1334,12 @@ mod tests {
         ])
         .is_err());
 
-        // Reject direct symlink.
+        // Reject direct leaf symlink.
         let direct_link = root.join("goal-link.md");
         symlink(&first, &direct_link).unwrap();
         assert!(read_host_inputs(&[(PathBuf::from("goal-link.md"), direct_link)]).is_err());
 
-        // Reject symlink-ancestor path.
+        // Owner-created ancestor symlink (like .agents/temp/.../goal.md) succeeds.
         let real_dir = root.join("real-dir");
         std::fs::create_dir(&real_dir).unwrap();
         let nested = real_dir.join("nested.md");
@@ -899,9 +1347,130 @@ mod tests {
         let link_dir = root.join("link-dir");
         symlink(&real_dir, &link_dir).unwrap();
         let via_symlink_ancestor = link_dir.join("nested.md");
-        assert!(
+        assert_eq!(
             read_host_inputs(&[(PathBuf::from("link-dir/nested.md"), via_symlink_ancestor)])
-                .is_err()
+                .unwrap(),
+            vec![(PathBuf::from("link-dir/nested.md"), b"nested".to_vec())]
+        );
+
+        // Ancestor symlink inside a world-writable non-sticky directory (0o777) is rejected.
+        let ww_dir = root.join("ww-dir");
+        std::fs::create_dir(&ww_dir).unwrap();
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_link = ww_dir.join("link-dir");
+        symlink(&real_dir, &ww_link).unwrap();
+        assert!(read_host_inputs(&[(
+            PathBuf::from("ww-dir/link-dir/nested.md"),
+            ww_link.join("nested.md")
+        )])
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_retire_if_untouched_retires_clean_and_preserves_modified_or_evidence_sessions() {
+        let script = r#"
+import json, os, shutil, subprocess, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import guest_candidate as gc
+
+def init_session(root_fd, root_path, session_id):
+    sdir = os.path.join(root_path, session_id)
+    os.mkdir(sdir, 0o700)
+    repo = os.path.join(sdir, 'repo')
+    os.mkdir(repo, 0o700)
+    gc.git(repo, 'init', '-q', '--template=', '-b', 'candidate')
+    gc.git(repo, 'config', '--local', 'user.name', 'Test')
+    gc.git(repo, 'config', '--local', 'user.email', 'test@example.invalid')
+    with open(os.path.join(repo, 'a.txt'), 'w') as f:
+        f.write('hello\n')
+    gc.git(repo, 'add', '.')
+    gc.git(repo, 'commit', '-q', '-m', 'init')
+    head = gc.git(repo, 'rev-parse', 'HEAD').decode('ascii').strip()
+    record = dict(schema=1, session=session_id, host_repo_id='a'*64, head=head, repo=repo)
+    fd = os.open(os.path.join(sdir, 'session.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(record, f)
+    lfd = os.open(os.path.join(sdir, '.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    os.close(lfd)
+    return sdir, repo, head, record
+
+with tempfile.TemporaryDirectory() as tmp:
+    os.chmod(tmp, 0o700)
+    root_fd = os.open(tmp, gc.DIRECTORY_FLAGS)
+    try:
+        # 1. Untouched session (even with .mars/bridge-inputs) is retired.
+        s1 = '1' * 32
+        sdir, repo, head, rec = init_session(root_fd, tmp, s1)
+        os.makedirs(os.path.join(repo, '.mars', 'bridge-inputs'), mode=0o700)
+        with open(os.path.join(repo, '.mars', 'bridge-inputs', 'input-0.md'), 'w') as f:
+            f.write('goal')
+        sfd, loaded = gc.read_session(root_fd, s1, 'a'*64)
+        res = gc.retire_if_untouched(root_fd, sfd, loaded, head)
+        os.close(sfd)
+        assert res['retired'] is True and res['status'] == 'retired', res
+        assert not os.path.exists(sdir)
+
+        # 2. Session with a new commit is retained.
+        s2 = '2' * 32
+        sdir, repo, head, rec = init_session(root_fd, tmp, s2)
+        with open(os.path.join(repo, 'a.txt'), 'w') as f:
+            f.write('updated\n')
+        gc.git(repo, 'add', '.')
+        gc.git(repo, 'commit', '-q', '-m', 'work')
+        sfd, loaded = gc.read_session(root_fd, s2, 'a'*64)
+        res = gc.retire_if_untouched(root_fd, sfd, loaded, head)
+        os.close(sfd)
+        assert res['retired'] is False and res['status'] == 'retained', res
+        assert os.path.exists(sdir)
+
+        # 3. Session with .mars/o2/runs evidence is retained.
+        s3 = '3' * 32
+        sdir, repo, head, rec = init_session(root_fd, tmp, s3)
+        os.makedirs(os.path.join(repo, '.mars', 'o2', 'runs', 'run-1'), mode=0o700)
+        sfd, loaded = gc.read_session(root_fd, s3, 'a'*64)
+        res = gc.retire_if_untouched(root_fd, sfd, loaded, head)
+        os.close(sfd)
+        assert res['retired'] is False and res['status'] == 'retained', res
+        assert os.path.exists(sdir)
+
+        # 4. Session with an extra branch/tag is retained.
+        s4 = '4' * 32
+        sdir, repo, head, rec = init_session(root_fd, tmp, s4)
+        gc.git(repo, 'branch', 'extra-branch')
+        sfd, loaded = gc.read_session(root_fd, s4, 'a'*64)
+        res = gc.retire_if_untouched(root_fd, sfd, loaded, head)
+        os.close(sfd)
+        assert res['retired'] is False and res['status'] == 'retained', res
+        assert os.path.exists(sdir)
+
+        # 5. Session with an untracked file outside .mars is retained.
+        s5 = '5' * 32
+        sdir, repo, head, rec = init_session(root_fd, tmp, s5)
+        with open(os.path.join(repo, 'evidence.log'), 'w') as f:
+            f.write('log\n')
+        sfd, loaded = gc.read_session(root_fd, s5, 'a'*64)
+        res = gc.retire_if_untouched(root_fd, sfd, loaded, head)
+        os.close(sfd)
+        assert res['retired'] is False and res['status'] == 'retained', res
+        assert os.path.exists(sdir)
+    finally:
+        os.close(root_fd)
+"#;
+        let output = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                script,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/macos_vm_bridge"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "retire_if_untouched python test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
