@@ -2,21 +2,21 @@ use super::{VmCamCatalog, VmCamReadiness};
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{ensure, Result};
-#[cfg(target_os = "linux")]
-use coding_agent_manager_lib::account_authority::vm_relay::VmRunPacket as RunPacket;
 use coding_agent_manager_lib::account_authority::vm_relay::{
     vm_binding_sha256, VmExecutionState, VmHostBrokerState,
 };
 use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
+#[cfg(target_os = "macos")]
+const HOST_BROKERABLE_PROVIDERS: [&str; 3] = ["claude-code", "vibe-cli", "codex-cli"];
 
 #[cfg(target_os = "macos")]
 pub(crate) struct BridgeAttachment {
     pub(crate) flag: &'static str,
     pub(crate) packet: Vec<u8>,
-    _relay: Option<coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay>,
-    _session: std::sync::Arc<super::VmCamSession>,
+    _relays: Vec<coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay>,
+    _sessions: Vec<std::sync::Arc<super::VmCamSession>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -68,15 +68,65 @@ pub(crate) struct DoctorObservation {
     pub(crate) vm_execution_ready: bool,
 }
 
+impl DoctorObservation {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn doctor_line(&self) -> String {
+        if let Some(state) = self.host_broker_state {
+            if state == VmHostBrokerState::HostRelayCustodyRequired {
+                return format!(
+                    "Lima CAM host relay custody {:?} for {} (host signed in: {}, catalog observed: {}): macOS Keychain-backed OAuth requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key account; VM execution not ready",
+                    state, self.provider_id, self.host_signed_in, self.catalog_observed
+                );
+            }
+            return format!(
+                "Lima CAM host relay custody {:?} (host signed in: {}, catalog observed: {}), guest relay route {}, VM execution {}",
+                state,
+                self.host_signed_in,
+                self.catalog_observed,
+                if self.relay_route_ready {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                if self.vm_execution_ready {
+                    "ready"
+                } else {
+                    "not ready"
+                },
+            );
+        }
+        if self.guest_login_required {
+            return match super::guest_login_guidance(&self.provider_id) {
+                Some(guidance) => format!(
+                    "Lima CAM execution state {:?}: not host-brokered; sign in to a separately authenticated, CAM-managed guest account ({guidance}); VM execution not ready",
+                    self.execution_state
+                ),
+                None => format!(
+                    "Lima CAM execution state {:?}: not host-brokered; sign in to a separately authenticated, CAM-managed guest account; VM execution not ready",
+                    self.execution_state
+                ),
+            };
+        }
+        format!(
+            "Lima CAM execution state {:?} for {}",
+            self.execution_state, self.provider_id
+        )
+    }
+}
+
 impl DoctorPacket {
     fn observation(&self, relay_route_ready: bool) -> Result<DoctorObservation> {
         use super::VmCamExecutionSupport;
         let ready = &self.readiness;
-        let support = super::execution_support(&ready.binding.provider_id);
+        let default_support = super::execution_support(&ready.binding.provider_id);
+        let support = ready.execution_support;
+        let valid_support = support == default_support
+            || (ready.binding.provider_id == "codex-cli"
+                && support == VmCamExecutionSupport::HostBrokerRequired);
         ensure!(
             !ready.authority_id.is_empty()
                 && ready.metadata_bridge_ready
-                && ready.execution_support == support
+                && valid_support
                 && support != VmCamExecutionSupport::UnsupportedProvider
                 && !ready.vm_execution_ready
                 && ready.catalog_observed == self.catalog.is_some(),
@@ -97,6 +147,7 @@ impl DoctorPacket {
                     matches!(
                         broker.state,
                         VmHostBrokerState::HostReady
+                            | VmHostBrokerState::HostRelayCustodyRequired
                             | VmHostBrokerState::CatalogUnobserved
                             | VmHostBrokerState::HostSignInRequired
                     ),
@@ -110,13 +161,17 @@ impl DoctorPacket {
                 );
                 let host_signed_in = matches!(
                     broker.state,
-                    VmHostBrokerState::HostReady | VmHostBrokerState::CatalogUnobserved
+                    VmHostBrokerState::HostReady
+                        | VmHostBrokerState::HostRelayCustodyRequired
+                        | VmHostBrokerState::CatalogUnobserved
                 );
                 let state = match broker.state {
                     VmHostBrokerState::HostReady if relay_route_ready => {
                         VmExecutionState::VmExecutionReady
                     }
-                    VmHostBrokerState::HostReady => VmExecutionState::HostSignedIn,
+                    VmHostBrokerState::HostReady | VmHostBrokerState::HostRelayCustodyRequired => {
+                        VmExecutionState::HostSignedIn
+                    }
                     VmHostBrokerState::CatalogUnobserved => VmExecutionState::CatalogUnobserved,
                     VmHostBrokerState::HostSignInRequired => VmExecutionState::HostSignInRequired,
                     _ => unreachable!("validated host broker state"),
@@ -189,10 +244,14 @@ enum BridgeAction {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> {
+fn plan_bridge_action_for(
+    subcommand: &str,
+    provider: &str,
+    auth_kind: Option<coding_agent_manager_lib::model::AuthKind>,
+) -> Result<BridgeAction> {
     use super::VmCamExecutionSupport;
 
-    let support = super::execution_support(provider);
+    let support = super::execution_support_for(provider, auth_kind);
     ensure!(
         support != VmCamExecutionSupport::UnsupportedProvider,
         "MARS_LIMA_CAM_PROVIDER must select a supported Desktop provider"
@@ -202,9 +261,16 @@ fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> 
         "run" if support == VmCamExecutionSupport::HostBrokerRequired => {
             Ok(BridgeAction::RunBroker)
         }
-        "run" if support == VmCamExecutionSupport::GuestLoginRequired => anyhow::bail!(
-            "{provider} is not host-brokered into Lima; sign in to a separately authenticated, CAM-managed guest account and unset MARS_LIMA_CAM_PROVIDER"
-        ),
+        "run" if support == VmCamExecutionSupport::GuestLoginRequired => {
+            if let Some(guidance) = super::guest_login_guidance(provider) {
+                anyhow::bail!(
+                    "{provider} is not host-brokered into Lima; sign in to a separately authenticated, CAM-managed guest account ({guidance}) and unset MARS_LIMA_CAM_PROVIDER"
+                )
+            }
+            anyhow::bail!(
+                "{provider} is not host-brokered into Lima; sign in to a separately authenticated, CAM-managed guest account and unset MARS_LIMA_CAM_PROVIDER"
+            )
+        }
         // These commands read state or queue input for an already owned run.
         "plan" | "status" | "steer" | "feedback" | "collect" => Ok(BridgeAction::Passthrough),
         // A fresh broker session is currently scoped to one `run` invocation.
@@ -212,6 +278,11 @@ fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> 
             "Lima CAM has no host execution attachment for this provider and command. For guest-local authentication, unset MARS_LIMA_CAM_PROVIDER"
         ),
     }
+}
+
+#[cfg(test)]
+fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> {
+    plan_bridge_action_for(subcommand, provider, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -239,6 +310,29 @@ fn env_network_profile() -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn selected_auth_kind_for_desktop_provider(
+    provider_id: &str,
+) -> Option<coding_agent_manager_lib::model::AuthKind> {
+    use coding_agent_manager_lib::{account_authority::StoredAccountRegistry, paths};
+
+    let dirs = paths::project_dirs()?;
+    let metadata = paths::stored_accounts_path(dirs.data_dir());
+    if !std::fs::symlink_metadata(&metadata).is_ok_and(|entry| entry.is_file()) {
+        return None;
+    }
+    let registry = StoredAccountRegistry::new(metadata);
+    let (selected, _) = registry.selected_with_revision(provider_id).ok()?;
+    if let Some(account) = selected {
+        return Some(account.auth_kind);
+    }
+    registry
+        .list_complete_accounts(provider_id)
+        .ok()?
+        .first()
+        .map(|account| account.auth_kind)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<BridgeAttachment>> {
     let provider = match std::env::var("MARS_LIMA_CAM_PROVIDER") {
         Ok(provider) => Some(provider),
@@ -252,7 +346,12 @@ pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<Brid
         return Ok(try_prepare_additive_run_packet());
     };
     let network_profile = env_network_profile()?;
-    match plan_bridge_action(subcommand, &provider)? {
+    let auth_kind = if subcommand == "run" && provider == "codex-cli" {
+        selected_auth_kind_for_desktop_provider(&provider)
+    } else {
+        None
+    };
+    match plan_bridge_action_for(subcommand, &provider, auth_kind)? {
         BridgeAction::Doctor => prepare_doctor_packet(&provider, &network_profile).map(Some),
         BridgeAction::RunBroker => prepare_run_packet(&provider, &network_profile, true).map(Some),
         BridgeAction::Passthrough => Ok(None),
@@ -324,11 +423,12 @@ fn prepare_doctor_packet_for_session(
 ) -> Result<BridgeAttachment> {
     use coding_agent_manager_lib::account_authority::vm_relay::assess_session;
 
-    let (readiness, catalog) = session.observe_readiness()?;
+    let (mut readiness, catalog) = session.observe_readiness()?;
+    let mut assessment = assess_session(&session, registry);
+    readiness.execution_support = assessment.execution_support;
     let host_broker = (readiness.execution_support
         == super::VmCamExecutionSupport::HostBrokerRequired)
         .then(|| {
-            let mut assessment = assess_session(&session, registry);
             // The packet's own catalog observation is authoritative for the guest.
             if catalog.is_none() && assessment.state == VmHostBrokerState::HostReady {
                 assessment.state = VmHostBrokerState::CatalogUnobserved;
@@ -348,8 +448,8 @@ fn prepare_doctor_packet_for_session(
     Ok(BridgeAttachment {
         flag: "--lima-cam-observation-stdin",
         packet: encode_packet(&packet)?,
-        _relay: None,
-        _session: session,
+        _relays: Vec::new(),
+        _sessions: vec![session],
     })
 }
 
@@ -369,17 +469,22 @@ fn prepare_run_packet_for_session(
     registry: &coding_agent_manager_lib::account_authority::StoredAccountRegistry,
     exclusive: bool,
 ) -> Result<BridgeAttachment> {
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        VmHostRelay, VmRunPacketV2, VM_RUN_PACKET_V2_SCHEMA_VERSION,
+    };
+
     let catalog = session.catalog()?;
-    let (relay, mut packet) =
-        coding_agent_manager_lib::account_authority::vm_relay::VmHostRelay::start(
-            &session, registry, catalog,
-        )?;
-    packet.exclusive = exclusive;
+    let (relay, packet) = VmHostRelay::start_for_provider(&session, registry, catalog)?;
+    let v2 = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: vec![packet.into_attachment()],
+        exclusive,
+    };
     Ok(BridgeAttachment {
         flag: "--lima-cam-run-stdin",
-        packet: encode_packet(&packet)?,
-        _relay: Some(relay),
-        _session: session,
+        packet: encode_packet(&v2)?,
+        _relays: vec![relay],
+        _sessions: vec![session],
     })
 }
 
@@ -388,19 +493,63 @@ fn try_prepare_additive_run_packet_from_registry(
     registry: &coding_agent_manager_lib::account_authority::StoredAccountRegistry,
     network_profile: &str,
 ) -> Option<BridgeAttachment> {
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        VmHostRelay, VmRunPacketV2, VM_RUN_PACKET_V2_SCHEMA_VERSION,
+    };
+
     if validate_network_profile(Some(network_profile)).is_err() {
         return None;
     }
     if !std::fs::symlink_metadata(registry.metadata_path()).is_ok_and(|entry| entry.is_file()) {
         return None;
     }
-    let session = open_host_session_from_registry(
-        registry,
-        crate::account_authority::CLAUDE_CODE_PROVIDER_ID,
-        network_profile,
-    )
-    .ok()?;
-    prepare_run_packet_for_session(session, registry, false).ok()
+    let mut relays = Vec::new();
+    let mut sessions = Vec::new();
+    let mut attachments = Vec::new();
+    for provider_id in HOST_BROKERABLE_PROVIDERS {
+        let Ok(session) = open_host_session_from_registry(registry, provider_id, network_profile)
+        else {
+            continue;
+        };
+        let binding = session.binding();
+        let Ok(account) = registry.complete(&binding.provider_id, &binding.account_id) else {
+            session.revoke();
+            continue;
+        };
+        if super::execution_support_for(provider_id, Some(account.auth_kind))
+            != super::VmCamExecutionSupport::HostBrokerRequired
+        {
+            session.revoke();
+            continue;
+        }
+        let Ok(catalog) = session.catalog() else {
+            session.revoke();
+            continue;
+        };
+        let Ok((relay, packet)) = VmHostRelay::start_for_provider(&session, registry, catalog)
+        else {
+            session.revoke();
+            continue;
+        };
+        relays.push(relay);
+        sessions.push(session);
+        attachments.push(packet.into_attachment());
+    }
+    if attachments.is_empty() {
+        return None;
+    }
+    let v2 = VmRunPacketV2 {
+        schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+        relays: attachments,
+        exclusive: false,
+    };
+    let encoded = encode_packet(&v2).ok()?;
+    Some(BridgeAttachment {
+        flag: "--lima-cam-run-stdin",
+        packet: encoded,
+        _relays: relays,
+        _sessions: sessions,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -428,32 +577,41 @@ fn encode_packet(packet: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod guest {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    use anyhow::{ensure, Context, Result};
+    use anyhow::{ensure, Result};
+    use coding_agent_manager_lib::account_authority::vm_relay::decode_vm_run_packet;
     use coding_agent_manager_lib::storage::Secret;
 
-    use super::{read_packet, RunPacket, VmCamCatalog};
+    use super::VmCamCatalog;
 
+    #[cfg(target_os = "linux")]
+    const MAX_PACKET_BYTES: usize = super::MAX_PACKET_BYTES;
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) struct GuestRelay {
         pub(crate) catalog: VmCamCatalog,
         pub(crate) address: SocketAddr,
         pub(crate) token: Secret,
         pub(crate) deadline_unix_millis: u64,
-        pub(crate) exclusive: bool,
     }
 
+    #[cfg(target_os = "linux")]
     impl GuestRelay {
         pub(crate) fn verify_ready(&self) -> Result<()> {
+            use anyhow::Context;
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpStream;
+            use std::time::Duration;
+
             ensure!(
                 crate::account_authority::claude_credential::now_unix_millis()?
                     < self.deadline_unix_millis,
-                "Lima host Claude relay has expired (at most one hour from bridge startup, bounded by OAuth expiry)"
+                "Lima host CAM relay has expired (at most one hour from bridge startup, bounded by OAuth expiry)"
             );
             let timeout = Duration::from_secs(2);
             let mut stream = TcpStream::connect_timeout(&self.address, timeout)
@@ -474,7 +632,11 @@ mod guest {
 
     /// Resolve the only private IPv4 Lima host route. Never falls back to a
     /// public or loopback address.
+    #[cfg(target_os = "linux")]
     pub(super) fn host_relay_route(port: u16) -> Result<SocketAddr> {
+        use anyhow::Context;
+        use std::net::ToSocketAddrs;
+
         let mut addresses = ("host.lima.internal", port)
             .to_socket_addrs()?
             .filter(|address| matches!(address, SocketAddr::V4(v4) if v4.ip().is_private()));
@@ -488,80 +650,136 @@ mod guest {
         Ok(address)
     }
 
-    static RUN_BINDING: Mutex<Option<Arc<GuestRelay>>> = Mutex::new(None);
+    pub(super) struct GuestRelaySet {
+        pub(super) relays: BTreeMap<String, Arc<GuestRelay>>,
+        pub(super) exclusive: bool,
+    }
+
+    static RUN_BINDINGS: Mutex<Option<GuestRelaySet>> = Mutex::new(None);
 
     pub(crate) struct RunBindingGuard;
 
     impl Drop for RunBindingGuard {
         fn drop(&mut self) {
-            if let Ok(mut binding) = RUN_BINDING.lock() {
+            if let Ok(mut binding) = RUN_BINDINGS.lock() {
                 binding.take();
             }
         }
     }
 
+    pub(super) fn decode_and_bind_run_bytes(
+        bytes: &[u8],
+        resolve_route: impl Fn(u16) -> Result<SocketAddr>,
+        verify: impl Fn(&GuestRelay) -> Result<()>,
+    ) -> Result<RunBindingGuard> {
+        let packet = decode_vm_run_packet(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid Lima CAM run envelope"))?;
+        let mut relays = BTreeMap::new();
+        for attachment in packet.relays {
+            let provider_id = attachment.catalog.binding.provider_id.clone();
+            ensure!(
+                matches!(
+                    provider_id.as_str(),
+                    "claude-code" | "vibe-cli" | "codex-cli"
+                ),
+                "Lima host CAM run has no supported broker binding for {provider_id}"
+            );
+            let address = resolve_route(attachment.relay_port)?;
+            let relay = GuestRelay {
+                catalog: attachment.catalog,
+                address,
+                token: Secret::new(attachment.relay_token.into_bytes()),
+                deadline_unix_millis: attachment.relay_deadline_unix_millis,
+            };
+            verify(&relay)?;
+            let previous = relays.insert(provider_id, Arc::new(relay));
+            ensure!(previous.is_none(), "duplicate Lima host CAM relay provider");
+        }
+        let mut bindings = RUN_BINDINGS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Lima CAM run binding is unavailable"))?;
+        ensure!(bindings.is_none(), "Lima CAM run binding is already active");
+        *bindings = Some(GuestRelaySet {
+            relays,
+            exclusive: packet.exclusive,
+        });
+        Ok(RunBindingGuard)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn bind_run_from_stdin() -> Result<RunBindingGuard> {
+        use anyhow::Context;
+        use std::io::Read;
         use std::os::fd::AsRawFd;
 
-        let packet: RunPacket = read_packet(std::io::stdin().lock())?;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(MAX_PACKET_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
         let null = std::fs::File::open("/dev/null")?;
         // SAFETY: both file descriptors are valid for dup2. This internal
         // entry consumes stdin so no later process can inherit the packet.
         if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            bytes.fill(0);
             return Err(std::io::Error::last_os_error()).context("close private Lima packet input");
         }
-        ensure!(
-            packet.catalog.binding.provider_id == crate::account_authority::CLAUDE_CODE_PROVIDER_ID,
-            "Lima host CAM run has no supported broker binding"
-        );
-        packet
-            .catalog
-            .validate(&packet.catalog.authority_id, &packet.catalog.binding)?;
-        ensure!(
-            packet.relay_port != 0
-                && packet.relay_token.len() == 64
-                && packet
-                    .relay_token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit()),
-            "Lima host CAM run has an invalid relay capability"
-        );
-        let address = host_relay_route(packet.relay_port)?;
-        let relay = GuestRelay {
-            catalog: packet.catalog,
-            address,
-            token: Secret::new(packet.relay_token.into_bytes()),
-            deadline_unix_millis: packet.relay_deadline_unix_millis,
-            exclusive: packet.exclusive,
-        };
-        relay.verify_ready()?;
-        let mut binding = RUN_BINDING
+        if bytes.len() > MAX_PACKET_BYTES {
+            bytes.fill(0);
+            anyhow::bail!("Lima CAM packet exceeded its bounded input size");
+        }
+        let result = decode_and_bind_run_bytes(&bytes, host_relay_route, GuestRelay::verify_ready);
+        bytes.fill(0);
+        result
+    }
+
+    pub(crate) fn active_relay_for(provider_id: &str) -> Option<Arc<GuestRelay>> {
+        RUN_BINDINGS
             .lock()
-            .map_err(|_| anyhow::anyhow!("Lima CAM run binding is unavailable"))?;
-        ensure!(binding.is_none(), "Lima CAM run binding is already active");
-        *binding = Some(Arc::new(relay));
-        Ok(RunBindingGuard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|set| set.relays.get(provider_id).cloned())
     }
 
     pub(crate) fn active_relay() -> Option<Arc<GuestRelay>> {
-        RUN_BINDING
+        active_relay_for("claude-code")
+    }
+
+    pub(crate) fn active_catalogs() -> Vec<VmCamCatalog> {
+        RUN_BINDINGS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|set| {
+                set.relays
+                    .values()
+                    .map(|relay| relay.catalog.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn active_catalog_for(provider_id: &str) -> Option<VmCamCatalog> {
+        active_relay_for(provider_id).map(|relay| relay.catalog.clone())
     }
 
     pub(crate) fn active_catalog() -> Option<VmCamCatalog> {
-        active_relay().map(|relay| relay.catalog.clone())
+        active_catalog_for("claude-code").or_else(|| active_catalogs().into_iter().next())
     }
 
     pub(crate) fn active_catalog_is_exclusive() -> bool {
-        active_relay().is_some_and(|relay| relay.exclusive)
+        RUN_BINDINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|set| set.exclusive)
     }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{
-    active_catalog, active_catalog_is_exclusive, active_relay, bind_run_from_stdin, GuestRelay,
+    active_catalog, active_catalog_for, active_catalog_is_exclusive, active_catalogs, active_relay,
+    active_relay_for, bind_run_from_stdin, GuestRelay,
 };
 
 #[cfg(test)]
@@ -695,7 +913,6 @@ mod tests {
             "grok-cli",
             "cursor",
             "antigravity-cli",
-            "vibe-cli",
             "github-copilot",
         ] {
             let mut packet = DoctorPacket {
@@ -725,6 +942,9 @@ mod tests {
             assert_eq!(obs.execution_state, VmExecutionState::GuestLoginRequired);
             assert!(!obs.relay_route_ready);
             assert!(!obs.vm_execution_ready);
+            if let Some(guidance) = super::super::guest_login_guidance(provider) {
+                assert!(obs.doctor_line().contains(guidance), "{provider}");
+            }
             let encoded = serde_json::to_string(&obs)?;
             assert!(!encoded.contains("fixture-private-account"));
             assert!(!encoded.contains("fixture-incarnation"));
@@ -740,13 +960,181 @@ mod tests {
     }
 
     #[test]
-    fn plan_bridge_action_covers_all_supported_providers_and_distinguishes_guest_auth() {
+    fn lima_cam_doctor_renders_host_relay_custody_required() -> Result<()> {
+        let mut packet = diagnostic_packet();
+        packet.host_broker = Some(HostBrokerDoctor {
+            state: VmHostBrokerState::HostRelayCustodyRequired,
+            relay_deadline_unix_millis: None,
+        });
+        let obs = observe(&packet, true)?;
+        assert!(obs.host_signed_in);
+        assert!(!obs.vm_execution_ready);
         assert_eq!(
-            plan_bridge_action("doctor", "claude-code").unwrap(),
-            BridgeAction::Doctor
+            obs.host_broker_state,
+            Some(VmHostBrokerState::HostRelayCustodyRequired)
         );
+        assert_eq!(obs.execution_state, VmExecutionState::HostSignedIn);
+        let line = obs.doctor_line();
+        assert!(line.contains("HostRelayCustodyRequired"), "{line}");
+        assert!(line.contains("host signed in: true"), "{line}");
+        assert!(line.contains("VM execution not ready"), "{line}");
+        Ok(())
+    }
+
+    #[test]
+    fn guest_run_binding_decodes_v2_multi_relay_and_legacy_packets() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            vm_relay::{
+                VmRelayAttachment, VmRunPacket, VmRunPacketV2, VM_RUN_PACKET_V2_SCHEMA_VERSION,
+            },
+            AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogProvenance,
+            ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let make_catalog = |provider_id: &str, model_id: &str| -> Result<VmCamCatalog> {
+            let binding = SelectedAccountBinding {
+                provider_id: provider_id.into(),
+                account_id: format!("acct-{provider_id}"),
+                account_incarnation: "inc-1".into(),
+                selection_revision: 1,
+            };
+            Ok(VmCamCatalog::from_observation(
+                "fixture-authority",
+                &binding,
+                &AccountObserveResult {
+                    binding: binding.clone(),
+                    observed_at: "2026-12-24T00:00:00Z".into(),
+                    auth: None,
+                    models: Some(CategoryObservation::observed(ModelsObservation {
+                        models: vec![ObservedModel {
+                            model_id: model_id.into(),
+                            supported_efforts: Some(vec!["high".into()]),
+                            default_effort: Some("high".into()),
+                            access: ModelAccessOutcome::UnknownAccess,
+                        }],
+                        provenance: Some(ModelCatalogProvenance {
+                            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                            fetched_at: Some("2026-12-24T00:00:00Z".into()),
+                            client_version: Some("fixture".into()),
+                            stale: false,
+                            principal_binding: None,
+                            access_basis: None,
+                        }),
+                    })),
+                    quota: None,
+                },
+            )?)
+        };
+
+        let claude_cat = make_catalog("claude-code", "claude-fixture")?;
+        let vibe_cat = make_catalog("vibe-cli", "devstral-latest")?;
+        let codex_cat = make_catalog("codex-cli", "gpt-5-codex")?;
+        let v2 = VmRunPacketV2 {
+            schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+            relays: vec![
+                VmRelayAttachment {
+                    catalog: claude_cat.clone(),
+                    relay_port: 41001,
+                    relay_token: "a".repeat(64),
+                    relay_deadline_unix_millis: u64::MAX,
+                },
+                VmRelayAttachment {
+                    catalog: vibe_cat.clone(),
+                    relay_port: 41002,
+                    relay_token: "b".repeat(64),
+                    relay_deadline_unix_millis: u64::MAX,
+                },
+                VmRelayAttachment {
+                    catalog: codex_cat.clone(),
+                    relay_port: 41003,
+                    relay_token: "c".repeat(64),
+                    relay_deadline_unix_millis: u64::MAX,
+                },
+            ],
+            exclusive: false,
+        };
+        let bytes = serde_json::to_vec(&v2)?;
+        {
+            let _guard = guest::decode_and_bind_run_bytes(
+                &bytes,
+                |port| {
+                    Ok(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                        port,
+                    ))
+                },
+                |_| Ok(()),
+            )?;
+            assert!(!guest::active_catalog_is_exclusive());
+            assert_eq!(guest::active_catalogs().len(), 3);
+            assert_eq!(
+                guest::active_relay().unwrap().catalog.binding.provider_id,
+                "claude-code"
+            );
+            assert_eq!(
+                guest::active_relay_for("vibe-cli").unwrap().address.port(),
+                41002
+            );
+            assert_eq!(
+                guest::active_catalog_for("codex-cli")
+                    .unwrap()
+                    .binding
+                    .provider_id,
+                "codex-cli"
+            );
+            assert_eq!(
+                guest::active_catalog().unwrap().binding.provider_id,
+                "claude-code"
+            );
+        }
+        assert!(guest::active_catalogs().is_empty());
+
+        // Legacy VmRunPacket also decodes and binds cleanly.
+        let legacy = VmRunPacket {
+            catalog: claude_cat,
+            relay_port: 41004,
+            relay_token: "d".repeat(64),
+            relay_deadline_unix_millis: u64::MAX,
+            exclusive: true,
+        };
+        let legacy_bytes = serde_json::to_vec(&legacy)?;
+        {
+            let _guard = guest::decode_and_bind_run_bytes(
+                &legacy_bytes,
+                |port| {
+                    Ok(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                        port,
+                    ))
+                },
+                |_| Ok(()),
+            )?;
+            assert!(guest::active_catalog_is_exclusive());
+            assert_eq!(guest::active_catalogs().len(), 1);
+            assert_eq!(guest::active_relay().unwrap().address.port(), 41004);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_bridge_action_covers_all_supported_providers_and_distinguishes_guest_auth() {
+        use coding_agent_manager_lib::model::AuthKind;
+
+        for brokered in ["claude-code", "vibe-cli"] {
+            assert_eq!(
+                plan_bridge_action("doctor", brokered).unwrap(),
+                BridgeAction::Doctor,
+                "{brokered}"
+            );
+            assert_eq!(
+                plan_bridge_action("run", brokered).unwrap(),
+                BridgeAction::RunBroker,
+                "{brokered}"
+            );
+        }
         assert_eq!(
-            plan_bridge_action("run", "claude-code").unwrap(),
+            plan_bridge_action_for("run", "codex-cli", Some(AuthKind::ApiKey)).unwrap(),
             BridgeAction::RunBroker
         );
         for provider in [
@@ -755,7 +1143,6 @@ mod tests {
             "grok-cli",
             "cursor",
             "antigravity-cli",
-            "vibe-cli",
             "github-copilot",
         ] {
             assert_eq!(
@@ -803,7 +1190,7 @@ mod tests {
         assert!(!temp.path().join("absent").exists());
 
         let registry = StoredAccountRegistry::new(paths::stored_accounts_path(temp.path()));
-        // Register and select all 7 guest-login providers.
+        // Register and select all 6 guest-login providers.
         for (provider, auth_kind, material) in [
             (
                 "codex-cli",
@@ -825,11 +1212,6 @@ mod tests {
                 "antigravity-cli",
                 AuthKind::OAuth,
                 StoredAccountMaterial::VendorHome,
-            ),
-            (
-                "vibe-cli",
-                AuthKind::ApiKey,
-                StoredAccountMaterial::CredentialStore,
             ),
             (
                 "github-copilot",
@@ -855,6 +1237,31 @@ mod tests {
             let report = serde_json::to_string(&obs)?;
             assert!(!report.contains("private-acct"));
         }
+
+        // vibe-cli is host-brokerable; without stored credentials it reports HostSignInRequired.
+        registry.begin_add(
+            "vibe-cli",
+            "private-vibe",
+            "Vibe",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )?;
+        registry.complete_add("vibe-cli", "private-vibe")?;
+        registry.select_complete_revision("vibe-cli", "private-vibe", None)?;
+        let vibe_att = prepare_doctor_packet_from_registry(&registry, "vibe-cli", "egress")?;
+        let vibe_obs = read_doctor_observation_with_route(vibe_att.packet.as_slice(), || true)?;
+        assert_eq!(vibe_obs.provider_id, "vibe-cli");
+        assert!(!vibe_obs.host_signed_in);
+        assert!(!vibe_obs.guest_login_required);
+        assert_eq!(
+            vibe_obs.host_broker_state,
+            Some(VmHostBrokerState::HostSignInRequired)
+        );
+        assert_eq!(
+            vibe_obs.execution_state,
+            VmExecutionState::HostSignInRequired
+        );
+        assert!(!vibe_obs.vm_execution_ready);
 
         // Unselected Claude fails closed with actionable message, never falling back.
         let unselected_err =
@@ -981,7 +1388,7 @@ mod tests {
     fn host_session_supports_auto_pin_policies_and_additive_run_attachment() -> Result<()> {
         use coding_agent_manager_lib::account_authority::{
             claude_credential::now_unix_millis,
-            vm_relay::{VmRunPacket, MAX_RELAY_LIFETIME_MILLIS},
+            vm_relay::{decode_vm_run_packet, MAX_RELAY_LIFETIME_MILLIS},
             StoredAccountRegistry,
         };
         use coding_agent_manager_lib::account_selection::SelectionPolicyStore;
@@ -1060,9 +1467,10 @@ mod tests {
         let additive = try_prepare_additive_run_packet_from_registry(&registry, "egress")
             .expect("ready Auto Claude account should attach additively");
         assert_eq!(additive.flag, "--lima-cam-run-stdin");
-        let packet: VmRunPacket = serde_json::from_slice(&additive.packet)?;
+        let packet = decode_vm_run_packet(&additive.packet)?;
         assert!(!packet.exclusive);
-        assert_eq!(packet.catalog.binding.account_id, "auto-claude");
+        assert_eq!(packet.relays.len(), 1);
+        assert_eq!(packet.relays[0].catalog.binding.account_id, "auto-claude");
         drop(additive);
 
         let apple_nat_doc =

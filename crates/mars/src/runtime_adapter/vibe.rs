@@ -988,15 +988,15 @@ pub(crate) fn validate_model(model: Option<&str>) -> Result<&str> {
     Ok(model)
 }
 
-/// Generated Vibe config document for a single managed model.
-///
-/// The document pins one model, disables every optional subsystem that could
-/// reach the network or spawn background work, and routes utility models back
-/// to the active model. It carries no credential and no cost field.
-pub(crate) fn config_document(model: &str) -> Result<String> {
+/// Generated Vibe config document for a single managed model, optionally
+/// routing inference through an attached Lima host relay.
+pub(crate) fn config_document_with_relay_api_base(
+    model: &str,
+    relay_api_base: Option<&str>,
+) -> Result<String> {
     let model = validate_model(Some(model))?;
     let quoted = serde_json::to_string(model).context("quote vibe model id")?;
-    let document = format!(
+    let mut document = format!(
         "\
 active_model = {quoted}
 allowed_models = [{quoted}]
@@ -1024,7 +1024,67 @@ alias = {quoted}
 provider = \"mistral\"
 "
     );
+    if let Some(api_base) = relay_api_base {
+        let quoted_api_base =
+            serde_json::to_string(api_base).context("quote vibe relay api_base")?;
+        document.push_str(&format!(
+            "\n[[providers]]\nname = \"mistral\"\napi_base = {quoted_api_base}\napi_key_env_var = \"MISTRAL_API_KEY\"\npreserve_api_base = true\n"
+        ));
+    }
     Ok(document)
+}
+
+#[cfg(target_os = "linux")]
+fn active_host_relay_api_base() -> Result<Option<String>> {
+    let Some(relay) = crate::macos_vm_cam::active_relay_for("vibe-cli") else {
+        return Ok(None);
+    };
+    relay.verify_ready()?;
+    Ok(Some(format!("http://{}/v1", relay.address)))
+}
+
+/// Apply the ephemeral Lima host relay token to a Vibe child environment,
+/// disabling keyring/OIDC token stores so Vibe uses `MISTRAL_API_KEY` cleanly
+/// while `VIBE_HOME` stays isolated with zero guest credentials on disk.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn apply_host_relay_token_environment(
+    environment: &mut std::collections::BTreeMap<String, String>,
+    token: &str,
+) {
+    environment.insert("MISTRAL_API_KEY".to_string(), token.to_string());
+    environment.insert("VIBE_TEST_DISABLE_KEYRING".to_string(), "1".to_string());
+    environment.remove("VIBE_TOKEN_STORE");
+}
+
+/// Check for an active Lima host relay for `vibe-cli` on Linux, verify its
+/// readiness fail-closed, and inject its ephemeral bearer token into `environment`.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_host_relay_environment(
+    environment: &mut std::collections::BTreeMap<String, String>,
+) -> Result<bool> {
+    let Some(relay) = crate::macos_vm_cam::active_relay_for("vibe-cli") else {
+        return Ok(false);
+    };
+    relay.verify_ready()?;
+    let token = std::str::from_utf8(relay.token.expose())
+        .context("Lima host Vibe relay token is not valid UTF-8")?;
+    apply_host_relay_token_environment(environment, token);
+    Ok(true)
+}
+
+/// Generated Vibe config document for a single managed model.
+///
+/// The document pins one model, disables every optional subsystem that could
+/// reach the network or spawn background work, and routes utility models back
+/// to the active model. On Linux with an active Lima `vibe-cli` host relay,
+/// verifies relay readiness fail-closed and points the `mistral` provider at
+/// the host relay. It carries no credential and no cost field.
+pub(crate) fn config_document(model: &str) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    let relay_api_base = active_host_relay_api_base()?;
+    #[cfg(not(target_os = "linux"))]
+    let relay_api_base: Option<String> = None;
+    config_document_with_relay_api_base(model, relay_api_base.as_deref())
 }
 
 /// Token counters reported by the Vibe export.
@@ -1923,6 +1983,41 @@ mod live_usage_tests {
             vec![b' '; MAX_LIVE_USAGE_BYTES + 1],
         )?;
         assert!(discover_vibe_live_usage_from_home(big.path(), OBSERVED_MS).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_relay_config_and_env_route_via_ephemeral_api_key_without_oidc() -> Result<()> {
+        let doc = config_document_with_relay_api_base(
+            "devstral-latest",
+            Some("http://10.0.2.2:41002/v1"),
+        )?;
+        assert!(doc.contains("[[providers]]"), "{doc}");
+        assert!(doc.contains("name = \"mistral\""), "{doc}");
+        assert!(
+            doc.contains("api_base = \"http://10.0.2.2:41002/v1\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("api_key_env_var = \"MISTRAL_API_KEY\""),
+            "{doc}"
+        );
+        assert!(doc.contains("preserve_api_base = true"), "{doc}");
+
+        let mut env = std::collections::BTreeMap::from([(
+            "VIBE_TOKEN_STORE".to_string(),
+            "/tmp/should-be-removed".to_string(),
+        )]);
+        apply_host_relay_token_environment(&mut env, "ephemeral-relay-token");
+        assert_eq!(
+            env.get("MISTRAL_API_KEY").map(String::as_str),
+            Some("ephemeral-relay-token")
+        );
+        assert_eq!(
+            env.get("VIBE_TEST_DISABLE_KEYRING").map(String::as_str),
+            Some("1")
+        );
+        assert!(!env.contains_key("VIBE_TOKEN_STORE"));
         Ok(())
     }
 }

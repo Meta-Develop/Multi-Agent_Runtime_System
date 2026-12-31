@@ -1274,7 +1274,7 @@ enum RelayModeKind {
 }
 
 struct ServerState {
-    vm_claude: Option<VmClaudeScope>,
+    vm_provider: Option<VmProviderScope>,
     mode: RelayRequestMode,
     translator: Arc<dyn RelayTranslator>,
     client: reqwest::Client,
@@ -1283,9 +1283,12 @@ struct ServerState {
     via_pseudonym: String,
 }
 
-struct VmClaudeScope {
+struct VmProviderScope {
     admitted: Box<dyn Fn() -> bool + Send + Sync>,
     models: HashSet<String>,
+    allowed_paths: Vec<String>,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+    upstream_origin: String,
 }
 
 impl ServerState {
@@ -1327,17 +1330,43 @@ impl RelayServer {
         .await
     }
 
-    /// Serve only Claude inference over an authenticated, loopback-only VM
-    /// capability. The caller owns admission and must stop this relay with
-    /// its bridge session. The provider bearer stays on the host.
-    pub async fn start_vm_claude(
+    /// Serve one provider's inference over an authenticated, loopback-only VM
+    /// capability. The caller owns admission and must stop this relay with its
+    /// bridge session. Provider credentials and tenant headers stay on the host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_vm_provider(
         auth_token: String,
-        provider_bearer: Secret,
+        upstream_base_url: &str,
+        dialect: WireFormat,
+        upstream_auth: RelayUpstreamAuth,
+        allowed_paths: &[&str],
+        extra_headers: Vec<(HeaderName, HeaderValue)>,
         models: impl IntoIterator<Item = String>,
         admission: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
         if auth_token.len() != 64 || !auth_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(relay_error("invalid VM relay capability"));
+        }
+        if allowed_paths.is_empty() {
+            return Err(relay_error(
+                "VM relay requires at least one allowed request path",
+            ));
+        }
+        let mut normalized_paths = Vec::with_capacity(allowed_paths.len());
+        for path in allowed_paths {
+            let bare_path = path.split_once('?').map_or(*path, |(p, _)| p);
+            if !path.starts_with('/') || route_for_path(bare_path).is_none() {
+                return Err(relay_error("VM relay allowed path is not supported"));
+            }
+            normalized_paths.push((*path).to_owned());
+        }
+        for (name, _) in &extra_headers {
+            if is_reserved_protocol_header(name)
+                || is_vendor_auth_header(name)
+                || *name == AUTHORIZATION
+            {
+                return Err(relay_error("VM relay extra header name is not allowed"));
+            }
         }
         let config = RelayConfig {
             bind_address: "127.0.0.1".into(),
@@ -1348,17 +1377,48 @@ impl RelayServer {
         if models.is_empty() {
             return Err(relay_error("VM relay requires at least one admitted model"));
         }
-        let target = RelayTarget::new("https://api.anthropic.com/", WireFormat::AnthropicMessages)?
-            .with_auth(RelayUpstreamAuth::bearer(provider_bearer))?;
+        let target = RelayTarget::new(upstream_base_url, dialect)?.with_auth(upstream_auth)?;
+        let origin = target.base_url.origin();
+        if !origin.is_tuple() {
+            return Err(relay_error(
+                "VM relay upstream origin must be a concrete scheme/host/port tuple",
+            ));
+        }
+        let upstream_origin = origin.ascii_serialization();
         Self::start_with_mode(
             config,
             RelayRequestMode::Fixed(Some(target)),
             RelayModeKind::Fixed,
             Arc::new(CoreTranslator),
-            Some(VmClaudeScope {
+            Some(VmProviderScope {
                 admitted: Box::new(admission),
                 models,
+                allowed_paths: normalized_paths,
+                extra_headers,
+                upstream_origin,
             }),
+        )
+        .await
+    }
+
+    /// Serve only Claude inference over an authenticated, loopback-only VM
+    /// capability. The caller owns admission and must stop this relay with
+    /// its bridge session. The provider bearer stays on the host.
+    pub async fn start_vm_claude(
+        auth_token: String,
+        provider_bearer: Secret,
+        models: impl IntoIterator<Item = String>,
+        admission: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::start_vm_provider(
+            auth_token,
+            "https://api.anthropic.com/",
+            WireFormat::AnthropicMessages,
+            RelayUpstreamAuth::bearer(provider_bearer),
+            &["/v1/messages", "/v1/messages?beta=true"],
+            Vec::new(),
+            models,
+            admission,
         )
         .await
     }
@@ -1421,7 +1481,7 @@ impl RelayServer {
         mode: RelayRequestMode,
         mode_kind: RelayModeKind,
         translator: Arc<dyn RelayTranslator>,
-        vm_claude: Option<VmClaudeScope>,
+        vm_provider: Option<VmProviderScope>,
     ) -> Result<Self> {
         let bind_address = validate_listener_config(&config)?;
         let listener = TcpListener::bind((bind_address, config.port)).await?;
@@ -1449,7 +1509,7 @@ impl RelayServer {
             .build()
             .map_err(|_| relay_error("relay direct upstream client could not be initialized"))?;
         let state = Arc::new(ServerState {
-            vm_claude,
+            vm_provider,
             mode,
             translator,
             client,
@@ -1685,7 +1745,7 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
     if !request_is_authorized(&state, request.headers()) {
         return unauthorized();
     }
-    if let Some(scope) = &state.vm_claude {
+    if let Some(scope) = &state.vm_provider {
         if !(scope.admitted)() {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1699,7 +1759,11 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
             (&Method::GET, Some("/mars-vm/ready")) => {
                 return StatusCode::NO_CONTENT.into_response();
             }
-            (&Method::POST, Some("/v1/messages" | "/v1/messages?beta=true")) => {}
+            (&Method::POST, Some(path_and_query))
+                if scope
+                    .allowed_paths
+                    .iter()
+                    .any(|allowed| allowed == path_and_query) => {}
             _ => return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed"),
         }
     }
@@ -1751,7 +1815,7 @@ async fn handle_fixed_request(
     };
 
     let (parts, body) = request.into_parts();
-    let body_limit = if state.vm_claude.is_some() {
+    let body_limit = if state.vm_provider.is_some() {
         8 * 1024 * 1024
     } else {
         MAX_REQUEST_BYTES
@@ -1765,7 +1829,7 @@ async fn handle_fixed_request(
             )
         }
     };
-    if let Some(scope) = &state.vm_claude {
+    if let Some(scope) = &state.vm_provider {
         #[derive(serde::Deserialize)]
         struct RequestedModel<'a> {
             model: &'a str,
@@ -1812,11 +1876,16 @@ async fn handle_fixed_request(
     {
         endpoint.set_query(Some("beta=true"));
     }
+    if let Some(scope) = &state.vm_provider {
+        if endpoint.origin().ascii_serialization() != scope.upstream_origin {
+            return json_error(StatusCode::BAD_GATEWAY, "VM relay upstream origin mismatch");
+        }
+    }
     let mut outbound = state
         .upstream_client(&endpoint)
         .request(parts.method, endpoint)
         .body(translated.body);
-    let headers = match outbound_headers(
+    let mut headers = match outbound_headers(
         &parts.headers,
         parts.version,
         state.relay_auth_token.is_some(),
@@ -1832,6 +1901,11 @@ async fn handle_fixed_request(
             );
         }
     };
+    if let Some(scope) = &state.vm_provider {
+        for (name, value) in &scope.extra_headers {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
     outbound = outbound.headers(headers);
     let upstream = match outbound.send().await {
         Ok(response) => response,

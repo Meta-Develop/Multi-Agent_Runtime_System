@@ -339,6 +339,14 @@ impl CodexRuntimeModelCatalog {
         self.effort_metadata.get(slug)
     }
 
+    pub(crate) fn advertised_entries(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&CodexModelEffortMetadata>)> {
+        self.slugs
+            .iter()
+            .map(|slug| (slug.as_str(), self.effort_metadata.get(slug)))
+    }
+
     #[cfg(test)]
     pub(crate) fn supports_effort(&self, slug: &str, effort: &str) -> bool {
         self.effort_metadata(slug)

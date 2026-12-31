@@ -16,6 +16,8 @@ function readiness(overrides: Partial<VmCamReadiness> = {}): VmCamReadiness {
     providerId: 'claude-code',
     state: 'vm-execution-ready',
     executionSupport: 'host-broker-required',
+    hostSignedIn: true,
+    vmExecutionReady: true,
     reason: 'ready',
     routeKind: 'lima',
     brokerRouteReady: true,
@@ -42,6 +44,10 @@ describe('host broker selection', () => {
       provider_id: 'claude-code',
       binding_sha256: digest,
     })
+    expect(hostBrokerSelection(readiness({ providerId: 'vibe-cli' }))).toEqual({
+      provider_id: 'vibe-cli',
+      binding_sha256: digest,
+    })
     for (const blocked of [
       readiness({ state: 'host-signed-in' }),
       readiness({ state: 'catalog-unobserved' }),
@@ -58,6 +64,12 @@ describe('host broker selection', () => {
     expect(
       validHostBrokerSelection({
         provider_id: 'claude-code',
+        binding_sha256: digest,
+      }),
+    ).toBe(true)
+    expect(
+      validHostBrokerSelection({
+        provider_id: 'vibe-cli',
         binding_sha256: digest,
       }),
     ).toBe(true)
@@ -116,13 +128,15 @@ describe('provider VM execution contracts', () => {
     expect(vmExecutionRequirement('claude-code')).toContain(
       'brokered from this host account',
     )
+    expect(vmExecutionRequirement('vibe-cli')).toContain(
+      'brokered from this host account',
+    )
     expect(GUEST_LOGIN_PROVIDERS).toEqual([
       'codex-cli',
       'gemini-cli',
       'grok-cli',
       'cursor',
       'antigravity-cli',
-      'vibe-cli',
       'github-copilot',
       'deepseek-cli',
       'opencode-cli',
