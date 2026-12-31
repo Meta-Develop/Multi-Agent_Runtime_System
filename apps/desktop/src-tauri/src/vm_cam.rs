@@ -23,7 +23,7 @@ use crate::account_authority::{authority_id_for, StoredAccountRegistry};
 use crate::session_client::{failure, SessionError, SessionRun};
 use crate::session_routes::{Execution, Identity, RouteHandle, RouteKind, SessionState};
 
-const BROKERED_PROVIDERS: [&str; 3] = ["claude-code", "vibe-cli", "codex-cli"];
+const BROKERED_PROVIDERS: [&str; 2] = ["claude-code", "vibe-cli"];
 const KEYCHAIN_CUSTODY_REASON: &str = "Host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account.";
 
 /// Renderer-selected host broker for a Start. It carries no account id: the
@@ -160,7 +160,7 @@ pub(crate) fn attach_start(
     if !selection.valid() {
         return Err(failure(
             "host_broker_invalid",
-            "Only claude-code, vibe-cli, and API-key codex-cli host accounts can be brokered into a Lima VM.",
+            "Only claude-code and vibe-cli host accounts can be brokered into a Lima VM.",
             false,
         ));
     }
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn broker_selection_accepts_host_brokerable_providers_with_a_digest_fence() {
-        for provider in ["claude-code", "vibe-cli", "codex-cli"] {
+        for provider in ["claude-code", "vibe-cli"] {
             let valid = HostBrokerSelection {
                 provider_id: provider.into(),
                 binding_sha256: "0123456789abcdef".repeat(4),
@@ -617,6 +617,10 @@ mod tests {
             binding_sha256: "0123456789abcdef".repeat(4),
         };
         for invalid in [
+            HostBrokerSelection {
+                provider_id: "codex-cli".into(),
+                ..base.clone()
+            },
             HostBrokerSelection {
                 provider_id: "antigravity-cli".into(),
                 ..base.clone()

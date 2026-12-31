@@ -7788,14 +7788,19 @@ fn catalogs_from_account_observation(
 /// The separate envelope digest also binds the authenticated host authority.
 #[cfg(target_os = "linux")]
 pub(super) fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
-    let Some(catalog) = super::scheduler::vm_cam_catalog_for_selection()? else {
-        return Ok(String::new());
-    };
-    if !super::scheduler::vm_cam_catalog_is_exclusive()
-        && observation.binding.provider_id != catalog.binding.provider_id
-    {
+    let catalogs = super::scheduler::vm_cam_catalogs_for_selection()?;
+    if catalogs.is_empty() {
         return Ok(String::new());
     }
+    let Some(catalog) = catalogs
+        .into_iter()
+        .find(|catalog| catalog.binding.provider_id == observation.binding.provider_id)
+    else {
+        if super::scheduler::vm_cam_catalog_is_exclusive() {
+            bail!("selection observation differs from the frozen VM CAM catalog");
+        }
+        return Ok(String::new());
+    };
     let (_, expected) = super::scheduler::vm_cam_observation_from_catalog(&catalog)?;
     if observation != &expected {
         bail!("selection observation differs from the frozen VM CAM catalog");

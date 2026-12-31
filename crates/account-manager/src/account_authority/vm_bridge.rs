@@ -234,13 +234,10 @@ pub enum VmCamExecutionSupport {
 
 pub fn execution_support_for(
     provider_id: &str,
-    auth_kind: Option<AuthKind>,
+    _auth_kind: Option<AuthKind>,
 ) -> VmCamExecutionSupport {
     match provider_id {
         "claude-code" | "vibe-cli" => VmCamExecutionSupport::HostBrokerRequired,
-        "codex-cli" if auth_kind == Some(AuthKind::ApiKey) => {
-            VmCamExecutionSupport::HostBrokerRequired
-        }
         "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli"
         | "github-copilot" | "deepseek-cli" | "opencode-cli" => {
             VmCamExecutionSupport::GuestLoginRequired

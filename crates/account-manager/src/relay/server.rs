@@ -1902,6 +1902,14 @@ async fn handle_fixed_request(
         }
     };
     if let Some(scope) = &state.vm_provider {
+        for name in [
+            "x-external-organization-id",
+            "x-external-workspace-id",
+            "openai-organization",
+            "openai-project",
+        ] {
+            headers.remove(name);
+        }
         for (name, value) in &scope.extra_headers {
             headers.insert(name.clone(), value.clone());
         }

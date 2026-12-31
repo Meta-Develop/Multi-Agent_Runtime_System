@@ -17,6 +17,7 @@ use axum::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::claude_credential::{
     now_unix_millis, open_credential_file, read_oauth_grant, require_private_managed_home,
@@ -44,13 +45,10 @@ const MAX_TENANT_HEADER_BYTES: usize = 256;
 const OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
 const CLAUDE_CODE: &str = "claude-code";
 const VIBE_CLI: &str = "vibe-cli";
-const CODEX_CLI: &str = "codex-cli";
 const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com/";
 const DEFAULT_VIBE_API_ORIGIN: &str = "https://api.mistral.ai";
-const OPENAI_API_BASE_URL: &str = "https://api.openai.com/";
 const CLAUDE_ALLOWED_PATHS: &[&str] = &["/v1/messages", "/v1/messages?beta=true"];
 const VIBE_ALLOWED_PATHS: &[&str] = &["/v1/chat/completions"];
-const CODEX_ALLOWED_PATHS: &[&str] = &["/v1/responses"];
 const ORGANIZATION_ID_HEADER: &str = "x-external-organization-id";
 const WORKSPACE_ID_HEADER: &str = "x-external-workspace-id";
 
@@ -535,15 +533,14 @@ fn read_private_api_key_file(
 ) -> Result<(Secret, File, PrivateFileIdentity), VmRelayError> {
     let mut file =
         open_credential_file(path).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let (mut bytes, identity) = read_private_file_bytes(&mut file)?;
-    let trimmed = String::from_utf8(std::mem::take(&mut bytes))
-        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let key = trimmed.trim().as_bytes().to_vec();
-    drop(trimmed);
+    let (raw_bytes, identity) = read_private_file_bytes(&mut file)?;
+    let bytes = Zeroizing::new(raw_bytes);
+    let text = std::str::from_utf8(&bytes).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let mut key = Zeroizing::new(text.trim().as_bytes().to_vec());
     if !validate_secret_header_value(&key) {
         return Err(VmRelayError::HostCredentialUnavailable);
     }
-    Ok((Secret::new(key), file, identity))
+    Ok((Secret::new(std::mem::take(&mut *key)), file, identity))
 }
 
 fn read_credential_store_api_key(
@@ -766,18 +763,18 @@ fn extract_vibe_oidc_grant(root: &Value) -> Option<VibeOidcGrant> {
 
 fn resolve_vibe_api_base(home: &Path) -> String {
     let whoami_path = home.join("whoami_cache.json");
-    let Ok(metadata) = fs::symlink_metadata(&whoami_path) else {
+    let Ok(file) = open_credential_file(&whoami_path) else {
         return format!("{DEFAULT_VIBE_API_ORIGIN}/");
     };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > MAX_WHOAMI_CACHE_BYTES as u64
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_WHOAMI_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_WHOAMI_CACHE_BYTES
     {
         return format!("{DEFAULT_VIBE_API_ORIGIN}/");
     }
-    let Ok(bytes) = fs::read(&whoami_path) else {
-        return format!("{DEFAULT_VIBE_API_ORIGIN}/");
-    };
     let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
         return format!("{DEFAULT_VIBE_API_ORIGIN}/");
     };
@@ -905,92 +902,6 @@ fn vibe_custody(
     }
 }
 
-fn read_codex_auth_json_api_key(
-    path: &Path,
-) -> Result<(Secret, File, PrivateFileIdentity), VmRelayError> {
-    let mut file =
-        open_credential_file(path).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let (mut bytes, identity) = read_private_file_bytes(&mut file)?;
-    let parsed = serde_json::from_slice::<Value>(&bytes);
-    bytes.fill(0);
-    let root = parsed.map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-    let key = root
-        .as_object()
-        .and_then(|object| object.get("OPENAI_API_KEY"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| validate_secret_header_value(value.as_bytes()))
-        .ok_or(VmRelayError::HostCredentialUnavailable)?;
-    Ok((Secret::new(key.as_bytes().to_vec()), file, identity))
-}
-
-fn codex_api_key_custody(
-    session: &VmCamSession,
-    data: &Path,
-    account: &StoredAccountMetadata,
-) -> Result<Custody, VmRelayError> {
-    if account.auth_kind != AuthKind::ApiKey {
-        return Err(VmRelayError::HostSignInRequired);
-    }
-    let binding = session.binding();
-    let home =
-        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
-    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-
-    let mut file_guard = None;
-    let secret = if fs::symlink_metadata(&home).is_ok() {
-        require_private_managed_home(data, &home)
-            .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-        let auth_json = home.join("auth.json");
-        match fs::symlink_metadata(&auth_json) {
-            Ok(_) => {
-                let (secret, file, identity) = read_codex_auth_json_api_key(&auth_json)?;
-                file_guard = Some(CustodyFileGuard::PrivateFile {
-                    path: auth_json,
-                    file: Mutex::new(file),
-                    identity,
-                });
-                Some(secret)
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                if let Some((secret, path, file, identity)) =
-                    try_private_api_key_in_home(data, &home, &["api_key", ".api-key"])?
-                {
-                    file_guard = Some(CustodyFileGuard::PrivateFile {
-                        path,
-                        file: Mutex::new(file),
-                        identity,
-                    });
-                    Some(secret)
-                } else {
-                    None
-                }
-            }
-            Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
-        }
-    } else {
-        None
-    };
-
-    let secret = match secret {
-        Some(secret) => secret,
-        None if account.material == StoredAccountMaterial::CredentialStore => {
-            read_credential_store_api_key(&binding.provider_id, &binding.account_id)?
-        }
-        None => return Err(VmRelayError::HostCredentialUnavailable),
-    };
-    session.verify_active()?;
-    Ok(Custody {
-        upstream_base_url: OPENAI_API_BASE_URL.to_owned(),
-        dialect: WireFormat::OpenAiResponses,
-        upstream_auth: RelayUpstreamAuth::bearer(secret),
-        allowed_paths: CODEX_ALLOWED_PATHS,
-        extra_headers: Vec::new(),
-        deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
-        file_guard,
-    })
-}
-
 /// Verify the bound account's private managed home and current access grant
 /// without exposing either. Never refreshes or rewrites the login.
 fn account_custody(
@@ -1019,7 +930,6 @@ fn account_custody(
     match binding.provider_id.as_str() {
         CLAUDE_CODE => claude_custody(session, data, &account),
         VIBE_CLI => vibe_custody(session, data, &account),
-        CODEX_CLI => codex_api_key_custody(session, data, &account),
         _ => Err(VmRelayError::HostSignInRequired),
     }
 }
@@ -1076,8 +986,8 @@ pub struct VmHostRelay {
 }
 
 impl VmHostRelay {
-    /// Start a host relay for any host-brokerable provider (`claude-code`,
-    /// `vibe-cli`, or API-key `codex-cli`) on a private runtime.
+    /// Start a host relay for any host-brokerable provider (`claude-code` or
+    /// `vibe-cli`) on a private runtime.
     pub fn start_for_provider(
         session: &Arc<VmCamSession>,
         registry: &StoredAccountRegistry,
@@ -1294,24 +1204,6 @@ fn relay_state(error: VmRelayError) -> VmHostBrokerState {
     }
 }
 
-fn selected_auth_kind_readonly(
-    registry: &StoredAccountRegistry,
-    provider_id: &str,
-) -> Option<AuthKind> {
-    if !registry.metadata_path().exists() {
-        return None;
-    }
-    let (selected, _) = registry.selected_with_revision(provider_id).ok()?;
-    if let Some(account) = selected {
-        return Some(account.auth_kind);
-    }
-    registry
-        .list_complete_accounts(provider_id)
-        .ok()?
-        .first()
-        .map(|account| account.auth_kind)
-}
-
 /// Read-only host assessment for one provider. Opens no listener and contacts
 /// no provider; the selected-use lease is released before returning.
 pub fn assess_host_broker(
@@ -1338,12 +1230,7 @@ pub fn assess_host_broker(
             )
         }
     }
-    let auth_kind = if provider_id == CODEX_CLI {
-        selected_auth_kind_readonly(registry, provider_id)
-    } else {
-        None
-    };
-    let support = execution_support_for(provider_id, auth_kind);
+    let support = execution_support(provider_id);
     match support {
         VmCamExecutionSupport::UnsupportedProvider => {
             return VmHostBrokerAssessment::new(

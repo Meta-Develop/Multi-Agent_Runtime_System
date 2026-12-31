@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
 #[cfg(target_os = "macos")]
-const HOST_BROKERABLE_PROVIDERS: [&str; 3] = ["claude-code", "vibe-cli", "codex-cli"];
+const HOST_BROKERABLE_PROVIDERS: [&str; 2] = ["claude-code", "vibe-cli"];
 
 #[cfg(target_os = "macos")]
 pub(crate) struct BridgeAttachment {
@@ -118,15 +118,11 @@ impl DoctorPacket {
     fn observation(&self, relay_route_ready: bool) -> Result<DoctorObservation> {
         use super::VmCamExecutionSupport;
         let ready = &self.readiness;
-        let default_support = super::execution_support(&ready.binding.provider_id);
-        let support = ready.execution_support;
-        let valid_support = support == default_support
-            || (ready.binding.provider_id == "codex-cli"
-                && support == VmCamExecutionSupport::HostBrokerRequired);
+        let support = super::execution_support(&ready.binding.provider_id);
         ensure!(
             !ready.authority_id.is_empty()
                 && ready.metadata_bridge_ready
-                && valid_support
+                && ready.execution_support == support
                 && support != VmCamExecutionSupport::UnsupportedProvider
                 && !ready.vm_execution_ready
                 && ready.catalog_observed == self.catalog.is_some(),
@@ -244,14 +240,10 @@ enum BridgeAction {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn plan_bridge_action_for(
-    subcommand: &str,
-    provider: &str,
-    auth_kind: Option<coding_agent_manager_lib::model::AuthKind>,
-) -> Result<BridgeAction> {
+fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> {
     use super::VmCamExecutionSupport;
 
-    let support = super::execution_support_for(provider, auth_kind);
+    let support = super::execution_support(provider);
     ensure!(
         support != VmCamExecutionSupport::UnsupportedProvider,
         "MARS_LIMA_CAM_PROVIDER must select a supported Desktop provider"
@@ -280,11 +272,6 @@ fn plan_bridge_action_for(
     }
 }
 
-#[cfg(test)]
-fn plan_bridge_action(subcommand: &str, provider: &str) -> Result<BridgeAction> {
-    plan_bridge_action_for(subcommand, provider, None)
-}
-
 #[cfg(target_os = "macos")]
 fn validate_network_profile(profile: Option<&str>) -> Result<&str> {
     let profile = profile.unwrap_or("egress");
@@ -310,29 +297,6 @@ fn env_network_profile() -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn selected_auth_kind_for_desktop_provider(
-    provider_id: &str,
-) -> Option<coding_agent_manager_lib::model::AuthKind> {
-    use coding_agent_manager_lib::{account_authority::StoredAccountRegistry, paths};
-
-    let dirs = paths::project_dirs()?;
-    let metadata = paths::stored_accounts_path(dirs.data_dir());
-    if !std::fs::symlink_metadata(&metadata).is_ok_and(|entry| entry.is_file()) {
-        return None;
-    }
-    let registry = StoredAccountRegistry::new(metadata);
-    let (selected, _) = registry.selected_with_revision(provider_id).ok()?;
-    if let Some(account) = selected {
-        return Some(account.auth_kind);
-    }
-    registry
-        .list_complete_accounts(provider_id)
-        .ok()?
-        .first()
-        .map(|account| account.auth_kind)
-}
-
-#[cfg(target_os = "macos")]
 pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<BridgeAttachment>> {
     let provider = match std::env::var("MARS_LIMA_CAM_PROVIDER") {
         Ok(provider) => Some(provider),
@@ -346,12 +310,7 @@ pub(crate) fn prepare_bridge_observation(subcommand: &str) -> Result<Option<Brid
         return Ok(try_prepare_additive_run_packet());
     };
     let network_profile = env_network_profile()?;
-    let auth_kind = if subcommand == "run" && provider == "codex-cli" {
-        selected_auth_kind_for_desktop_provider(&provider)
-    } else {
-        None
-    };
-    match plan_bridge_action_for(subcommand, &provider, auth_kind)? {
+    match plan_bridge_action(subcommand, &provider)? {
         BridgeAction::Doctor => prepare_doctor_packet(&provider, &network_profile).map(Some),
         BridgeAction::RunBroker => prepare_run_packet(&provider, &network_profile, true).map(Some),
         BridgeAction::Passthrough => Ok(None),
@@ -507,21 +466,14 @@ fn try_prepare_additive_run_packet_from_registry(
     let mut sessions = Vec::new();
     let mut attachments = Vec::new();
     for provider_id in HOST_BROKERABLE_PROVIDERS {
+        if super::execution_support(provider_id) != super::VmCamExecutionSupport::HostBrokerRequired
+        {
+            continue;
+        }
         let Ok(session) = open_host_session_from_registry(registry, provider_id, network_profile)
         else {
             continue;
         };
-        let binding = session.binding();
-        let Ok(account) = registry.complete(&binding.provider_id, &binding.account_id) else {
-            session.revoke();
-            continue;
-        };
-        if super::execution_support_for(provider_id, Some(account.auth_kind))
-            != super::VmCamExecutionSupport::HostBrokerRequired
-        {
-            session.revoke();
-            continue;
-        }
         let Ok(catalog) = session.catalog() else {
             session.revoke();
             continue;
@@ -678,10 +630,7 @@ mod guest {
         for attachment in packet.relays {
             let provider_id = attachment.catalog.binding.provider_id.clone();
             ensure!(
-                matches!(
-                    provider_id.as_str(),
-                    "claude-code" | "vibe-cli" | "codex-cli"
-                ),
+                matches!(provider_id.as_str(), "claude-code" | "vibe-cli"),
                 "Lima host CAM run has no supported broker binding for {provider_id}"
             );
             let address = resolve_route(attachment.relay_port)?;
@@ -763,10 +712,6 @@ mod guest {
         active_relay_for(provider_id).map(|relay| relay.catalog.clone())
     }
 
-    pub(crate) fn active_catalog() -> Option<VmCamCatalog> {
-        active_catalog_for("claude-code").or_else(|| active_catalogs().into_iter().next())
-    }
-
     pub(crate) fn active_catalog_is_exclusive() -> bool {
         RUN_BINDINGS
             .lock()
@@ -778,7 +723,7 @@ mod guest {
 
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{
-    active_catalog, active_catalog_for, active_catalog_is_exclusive, active_catalogs, active_relay,
+    active_catalog_for, active_catalog_is_exclusive, active_catalogs, active_relay,
     active_relay_for, bind_run_from_stdin, GuestRelay,
 };
 
@@ -1045,12 +990,6 @@ mod tests {
                     relay_token: "b".repeat(64),
                     relay_deadline_unix_millis: u64::MAX,
                 },
-                VmRelayAttachment {
-                    catalog: codex_cat.clone(),
-                    relay_port: 41003,
-                    relay_token: "c".repeat(64),
-                    relay_deadline_unix_millis: u64::MAX,
-                },
             ],
             exclusive: false,
         };
@@ -1067,7 +1006,7 @@ mod tests {
                 |_| Ok(()),
             )?;
             assert!(!guest::active_catalog_is_exclusive());
-            assert_eq!(guest::active_catalogs().len(), 3);
+            assert_eq!(guest::active_catalogs().len(), 2);
             assert_eq!(
                 guest::active_relay().unwrap().catalog.binding.provider_id,
                 "claude-code"
@@ -1076,19 +1015,40 @@ mod tests {
                 guest::active_relay_for("vibe-cli").unwrap().address.port(),
                 41002
             );
+            assert!(guest::active_catalog_for("codex-cli").is_none());
             assert_eq!(
-                guest::active_catalog_for("codex-cli")
+                guest::active_catalog_for("claude-code")
                     .unwrap()
                     .binding
                     .provider_id,
-                "codex-cli"
-            );
-            assert_eq!(
-                guest::active_catalog().unwrap().binding.provider_id,
                 "claude-code"
             );
         }
         assert!(guest::active_catalogs().is_empty());
+
+        // Host-brokered codex-cli attachments are refused so guest-local Codex is never shadowed.
+        let codex_v2 = VmRunPacketV2 {
+            schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
+            relays: vec![VmRelayAttachment {
+                catalog: codex_cat,
+                relay_port: 41003,
+                relay_token: "c".repeat(64),
+                relay_deadline_unix_millis: u64::MAX,
+            }],
+            exclusive: false,
+        };
+        let codex_bytes = serde_json::to_vec(&codex_v2)?;
+        assert!(guest::decode_and_bind_run_bytes(
+            &codex_bytes,
+            |port| {
+                Ok(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                    port,
+                ))
+            },
+            |_| Ok(()),
+        )
+        .is_err());
 
         // Legacy VmRunPacket also decodes and binds cleanly.
         let legacy = VmRunPacket {
@@ -1119,8 +1079,6 @@ mod tests {
 
     #[test]
     fn plan_bridge_action_covers_all_supported_providers_and_distinguishes_guest_auth() {
-        use coding_agent_manager_lib::model::AuthKind;
-
         for brokered in ["claude-code", "vibe-cli"] {
             assert_eq!(
                 plan_bridge_action("doctor", brokered).unwrap(),
@@ -1133,10 +1091,6 @@ mod tests {
                 "{brokered}"
             );
         }
-        assert_eq!(
-            plan_bridge_action_for("run", "codex-cli", Some(AuthKind::ApiKey)).unwrap(),
-            BridgeAction::RunBroker
-        );
         for provider in [
             "codex-cli",
             "gemini-cli",

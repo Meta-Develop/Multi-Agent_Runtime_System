@@ -12809,10 +12809,8 @@ fn vm_cam_selection_observation(
 #[cfg(target_os = "linux")]
 pub(crate) fn vm_cam_catalogs_for_selection() -> Result<Vec<crate::macos_vm_cam::VmCamCatalog>> {
     #[cfg(test)]
-    if let Some((bound, catalog, _)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
-        return Ok(validate_vm_cam_selection_catalog(bound, catalog)?
-            .into_iter()
-            .collect());
+    if let Some((bound, catalogs, _)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
+        return validate_vm_cam_selection_catalogs(bound, catalogs);
     }
     let catalogs = crate::macos_vm_cam::active_catalogs();
     for catalog in &catalogs {
@@ -12839,10 +12837,6 @@ fn vm_cam_catalog_for_runtime(
 /// selector reconstruction must keep using the exact admitted observation.
 #[cfg(target_os = "linux")]
 pub(crate) fn vm_cam_catalog_for_selection() -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
-    #[cfg(test)]
-    if let Some((bound, catalog, _)) = TEST_VM_CAM_ATTACHMENT.with(|slot| slot.borrow().clone()) {
-        return validate_vm_cam_selection_catalog(bound, catalog);
-    }
     let catalogs = vm_cam_catalogs_for_selection()?;
     Ok(catalogs
         .iter()
@@ -12865,15 +12859,17 @@ pub(super) fn vm_cam_catalog_is_exclusive() -> bool {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn validate_vm_cam_selection_catalog(
+fn validate_vm_cam_selection_catalogs(
     bound: bool,
-    catalog: Option<crate::macos_vm_cam::VmCamCatalog>,
-) -> Result<Option<crate::macos_vm_cam::VmCamCatalog>> {
-    match (bound, catalog) {
-        (false, None) => Ok(None),
-        (true, Some(catalog)) => {
-            vm_cam_observation_from_catalog(&catalog)?;
-            Ok(Some(catalog))
+    catalogs: Option<Vec<crate::macos_vm_cam::VmCamCatalog>>,
+) -> Result<Vec<crate::macos_vm_cam::VmCamCatalog>> {
+    match (bound, catalogs) {
+        (false, None) => Ok(Vec::new()),
+        (true, Some(catalogs)) if !catalogs.is_empty() => {
+            for catalog in &catalogs {
+                vm_cam_observation_from_catalog(catalog)?;
+            }
+            Ok(catalogs)
         }
         _ => bail!("explicit VM CAM attachment has no live admitted broker catalog"),
     }
@@ -12889,7 +12885,6 @@ pub(crate) fn vm_cam_observation_from_catalog(
     let runtime = match catalog.binding.provider_id.as_str() {
         crate::account_authority::CLAUDE_CODE_PROVIDER_ID => SupervisorRuntime::ClaudeCode,
         "vibe-cli" => SupervisorRuntime::Vibe,
-        crate::account_authority::CODEX_CLI_PROVIDER_ID => SupervisorRuntime::Codex,
         other => bail!("attached VM CAM intake requires a host-brokerable runtime, got `{other}`"),
     };
     Ok((
@@ -12959,8 +12954,11 @@ fn validate_vm_cam_intake_receipt(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+type TestVmCamAttachmentState = (bool, Option<Vec<crate::macos_vm_cam::VmCamCatalog>>, bool);
+
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
-    static TEST_VM_CAM_ATTACHMENT: RefCell<Option<(bool, Option<crate::macos_vm_cam::VmCamCatalog>, bool)>> = const { RefCell::new(None) };
+    static TEST_VM_CAM_ATTACHMENT: RefCell<Option<TestVmCamAttachmentState>> = const { RefCell::new(None) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -12979,7 +12977,20 @@ impl TestVmCamAttachmentGuard {
         TEST_VM_CAM_ATTACHMENT.with(|slot| {
             assert!(slot
                 .borrow_mut()
-                .replace((true, catalog, exclusive))
+                .replace((true, catalog.map(|c| vec![c]), exclusive))
+                .is_none());
+        });
+        Self
+    }
+
+    pub(super) fn bind_many_with_exclusivity(
+        catalogs: Vec<crate::macos_vm_cam::VmCamCatalog>,
+        exclusive: bool,
+    ) -> Self {
+        TEST_VM_CAM_ATTACHMENT.with(|slot| {
+            assert!(slot
+                .borrow_mut()
+                .replace((true, Some(catalogs), exclusive))
                 .is_none());
         });
         Self
@@ -23785,9 +23796,9 @@ mod selection_policy_tests {
             let (vibe_runtime, _) =
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("vibe-cli")?)?;
             assert_eq!(vibe_runtime, SupervisorRuntime::Vibe);
-            let (codex_runtime, _) =
-                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("codex-cli")?)?;
-            assert_eq!(codex_runtime, SupervisorRuntime::Codex);
+            assert!(
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("codex-cli")?).is_err()
+            );
             assert!(
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("antigravity-cli")?)
                     .is_err()
@@ -23941,6 +23952,82 @@ mod selection_policy_tests {
                 assert!(
                     super::super::super::selection_bridge::vm_cam_revision_metadata(
                         &mismatched_claude
+                    )
+                    .is_err()
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vm_cam_revision_metadata_validates_multi_relay_claude_and_vibe_catalogs() -> Result<()> {
+            let claude_catalog = vm_cam_catalog_fixture("claude-code")?;
+            let vibe_catalog = vm_cam_catalog_fixture("vibe-cli")?;
+            let (_, expected_claude) = vm_cam_observation_from_catalog(&claude_catalog)?;
+            let (_, expected_vibe) = vm_cam_observation_from_catalog(&vibe_catalog)?;
+            let guest_codex = account_observation_fixture("codex-cli", "guest-codex");
+            let mismatched_claude = account_observation_fixture("claude-code", "guest-claude");
+            let mismatched_vibe = account_observation_fixture("vibe-cli", "guest-vibe");
+
+            {
+                let _attached = TestVmCamAttachmentGuard::bind_many_with_exclusivity(
+                    vec![claude_catalog.clone(), vibe_catalog.clone()],
+                    false,
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &expected_claude
+                    )?,
+                    format!(";vm-cam-catalog-sha256={}", claude_catalog.sha256)
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &expected_vibe
+                    )?,
+                    format!(";vm-cam-catalog-sha256={}", vibe_catalog.sha256)
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)?,
+                    ""
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &mismatched_claude
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &mismatched_vibe
+                    )
+                    .is_err()
+                );
+            }
+
+            {
+                let _attached = TestVmCamAttachmentGuard::bind_many_with_exclusivity(
+                    vec![claude_catalog.clone(), vibe_catalog.clone()],
+                    true,
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &expected_claude
+                    )?,
+                    format!(";vm-cam-catalog-sha256={}", claude_catalog.sha256)
+                );
+                assert_eq!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &expected_vibe
+                    )?,
+                    format!(";vm-cam-catalog-sha256={}", vibe_catalog.sha256)
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)
+                        .is_err()
+                );
+                assert!(
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(
+                        &mismatched_vibe
                     )
                     .is_err()
                 );

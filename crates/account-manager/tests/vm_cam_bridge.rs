@@ -532,7 +532,7 @@ fn execution_support_for_distinguishes_codex_api_key_vs_oauth_and_vibe_and_agy()
     );
     assert_eq!(
         execution_support_for("codex-cli", Some(AuthKind::ApiKey)),
-        VmCamExecutionSupport::HostBrokerRequired
+        VmCamExecutionSupport::GuestLoginRequired
     );
     assert_eq!(
         execution_support_for("codex-cli", Some(AuthKind::OAuth)),
@@ -1161,5 +1161,175 @@ fn start_vm_provider_injects_extra_headers_and_enforces_path_allowlist() {
 
         server.stop().await.unwrap();
         upstream_task.abort();
+    });
+}
+
+#[test]
+fn start_vm_provider_strips_spoofed_guest_tenant_headers_when_empty_or_partial() {
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::relay::{RelayServer, RelayUpstreamAuth, WireFormat};
+    use coding_agent_manager_lib::storage::Secret;
+    use std::sync::Mutex;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        type CapturedHeaderBatch = Vec<Vec<(String, String)>>;
+        let seen_headers: Arc<Mutex<CapturedHeaderBatch>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    let captured = headers
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                        })
+                        .collect();
+                    seen.lock().unwrap().push(captured);
+                    let payload = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "mistral-large-latest",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .unwrap();
+                    axum::http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream_app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = "e".repeat(64);
+        let tenant_headers = [
+            ("x-external-organization-id", "spoofed-org"),
+            ("x-external-workspace-id", "spoofed-ws"),
+            ("openai-organization", "spoofed-openai-org"),
+            ("openai-project", "spoofed-openai-proj"),
+        ];
+
+        // Case 1: empty extra_headers -> all 4 guest-supplied tenant headers must be stripped.
+        let empty_server = RelayServer::start_vm_provider(
+            token.clone(),
+            &format!("http://127.0.0.1:{upstream_port}/"),
+            WireFormat::OpenAiChatCompletions,
+            RelayUpstreamAuth::bearer(Secret::new(b"FAKE-upstream-bearer".to_vec())),
+            &["/v1/chat/completions"],
+            Vec::new(),
+            ["mistral-large-latest".to_owned()],
+            || true,
+        )
+        .await
+        .unwrap();
+        let mut req = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                empty_server.status().port
+            ))
+            .bearer_auth(&token);
+        for (name, value) in tenant_headers {
+            req = req.header(name, value);
+        }
+        let resp = req
+            .json(&json!({
+                "model": "mistral-large-latest",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        empty_server.stop().await.unwrap();
+
+        // Case 2: partial extra_headers -> configured header is overwritten; unconfigured ones are stripped.
+        let partial_server = RelayServer::start_vm_provider(
+            token.clone(),
+            &format!("http://127.0.0.1:{upstream_port}/"),
+            WireFormat::OpenAiChatCompletions,
+            RelayUpstreamAuth::bearer(Secret::new(b"FAKE-upstream-bearer".to_vec())),
+            &["/v1/chat/completions"],
+            vec![(
+                HeaderName::from_static("x-external-organization-id"),
+                HeaderValue::from_static("org-host-bound"),
+            )],
+            ["mistral-large-latest".to_owned()],
+            || true,
+        )
+        .await
+        .unwrap();
+        let mut req = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                partial_server.status().port
+            ))
+            .bearer_auth(&token);
+        for (name, value) in tenant_headers {
+            req = req.header(name, value);
+        }
+        let resp = req
+            .json(&json!({
+                "model": "mistral-large-latest",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        partial_server.stop().await.unwrap();
+        upstream_task.abort();
+
+        let captured = seen_headers.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        // Verify Case 1 (empty extra_headers): zero tenant headers forwarded.
+        for (name, _) in tenant_headers {
+            assert!(
+                !captured[0].iter().any(|(k, _)| k == name),
+                "empty extra_headers leaked guest header {name}: {:?}",
+                captured[0]
+            );
+        }
+
+        // Verify Case 2 (partial extra_headers): only configured org header forwarded with host value.
+        let org_values: Vec<&str> = captured[1]
+            .iter()
+            .filter(|(k, _)| k == "x-external-organization-id")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(org_values, vec!["org-host-bound"]);
+        for name in [
+            "x-external-workspace-id",
+            "openai-organization",
+            "openai-project",
+        ] {
+            assert!(
+                !captured[1].iter().any(|(k, _)| k == name),
+                "partial extra_headers leaked guest header {name}: {:?}",
+                captured[1]
+            );
+        }
     });
 }
