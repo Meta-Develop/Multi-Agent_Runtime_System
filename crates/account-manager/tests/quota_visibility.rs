@@ -20,10 +20,11 @@ use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
 #[cfg(unix)]
 use coding_agent_manager_lib::providers::managed_account_dir;
+use coding_agent_manager_lib::providers::opencode_cli::OpencodeCliAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{self, ProviderAdapter};
 
-const PROVIDER_IDS: [&str; 9] = [
+const PROVIDER_IDS: [&str; 10] = [
     "claude-code",
     "codex-cli",
     "cursor",
@@ -33,6 +34,7 @@ const PROVIDER_IDS: [&str; 9] = [
     "antigravity-cli",
     "vibe-cli",
     "deepseek-cli",
+    "opencode-cli",
 ];
 const CLAUDE_PLAN_LABEL: &str = "FAKE-CLAUDE-PLAN";
 const MALFORMED_MARKER: &str = "FAKE-CLAUDE-MALFORMED";
@@ -263,6 +265,12 @@ fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
                 .with_data_dir(data_dir)
                 .with_working_directory(workspace)
                 .with_program(root.join("bin/dsh")),
+        ),
+        "opencode-cli" => Box::new(
+            OpencodeCliAdapter::with_home(home)
+                .with_data_dir(data_dir)
+                .with_working_directory(workspace)
+                .with_program(root.join("bin/opencode")),
         ),
         other => {
             panic!("`{other}` is registered but quota_visibility.rs has no hermetic adapter arm")

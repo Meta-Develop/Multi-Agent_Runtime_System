@@ -1159,7 +1159,7 @@ function progressMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
-      if (provider.id === 'deepseek-cli') {
+      if (usesIsolatedApiKeyFile(provider)) {
         return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into an isolated local file (0600) without touching OS Keychain…`
       }
       return `Importing ${importedSecretNoun(provider)} for ${accountId} from the native parent process into CredentialStore…`
@@ -1193,7 +1193,7 @@ function successMessage(
 ): string {
   if (kind === 'add') {
     if (importsParentApiKey(provider, authKind)) {
-      if (provider.id === 'deepseek-cli') {
+      if (usesIsolatedApiKeyFile(provider)) {
         return `Imported ${importedSecretNoun(provider)} for ${accountId} into an isolated local file (0600) without touching OS Keychain.`
       }
       return `Imported ${importedSecretNoun(provider)} for ${accountId}.`
@@ -1237,6 +1237,11 @@ function failureLead(
   return `Could not delete ${accountName}:`
 }
 
+/** Providers whose API key is written to an isolated 0600 local file without OS Keychain. */
+function usesIsolatedApiKeyFile(provider: ProviderDescriptor): boolean {
+  return provider.id === 'deepseek-cli' || provider.id === 'opencode-cli'
+}
+
 /** What a parent-process import is called for this provider. */
 function importedSecretNoun(provider: ProviderDescriptor): string {
   if (provider.id === 'github-copilot') {
@@ -1244,6 +1249,9 @@ function importedSecretNoun(provider: ProviderDescriptor): string {
   }
   if (provider.id === 'deepseek-cli') {
     return 'DEEPSEEK_API_KEY'
+  }
+  if (provider.id === 'opencode-cli') {
+    return 'OPENCODE_API_KEY'
   }
   return 'API key'
 }
@@ -1253,7 +1261,7 @@ function importsParentApiKey(
   provider: ProviderDescriptor,
   authKind?: AuthKind,
 ): boolean {
-  if (provider.id === 'deepseek-cli') {
+  if (usesIsolatedApiKeyFile(provider)) {
     return authKind === undefined || authKind === 'api-key'
   }
   return (
@@ -1270,6 +1278,7 @@ function retainsVendorHome(
     provider.id === 'grok-cli' ||
     provider.id === 'antigravity-cli' ||
     provider.id === 'deepseek-cli' ||
+    provider.id === 'opencode-cli' ||
     (provider.id === 'vibe-cli' && authKind === 'oauth') ||
     (provider.id === 'github-copilot' && authKind === 'oauth')
   )

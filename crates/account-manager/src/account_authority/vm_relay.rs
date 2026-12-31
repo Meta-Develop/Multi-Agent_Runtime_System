@@ -110,6 +110,10 @@ fn authority_context_for_registry(
                 crate::providers::deepseek_cli::DeepSeekCliAdapter::default()
                     .with_data_dir(data_dir),
             )),
+            "opencode-cli" => Some(Arc::new(
+                crate::providers::opencode_cli::OpencodeCliAdapter::default()
+                    .with_data_dir(data_dir),
+            )),
             "github-copilot" => Some(Arc::new(
                 crate::providers::github_copilot::GithubCopilotAdapter::default()
                     .with_data_dir(data_dir),

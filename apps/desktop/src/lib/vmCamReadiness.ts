@@ -134,6 +134,7 @@ export const GUEST_LOGIN_PROVIDERS = [
   'vibe-cli',
   'github-copilot',
   'deepseek-cli',
+  'opencode-cli',
 ] as const
 
 /** Before an explicit check, state only the provider's execution contract. */

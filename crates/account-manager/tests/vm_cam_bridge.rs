@@ -473,6 +473,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         "vibe-cli",
         "github-copilot",
         "deepseek-cli",
+        "opencode-cli",
     ] {
         assert_eq!(
             execution_support(provider),

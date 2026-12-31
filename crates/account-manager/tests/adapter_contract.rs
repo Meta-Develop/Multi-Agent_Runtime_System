@@ -32,6 +32,7 @@ use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
 use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
+use coding_agent_manager_lib::providers::opencode_cli::OpencodeCliAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{self, ActivationMechanism, ProviderAdapter};
 use tempfile::TempDir;
@@ -533,6 +534,7 @@ fn adapter_for_home(id: &str, home: impl Into<PathBuf>) -> Box<dyn ProviderAdapt
         "antigravity-cli" => Box::new(AntigravityCliAdapter::with_home(home)),
         "vibe-cli" => Box::new(VibeCliAdapter::with_home(home)),
         "deepseek-cli" => Box::new(DeepSeekCliAdapter::with_home(home)),
+        "opencode-cli" => Box::new(OpencodeCliAdapter::with_home(home)),
         other => panic!(
             "`{other}` is in providers::registry() but adapter_contract.rs \
              has no with_home arm. Add one so the contract suite covers it; \

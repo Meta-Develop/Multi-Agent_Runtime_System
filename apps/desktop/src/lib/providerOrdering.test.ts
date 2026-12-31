@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   CANONICAL_PROVIDER_ORDER,
+  RETIRED_PROVIDER_IDS,
   compareProviderIds,
+  isRetiredProvider,
   sortProvidersForAccounts,
   sortProviderUsages,
 } from '@/lib/providerOrdering'
@@ -106,10 +108,21 @@ function providerUsage(
 }
 
 describe('providerOrdering', () => {
+  it('marks gemini-cli and cursor as retired providers and keeps active providers visible', () => {
+    expect(RETIRED_PROVIDER_IDS).toEqual(new Set(['gemini-cli', 'cursor']))
+    expect(isRetiredProvider('gemini-cli')).toBe(true)
+    expect(isRetiredProvider('cursor')).toBe(true)
+    expect(isRetiredProvider('grok-cli')).toBe(false)
+    expect(isRetiredProvider('opencode-cli')).toBe(false)
+    expect(CANONICAL_PROVIDER_ORDER).not.toContain('gemini-cli')
+    expect(CANONICAL_PROVIDER_ORDER).not.toContain('cursor')
+    expect(CANONICAL_PROVIDER_ORDER).toContain('opencode-cli')
+  })
+
   it('orders canonical provider IDs first and unknown IDs alphabetically after', () => {
     const shuffled = [
       'zeta-cli',
-      'cursor',
+      'opencode-cli',
       'alpha-cli',
       'vibe-cli',
       'deepseek-cli',
@@ -118,7 +131,6 @@ describe('providerOrdering', () => {
       'grok-cli',
       'antigravity-cli',
       'codex-cli',
-      'gemini-cli',
     ]
     expect([...shuffled].sort(compareProviderIds)).toEqual([
       ...CANONICAL_PROVIDER_ORDER,
@@ -129,8 +141,8 @@ describe('providerOrdering', () => {
 
   it('sorts connected providers before installed-unconnected, and not-installed last', () => {
     const providers = [
-      provider('cursor', 'not-installed'),
-      provider('gemini-cli', 'not-installed'),
+      provider('opencode-cli', 'not-installed'),
+      provider('grok-cli', 'not-installed'),
       provider('claude-code', 'installed'),
       provider('vibe-cli', 'not-installed'),
       provider('github-copilot', 'installed'),
@@ -146,9 +158,9 @@ describe('providerOrdering', () => {
       // Only an unmanaged on-disk row (isStored: false) does NOT count as connected
       listing('codex-cli', [account('codex-cli', 'codex-on-disk', false)]),
       listing('claude-code', []),
-      listing('cursor', []),
-      listing('gemini-cli', []),
+      listing('grok-cli', []),
       listing('deepseek-cli', []),
+      listing('opencode-cli', []),
     ]
 
     const sorted = sortProvidersForAccounts(providers, listings)
@@ -161,9 +173,9 @@ describe('providerOrdering', () => {
       'claude-code',
       'codex-cli',
       // Tier 2: not-installed, 0 stored accounts (canonical order)
+      'grok-cli',
       'deepseek-cli',
-      'gemini-cli',
-      'cursor',
+      'opencode-cli',
     ])
   })
 
@@ -211,8 +223,8 @@ describe('providerOrdering', () => {
         }),
       ]),
       // Throttled (Tier 2)
-      providerUsage('cursor', [
-        usageRow('cur1', {
+      providerUsage('opencode-cli', [
+        usageRow('oc1', {
           eligibility: 'throttled',
           throttledUntil: new Date(nowMs + HOUR).toISOString(),
         }),
@@ -221,9 +233,9 @@ describe('providerOrdering', () => {
 
     const sorted = sortProviderUsages(usages, nowMs)
     expect(sorted.map((u) => u.providerId)).toEqual([
-      // Tier 0: 0.20 peak utilization (deepseek-cli beats grok-cli on canonical tie-breaker)
-      'deepseek-cli',
+      // Tier 0: 0.20 peak utilization (grok-cli beats deepseek-cli on canonical tie-breaker)
       'grok-cli',
+      'deepseek-cli',
       // Tier 0: 0.60 peak utilization
       'vibe-cli',
       // Tier 1: No signal (canonical order)
@@ -232,7 +244,7 @@ describe('providerOrdering', () => {
       // Tier 2: Constrained (canonical order)
       'claude-code',
       'codex-cli',
-      'cursor',
+      'opencode-cli',
     ])
   })
 })

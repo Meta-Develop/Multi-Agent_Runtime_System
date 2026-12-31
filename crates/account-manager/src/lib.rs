@@ -55,6 +55,7 @@ mod tests {
                 "antigravity-cli",
                 "vibe-cli",
                 "deepseek-cli",
+                "opencode-cli",
             ]
         );
     }

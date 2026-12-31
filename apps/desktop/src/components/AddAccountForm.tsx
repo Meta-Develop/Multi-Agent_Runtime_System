@@ -17,6 +17,7 @@ import type { AuthKind, ProviderDescriptor } from '@/types'
 const CODEX_PROVIDER_ID = 'codex-cli'
 const COPILOT_PROVIDER_ID = 'github-copilot'
 const DEEPSEEK_PROVIDER_ID = 'deepseek-cli'
+const OPENCODE_PROVIDER_ID = 'opencode-cli'
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const ACCOUNT_ID_MAX_LENGTH = 128
 
@@ -24,6 +25,7 @@ const ACCOUNT_ID_MAX_LENGTH = 128
 const PARENT_API_KEY_ENV: Readonly<Record<string, string>> = {
   'vibe-cli': 'MISTRAL_API_KEY',
   'deepseek-cli': 'DEEPSEEK_API_KEY',
+  'opencode-cli': 'OPENCODE_API_KEY',
 }
 
 /** The GitHub token variables the native process imports, in precedence order. */
@@ -328,13 +330,17 @@ function addFlow(provider: ProviderDescriptor): {
       submitLabel: `Sign in to ${provider.displayName}`,
     }
   }
-  if (provider.id === DEEPSEEK_PROVIDER_ID) {
+  if (
+    provider.id === DEEPSEEK_PROVIDER_ID ||
+    provider.id === OPENCODE_PROVIDER_ID
+  ) {
+    const envVar = PARENT_API_KEY_ENV[provider.id]
     return {
       summary: (
         <>
           Start or restart this application with{' '}
-          <code className="font-mono">DEEPSEEK_API_KEY</code> set in the native
-          parent process. Copies the key into an isolated{' '}
+          <code className="font-mono">{envVar}</code> set in the native parent
+          process. Copies the key into an isolated{' '}
           <code className="font-mono">0600</code> file (never stored in Keychain
           or returned to this window).
         </>

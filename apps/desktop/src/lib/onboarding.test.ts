@@ -115,6 +115,14 @@ describe('onboarding helpers', () => {
       'claude auth login',
     )
     expect(providerOnboardingGuide('gemini-cli')).toBeNull()
+    expect(providerOnboardingGuide('cursor')).toBeNull()
+    expect(providerOnboardingGuide('grok-cli')).toMatchObject({
+      providerId: 'grok-cli',
+      cliInstallCommand:
+        'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
+      cliLoginCommand: null,
+    })
+    expect(providerOnboardingGuide('grok-cli')?.note).toMatch(/Grok Build/i)
     expect(providerOnboardingGuide('antigravity-cli')).toMatchObject({
       providerId: 'antigravity-cli',
       cliInstallCommand:
@@ -153,6 +161,17 @@ describe('onboarding helpers', () => {
     )
     expect(providerOnboardingGuide('deepseek-cli')?.note).toMatch(/0600/)
     expect(providerOnboardingGuide('deepseek-cli')?.note).toMatch(/Keychain/i)
+    expect(providerOnboardingGuide('opencode-cli')).toMatchObject({
+      providerId: 'opencode-cli',
+      cliInstallCommand: 'curl -fsSL https://opencode.ai/install | bash',
+      cliLoginCommand: null,
+    })
+    expect(providerOnboardingGuide('opencode-cli')?.note).toMatch(
+      /OPENCODE_API_KEY/,
+    )
+    expect(providerOnboardingGuide('opencode-cli')?.note).toMatch(/0600/)
+    expect(providerOnboardingGuide('opencode-cli')?.note).toMatch(/XDG/)
+    expect(providerOnboardingGuide('opencode-cli')?.note).toMatch(/Keychain/i)
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()

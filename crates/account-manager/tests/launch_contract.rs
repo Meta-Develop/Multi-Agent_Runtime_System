@@ -12,6 +12,7 @@ use coding_agent_manager_lib::model::{
 use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
 use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
+use coding_agent_manager_lib::providers::opencode_cli::OpencodeCliAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{
     add_managed_account, delete_managed_account, launch_spec_for, managed_account_dir,
@@ -369,6 +370,56 @@ fn deepseek_cli_launch_uses_private_file_secret_without_credential_store() {
     );
 
     let invalid = selected_account("deepseek-cli", StoredAccountMaterial::CredentialStore);
+    assert!(launch_spec_for(&adapter, &invalid).is_err());
+}
+
+#[test]
+fn opencode_cli_launch_uses_private_file_secret_and_isolated_xdg_without_credential_store() {
+    let home = tempfile::tempdir().expect("home");
+    let data = home.path().join(".coding-agent-manager");
+    let adapter = OpencodeCliAdapter::with_home(home.path()).with_data_dir(&data);
+    let account = selected_account("opencode-cli", StoredAccountMaterial::VendorHome);
+    let managed = data.join("accounts/opencode-cli").join(&account.id);
+    coding_agent_manager_lib::fsx::create_dir_all_private(&managed).expect("private dir");
+    coding_agent_manager_lib::fsx::write_atomic(
+        &managed.join("api-key"),
+        b"sk-FAKE-opencode-launch-contract-key",
+    )
+    .expect("private api key");
+
+    let spec = launch_spec_for(&adapter, &account).expect("opencode launch spec");
+    assert!(
+        !spec.requires_credential(),
+        "OpenCode VendorHome must not touch CredentialStore"
+    );
+    assert!(
+        spec.has_private_file_secret(),
+        "OpenCode launch must inject OPENCODE_API_KEY via private file secret"
+    );
+    let plain: HashMap<String, std::ffi::OsString> = spec.plain_environment().into_iter().collect();
+    assert_eq!(plain.len(), 4, "expected only the 4 XDG_*_HOME variables");
+    assert_eq!(
+        plain.get("XDG_DATA_HOME").map(PathBuf::from),
+        Some(managed.join("data"))
+    );
+    assert_eq!(
+        plain.get("XDG_CONFIG_HOME").map(PathBuf::from),
+        Some(managed.join("config"))
+    );
+    assert_eq!(
+        plain.get("XDG_STATE_HOME").map(PathBuf::from),
+        Some(managed.join("state"))
+    );
+    assert_eq!(
+        plain.get("XDG_CACHE_HOME").map(PathBuf::from),
+        Some(managed.join("cache"))
+    );
+    assert!(
+        !plain.contains_key("OPENCODE_API_KEY"),
+        "raw API key must never appear in plain_environment"
+    );
+
+    let invalid = selected_account("opencode-cli", StoredAccountMaterial::CredentialStore);
     assert!(launch_spec_for(&adapter, &invalid).is_err());
 }
 

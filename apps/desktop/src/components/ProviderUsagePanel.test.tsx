@@ -951,11 +951,13 @@ describe('MultiAccountUsage', () => {
     vi.resetAllMocks()
   })
 
-  it('loads usage, hides providers without accounts and refreshes on demand', async () => {
+  it('loads usage, hides providers without accounts and retired providers, and refreshes on demand', async () => {
     const user = userEvent.setup()
     vi.mocked(tauri.listAccountUsage).mockResolvedValue([
       MIXED,
-      usage([], { providerId: 'cursor' }),
+      usage([], { providerId: 'opencode-cli' }),
+      usage([row('g1', 1)], { providerId: 'gemini-cli' }),
+      usage([row('cur1', 1)], { providerId: 'cursor' }),
     ])
     vi.mocked(tauri.refreshAccountUsage).mockResolvedValue([
       usage([
@@ -964,11 +966,18 @@ describe('MultiAccountUsage', () => {
           quota: [snapshot('fresh', 0.4)],
         }),
       ]),
+      usage([row('g1', 1)], { providerId: 'gemini-cli' }),
+      usage([row('cur1', 1)], { providerId: 'cursor' }),
     ])
     const onUsageChange = vi.fn()
     render(
       <MultiAccountUsage
-        providerNames={{ 'codex-cli': 'Codex CLI', cursor: 'Cursor' }}
+        providerNames={{
+          'codex-cli': 'Codex CLI',
+          'opencode-cli': 'OpenCode',
+          'gemini-cli': 'Gemini CLI',
+          cursor: 'Cursor',
+        }}
         onUsageChange={onUsageChange}
       />,
     )
@@ -976,6 +985,8 @@ describe('MultiAccountUsage', () => {
     expect(
       await screen.findByRole('region', { name: 'Codex CLI' }),
     ).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'OpenCode' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Gemini CLI' })).toBeNull()
     expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
     expect(tauri.listAccountUsage).toHaveBeenCalledWith(undefined)
 
@@ -986,6 +997,8 @@ describe('MultiAccountUsage', () => {
     expect(await accounts.findByText('FRESH')).toBeVisible()
     expect(tauri.refreshAccountUsage).toHaveBeenCalledWith(undefined)
     expect(accounts.queryByText('SPENT')).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Gemini CLI' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Cursor' })).toBeNull()
     expect(onUsageChange).toHaveBeenLastCalledWith([
       expect.objectContaining({ providerId: 'codex-cli' }),
     ])

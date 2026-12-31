@@ -1202,7 +1202,7 @@ impl ProviderAdapter for GrokCliAdapter {
     fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
             id: self.id().to_string(),
-            display_name: "Grok CLI".to_string(),
+            display_name: "Grok Build".to_string(),
             vendor: "xAI".to_string(),
             auth_kinds: vec![AuthKind::OAuth, AuthKind::ApiKey],
             // Environment selection is implemented for app-owned launches,

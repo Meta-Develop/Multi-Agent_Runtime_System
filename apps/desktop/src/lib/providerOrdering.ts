@@ -8,6 +8,20 @@ import type {
 } from '@/types'
 
 /**
+ * Providers retired from all active Desktop UI surfaces:
+ * - `gemini-cli`: Google moved to Antigravity (`antigravity-cli`).
+ * - `cursor`: acquired by SpaceX and unified into Grok Build (`grok-cli`).
+ */
+export const RETIRED_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  'gemini-cli',
+  'cursor',
+])
+
+export function isRetiredProvider(providerId: string): boolean {
+  return RETIRED_PROVIDER_IDS.has(providerId)
+}
+
+/**
  * Canonical tie-breaker priority for well-known providers:
  * daily coding agents first, experimental/less-common providers last.
  * Unknown IDs sort alphabetically after all known IDs.
@@ -17,11 +31,10 @@ export const CANONICAL_PROVIDER_ORDER: readonly string[] = [
   'codex-cli',
   'antigravity-cli',
   'github-copilot',
+  'grok-cli',
   'vibe-cli',
   'deepseek-cli',
-  'gemini-cli',
-  'grok-cli',
-  'cursor',
+  'opencode-cli',
 ]
 
 const CANONICAL_RANK = new Map<string, number>(

@@ -598,7 +598,7 @@ describe('Dashboard quota visibility', () => {
   })
 
   it('omits the Selected for app launch chip on all quota cards', async () => {
-    const launchProvider = provider('grok-cli', 'Grok CLI', 'experimental', [
+    const launchProvider = provider('grok-cli', 'Grok Build', 'experimental', [
       'launch-tool',
     ])
     const otherProvider = CLAUDE_PROVIDER
@@ -684,7 +684,7 @@ describe('Dashboard quota visibility', () => {
   })
 
   it('does not warn for launch-tool providers when an account is selected', async () => {
-    const launchProvider = provider('grok-cli', 'Grok CLI', 'experimental', [
+    const launchProvider = provider('grok-cli', 'Grok Build', 'experimental', [
       'launch-tool',
     ])
     vi.mocked(listProviders).mockResolvedValue([launchProvider])
@@ -1494,8 +1494,8 @@ const CODEX_PROVIDER = provider('codex-cli', 'Codex CLI')
 const PROVIDERS: ProviderDescriptor[] = [
   CLAUDE_PROVIDER,
   CODEX_PROVIDER,
-  provider('cursor', 'Cursor', 'planned'),
-  provider('grok-cli', 'Grok CLI'),
+  provider('opencode-cli', 'OpenCode', 'supported'),
+  provider('grok-cli', 'Grok Build'),
   provider('antigravity-cli', 'Antigravity CLI'),
 ]
 

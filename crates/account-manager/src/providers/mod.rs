@@ -45,6 +45,7 @@ pub mod gemini_cli;
 pub(crate) mod gemini_oauth;
 pub mod github_copilot;
 pub mod grok_cli;
+pub mod opencode_cli;
 pub mod vibe_cli;
 
 pub(crate) use gemini_oauth::{OAuthLoginRunError, LOGIN_DEADLINE};
@@ -1326,6 +1327,7 @@ pub fn registry() -> Vec<Box<dyn ProviderAdapter>> {
         Box::new(antigravity_cli::AntigravityCliAdapter::default()),
         Box::new(vibe_cli::VibeCliAdapter::default()),
         Box::new(deepseek_cli::DeepSeekCliAdapter::default()),
+        Box::new(opencode_cli::OpencodeCliAdapter::default()),
     ]
 }
 

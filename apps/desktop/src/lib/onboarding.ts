@@ -194,15 +194,9 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
   },
   'grok-cli': {
     providerId: 'grok-cli',
-    cliInstallCommand: null,
+    cliInstallCommand: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
     cliLoginCommand: null,
-    note: 'Follow your Grok CLI installation and authentication documentation.',
-  },
-  cursor: {
-    providerId: 'cursor',
-    cliInstallCommand: null,
-    cliLoginCommand: null,
-    note: 'Install Cursor from cursor.com and sign in inside the Cursor application.',
+    note: "Grok Build is xAI's unified coding TUI and CLI (succeeding Cursor and legacy Grok CLI). Follow the Grok Build authentication flow or sign in on the Accounts page.",
   },
   'github-copilot': {
     providerId: 'github-copilot',
@@ -215,6 +209,12 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     cliInstallCommand: 'npm install -g @deepseek-ai/dsh',
     cliLoginCommand: null,
     note: 'DeepSeek Harness (`dsh`) uses API-key accounts. Import your key from `DEEPSEEK_API_KEY` on the Accounts page into an isolated `0600` file (never stored in Keychain).',
+  },
+  'opencode-cli': {
+    providerId: 'opencode-cli',
+    cliInstallCommand: 'curl -fsSL https://opencode.ai/install | bash',
+    cliLoginCommand: null,
+    note: 'OpenCode uses API-key accounts. Import your key from `OPENCODE_API_KEY` on the Accounts page into an isolated `0600` local file with isolated XDG home directories (never touching OS Keychain).',
   },
 }
 
