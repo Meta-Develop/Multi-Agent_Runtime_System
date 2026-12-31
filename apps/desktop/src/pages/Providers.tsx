@@ -337,7 +337,6 @@ export default function Providers() {
                       <span className="inline-flex items-center gap-2.5">
                         <InitialMark name={provider.displayName} />
                         {provider.displayName}
-                        <span className="provider-chip">{provider.vendor}</span>
                       </span>
                     </td>
                     <td className="text-ink-muted">{provider.vendor}</td>
@@ -380,25 +379,52 @@ export default function Providers() {
                           </Link>
                         </div>
                       )}
-                      {needsInstall && command && (
-                        <div className="text-ink-muted">
-                          Install{' '}
-                          <code className="font-mono text-ink">{command}</code>
-                        </div>
-                      )}
-                      {needsInstall && manualNote && (
-                        <div className="text-ink-muted">{manualNote}</div>
-                      )}
-                      {onboarding?.cliLoginCommand && (
-                        <div className="text-ink-muted">
-                          CLI sign-in:{' '}
-                          <code className="font-mono text-ink">
-                            {onboarding.cliLoginCommand}
-                          </code>
-                        </div>
-                      )}
-                      {onboarding?.note && (
-                        <div className="text-ink-muted">{onboarding.note}</div>
+                      {needsInstall ? (
+                        <>
+                          {command && (
+                            <div className="text-ink-muted">
+                              Install{' '}
+                              <code className="font-mono text-ink">
+                                {command}
+                              </code>
+                            </div>
+                          )}
+                          {manualNote && (
+                            <div className="text-ink-muted">{manualNote}</div>
+                          )}
+                          {onboarding?.cliLoginCommand && (
+                            <div className="text-ink-muted">
+                              CLI sign-in:{' '}
+                              <code className="font-mono text-ink">
+                                {onboarding.cliLoginCommand}
+                              </code>
+                            </div>
+                          )}
+                          {onboarding?.note && (
+                            <div className="text-ink-muted">
+                              {onboarding.note}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        (onboarding?.cliLoginCommand || onboarding?.note) && (
+                          <details className="text-ink-muted">
+                            <summary className="cursor-pointer font-medium text-ink-muted hover:text-ink select-none">
+                              Setup &amp; CLI commands
+                            </summary>
+                            <div className="mt-1 space-y-1 pl-3">
+                              {onboarding?.cliLoginCommand && (
+                                <div>
+                                  CLI sign-in:{' '}
+                                  <code className="font-mono text-ink">
+                                    {onboarding.cliLoginCommand}
+                                  </code>
+                                </div>
+                              )}
+                              {onboarding?.note && <div>{onboarding.note}</div>}
+                            </div>
+                          </details>
+                        )
                       )}
                       {!canGuiOAuth &&
                         !onboarding &&

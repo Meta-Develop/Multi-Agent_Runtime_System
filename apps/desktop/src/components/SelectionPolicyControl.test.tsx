@@ -53,8 +53,8 @@ describe('SelectionPolicyControl', () => {
     ).toBeChecked()
     expect(screen.getByRole('radio', { name: 'Pin account' })).not.toBeChecked()
     expect(
-      screen.getByText(/ranked by verified usage and reset timing/),
-    ).toBeVisible()
+      screen.queryByText(/ranked by verified usage and reset timing/),
+    ).toBeNull()
   })
 
   it('pins the chosen account only after an explicit confirmation', async () => {

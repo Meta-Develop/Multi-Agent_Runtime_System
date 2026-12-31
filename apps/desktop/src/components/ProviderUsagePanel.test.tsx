@@ -777,6 +777,7 @@ describe('ProviderUsagePanel', () => {
     expect(within(items[3]!).getByText(/Cooldown ends in/)).toBeVisible()
     expect(within(items[4]!).getByText('Exhausted')).toBeVisible()
     expect(screen.getAllByText('Auto-selected')).toHaveLength(1)
+    expect(screen.queryByText(/Used when higher-ranked accounts/)).toBeNull()
   })
 
   it('summarizes eligible accounts and the earliest next reset', () => {
@@ -1111,6 +1112,9 @@ describe('MultiAccountUsage', () => {
     expect(
       within(agyRegion).queryByRole('combobox', { name: 'Reset scope' }),
     ).toBeNull()
+    expect(screen.getAllByText('Live monitoring')).toHaveLength(1)
+    expect(within(claudeRegion).queryByText('Live monitoring')).toBeNull()
+    expect(within(agyRegion).queryByText('Live monitoring')).toBeNull()
 
     await user.click(
       within(claudeRegion).getByRole('button', { name: 'Adjust reset…' }),

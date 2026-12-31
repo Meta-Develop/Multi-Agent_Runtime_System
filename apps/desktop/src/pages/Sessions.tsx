@@ -7,7 +7,13 @@ import {
   type FormEvent,
 } from 'react'
 import { Link, useInRouterContext, useLocation } from 'react-router-dom'
-import { CircleAlert, Loader2, RefreshCw, TriangleAlert } from 'lucide-react'
+import {
+  ChevronRight,
+  CircleAlert,
+  Loader2,
+  RefreshCw,
+  TriangleAlert,
+} from 'lucide-react'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import { Alert, AlertDescription, Badge, Button } from '@/components/ui'
@@ -149,21 +155,27 @@ function SessionsPage({
   const [observedAt, setObservedAt] = useState<string | null>(null)
   const [initialTemplate] = useState(() => {
     try {
+      const remembered = templatePreference()
       return {
         id:
-          taskTemplate(offeredTemplate)?.id ??
-          (offeredRun ? null : templatePreference()),
+          taskTemplate(offeredTemplate)?.id ?? (offeredRun ? null : remembered),
+        remembered: Boolean(remembered),
         error: null,
       }
     } catch {
       return {
         id: null,
+        remembered: false,
         error:
           'Saved template preference is unavailable. Choose a template or forget the preference.',
       }
     }
   })
   const [templateId, setTemplateId] = useState(initialTemplate.id ?? '')
+  const [hasRememberedTemplate, setHasRememberedTemplate] = useState(
+    initialTemplate.remembered,
+  )
+  const [setupOpen, setSetupOpen] = useState(false)
   const template = taskTemplate(templateId)
   const [templateNotice, setTemplateNotice] = useState(initialTemplate.error)
   const [mode, setMode] = useState<'task' | 'issue'>(
@@ -206,7 +218,10 @@ function SessionsPage({
     if (confirmCancel) keepButton.current?.focus()
   }, [confirmCancel])
   useEffect(() => {
-    if (error) errorFocus.current?.focus()
+    if (error) {
+      setSetupOpen(true)
+      errorFocus.current?.focus()
+    }
   }, [error])
 
   const accept = useCallback(
@@ -666,6 +681,7 @@ function SessionsPage({
                 setLoadedPages(0)
                 setConfirmCancel(null)
                 setError(null)
+                setSetupOpen(false)
               }}
             >
               <option value="">Choose a route</option>
@@ -719,27 +735,42 @@ function SessionsPage({
           )
           if (!selectedChoice?.setup_available) return null
           return (
-            <SessionsSetup
-              key={route}
-              route={{ handle: route }}
-              label={routeLabel ?? ''}
-              {...(selectedChoice.route_kind !== undefined && {
-                routeKind: selectedChoice.route_kind,
-              })}
-              disabled={busy || !!pending || !!storageError || unresolvedAction}
-              perform={perform}
-              onPrepared={async (result) => {
-                if (!validSessionBinding(result.binding))
-                  throw new Error('missing setup binding')
-                const response = await send(
-                  { command: 'list', limit: 100 },
-                  result.binding,
-                )
-                accept(response, true)
-                setNextAfter(response.next_after ?? null)
-                setLoadedPages(1)
-              }}
-            />
+            <details
+              className="group border-t border-border-subtle pt-3"
+              open={setupOpen}
+              onToggle={(event) => setSetupOpen(event.currentTarget.open)}
+            >
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-ink-muted select-none hover:text-ink">
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-3.5 transition-transform group-open:rotate-90"
+                />
+                Project setup…
+              </summary>
+              <SessionsSetup
+                key={route}
+                route={{ handle: route }}
+                label={routeLabel ?? ''}
+                {...(selectedChoice.route_kind !== undefined && {
+                  routeKind: selectedChoice.route_kind,
+                })}
+                disabled={
+                  busy || !!pending || !!storageError || unresolvedAction
+                }
+                perform={perform}
+                onPrepared={async (result) => {
+                  if (!validSessionBinding(result.binding))
+                    throw new Error('missing setup binding')
+                  const response = await send(
+                    { command: 'list', limit: 100 },
+                    result.binding,
+                  )
+                  accept(response, true)
+                  setNextAfter(response.next_after ?? null)
+                  setLoadedPages(1)
+                }}
+              />
+            </details>
           )
         })()}
         <p
@@ -755,66 +786,77 @@ function SessionsPage({
               ? 'Unavailable or not configured — check setup and reconnect.'
               : 'Not connected — choose a route and connect.'}
         </p>
-        {routes && (
-          <p className="tnum text-xs leading-5 text-ink-muted">
-            {routes.routes.some((choice) => choice.route_kind === 'lima')
-              ? 'Local Lima'
-              : 'Local WSL'}
-            : {routes.local.replace('_', ' ')}. Remote SSH:{' '}
-            {routes.remote.replace('_', ' ')}. Availability does not verify a
-            workbench installation.
-          </p>
-        )}
-        <p className="text-xs leading-5 text-ink-muted">
-          {(() => {
-            const selectedKind = routes?.routes.find(
-              (choice) => choice.route.handle === route,
-            )?.route_kind
-            if (selectedKind === 'lima') {
-              return 'Connecting uses the verified running Lima VM.'
-            }
-            if (selectedKind === 'ssh') {
-              return 'Connecting uses the configured Remote SSH workbench alias.'
-            }
-            return 'Connecting may start the selected WSL distribution.'
-          })()}{' '}
-          The operator must already have a compatible MARS installation and
-          Linux prerequisites. Use project setup below the route controls to
-          preview and confirm an existing project. For recovery through the
-          original route, connect its verified operator installation,
-          repository, and state directory. Pending starts cannot be replayed
-          through another route.
-        </p>
-        <p className="text-xs leading-5 text-ink-muted">
-          Setup:{' '}
-          <a
-            className="text-ink underline underline-offset-2"
-            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/apps/desktop/docs/SESSIONS.md"
-            target="_blank"
-            rel="noreferrer"
-          >
-            Sessions setup
-          </a>
-          ,{' '}
-          <a
-            className="text-ink underline underline-offset-2"
-            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/PACKAGING.md"
-            target="_blank"
-            rel="noreferrer"
-          >
-            installation
-          </a>{' '}
-          and{' '}
-          <a
-            className="text-ink underline underline-offset-2"
-            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/OPERATOR_QUICKSTART.md"
-            target="_blank"
-            rel="noreferrer"
-          >
-            Linux operator prerequisites
-          </a>
-          .
-        </p>
+        <details className="group border-t border-border-subtle pt-2.5 text-xs text-ink-muted">
+          <summary className="flex cursor-pointer list-none items-center gap-1 font-medium text-ink-subtle select-none hover:text-ink">
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3.5 transition-transform group-open:rotate-90"
+            />
+            Setup &amp; recovery notes
+          </summary>
+          <div className="mt-2 space-y-2 leading-5">
+            {routes && (
+              <p className="tnum">
+                {routes.routes.some((choice) => choice.route_kind === 'lima')
+                  ? 'Local Lima'
+                  : 'Local WSL'}
+                : {routes.local.replace('_', ' ')}. Remote SSH:{' '}
+                {routes.remote.replace('_', ' ')}. Availability does not verify
+                a workbench installation.
+              </p>
+            )}
+            <p>
+              {(() => {
+                const selectedKind = routes?.routes.find(
+                  (choice) => choice.route.handle === route,
+                )?.route_kind
+                if (selectedKind === 'lima') {
+                  return 'Connecting uses the verified running Lima VM.'
+                }
+                if (selectedKind === 'ssh') {
+                  return 'Connecting uses the configured Remote SSH workbench alias.'
+                }
+                return 'Connecting may start the selected WSL distribution.'
+              })()}{' '}
+              The operator must already have a compatible MARS installation and
+              Linux prerequisites. Use project setup above to preview and
+              confirm an existing project. For recovery through the original
+              route, connect its verified operator installation, repository, and
+              state directory. Pending starts cannot be replayed through another
+              route.
+            </p>
+            <p>
+              Setup:{' '}
+              <a
+                className="text-ink underline underline-offset-2"
+                href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/apps/desktop/docs/SESSIONS.md"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Sessions setup
+              </a>
+              ,{' '}
+              <a
+                className="text-ink underline underline-offset-2"
+                href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/PACKAGING.md"
+                target="_blank"
+                rel="noreferrer"
+              >
+                installation
+              </a>{' '}
+              and{' '}
+              <a
+                className="text-ink underline underline-offset-2"
+                href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/OPERATOR_QUICKSTART.md"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Linux operator prerequisites
+              </a>
+              .
+            </p>
+          </div>
+        </details>
       </section>
       {preferenceWarning && (
         <Alert variant="warn" className="mb-4" role="status">
@@ -972,92 +1014,91 @@ function SessionsPage({
               Start a session
             </h2>
             <div
-              className="space-y-3 border-b border-border-subtle pb-4"
+              className="space-y-2 border-b border-border-subtle pb-4"
               role="group"
               aria-label="Reusable task template"
             >
-              <label className="block text-xs font-medium text-ink-muted">
-                Reusable template
-                <select
-                  className="field mt-1"
-                  value={templateId}
-                  disabled={busy || !!pending || unresolvedAction}
-                  onChange={(event) => {
-                    const next = taskTemplate(event.target.value)
-                    setTemplateId(next?.id ?? '')
-                    if (next) setMode(next.source)
-                    setTemplateNotice(null)
-                  }}
-                >
-                  <option value="">Custom task / issue</option>
-                  {taskTemplates.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <p className="text-xs leading-relaxed text-ink-subtle">
-                {template?.description ?? 'Use the ordinary Sessions inputs.'} A
-                template is reusable; each deliberate Start session creates a
-                normal MARS run instance. The selected route owns the configured
-                repository. Planning confirms assigned paths; candidate review
-                and acceptance remain in this run.
-              </p>
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="min-w-0 flex-1 text-xs font-medium text-ink-muted">
+                  Reusable template
+                  <select
+                    className="field mt-1"
+                    value={templateId}
+                    disabled={busy || !!pending || unresolvedAction}
+                    onChange={(event) => {
+                      const next = taskTemplate(event.target.value)
+                      setTemplateId(next?.id ?? '')
+                      if (next) setMode(next.source)
+                      setTemplateNotice(null)
+                    }}
+                  >
+                    <option value="">Custom task / issue</option>
+                    {taskTemplates.map((entry) => (
+                      <option key={entry.id} value={entry.id}>
+                        {entry.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {(template ||
+                  hasRememberedTemplate ||
+                  initialTemplate.error) && (
+                  <div className="flex flex-wrap gap-2">
+                    {template && (
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          try {
+                            rememberTemplate(template.id)
+                            setHasRememberedTemplate(true)
+                            setTemplateNotice(
+                              'Template choice remembered. No run was started.',
+                            )
+                          } catch {
+                            setTemplateNotice(
+                              'Template preference could not be saved.',
+                            )
+                          }
+                        }}
+                      >
+                        Remember template choice
+                      </Button>
+                    )}
+                    {(hasRememberedTemplate || initialTemplate.error) && (
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          try {
+                            rememberTemplate(null)
+                            setHasRememberedTemplate(false)
+                            setTemplateNotice(
+                              'Template preference forgotten. Existing runs and pending starts are retained.',
+                            )
+                          } catch {
+                            setTemplateNotice(
+                              'Template preference could not be removed.',
+                            )
+                          }
+                        }}
+                      >
+                        Forget template preference
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
               {template?.guidance && (
                 <p
-                  className="text-[13px] leading-relaxed"
+                  className="text-[13px] leading-relaxed text-ink-muted"
                   aria-label="Template instructions"
                 >
                   {template.guidance}
                 </p>
               )}
-              <p className="text-xs leading-relaxed text-ink-subtle">
-                Only the template choice can be remembered in app storage
-                outside the target repository. Goals and issue inputs are not
-                template preferences. Pending starts use normal session
-                recovery.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  disabled={busy || !template}
-                  onClick={() => {
-                    try {
-                      rememberTemplate(template!.id)
-                      setTemplateNotice(
-                        'Template choice remembered. No run was started.',
-                      )
-                    } catch {
-                      setTemplateNotice(
-                        'Template preference could not be saved.',
-                      )
-                    }
-                  }}
-                >
-                  Remember template choice
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => {
-                    try {
-                      rememberTemplate(null)
-                      setTemplateNotice(
-                        'Template preference forgotten. Existing runs and pending starts are retained.',
-                      )
-                    } catch {
-                      setTemplateNotice(
-                        'Template preference could not be removed.',
-                      )
-                    }
-                  }}
-                >
-                  Forget template preference
-                </Button>
-              </div>
               {templateNotice && (
-                <p role="status" className="text-sm">
+                <p role="status" className="text-xs text-ink-muted">
                   {templateNotice}
                 </p>
               )}
@@ -1287,21 +1328,35 @@ function SessionsPage({
               </fieldset>
             </form>
           </section>
-          <section
-            className="panel space-y-4 p-4"
-            aria-labelledby="capabilities"
-          >
-            <h2
-              id="capabilities"
-              className="text-sm font-semibold tracking-tight"
-            >
-              Workbench capabilities
-            </h2>
-            {!capabilities ? (
-              <p className="mt-2 text-sm text-ink-muted">
-                Unavailable until connected.
+          {!capabilities ? (
+            <details className="panel group px-4 py-3">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-ink-muted select-none hover:text-ink">
+                <span className="flex items-center gap-1.5">
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3.5 transition-transform group-open:rotate-90"
+                  />
+                  Workbench capabilities
+                </span>
+                <span className="text-ink-subtle">
+                  Unavailable until connected
+                </span>
+              </summary>
+              <p className="mt-2 text-xs text-ink-muted">
+                Connect a session route to inspect supported workbench actions.
               </p>
-            ) : (
+            </details>
+          ) : (
+            <section
+              className="panel space-y-4 p-4"
+              aria-labelledby="capabilities"
+            >
+              <h2
+                id="capabilities"
+                className="text-sm font-semibold tracking-tight"
+              >
+                Workbench capabilities
+              </h2>
               <dl className="mt-3 divide-y divide-border-subtle rounded-control border border-border-subtle text-sm">
                 <div className="grid grid-cols-[minmax(6rem,9rem)_minmax(0,1fr)] gap-x-3 px-3 py-1.5">
                   <dt className="text-xs font-medium text-ink-muted">
@@ -1360,8 +1415,8 @@ function SessionsPage({
                   <dd className="min-w-0 break-words">Unavailable</dd>
                 </div>
               </dl>
-            )}
-          </section>
+            </section>
+          )}
         </div>
         <section
           className="panel space-y-4 p-4"

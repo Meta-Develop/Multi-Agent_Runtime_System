@@ -93,16 +93,20 @@ describe('Settings MARS CLI summary section', () => {
     expect(mockInstall).not.toHaveBeenCalled()
   })
 
-  it('shows the section above third-party notices', async () => {
+  it('shows the section above collapsed third-party notices and omits FR-3 placeholder and stale subtitle', async () => {
     mockStatus.mockResolvedValue(cliStatus())
     renderSettings()
     const cli = await screen.findByTestId('mars-cli-section')
-    const notices = screen.getByRole('heading', {
-      name: 'Third-party notices',
-    })
+    const summary = screen.getByText('Third-party licenses & notices')
+    const details = summary.closest('details')
+    expect(details).not.toBeNull()
+    expect(details).not.toHaveAttribute('open')
     expect(
-      cli.compareDocumentPosition(notices) & Node.DOCUMENT_POSITION_FOLLOWING,
+      cli.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy()
+    expect(screen.queryByText(/Storage & diagnostics/i)).toBeNull()
+    expect(screen.queryByText(/backup retention/i)).toBeNull()
+    expect(screen.queryByText(/relay binding/i)).toBeNull()
   })
 
   it('shows On PATH when linked and on PATH', async () => {

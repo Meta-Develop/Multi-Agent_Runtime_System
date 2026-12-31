@@ -91,11 +91,6 @@ export default function SelectionPolicyControl({
           {PIN_MODE_LABEL}
         </button>
       </div>
-      <p className="text-xs text-ink-muted">
-        {pinned
-          ? `Pinned: ${providerName} always uses the chosen account. Switch back to Auto to rank by usage and reset timing.`
-          : `Auto: every registered ${providerName} account is ranked by verified usage and reset timing; exhausted or throttled accounts are avoided.`}
-      </p>
       {pinnedMissing && (
         <p className="notice notice-warn" role="alert">
           The pinned account is no longer registered. Pick another account or

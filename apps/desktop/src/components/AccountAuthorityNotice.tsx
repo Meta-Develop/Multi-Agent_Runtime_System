@@ -7,9 +7,23 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { alertVariants, Button } from '@/components/ui'
-import { accountAuthorityState, type AccountAuthorityState } from '@/lib/tauri'
+import {
+  accountAuthorityState,
+  type AccountAuthorityError,
+  type AccountAuthorityState,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+
+export type AccountAuthorityIssue = {
+  key: string
+  message: string
+  path: string | null
+  state: AccountAuthorityError['state'] | undefined
+  sources: string[]
+  providerNames: string[]
+}
 
 export const CREDENTIAL_STORE_STATUS_LABEL: Record<
   AccountAuthorityState['state'],
@@ -28,6 +42,7 @@ function presentation(
   loading: boolean,
   failed: boolean,
   state: AccountAuthorityState | null,
+  hasIssues: boolean,
 ): { Icon: LucideIcon; variant: 'default' | 'warn' | 'danger' } {
   if (failed) return { Icon: ShieldAlert, variant: 'danger' }
   switch (state?.state) {
@@ -38,6 +53,7 @@ function presentation(
     case 'unavailable':
       return { Icon: ShieldAlert, variant: 'danger' }
     default:
+      if (hasIssues) return { Icon: AlertTriangle, variant: 'warn' }
       return { Icon: loading ? Loader2 : AlertTriangle, variant: 'default' }
   }
 }
@@ -47,11 +63,21 @@ export default function AccountAuthorityNotice({
   loading: controlledLoading,
   failed: controlledFailed,
   onRetry,
+  issues,
+  affectedProviderNames,
+  showSettingsLink = false,
+  retryDisabled = false,
+  headingId = 'local-credential-store-heading',
 }: {
   state?: AccountAuthorityState | null
   loading?: boolean
   failed?: boolean
   onRetry?: () => void
+  issues?: AccountAuthorityIssue[]
+  affectedProviderNames?: string[]
+  showSettingsLink?: boolean
+  retryDisabled?: boolean
+  headingId?: string
 }) {
   const controlled = controlledState !== undefined
   const [internalState, setInternalState] =
@@ -82,6 +108,7 @@ export default function AccountAuthorityNotice({
   const state = controlled ? controlledState : internalState
   const loading = controlled ? (controlledLoading ?? false) : internalLoading
   const failed = controlled ? (controlledFailed ?? false) : internalFailed
+  const hasIssues = (issues?.length ?? 0) > 0
 
   async function retry() {
     if (controlled) {
@@ -101,28 +128,28 @@ export default function AccountAuthorityNotice({
   }
 
   // Render nothing when healthy or before the first check completes cleanly.
-  if (!failed && (state === null || state.state === 'ready')) {
+  if (!failed && !hasIssues && (state === null || state.state === 'ready')) {
     return null
   }
 
-  const { Icon, variant } = presentation(loading, failed, state)
+  const { Icon, variant } = presentation(loading, failed, state, hasIssues)
   const statusLabel = failed
     ? 'Not reachable'
-    : state !== null
+    : state !== null && state.state !== 'ready'
       ? CREDENTIAL_STORE_STATUS_LABEL[state.state]
       : 'Not reachable'
 
   return (
     <section
       className={cn(alertVariants({ variant }), 'mb-4 p-3.5')}
-      aria-labelledby="local-credential-store-heading"
+      aria-labelledby={headingId}
     >
       <Icon
         aria-hidden="true"
         className={cn(loading && state === null && 'animate-spin')}
       />
       <h2
-        id="local-credential-store-heading"
+        id={headingId}
         className="col-start-2 flex flex-wrap items-center gap-2 text-[13px] leading-5 font-semibold"
       >
         <span>Local credential store</span>
@@ -133,39 +160,81 @@ export default function AccountAuthorityNotice({
           {loading
             ? 'Checking local credential store…'
             : failed
-              ? 'Could not check the local credential store. Check your configuration and try again.'
+              ? showSettingsLink
+                ? 'Could not check the local credential store. Open Settings and try again.'
+                : 'Could not check the local credential store. Check your configuration and try again.'
               : CREDENTIAL_STORE_UNAVAILABLE_EXPLANATION}
         </p>
-        {state && (
+        {affectedProviderNames && affectedProviderNames.length > 0 && (
+          <p className="text-ink-muted">
+            Affected providers ({affectedProviderNames.length}):{' '}
+            {affectedProviderNames.join(', ')}. Account and quota availability
+            may be unverified.
+          </p>
+        )}
+        {showSettingsLink && (
+          <p className="text-ink-muted">
+            Open{' '}
+            <Link
+              className="rounded-sm font-medium text-ink underline underline-offset-2"
+              to="/settings"
+            >
+              Settings → Local credential store
+            </Link>{' '}
+            for details and recovery.
+          </p>
+        )}
+        {(state !== null || hasIssues) && (
           <details className="group text-xs text-ink-muted">
             <summary className="cursor-pointer rounded-sm font-medium select-none hover:text-ink">
               Technical details
             </summary>
-            <div className="mt-2 space-y-2">
-              {state.message && <p>{state.message}</p>}
-              <p className="tabular-nums">
-                {`Last completed check ${state.checkGeneration}: ${
-                  CREDENTIAL_STORE_STATUS_LABEL[state.state]
-                }.`}
-              </p>
-              <p>
-                Windows requires the installed private{' '}
-                <code className="font-mono">authority-connection.json</code>.
-              </p>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono tabular-nums">
-                <dt>state</dt>
-                <dd>{state.state}</dd>
-                <dt>generation</dt>
-                <dd>{state.checkGeneration}</dd>
-              </dl>
-            </div>
+            {state !== null && (
+              <div className="mt-2 space-y-2">
+                {state.message && <p>{state.message}</p>}
+                <p className="tabular-nums">
+                  {`Last completed check ${state.checkGeneration}: ${
+                    CREDENTIAL_STORE_STATUS_LABEL[state.state]
+                  }.`}
+                </p>
+                {!showSettingsLink && (
+                  <p>
+                    Windows requires the installed private{' '}
+                    <code className="font-mono">authority-connection.json</code>
+                    .
+                  </p>
+                )}
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono tabular-nums">
+                  <dt>state</dt>
+                  <dd>{state.state}</dd>
+                  <dt>generation</dt>
+                  <dd>{state.checkGeneration}</dd>
+                </dl>
+              </div>
+            )}
+            {hasIssues && (
+              <ul className="mt-2 space-y-2">
+                {issues!.map((issue) => (
+                  <li className="break-words" key={issue.key}>
+                    {issue.sources.join(', ')}
+                    {issue.providerNames.length > 0 &&
+                      ` — ${issue.providerNames.join(', ')}`}
+                    : account-authority-unavailable
+                    {issue.state && ` (${issue.state})`}. {issue.message}
+                    {issue.path !== null && (
+                      <span className="fs-path"> {issue.path}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
           </details>
         )}
         <Button
           variant="default"
           size="sm"
           className="mt-1.5"
-          disabled={loading}
+          disabled={loading || retryDisabled}
           onClick={() => void retry()}
         >
           {loading ? (

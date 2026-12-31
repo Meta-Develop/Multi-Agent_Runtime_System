@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { OverviewContext, type OverviewSession } from '@/App'
 import Analytics from '@/pages/Analytics'
 import * as sessions from '@/lib/sessions'
-import * as tauri from '@/lib/tauri'
 import type { SessionRun } from '@/lib/sessions'
 
 vi.mock('@/lib/sessions', async () => {
@@ -13,14 +12,6 @@ vi.mock('@/lib/sessions', async () => {
     ...actual,
     discoverSessionRoutes: vi.fn(),
     sessionRequest: vi.fn(),
-  }
-})
-
-vi.mock('@/lib/tauri', async () => {
-  const actual = await vi.importActual<typeof tauri>('@/lib/tauri')
-  return {
-    ...actual,
-    listQuota: vi.fn(),
   }
 })
 
@@ -63,7 +54,7 @@ describe('Analytics page', () => {
     vi.useRealTimers()
   })
 
-  it('renders runtime share donut, pagination disclosure, truncated notice, and quota issues', async () => {
+  it('renders runtime share donut, pagination disclosure, truncated notice, and Accounts Usage pointer', async () => {
     vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
       routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
       selected: { handle: 'local-1' },
@@ -82,30 +73,6 @@ describe('Analytics page', () => {
       },
       next_after: 'cursor-2',
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: 'codex',
-        planLabel: 'Plus',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'acc-1',
-            model: 'gpt-6.3-astra',
-            utilization: 0.65,
-            windowLabel: '5h',
-            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
-            capturedAt: new Date(Date.now() - 60_000).toISOString(),
-            source: 'api',
-          },
-        ],
-      },
-      {
-        providerId: 'claude',
-        planLabel: null,
-        outcome: { kind: 'no-signal' },
-        snapshots: [],
-      },
-    ])
 
     render(
       <MemoryRouter>
@@ -128,77 +95,47 @@ describe('Analytics page', () => {
     expect(
       screen.getByText(/had truncated operator evidence/i),
     ).toBeInTheDocument()
-    expect(screen.getByText(/65% used/i)).toBeInTheDocument()
-    expect(screen.getByText(/codex · acc-1 · Plus/i)).toBeInTheDocument()
-    expect(screen.getByText(/no-signal/i)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Live provider quotas & auto-selection live on Accounts → Usage\./i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('link', { name: /Open Accounts → Usage/i }),
+    ).toHaveAttribute('href', '/accounts?tab=usage')
   })
 
-  it('drops expired quota rows automatically and attributes planLabel only to its owner', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
-
+  it('renders a single EmptyState with Open Sessions CTA when no session route is selected', async () => {
     vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
       routes: [],
       selected: null,
       local: 'not_configured',
       remote: 'not_configured',
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: 'codex-cli',
-        planLabel: 'Pro',
-        planAccountId: 'work',
-        planAccountIncarnation: 'inc-work',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            accountIncarnation: 'inc-work',
-            model: 'gpt-5',
-            utilization: 0.7,
-            windowLabel: '5h',
-            resetsAt: '2026-12-20T00:00:10Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'api',
-          },
-          {
-            accountId: 'personal',
-            accountIncarnation: 'inc-personal',
-            model: 'gpt-5',
-            utilization: 0.3,
-            windowLabel: '5h',
-            resetsAt: '2026-12-20T01:00:00Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'api',
-          },
-        ],
-      },
-    ])
 
     render(
       <MemoryRouter>
         <Analytics />
       </MemoryRouter>,
     )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
 
-    expect(screen.getByText(/codex-cli · work · Pro/i)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByText('No observed session runs')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
+      'href',
+      '/sessions',
+    )
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(
-      screen.getByText(/codex-cli · personal · gpt-5/i),
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/personal · Pro/i)).not.toBeInTheDocument()
-    expect(screen.getByText(/70% used/i)).toBeInTheDocument()
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(11_000)
-    })
-
-    expect(screen.queryByText(/70% used/i)).not.toBeInTheDocument()
-    expect(screen.getByText(/30% used/i)).toBeInTheDocument()
+      screen.queryByText(/Runtime selection share is unavailable/i),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Model selection share is unavailable/i),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Cost and token usage are unavailable/i),
+    ).not.toBeInTheDocument()
   })
 
   it('falls back to OverviewContext single observation when no session route is selected', async () => {
@@ -208,7 +145,6 @@ describe('Analytics page', () => {
       local: 'not_configured',
       remote: 'not_configured',
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     const overviewSession: OverviewSession = {
       run: sampleRun('single-1', 'codex'),
@@ -240,7 +176,7 @@ describe('Analytics page', () => {
     expect(screen.getByText('Saved Overview Route')).toBeInTheDocument()
   })
 
-  it('suppresses zero-valued metrics while loading and when session discovery fails without fallback', async () => {
+  it('suppresses zero-valued metrics while loading and shows error alert plus single EmptyState when discovery fails', async () => {
     let rejectDiscovery!: (reason: unknown) => void
     vi.mocked(sessions.discoverSessionRoutes).mockImplementation(
       () =>
@@ -248,7 +184,6 @@ describe('Analytics page', () => {
           rejectDiscovery = reject
         }),
     )
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -258,7 +193,7 @@ describe('Analytics page', () => {
 
     // During loading, zero-valued outcome tiles and run count badge must not render
     expect(
-      screen.getByText(/Loading runtime observations/i),
+      screen.getByText(/Loading session observations/i),
     ).toBeInTheDocument()
     expect(screen.queryByText(/0 runs/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/Runs \(0\)/i)).not.toBeInTheDocument()
@@ -272,13 +207,13 @@ describe('Analytics page', () => {
     rejectDiscovery(new Error('IPC unavailable'))
 
     await waitFor(() => {
-      expect(
-        screen.getByText(/Runtime selection share is unavailable/i),
-      ).toBeInTheDocument()
+      expect(screen.getByRole('alert')).toHaveTextContent(/IPC unavailable/i)
     })
-    expect(
-      screen.getByText(/Run and independent-review outcomes are unavailable/i),
-    ).toBeInTheDocument()
+    expect(screen.getByText('No observed session runs')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
+      'href',
+      '/sessions',
+    )
     expect(screen.queryByText(/0 runs/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/Runs \(0\)/i)).not.toBeInTheDocument()
     expect(
@@ -305,7 +240,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -353,7 +287,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -405,7 +338,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -421,105 +353,6 @@ describe('Analytics page', () => {
         /1 of 2 run\(s\) had no observable operator evidence; review totals reflect observed evidence only\./i,
       ),
     ).toBeInTheDocument()
-  })
-
-  it('renders short discriminators and distinct accessible labels for same-ID colliding incarnations', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
-
-    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
-      routes: [],
-      selected: null,
-      local: 'not_configured',
-      remote: 'not_configured',
-    })
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: 'codex-cli',
-        planLabel: 'Pro',
-        planAccountId: 'work',
-        planAccountIncarnation: 'inc-work-2',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'work',
-            accountIncarnation: 'inc-work-1',
-            model: 'gpt-5',
-            utilization: 0.75,
-            windowLabel: '5h',
-            resetsAt: '2026-12-20T05:00:00Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'api',
-          },
-          {
-            accountId: 'work',
-            accountIncarnation: 'inc-work-2',
-            model: 'gpt-5',
-            utilization: 0.25,
-            windowLabel: '5h',
-            resetsAt: '2026-12-20T05:00:00Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'api',
-          },
-        ],
-      },
-      {
-        providerId: 'claude-code',
-        planLabel: 'UnownedPlan',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'solo',
-            accountIncarnation: 'ambient:abcdef0123456789',
-            model: 'claude-sonnet',
-            utilization: 0.1,
-            windowLabel: '7d',
-            resetsAt: '2026-12-27T00:00:00Z',
-            capturedAt: '2026-12-20T00:00:00Z',
-            source: 'header',
-          },
-        ],
-      },
-    ])
-
-    render(
-      <MemoryRouter>
-        <Analytics />
-      </MemoryRouter>,
-    )
-
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    // Colliding same-ID rows must be visually and accessibly distinguishable.
-    expect(
-      screen.getByText(/codex-cli · work \(#inc-work-1\) · gpt-5 \(5h\)/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        /codex-cli · work \(#inc-work-2\) · Pro · gpt-5 \(5h\)/i,
-      ),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('progressbar', {
-        name: 'codex-cli · work · #inc-work-1 · gpt-5 · 5h · quota utilization',
-      }),
-    ).toHaveAttribute('aria-valuenow', '75')
-    expect(
-      screen.getByRole('progressbar', {
-        name: 'codex-cli · work · #inc-work-2 · gpt-5 · 5h · quota utilization',
-      }),
-    ).toHaveAttribute('aria-valuenow', '25')
-    expect(
-      screen.getByRole('progressbar', {
-        name: 'claude-code · solo · claude-sonnet · 7d · quota utilization',
-      }),
-    ).toHaveAttribute('aria-valuenow', '10')
-    // Incarnation-bearing observation without explicit plan owner must not display unowned plan.
-    expect(screen.queryByText(/UnownedPlan/i)).not.toBeInTheDocument()
   })
 
   it('renders model selection share donut and cost/token breakdown when telemetry is present', async () => {
@@ -569,7 +402,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -639,7 +471,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -695,7 +526,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -756,7 +586,6 @@ describe('Analytics page', () => {
       },
       next_after: null,
     })
-    vi.mocked(tauri.listQuota).mockResolvedValue([])
 
     render(
       <MemoryRouter>
@@ -769,79 +598,5 @@ describe('Analytics page', () => {
     })
     expect(screen.getByText('9,007,199,254,740,993')).toBeInTheDocument()
     expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
-  })
-
-  it('excludes retired cursor and gemini-cli quota entries and issues from Analytics rendering', async () => {
-    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
-      routes: [],
-      selected: null,
-      local: 'not_configured',
-      remote: 'not_configured',
-    })
-    vi.mocked(tauri.listQuota).mockResolvedValue([
-      {
-        providerId: 'grok-cli',
-        planLabel: 'SuperGrok',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'main',
-            model: 'grok-4',
-            utilization: 0.4,
-            windowLabel: '5h',
-            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
-            capturedAt: new Date(Date.now() - 60_000).toISOString(),
-            source: 'api',
-          },
-        ],
-      },
-      {
-        providerId: 'cursor',
-        planLabel: 'Pro',
-        outcome: { kind: 'available' },
-        snapshots: [
-          {
-            accountId: 'legacy-cursor',
-            model: 'cursor-small',
-            utilization: 0.9,
-            windowLabel: '5h',
-            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
-            capturedAt: new Date(Date.now() - 60_000).toISOString(),
-            source: 'api',
-          },
-        ],
-      },
-      {
-        providerId: 'gemini-cli',
-        planLabel: null,
-        outcome: {
-          kind: 'failed',
-          error: {
-            kind: 'other',
-            path: null,
-            message: 'retired provider probe error',
-          },
-        },
-        snapshots: [],
-      },
-    ])
-
-    render(
-      <MemoryRouter>
-        <Analytics />
-      </MemoryRouter>,
-    )
-
-    await waitFor(() => {
-      expect(
-        screen.getByText(/grok-cli · main · SuperGrok/i),
-      ).toBeInTheDocument()
-    })
-    expect(screen.getByText(/40% used/i)).toBeInTheDocument()
-    expect(screen.queryByText(/cursor/i)).not.toBeInTheDocument()
-    expect(screen.queryByText(/gemini-cli/i)).not.toBeInTheDocument()
-    expect(
-      screen.queryByText(/retired provider probe error/i),
-    ).not.toBeInTheDocument()
   })
 })

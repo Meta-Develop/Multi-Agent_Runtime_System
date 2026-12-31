@@ -99,12 +99,29 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       '/accounts?provider=codex-cli',
     )
 
-    // not-installed codex-cli shows install hint + CLI login
-    expect(screen.getByText('npm install -g @openai/codex')).toBeInTheDocument()
-    expect(screen.getByText('codex login')).toBeInTheDocument()
+    // not-installed codex-cli shows install hint + CLI login directly (not collapsed)
+    const codexRow = screen.getByRole('row', { name: /Codex CLI/ })
+    expect(
+      within(codexRow).getByText('npm install -g @openai/codex'),
+    ).toBeInTheDocument()
+    expect(within(codexRow).getByText('codex login')).toBeInTheDocument()
+    expect(
+      within(codexRow).queryByText('Setup & CLI commands'),
+    ).not.toBeInTheDocument()
 
-    // installed claude-code (oauth without add-account) shows CLI login but no install hint
-    expect(screen.getByText('claude auth login')).toBeInTheDocument()
+    // Duplicate vendor chip is removed from the Provider cell (Vendor column alone shows it)
+    expect(codexRow.querySelector('.provider-chip')).toBeNull()
+    expect(within(codexRow).getAllByText('OpenAI')).toHaveLength(1)
+
+    // installed claude-code (oauth without add-account) collapses CLI login/notes inside <details>
+    const claudeRow = screen.getByRole('row', { name: /Claude Code/ })
+    const claudeSummary = within(claudeRow).getByText('Setup & CLI commands')
+    const claudeDisclosure = claudeSummary.closest('details')
+    expect(claudeDisclosure).not.toBeNull()
+    expect(claudeDisclosure).not.toHaveAttribute('open')
+    expect(
+      within(claudeDisclosure!).getByText('claude auth login'),
+    ).toBeInTheDocument()
     expect(
       screen.queryByText('npm install -g @anthropic-ai/claude-code'),
     ).not.toBeInTheDocument()
@@ -199,7 +216,18 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       '/accounts?provider=github-copilot',
     ])
     expect(screen.getByText('agy login --no-browser')).toBeInTheDocument()
-    expect(screen.getByText('vibe --setup')).toBeInTheDocument()
+    const vibeRow = screen.getByRole('row', { name: /Mistral Vibe/ })
+    const vibeDisclosure = within(vibeRow)
+      .getByText('Setup & CLI commands')
+      .closest('details')
+    expect(vibeDisclosure).not.toBeNull()
+    expect(vibeDisclosure).not.toHaveAttribute('open')
+    expect(
+      within(vibeDisclosure!).getByText('vibe --setup'),
+    ).toBeInTheDocument()
+    expect(
+      within(vibeRow).getByRole('link', { name: 'Sign in (GUI OAuth)' }),
+    ).toBeVisible()
     expect(screen.queryByText('uv tool install mistral-vibe')).toBeNull()
     expect(
       screen.getByText('Install the Antigravity CLI manually on Windows.'),

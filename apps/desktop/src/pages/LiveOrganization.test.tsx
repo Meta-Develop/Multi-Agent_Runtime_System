@@ -723,7 +723,8 @@ describe('Live Organization monitor', () => {
     expect(
       screen.getByRole('button', { name: /Researcher research/ }),
     ).toBeVisible()
-    await click('Pause live updates')
+    expect(screen.queryByRole('button', { name: /live updates/i })).toBeNull()
+    await click('Live')
     await tick(5000)
     expect(read).toHaveBeenCalledTimes(2)
     await click('Refresh topology')
@@ -731,7 +732,7 @@ describe('Live Organization monitor', () => {
     expect(read).toHaveBeenCalledTimes(3)
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
     try {
-      await click('Resume live updates')
+      await click('Paused')
       await tick(3000)
       expect(read).toHaveBeenCalledTimes(3)
       hidden.mockReturnValue(false)
