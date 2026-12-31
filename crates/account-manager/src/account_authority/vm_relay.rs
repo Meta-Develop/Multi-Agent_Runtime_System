@@ -525,7 +525,9 @@ fn validate_secret_header_value(raw: &[u8]) -> bool {
     !raw.is_empty()
         && !raw.first().is_some_and(u8::is_ascii_whitespace)
         && !raw.last().is_some_and(u8::is_ascii_whitespace)
-        && !raw.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        && raw
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
 }
 
 fn read_private_api_key_file(
@@ -706,12 +708,56 @@ struct VibeOidcGrant {
 }
 
 fn parse_vibe_token_object(object: &Map<String, Value>) -> Option<VibeOidcGrant> {
-    let token = object
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| validate_secret_header_value(value.as_bytes()))?;
-    let expires_at_millis = match object.get("expires_at") {
+    let selected_id_token = match object.get("id_token") {
+        Some(Value::String(raw)) => {
+            if !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
+                return None;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if validate_secret_header_value(trimmed.as_bytes()) {
+                Some(trimmed)
+            } else {
+                return None;
+            }
+        }
+        None | Some(Value::Null) => None,
+        Some(_) => return None,
+    };
+    let (token, expiry_value) = match selected_id_token {
+        Some(id_token) => {
+            let expiry = match object.get("id_token_expires_at") {
+                None | Some(Value::Null) => object.get("expires_at"),
+                some => some,
+            };
+            (id_token, expiry)
+        }
+        None => {
+            let access_token = match object.get("access_token") {
+                Some(Value::String(raw)) => {
+                    if !raw
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+                    {
+                        return None;
+                    }
+                    let trimmed = raw.trim();
+                    if validate_secret_header_value(trimmed.as_bytes()) {
+                        trimmed
+                    } else {
+                        return None;
+                    }
+                }
+                None | Some(_) => return None,
+            };
+            (access_token, object.get("expires_at"))
+        }
+    };
+    let expires_at_millis = match expiry_value {
         None | Some(Value::Null) => None,
         Some(raw) => {
             let value = raw.as_f64().filter(|v| v.is_finite() && *v > 0.0)?;
@@ -729,8 +775,9 @@ fn parse_vibe_token_object(object: &Map<String, Value>) -> Option<VibeOidcGrant>
     let tenant = object.get("tenant").and_then(Value::as_object);
     let organization_id = tenant.and_then(|map| validate_tenant_header(map.get("organization_id")));
     let workspace_id = tenant.and_then(|map| validate_tenant_header(map.get("workspace_id")));
+    let mut bearer_bytes = Zeroizing::new(token.as_bytes().to_vec());
     Some(VibeOidcGrant {
-        bearer: Secret::new(token.as_bytes().to_vec()),
+        bearer: Secret::new(std::mem::take(&mut *bearer_bytes)),
         expires_at_millis,
         organization_id,
         workspace_id,
@@ -993,6 +1040,35 @@ impl VmHostRelay {
         registry: &StoredAccountRegistry,
         catalog: VmCamCatalog,
     ) -> Result<(Self, VmRunPacket), VmRelayError> {
+        Self::start_for_provider_inner(session, registry, catalog, None)
+    }
+
+    /// Test helper: start a host relay routed strictly to a local loopback
+    /// upstream (`http://127.0.0.1:<port>/`) while exercising real host custody.
+    #[doc(hidden)]
+    pub fn start_for_provider_with_loopback_upstream(
+        session: &Arc<VmCamSession>,
+        registry: &StoredAccountRegistry,
+        catalog: VmCamCatalog,
+        upstream_port: u16,
+    ) -> Result<(Self, VmRunPacket), VmRelayError> {
+        if upstream_port == 0 {
+            return Err(VmRelayError::RelayUnavailable);
+        }
+        Self::start_for_provider_inner(
+            session,
+            registry,
+            catalog,
+            Some(format!("http://127.0.0.1:{upstream_port}/")),
+        )
+    }
+
+    fn start_for_provider_inner(
+        session: &Arc<VmCamSession>,
+        registry: &StoredAccountRegistry,
+        catalog: VmCamCatalog,
+        loopback_upstream_override: Option<String>,
+    ) -> Result<(Self, VmRunPacket), VmRelayError> {
         catalog.validate(
             &authority_id_for(registry.metadata_path()),
             session.binding(),
@@ -1007,6 +1083,7 @@ impl VmHostRelay {
             deadline_unix_millis: deadline,
             file_guard,
         } = account_custody(session, registry)?;
+        let upstream_base_url = loopback_upstream_override.unwrap_or(upstream_base_url);
         let relay_token = relay_token()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

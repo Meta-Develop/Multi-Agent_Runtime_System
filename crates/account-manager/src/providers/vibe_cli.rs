@@ -64,7 +64,8 @@ const TOKEN_STORE_ENV: &str = "VIBE_TOKEN_STORE";
 const TOKEN_STORE_FILE: &str = "file";
 const CLI_OIDC_ENABLED_ENV: &str = "VIBE_CLI_OIDC_ENABLED";
 const MAX_SHEBANG_BYTES: usize = 1024;
-const REFRESH_OIDC_SCRIPT: &str = "import asyncio; from vibe.setup.auth._oidc_service import OidcService; asyncio.run(OidcService.from_env().access_tokens())";
+const REFRESH_OIDC_SCRIPT: &str = "import asyncio\ntry:\n    from vibe.setup.auth._oidc_runtime import _resolve_id_token\nexcept ImportError:\n    from vibe.setup.auth._oidc_service import OidcService\n    asyncio.run(OidcService.from_env().access_tokens(force_refresh=True))\nelse:\n    _resolve_id_token()\n";
+const FORCE_REFRESH_OIDC_SCRIPT: &str = "import asyncio; from vibe.setup.auth._oidc_service import OidcService; asyncio.run(OidcService.from_env().access_tokens(force_refresh=True))";
 const HEADLESS_OIDC_SCRIPT: &str = r#"import asyncio, os, pathlib, signal, sys, webbrowser
 webbrowser.open = lambda *a, **kw: True
 from vibe.setup.auth._oidc_service import OidcService
@@ -554,15 +555,25 @@ impl VibeCliAdapter {
         Ok(self.probe_budget(&home, timeout))
     }
 
-    fn refresh_oidc_tokens(&self, vibe_home: &Path, timeout: Duration) -> bool {
+    fn refresh_oidc_tokens(
+        &self,
+        vibe_home: &Path,
+        timeout: Duration,
+        force_refresh: bool,
+    ) -> bool {
         if self.home.is_some() || self.billing_probe.is_some() || timeout.is_zero() {
             return false;
         }
         let Some(python) = resolve_vibe_python_interpreter(&self.program()) else {
             return false;
         };
+        let script = if force_refresh {
+            FORCE_REFRESH_OIDC_SCRIPT
+        } else {
+            REFRESH_OIDC_SCRIPT
+        };
         let Ok(mut child) = Command::new(python)
-            .args(["-c", REFRESH_OIDC_SCRIPT])
+            .args(["-c", script])
             .current_dir(vibe_home)
             .env(HOME_ENV, vibe_home)
             .env(TOKEN_STORE_ENV, TOKEN_STORE_FILE)
@@ -607,7 +618,7 @@ impl VibeCliAdapter {
                 return None;
             }
             let remaining = deadline.checked_duration_since(Instant::now())?;
-            if remaining.is_zero() || !self.refresh_oidc_tokens(vibe_home, remaining) {
+            if remaining.is_zero() || !self.refresh_oidc_tokens(vibe_home, remaining, false) {
                 return None;
             }
             refreshed = true;
@@ -646,7 +657,7 @@ impl VibeCliAdapter {
                     HttpProbeOutcome::Unauthorized if !refreshed && bearer.has_refresh_token => {
                         let refresh_remaining = deadline.checked_duration_since(Instant::now())?;
                         if refresh_remaining.is_zero()
-                            || !self.refresh_oidc_tokens(vibe_home, refresh_remaining)
+                            || !self.refresh_oidc_tokens(vibe_home, refresh_remaining, true)
                         {
                             return None;
                         }
@@ -1059,24 +1070,82 @@ fn validate_tenant_header(value: Option<&Value>) -> Option<String> {
     Some(raw.to_string())
 }
 
+fn validate_bearer_header_value(raw: &[u8]) -> bool {
+    !raw.is_empty()
+        && !raw.first().is_some_and(u8::is_ascii_whitespace)
+        && !raw.last().is_some_and(u8::is_ascii_whitespace)
+        && raw
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+}
+
+fn parse_expiry_secs(raw: &Value) -> Option<f64> {
+    let value = raw
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0)?;
+    // Tolerate millisecond epochs.
+    let secs = if value > 1.0e11 {
+        value / 1000.0
+    } else {
+        value
+    };
+    secs.is_finite().then_some(secs)
+}
+
 fn bearer_from_token_object(object: &Map<String, Value>) -> Option<Bearer> {
-    let token = object
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let expires_at_secs = object
-        .get("expires_at")
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite())
-        // Tolerate millisecond epochs.
-        .map(|value| {
-            if value > 1.0e11 {
-                value / 1000.0
-            } else {
-                value
+    let selected_id_token = match object.get("id_token") {
+        Some(Value::String(raw)) => {
+            if !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+            {
+                return None;
             }
-        });
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if validate_bearer_header_value(trimmed.as_bytes()) {
+                Some(trimmed)
+            } else {
+                return None;
+            }
+        }
+        None | Some(Value::Null) => None,
+        Some(_) => return None,
+    };
+    let (token, raw_expiry) = match selected_id_token {
+        Some(id_token) => {
+            let expiry = match object.get("id_token_expires_at") {
+                None | Some(Value::Null) => object.get("expires_at"),
+                some => some,
+            };
+            (id_token, expiry)
+        }
+        None => {
+            let access_token = match object.get("access_token") {
+                Some(Value::String(raw)) => {
+                    if !raw
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+                    {
+                        return None;
+                    }
+                    let trimmed = raw.trim();
+                    if validate_bearer_header_value(trimmed.as_bytes()) {
+                        trimmed
+                    } else {
+                        return None;
+                    }
+                }
+                None | Some(_) => return None,
+            };
+            (access_token, object.get("expires_at"))
+        }
+    };
+    let expires_at_secs = match raw_expiry {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(parse_expiry_secs(raw)?),
+    };
     let has_refresh_token = object
         .get("refresh_token")
         .and_then(Value::as_str)
@@ -2514,5 +2583,212 @@ mod tests {
             valid_snapshots[0].resets_at.as_deref(),
             Some("2027-02-01T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn bearer_prefers_id_token_and_id_token_expires_at_in_oidc_envelope() {
+        let envelope: Value = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": serde_json::json!({
+                    "access_token": "FAKE-vibe-access-token",
+                    "expires_at": 4_200_000_000.0,
+                    "id_token": "  FAKE-vibe-id-token  ",
+                    "id_token_expires_at": 4_102_444_800.0,
+                    "refresh_token": "FAKE-vibe-refresh-token",
+                    "tenant": {
+                        "organization_id": "org_abc",
+                        "workspace_id": "ws_xyz"
+                    }
+                }).to_string()
+            }
+        });
+        let bearer = extract_bearer(&envelope).expect("oidc envelope bearer");
+        assert_eq!(bearer.token.as_str(), "FAKE-vibe-id-token");
+        assert_eq!(bearer.expires_at_secs, Some(4_102_444_800.0));
+        assert!(bearer.has_refresh_token);
+        assert_eq!(bearer.organization_id.as_deref(), Some("org_abc"));
+        assert_eq!(bearer.workspace_id.as_deref(), Some("ws_xyz"));
+        assert!(!bearer_is_expired(&bearer));
+
+        // When id_token_expires_at is absent or null, id_token falls back to expires_at.
+        let id_token_null_expiry: Value = serde_json::json!({
+            "cli-oidc:v1:tokens": serde_json::json!({
+                "access_token": "FAKE-vibe-access-token",
+                "expires_at": 4_102_444_800.0,
+                "id_token": "FAKE-vibe-id-token-no-exp",
+                "id_token_expires_at": null
+            }).to_string()
+        });
+        let bearer_null_exp = extract_bearer(&id_token_null_expiry).expect("null id expiry");
+        assert_eq!(bearer_null_exp.token.as_str(), "FAKE-vibe-id-token-no-exp");
+        assert_eq!(bearer_null_exp.expires_at_secs, Some(4_102_444_800.0));
+    }
+
+    #[test]
+    fn bearer_falls_back_to_access_token_when_id_token_is_absent_or_empty() {
+        for id_token_entry in [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!("   ")),
+        ] {
+            let mut inner = serde_json::json!({
+                "access_token": "FAKE-vibe-access-only",
+                "expires_at": 4_102_444_800.0,
+                "id_token_expires_at": 1_000_000.0
+            });
+            if let Some(value) = id_token_entry {
+                inner
+                    .as_object_mut()
+                    .expect("inner object")
+                    .insert("id_token".to_string(), value);
+            }
+            let envelope = serde_json::json!({
+                "version": 1,
+                "entries": {
+                    "cli-oidc:v1:tokens": inner.to_string()
+                }
+            });
+            let bearer = extract_bearer(&envelope).expect("access_token fallback");
+            assert_eq!(bearer.token.as_str(), "FAKE-vibe-access-only");
+            assert_eq!(bearer.expires_at_secs, Some(4_102_444_800.0));
+            assert!(!bearer_is_expired(&bearer));
+        }
+    }
+
+    #[test]
+    fn id_token_expiry_triggers_bearer_is_expired_even_when_access_token_is_fresh() {
+        let envelope: Value = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": serde_json::json!({
+                    "access_token": "FAKE-vibe-access-fresh",
+                    "expires_at": 4_102_444_800.0,
+                    "id_token": "FAKE-vibe-id-expired",
+                    "id_token_expires_at": 1_000_000.0,
+                    "refresh_token": "FAKE-vibe-refresh"
+                }).to_string()
+            }
+        });
+        let bearer = extract_bearer(&envelope).expect("expired id_token bearer");
+        assert_eq!(bearer.token.as_str(), "FAKE-vibe-id-expired");
+        assert_eq!(bearer.expires_at_secs, Some(1_000_000.0));
+        assert!(bearer_is_expired(&bearer));
+    }
+
+    #[test]
+    fn bearer_rejects_non_string_and_header_unsafe_id_token_fail_closed() {
+        for bad_id_token in [
+            serde_json::json!(12345),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!("FAKE-id\r\nX-Injected: 1"),
+            serde_json::json!("FAKE-id\u{0000}null"),
+            serde_json::json!("FAKE-id\r\n"),
+            serde_json::json!("\r\n"),
+            serde_json::json!("FAKE-id\u{0007}ctl"),
+            serde_json::json!("FAKE-id\u{007f}del"),
+            serde_json::json!("FAKE-id日本語"),
+        ] {
+            let flat = serde_json::json!({
+                "access_token": "FAKE-vibe-valid-access",
+                "expires_at": 4_102_444_800.0,
+                "id_token": bad_id_token,
+                "id_token_expires_at": 4_102_444_800.0
+            });
+            assert!(
+                extract_bearer(&flat).is_none(),
+                "flat doc must fail closed for bad id_token={bad_id_token}"
+            );
+
+            let envelope = serde_json::json!({
+                "version": 1,
+                "entries": {
+                    "cli-oidc:v1:tokens": flat.to_string()
+                }
+            });
+            assert!(
+                extract_bearer(&envelope).is_none(),
+                "envelope must fail closed for bad id_token={bad_id_token}"
+            );
+        }
+
+        // Header-unsafe or non-string access_token in access_token-only mode also fails closed.
+        for bad_access_token in [
+            serde_json::json!(12345),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!("FAKE-acc\r\nX-Injected: 1"),
+            serde_json::json!("FAKE-acc\u{0000}null"),
+            serde_json::json!("FAKE-acc\u{0007}ctl"),
+            serde_json::json!("FAKE-acc日本語"),
+        ] {
+            let doc = serde_json::json!({
+                "access_token": bad_access_token,
+                "expires_at": 4_102_444_800.0
+            });
+            assert!(
+                extract_bearer(&doc).is_none(),
+                "must fail closed for bad access_token={bad_access_token}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_rejects_malformed_non_null_expiry_fail_closed() {
+        for bad_expiry in [
+            serde_json::json!("not-a-number"),
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!(true),
+        ] {
+            // Malformed non-null id_token_expires_at must fail closed even when expires_at is valid.
+            let id_token_doc = serde_json::json!({
+                "access_token": "FAKE-vibe-access",
+                "expires_at": 4_102_444_800.0,
+                "id_token": "FAKE-vibe-id",
+                "id_token_expires_at": bad_expiry
+            });
+            assert!(
+                extract_bearer(&id_token_doc).is_none(),
+                "flat doc must fail closed for bad id_token_expires_at={bad_expiry}"
+            );
+            let id_token_envelope = serde_json::json!({
+                "version": 1,
+                "entries": {
+                    "cli-oidc:v1:tokens": id_token_doc.to_string()
+                }
+            });
+            assert!(
+                extract_bearer(&id_token_envelope).is_none(),
+                "envelope must fail closed for bad id_token_expires_at={bad_expiry}"
+            );
+
+            // Null id_token_expires_at falling back to malformed expires_at must also fail closed.
+            let id_token_fallback_bad = serde_json::json!({
+                "access_token": "FAKE-vibe-access",
+                "expires_at": bad_expiry,
+                "id_token": "FAKE-vibe-id",
+                "id_token_expires_at": null
+            });
+            assert!(
+                extract_bearer(&id_token_fallback_bad).is_none(),
+                "must fail closed when id_token falls back to bad expires_at={bad_expiry}"
+            );
+
+            // Malformed non-null expires_at in access_token-only mode must fail closed.
+            let access_only_doc = serde_json::json!({
+                "access_token": "FAKE-vibe-access",
+                "expires_at": bad_expiry
+            });
+            assert!(
+                extract_bearer(&access_only_doc).is_none(),
+                "access_token-only doc must fail closed for bad expires_at={bad_expiry}"
+            );
+        }
     }
 }

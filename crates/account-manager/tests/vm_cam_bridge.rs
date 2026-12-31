@@ -1333,3 +1333,341 @@ fn start_vm_provider_strips_spoofed_guest_tenant_headers_when_empty_or_partial()
         }
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn vibe_host_relay_forwards_oidc_id_token_with_tenant_headers_and_rejects_expired_id_token() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::account_authority::claude_credential::now_unix_millis;
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        open_host_session, preflight_relay, VmHostRelay, VmRelayError, MAX_RELAY_LIFETIME_MILLIS,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::{mpsc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            "vibe-cli",
+            "vibe-oidc",
+            "Vibe OIDC",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add("vibe-cli", "vibe-oidc").unwrap();
+    registry.select_complete("vibe-cli", "vibe-oidc").unwrap();
+
+    let (session, binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), "vibe-cli", "vibe-oidc");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+    let tokens_path = home.join("oidc_tokens.json");
+
+    let write_tokens = |doc: &Value| {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tokens_path)
+            .unwrap();
+        serde_json::to_writer(file, doc).unwrap();
+    };
+
+    let now_secs = now_unix_millis().unwrap() / 1000;
+
+    // 1. Expired `id_token_expires_at` must be rejected even when `expires_at` is still in the future.
+    let expired_id_token_envelope = json!({
+        "version": 1,
+        "entries": {
+            "cli-oidc:v1:tokens": json!({
+                "access_token": "FAKE-vibe-access-token",
+                "expires_at": now_secs + (MAX_RELAY_LIFETIME_MILLIS / 1000),
+                "id_token": "FAKE-vibe-expired-id-token",
+                "id_token_expires_at": now_secs.saturating_sub(60),
+                "tenant": {
+                    "organization_id": "org-vibe-123",
+                    "workspace_id": "ws-vibe-456"
+                }
+            }).to_string()
+        }
+    });
+    write_tokens(&expired_id_token_envelope);
+    assert_eq!(
+        preflight_relay(&session, &registry, &catalog),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+    assert!(matches!(
+        VmHostRelay::start_for_provider(&session, &registry, catalog.clone()),
+        Err(VmRelayError::HostCredentialUnavailable)
+    ));
+
+    // 2. Valid OIDC envelope with both `id_token` and `access_token` must forward
+    //    `Bearer <id_token>` (not `access_token`) + tenant headers and bound relay lifetime by `id_token_expires_at`.
+    let id_token_exp_secs = now_secs + 600;
+    let access_token_exp_secs = now_secs + (MAX_RELAY_LIFETIME_MILLIS / 1000);
+    let live_envelope = json!({
+        "version": 1,
+        "entries": {
+            "cli-oidc:v1:tokens": json!({
+                "access_token": "FAKE-vibe-access-token",
+                "expires_at": access_token_exp_secs,
+                "id_token": "  FAKE-vibe-live-id-token  ",
+                "id_token_expires_at": id_token_exp_secs,
+                "tenant": {
+                    "organization_id": "org-vibe-123",
+                    "workspace_id": "ws-vibe-456"
+                }
+            }).to_string()
+        }
+    });
+    write_tokens(&live_envelope);
+
+    let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let upstream_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let upstream_app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_clone);
+                    async move {
+                        let mut guard = seen.lock().unwrap();
+                        for (k, v) in &headers {
+                            if let Ok(val) = v.to_str() {
+                                guard.push((k.as_str().to_owned(), val.to_owned()));
+                            }
+                        }
+                        let payload = serde_json::to_vec(&json!({
+                            "id": "chatcmpl-vibe-oidc",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "FAKE-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                        .unwrap();
+                        axum::http::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(payload))
+                            .unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, upstream_app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let upstream_port = port_rx.recv().unwrap();
+
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &session,
+        &registry,
+        catalog,
+        upstream_port,
+    )
+    .unwrap();
+    assert!(relay.is_live());
+    assert_eq!(relay.deadline_unix_millis(), id_token_exp_secs * 1000);
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let status = client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                packet.relay_port
+            ))
+            .bearer_auth(&packet.relay_token)
+            .header("x-external-organization-id", "spoofed-org")
+            .json(&json!({
+                "model": "FAKE-model",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    drop(client_rt);
+    assert_eq!(status, StatusCode::OK);
+
+    let captured = seen_headers.lock().unwrap().clone();
+    assert!(
+        captured
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer FAKE-vibe-live-id-token"),
+        "expected upstream Authorization to carry OIDC id_token, got: {captured:?}"
+    );
+    assert!(
+        !captured
+            .iter()
+            .any(|(_, v)| v.contains("FAKE-vibe-access-token")),
+        "upstream request must not forward OIDC access_token: {captured:?}"
+    );
+    assert!(captured
+        .iter()
+        .any(|(k, v)| k == "x-external-organization-id" && v == "org-vibe-123"));
+    assert!(captured
+        .iter()
+        .any(|(k, v)| k == "x-external-workspace-id" && v == "ws-vibe-456"));
+    assert!(!captured.iter().any(|(_, v)| v == "spoofed-org"));
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    upstream_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_host_relay_fails_closed_on_malformed_or_header_unsafe_id_token_and_expiry() {
+    use coding_agent_manager_lib::account_authority::claude_credential::now_unix_millis;
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        open_host_session, preflight_relay, VmHostRelay, VmRelayError, MAX_RELAY_LIFETIME_MILLIS,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            "vibe-cli",
+            "vibe-malformed",
+            "Vibe Malformed",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add("vibe-cli", "vibe-malformed").unwrap();
+    registry
+        .select_complete("vibe-cli", "vibe-malformed")
+        .unwrap();
+
+    let (session, binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), "vibe-cli", "vibe-malformed");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+    let tokens_path = home.join("oidc_tokens.json");
+    let future_secs = (now_unix_millis().unwrap() + MAX_RELAY_LIFETIME_MILLIS) / 1000;
+
+    let write_tokens = |doc: &Value| {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tokens_path)
+            .unwrap();
+        serde_json::to_writer(file, doc).unwrap();
+    };
+
+    // 1. Non-string and header-unsafe id_token must fail closed without falling back to access_token.
+    for bad_id_token in [
+        json!(12345),
+        json!(true),
+        json!({}),
+        json!([]),
+        json!("FAKE-id\r\nX-Injected: 1"),
+        json!("FAKE-id\u{0000}null"),
+        json!("FAKE-id\r\n"),
+        json!("FAKE-id\u{0007}ctl"),
+    ] {
+        let envelope = json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": json!({
+                    "access_token": "FAKE-vibe-valid-access",
+                    "expires_at": future_secs,
+                    "id_token": bad_id_token,
+                    "id_token_expires_at": future_secs
+                }).to_string()
+            }
+        });
+        write_tokens(&envelope);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad id_token={bad_id_token}"
+        );
+        assert!(
+            matches!(
+                VmHostRelay::start_for_provider(&session, &registry, catalog.clone()),
+                Err(VmRelayError::HostCredentialUnavailable)
+            ),
+            "start_for_provider must reject bad id_token={bad_id_token}"
+        );
+    }
+
+    // 2. Malformed non-null id_token_expires_at or expires_at must fail closed.
+    for bad_expiry in [json!("not-a-number"), json!(0), json!(-1), json!({})] {
+        let bad_id_expiry = json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": json!({
+                    "access_token": "FAKE-vibe-valid-access",
+                    "expires_at": future_secs,
+                    "id_token": "FAKE-vibe-valid-id",
+                    "id_token_expires_at": bad_expiry
+                }).to_string()
+            }
+        });
+        write_tokens(&bad_id_expiry);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad id_token_expires_at={bad_expiry}"
+        );
+
+        let bad_access_expiry = json!({
+            "access_token": "FAKE-vibe-valid-access",
+            "expires_at": bad_expiry
+        });
+        write_tokens(&bad_access_expiry);
+        assert_eq!(
+            preflight_relay(&session, &registry, &catalog),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "preflight_relay must reject bad expires_at={bad_expiry}"
+        );
+    }
+}
