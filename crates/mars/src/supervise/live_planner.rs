@@ -459,6 +459,7 @@ fn select_executable_researcher_for_adapter_runtime(
         catalogs: vec![runtime_catalog],
         pools: vec![RuntimePoolState {
             account_id: None,
+            quota_group: None,
             runtime: runtime_id.to_string(),
             admission_open: true,
             pool_reference: None,

@@ -177,4 +177,157 @@ describe('Dashboard multi-account usage', () => {
       await screen.findByText(/No registered accounts to rank yet/),
     ).toBeVisible()
   })
+
+  it('groups Antigravity 4-bucket quota by model on both the quota card and usage panel', async () => {
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const fiveHourReset = new Date(Date.now() + 4 * 3_600_000).toISOString()
+    const weeklyReset = new Date(Date.now() + 5 * 24 * 3_600_000).toISOString()
+    const agyProvider: ProviderDescriptor = {
+      id: 'antigravity-cli',
+      displayName: 'Antigravity CLI',
+      vendor: 'Google',
+      authKinds: ['oauth'],
+      maturity: 'experimental',
+      installState: 'installed',
+      capabilities: ['add-account', 'switch-account', 'launch-tool'],
+    }
+    const snapshots = [
+      {
+        accountId: 'agy-main',
+        accountIncarnation: 'inc-agy',
+        model: 'Claude and GPT models',
+        utilization: 0.98,
+        windowLabel: 'weekly',
+        resetsAt: weeklyReset,
+        capturedAt,
+        source: 'api' as const,
+      },
+      {
+        accountId: 'agy-main',
+        accountIncarnation: 'inc-agy',
+        model: 'Gemini Models',
+        utilization: 0.37,
+        windowLabel: 'weekly',
+        resetsAt: weeklyReset,
+        capturedAt,
+        source: 'api' as const,
+      },
+      {
+        accountId: 'agy-main',
+        accountIncarnation: 'inc-agy',
+        model: 'Claude and GPT models',
+        utilization: 0,
+        windowLabel: '5h',
+        resetsAt: fiveHourReset,
+        capturedAt,
+        source: 'api' as const,
+      },
+      {
+        accountId: 'agy-main',
+        accountIncarnation: 'inc-agy',
+        model: 'Gemini Models',
+        utilization: 0.07,
+        windowLabel: '5h',
+        resetsAt: fiveHourReset,
+        capturedAt,
+        source: 'api' as const,
+      },
+    ]
+
+    vi.mocked(tauri.listProviders).mockResolvedValue([agyProvider])
+    vi.mocked(tauri.listAccounts).mockResolvedValue([
+      {
+        providerId: agyProvider.id,
+        outcome: { kind: 'listed' },
+        accounts: [
+          {
+            id: 'agy-main',
+            providerId: agyProvider.id,
+            label: 'AGY Main',
+            maskedIdentity: null,
+            authKind: 'oauth',
+            isActive: true,
+            isSelectedForLaunch: true,
+            isStored: true,
+            isIncomplete: false,
+            expiresAt: null,
+            accountIncarnation: 'inc-agy',
+          },
+        ],
+      },
+    ])
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: agyProvider.id,
+        planLabel: null,
+        outcome: { kind: 'available' },
+        snapshots,
+      },
+    ])
+    vi.mocked(tauri.listAccountUsage).mockResolvedValue([
+      {
+        providerId: agyProvider.id,
+        selectionMode: 'auto',
+        pinnedAccountId: null,
+        autoSelectedAccountId: 'agy-main',
+        accounts: [
+          {
+            accountId: 'agy-main',
+            label: 'AGY Main',
+            rank: 1,
+            eligibility: 'eligible',
+            nearExhaustion: false,
+            isAutoSelected: true,
+            isPinned: false,
+            isSelected: true,
+            throttledUntil: null,
+            quota: snapshots,
+            refreshFailed: false,
+          },
+        ],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const card = await screen.findByRole('article', { name: 'AGY Main quota' })
+    const geminiSection = within(card).getByRole('region', {
+      name: 'Gemini Models quota',
+    })
+    const geminiItems = within(
+      within(geminiSection).getByRole('list', {
+        name: 'Gemini Models quota snapshots',
+      }),
+    ).getAllByRole('listitem')
+    expect(geminiItems).toHaveLength(2)
+    expect(geminiItems[0]).toHaveTextContent('93% remaining')
+    expect(geminiItems[0]).toHaveTextContent('5h')
+    expect(geminiItems[1]).toHaveTextContent('63% remaining')
+    expect(geminiItems[1]).toHaveTextContent('weekly')
+
+    const claudeSection = within(card).getByRole('region', {
+      name: 'Claude and GPT models quota',
+    })
+    const claudeItems = within(
+      within(claudeSection).getByRole('list', {
+        name: 'Claude and GPT models quota snapshots',
+      }),
+    ).getAllByRole('listitem')
+    expect(claudeItems).toHaveLength(2)
+    expect(claudeItems[0]).toHaveTextContent('100% remaining')
+    expect(claudeItems[0]).toHaveTextContent('5h')
+    expect(claudeItems[1]).toHaveTextContent('2% remaining')
+    expect(claudeItems[1]).toHaveTextContent('weekly')
+
+    const panel = screen.getByRole('region', { name: 'Antigravity CLI' })
+    const panelGroups = within(panel).getAllByRole('group')
+    expect(panelGroups.map((g) => g.getAttribute('aria-label'))).toEqual([
+      'Gemini Models',
+      'Claude and GPT models',
+    ])
+    expect(within(panelGroups[0]!).getByText('7%')).toBeVisible()
+    expect(within(panelGroups[0]!).getByText('37%')).toBeVisible()
+    expect(within(panelGroups[1]!).getByText('0%')).toBeVisible()
+    expect(within(panelGroups[1]!).getByText('98%')).toBeVisible()
+  })
 })

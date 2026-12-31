@@ -772,6 +772,116 @@ describe('ProviderUsagePanel', () => {
     ).toHaveLength(1)
     expect(screen.getByText('OK')).toBeVisible()
   })
+
+  it('includes the model group alongside windowLabel for a single-bucket account', () => {
+    const single = usage(
+      [
+        row('agy-single', 1, {
+          quota: [
+            snapshot('agy-single', 0.37, {
+              model: 'Gemini Models',
+              windowLabel: 'weekly',
+            }),
+          ],
+        }),
+      ],
+      { providerId: 'antigravity-cli' },
+    )
+    render(
+      <ProviderUsagePanel
+        usage={single}
+        providerName="Antigravity CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('37%')).toBeVisible()
+    expect(screen.getByText(/Gemini Models · weekly/)).toBeVisible()
+  })
+
+  it('renders all 4 Antigravity quota buckets grouped by model without collapsing', () => {
+    const fiveHourReset = new Date(Date.now() + 3 * HOUR).toISOString()
+    const weeklyReset = new Date(Date.now() + 5 * 24 * HOUR).toISOString()
+    const antigravity = usage(
+      [
+        row('agy-main', 1, {
+          isAutoSelected: true,
+          quota: [
+            snapshot('agy-main', 0.98, {
+              model: 'Claude and GPT models',
+              windowLabel: 'weekly',
+              resetsAt: weeklyReset,
+            }),
+            snapshot('agy-main', 0.37, {
+              model: 'Gemini Models',
+              windowLabel: 'weekly',
+              resetsAt: weeklyReset,
+            }),
+            snapshot('agy-main', 0, {
+              model: 'Claude and GPT models',
+              windowLabel: '5h',
+              resetsAt: fiveHourReset,
+            }),
+            snapshot('agy-main', 0.07, {
+              model: 'Gemini Models',
+              windowLabel: '5h',
+              resetsAt: fiveHourReset,
+            }),
+          ],
+        }),
+      ],
+      { providerId: 'antigravity-cli' },
+    )
+
+    render(
+      <ProviderUsagePanel
+        usage={antigravity}
+        providerName="Antigravity CLI"
+        busy={false}
+        onPolicyChange={vi.fn()}
+      />,
+    )
+
+    const list = screen.getByRole('list', {
+      name: 'Antigravity CLI accounts by rank',
+    })
+    const items = within(list).getAllByRole('listitem')
+    expect(items).toHaveLength(1)
+
+    const groups = within(items[0]!).getAllByRole('group')
+    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual([
+      'Gemini Models',
+      'Claude and GPT models',
+    ])
+
+    const gemini = groups[0]!
+    expect(within(gemini).getByText('Gemini Models')).toBeVisible()
+    const geminiBars = within(gemini).getAllByRole('progressbar')
+    expect(geminiBars.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Gemini Models 5h utilization',
+      'Gemini Models weekly utilization',
+    ])
+    expect(geminiBars.map((b) => b.getAttribute('aria-valuenow'))).toEqual([
+      '7',
+      '37',
+    ])
+    expect(within(gemini).getByText('7%')).toBeVisible()
+    expect(within(gemini).getByText('37%')).toBeVisible()
+
+    const claudeGpt = groups[1]!
+    expect(within(claudeGpt).getByText('Claude and GPT models')).toBeVisible()
+    const claudeBars = within(claudeGpt).getAllByRole('progressbar')
+    expect(claudeBars.map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Claude and GPT models 5h utilization',
+      'Claude and GPT models weekly utilization',
+    ])
+    expect(claudeBars.map((b) => b.getAttribute('aria-valuenow'))).toEqual([
+      '0',
+      '98',
+    ])
+    expect(within(claudeGpt).getByText('0%')).toBeVisible()
+    expect(within(claudeGpt).getByText('98%')).toBeVisible()
+  })
 })
 
 describe('MultiAccountUsage', () => {

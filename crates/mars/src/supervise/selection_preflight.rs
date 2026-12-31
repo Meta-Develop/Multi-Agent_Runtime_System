@@ -188,14 +188,16 @@ pub(super) fn selected_source_account(
     if frozen.is_some() {
         return frozen;
     }
-    let mut named = input
+    let named: BTreeSet<String> = input
         .pools
         .iter()
         .filter(|pool| pool.runtime == runtime)
-        .filter_map(|pool| pool.account_id.clone());
-    match (named.next(), named.next()) {
-        (Some(account), None) => Some(account),
-        _ => None,
+        .filter_map(|pool| pool.account_id.clone())
+        .collect();
+    if named.len() == 1 {
+        named.into_iter().next()
+    } else {
+        None
     }
 }
 

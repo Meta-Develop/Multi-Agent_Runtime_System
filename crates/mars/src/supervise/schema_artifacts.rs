@@ -1842,6 +1842,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
         "properties": {
             "runtime": {"type": "string", "minLength": 1},
             "account_id": {"type": ["string", "null"], "minLength": 1},
+            "quota_group": {"type": ["string", "null"], "minLength": 1},
             "admission_open": {"type": "boolean"},
             "pool_reference": pool_reference.clone(),
             "pool_kind": {"enum": ["subscription_included", "metered", "prepaid_credits"]},

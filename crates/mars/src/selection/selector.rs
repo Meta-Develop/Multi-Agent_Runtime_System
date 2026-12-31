@@ -519,8 +519,16 @@ fn normalize_input(input: &mut SelectionInput) {
         }
     }
     input.pools.sort_by(|left, right| {
-        (&left.runtime, effective_account_id(left))
-            .cmp(&(&right.runtime, effective_account_id(right)))
+        (
+            &left.runtime,
+            effective_account_id(left),
+            left.quota_group.as_deref(),
+        )
+            .cmp(&(
+                &right.runtime,
+                effective_account_id(right),
+                right.quota_group.as_deref(),
+            ))
     });
     for pool in &mut input.pools {
         pool.authorized_alternatives.sort();
@@ -1099,10 +1107,12 @@ fn effective_account_id(pool: &RuntimePoolState) -> Option<&str> {
     })
 }
 
-/// Reject empty/whitespace accounts, duplicate `(runtime, account)` pools, and
-/// runtimes that mix an unnamed pool with other pools.
+/// Reject empty/whitespace accounts or quota groups, duplicate
+/// `(runtime, account, quota_group)` pools, runtimes that mix an unnamed
+/// account with named accounts, and `(runtime, account)` pairs that mix
+/// ungrouped and group-scoped pools.
 fn validate_pool_accounts(pools: &[RuntimePoolState]) -> Result<(), SelectionError> {
-    let mut by_runtime: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+    let mut by_runtime: BTreeMap<&str, BTreeMap<Option<&str>, Vec<Option<&str>>>> = BTreeMap::new();
     for pool in pools {
         if let Some(account) = pool.account_id.as_deref() {
             if account.trim().is_empty() || account.trim() != account {
@@ -1112,97 +1122,177 @@ fn validate_pool_accounts(pools: &[RuntimePoolState]) -> Result<(), SelectionErr
                 ));
             }
         }
+        if let Some(group) = pool.quota_group.as_deref() {
+            if group.trim().is_empty()
+                || group.trim() != group
+                || group.chars().any(char::is_control)
+            {
+                return invalid(format!(
+                    "pool '{}' quota_group must be non-empty, trimmed, and contain no control characters",
+                    pool.runtime
+                ));
+            }
+            match pool.runtime.as_str() {
+                "antigravity"
+                    if matches!(
+                        group,
+                        crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP
+                            | crate::runtime_adapter::antigravity::ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP
+                    ) => {}
+                "antigravity" => {
+                    return invalid(format!(
+                        "pool '{}' has unsupported quota_group '{group}'",
+                        pool.runtime
+                    ));
+                }
+                _ => {
+                    return invalid(format!(
+                        "pool '{}' does not support quota_group '{group}'",
+                        pool.runtime
+                    ));
+                }
+            }
+        }
         by_runtime
             .entry(pool.runtime.as_str())
             .or_default()
-            .push(effective_account_id(pool));
+            .entry(effective_account_id(pool))
+            .or_default()
+            .push(pool.quota_group.as_deref());
     }
     for (runtime, accounts) in by_runtime {
-        if accounts.len() < 2 {
-            continue;
-        }
-        if accounts.iter().any(Option::is_none) {
+        if accounts.len() >= 2 && accounts.contains_key(&None) {
             return invalid(format!(
                 "runtime pools for '{runtime}' mix an unnamed account with other pools or duplicate the runtime"
             ));
         }
-        let unique: BTreeSet<_> = accounts.iter().collect();
-        if unique.len() != accounts.len() {
-            return invalid(format!(
-                "runtime pools contain a duplicate runtime/account for '{runtime}'"
-            ));
+        for (account, groups) in accounts {
+            if groups.len() < 2 {
+                continue;
+            }
+            if groups.iter().any(Option::is_none) {
+                return match account {
+                    None if groups.iter().all(Option::is_none) => invalid(format!(
+                        "runtime pools for '{runtime}' mix an unnamed account with other pools or duplicate the runtime"
+                    )),
+                    Some(_) if groups.iter().all(Option::is_none) => invalid(format!(
+                        "runtime pools contain a duplicate runtime/account for '{runtime}'"
+                    )),
+                    _ => invalid(format!(
+                        "runtime pools for '{runtime}' mix ungrouped and quota_group-scoped pools for the same account"
+                    )),
+                };
+            }
+            let unique: BTreeSet<_> = groups.iter().collect();
+            if unique.len() != groups.len() {
+                return invalid(format!(
+                    "runtime pools contain a duplicate runtime/account/quota_group for '{runtime}'"
+                ));
+            }
         }
     }
     Ok(())
 }
 
-/// Candidate account identities for a runtime. A single (legacy) pool keeps its
-/// own `account_id` (usually `None`); several pools yield one entry per account.
+/// Candidate account identities for a runtime. A single (legacy) account keeps
+/// its own `account_id` (usually `None`); several accounts yield one entry per
+/// distinct account (deduplicated across model-family quota groups).
 fn candidate_accounts(input: &SelectionInput, runtime: &str) -> Vec<Option<String>> {
-    let pools = input
-        .pools
-        .iter()
-        .filter(|pool| pool.runtime == runtime)
-        .collect::<Vec<_>>();
-    match pools.as_slice() {
-        [] => vec![None],
-        [pool] => vec![pool.account_id.clone()],
-        many => many
-            .iter()
-            .map(|pool| effective_account_id(pool).map(str::to_string))
-            .collect(),
-    }
+    candidate_account_identities(input, runtime)
+        .into_iter()
+        .map(|(key_account, _)| key_account)
+        .collect()
 }
 
 /// Candidate account entries of `runtime` as `(candidate key account, backing
 /// account identity)`. The key account is exactly what [`candidate_accounts`]
 /// puts into a [`CandidateKey`]; the identity is the account the backing pool
-/// names, from its `account_id` or its quota `pool_reference`. A sole pool that
-/// stays unnamed and has no quota reference has no recoverable identity.
+/// names, from its `account_id` or its quota `pool_reference`. A sole account
+/// that stays unnamed and has no quota reference has no recoverable identity.
 pub(crate) fn candidate_account_identities(
     input: &SelectionInput,
     runtime: &str,
 ) -> Vec<(Option<String>, Option<String>)> {
-    let pools = input
-        .pools
-        .iter()
-        .filter(|pool| pool.runtime == runtime)
-        .collect::<Vec<_>>();
-    let identity = |pool: &RuntimePoolState| effective_account_id(pool).map(str::to_string);
-    match pools.as_slice() {
+    let mut distinct_accounts: Vec<(Option<String>, Option<String>)> = Vec::new();
+    for pool in input.pools.iter().filter(|pool| pool.runtime == runtime) {
+        let identity = effective_account_id(pool).map(str::to_string);
+        if !distinct_accounts
+            .iter()
+            .any(|(_, existing)| existing == &identity)
+        {
+            distinct_accounts.push((pool.account_id.clone(), identity));
+        }
+    }
+    match distinct_accounts.as_slice() {
         [] => vec![(None, None)],
-        [pool] => vec![(pool.account_id.clone(), identity(pool))],
+        [only] => vec![only.clone()],
         many => many
             .iter()
-            .map(|pool| (identity(pool), identity(pool)))
+            .map(|(_, identity)| (identity.clone(), identity.clone()))
             .collect(),
+    }
+}
+
+/// Model-family quota group for a candidate when the runtime partitions quota
+/// across independent model families (currently Antigravity `"gemini"` vs
+/// `"third_party"`).
+fn candidate_quota_group(candidate: &CandidateKey) -> Option<&'static str> {
+    if candidate.runtime == "antigravity" {
+        Some(crate::runtime_adapter::antigravity::antigravity_model_quota_group(&candidate.model))
+    } else {
+        None
     }
 }
 
 /// Resolve the pool backing a candidate. A named candidate matches its exact
 /// `(runtime, account)`; an unnamed candidate falls back to the runtime's sole
-/// pool and is an error when several pools make that ambiguous.
+/// account and is an error when several accounts make that ambiguous. Within
+/// that account, a group-scoped candidate prefers its matching `quota_group`
+/// pool and falls back only to an ungrouped (`quota_group == None`) pool, so
+/// one model family's quota never masquerades as another's.
 pub(super) fn pool_for_candidate<'a>(
     input: &'a SelectionInput,
     candidate: &CandidateKey,
 ) -> Result<Option<&'a RuntimePoolState>, SelectionError> {
-    let mut runtime_pools = input
+    let runtime_pools: Vec<&'a RuntimePoolState> = input
         .pools
         .iter()
-        .filter(|pool| pool.runtime == candidate.runtime);
-    match candidate.account_id.as_deref() {
-        Some(account) => Ok(runtime_pools.find(|pool| effective_account_id(pool) == Some(account))),
+        .filter(|pool| pool.runtime == candidate.runtime)
+        .collect();
+    let account_pools: Vec<&'a RuntimePoolState> = match candidate.account_id.as_deref() {
+        Some(account) => runtime_pools
+            .into_iter()
+            .filter(|pool| effective_account_id(pool) == Some(account))
+            .collect(),
         None => {
-            let first = runtime_pools.next();
-            if runtime_pools.next().is_some() {
+            let mut distinct_accounts = BTreeSet::new();
+            for pool in &runtime_pools {
+                distinct_accounts.insert(effective_account_id(pool));
+            }
+            if distinct_accounts.len() > 1 {
                 return invalid(format!(
                     "candidate for runtime '{}' has no account but several pools exist",
                     candidate.runtime
                 ));
             }
-            Ok(first)
+            runtime_pools
+        }
+    };
+    if account_pools.is_empty() {
+        return Ok(None);
+    }
+    if let Some(group) = candidate_quota_group(candidate) {
+        if let Some(grouped) = account_pools
+            .iter()
+            .copied()
+            .find(|pool| pool.quota_group.as_deref() == Some(group))
+        {
+            return Ok(Some(grouped));
         }
     }
+    Ok(account_pools
+        .into_iter()
+        .find(|pool| pool.quota_group.is_none()))
 }
 
 /// Tie-break helper: remaining reset window of an unexhausted pool. Smaller
@@ -3489,6 +3579,15 @@ fn shared_pool_opportunity_cost_microunits(
         for model in &catalog.models {
             if !model.available || input.constraints.forbidden_models.contains(&model.model) {
                 continue;
+            }
+            if let Some(group) = pool.quota_group.as_deref() {
+                if catalog.runtime == "antigravity"
+                    && crate::runtime_adapter::antigravity::antigravity_model_quota_group(
+                        &model.model,
+                    ) != group
+                {
+                    continue;
+                }
             }
             let Some(peer_prior) = input
                 .priors

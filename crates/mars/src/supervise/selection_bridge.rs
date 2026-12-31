@@ -1206,6 +1206,7 @@ fn live_catalog_selection_input(
         runtime_catalogs.push(runtime_catalog);
         pools.push(RuntimePoolState {
             account_id: None,
+            quota_group: None,
             runtime: runtime_id.to_string(),
             admission_open: true,
             pool_reference: None,
@@ -2921,14 +2922,16 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             &advertised,
         )?;
         if let Some(base_pools) = state.base_pools.get(&role) {
+            let existing_runtimes: BTreeSet<String> = input
+                .pools
+                .iter()
+                .map(|pool| pool.runtime.clone())
+                .collect();
             for pool in base_pools {
                 if constructed
                     .iter()
                     .any(|runtime_catalog| runtime_catalog.runtime == pool.runtime)
-                    && !input
-                        .pools
-                        .iter()
-                        .any(|existing| existing.runtime == pool.runtime)
+                    && !existing_runtimes.contains(&pool.runtime)
                 {
                     input.pools.push(pool.clone());
                 }
@@ -3913,20 +3916,9 @@ pub(super) fn select_authored_review_lens(
     } else if let Some(observation) = observation {
         // Evaluate the observed launch account's own pool, never a sibling's.
         let observed_account = account_identity(observation);
-        let runtime_pools = input
-            .pools
-            .iter()
-            .filter(|pool| pool.runtime == runtime.as_str())
-            .count();
-        if let Some(pool) = input.pools.iter_mut().find(|pool| {
-            pool.runtime == runtime.as_str()
-                && (runtime_pools == 1
-                    || pool.account_id.as_deref() == Some(observed_account.as_str())
-                    || pool
-                        .pool_reference
-                        .as_ref()
-                        .is_some_and(|reference| reference.account.as_str() == observed_account))
-        }) {
+        if let Some(pool) =
+            review_lens_pool_mut(&mut input.pools, runtime.as_str(), model, &observed_account)
+        {
             let quota = observed_account_quota(observation).unwrap_or_default();
             pool.pool_pressure_basis_points = quota.pressure_bp;
             pool.reset_remaining_basis_points = quota.reset_bp;
@@ -4456,29 +4448,63 @@ fn project_durable_quota_pools(
         .map_err(|error| anyhow!("pool projection failed closed: {error}"))
 }
 
+/// Locate the observed launch account's pool to refresh for a review lens,
+/// matching by `quota_group` when the runtime uses group-scoped pools so
+/// multi-group unnamed accounts (e.g. Antigravity `gemini` + `third_party`)
+/// refresh their matching group pool rather than bailing out.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn review_lens_pool_mut<'a>(
+    pools: &'a mut [RuntimePoolState],
+    runtime: &str,
+    model: &str,
+    observed_account: &str,
+) -> Option<&'a mut RuntimePoolState> {
+    let runtime_pools = pools.iter().filter(|pool| pool.runtime == runtime).count();
+    let all_unnamed_account = runtime_pools > 0
+        && pools
+            .iter()
+            .filter(|pool| pool.runtime == runtime)
+            .all(|pool| pool.account_id.is_none() && pool.pool_reference.is_none());
+    let target_quota_group = (runtime == SupervisorRuntime::Antigravity.as_str())
+        .then(|| crate::runtime_adapter::antigravity::antigravity_model_quota_group(model));
+    pools.iter_mut().find(|pool| {
+        pool.runtime == runtime
+            && (runtime_pools == 1
+                || all_unnamed_account
+                || pool.account_id.as_deref() == Some(observed_account)
+                || pool
+                    .pool_reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.account.as_str() == observed_account))
+            && (pool.quota_group.is_none() || pool.quota_group.as_deref() == target_quota_group)
+    })
+}
+
 /// Pool whose durable projection closes its account for new work.
 fn account_pool_closed(pool: &RuntimePoolState) -> bool {
     !pool.admission_open || pool.exhausted || pool.limit_closed
 }
 
-/// `(runtime, account_id)` of every pool the durable projection closed. A sole
-/// configured pool leaves `account_id` unset on the selector wire form, so the
-/// identity falls back to its quota `pool_reference` account.
+/// `(runtime, account_id)` of every account whose durable projection pools are
+/// all closed. A sole configured pool leaves `account_id` unset on the selector
+/// wire form, so the identity falls back to its quota `pool_reference` account.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn closed_account_pool_keys(pools: &[RuntimePoolState]) -> BTreeSet<(String, String)> {
-    pools
-        .iter()
-        .filter(|pool| account_pool_closed(pool))
-        .filter_map(|pool| {
-            pool.account_id
-                .clone()
-                .or_else(|| {
-                    pool.pool_reference
-                        .as_ref()
-                        .map(|reference| reference.account.as_str().to_string())
-                })
-                .map(|account| (pool.runtime.clone(), account))
-        })
+    let mut all_closed_by_account: BTreeMap<(String, String), bool> = BTreeMap::new();
+    for pool in pools {
+        let Some(account) = pool_account_identity(pool) else {
+            continue;
+        };
+        let key = (pool.runtime.clone(), account.to_string());
+        let closed = account_pool_closed(pool);
+        all_closed_by_account
+            .entry(key)
+            .and_modify(|all_closed| *all_closed &= closed)
+            .or_insert(closed);
+    }
+    all_closed_by_account
+        .into_iter()
+        .filter_map(|(key, all_closed)| all_closed.then_some(key))
         .collect()
 }
 
@@ -7719,9 +7745,10 @@ fn catalogs_from_account_observation(
             if observation.binding.provider_id == "antigravity-cli"
                 && observed_antigravity_third_party_exhausted(observation)
             {
-                catalog
-                    .models
-                    .retain(|model| model.model.starts_with("gemini-"));
+                catalog.models.retain(|model| {
+                    crate::runtime_adapter::antigravity::antigravity_model_quota_group(&model.model)
+                        == crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP
+                });
             }
             catalog.revision.push_str(&vm_metadata);
             Ok(vec![catalog])
@@ -8022,6 +8049,7 @@ pub(crate) fn managed_account_pool(
     Ok(RuntimePoolState {
         runtime: runtime_name.to_string(),
         account_id: Some(usage.account_id.clone()),
+        quota_group: None,
         admission_open: admission.resolved_bound > 0 && !usage.exhausted,
         pool_reference: None,
         pool_kind: None,
@@ -8096,8 +8124,15 @@ pub(crate) fn merge_account_pools(
     incoming: Vec<RuntimePoolState>,
 ) {
     for pool in incoming {
+        combined.retain(|existing| {
+            !(existing.runtime == pool.runtime
+                && existing.account_id == pool.account_id
+                && existing.quota_group.is_some() != pool.quota_group.is_some())
+        });
         match combined.iter_mut().find(|existing| {
-            existing.runtime == pool.runtime && existing.account_id == pool.account_id
+            existing.runtime == pool.runtime
+                && existing.account_id == pool.account_id
+                && existing.quota_group == pool.quota_group
         }) {
             Some(existing) => *existing = pool,
             None => combined.push(pool),
@@ -8647,7 +8682,9 @@ fn primary_pool_for_selection(
         .context("provider inflight bound does not fit selector pool units")?;
     let admission_bytes = serde_json::to_vec(admission)
         .context("failed to normalize supervisor admission input for selection")?;
-    Ok(RuntimePoolState { account_id: None,
+    Ok(RuntimePoolState {
+        account_id: None,
+        quota_group: None,
         runtime: runtime_name.to_string(),
         admission_open: admission.resolved_bound > 0,
         pool_reference: None,
@@ -8838,6 +8875,7 @@ fn account_observation_primary_pool(
     Ok(RuntimePoolState {
         // Named by the multi-account merge when several accounts compete.
         account_id: None,
+        quota_group: None,
         runtime: runtime_name.to_string(),
         admission_open: admission.resolved_bound > 0 && !limit_closed && !quota_exhausted,
         pool_reference: None,
@@ -9474,7 +9512,9 @@ fn pools_for_constructed_catalogs(
                 // Local-auth non-CAM secondaries must never inherit CAM account
                 // observation provenance (`account-observe-sha256:`), which the
                 // local-auth review guard rejects fail-closed.
-                RuntimePoolState { account_id: None,
+                RuntimePoolState {
+                    account_id: None,
+                    quota_group: None,
                     runtime: runtime_catalog.runtime.clone(),
                     admission_open: primary_pool.admission_open,
                     pool_reference: None,
@@ -9507,6 +9547,7 @@ fn pools_for_constructed_catalogs(
                 }
             } else {
                 RuntimePoolState {
+                    quota_group: None,
                     runtime: runtime_catalog.runtime.clone(),
                     observation_revision: format!(
                         "{}:{}",
@@ -9709,6 +9750,7 @@ struct LiveUsageSummary {
 /// accepts it and local-auth review guards never reject it.
 fn live_usage_pool_state(
     runtime: &str,
+    quota_group: Option<&str>,
     admission: &SupervisorAdmissionPolicyInput,
     summary: LiveUsageSummary,
     observation_revision: String,
@@ -9722,6 +9764,7 @@ fn live_usage_pool_state(
     if paid_overage {
         return RuntimePoolState {
             account_id: None,
+            quota_group: quota_group.map(str::to_string),
             runtime: runtime.to_string(),
             admission_open: admission.resolved_bound > 0,
             pool_reference: None,
@@ -9747,6 +9790,7 @@ fn live_usage_pool_state(
     }
     RuntimePoolState {
         account_id: None,
+        quota_group: quota_group.map(str::to_string),
         runtime: runtime.to_string(),
         admission_open: admission.resolved_bound > 0 && !summary.exhausted,
         pool_reference: None,
@@ -9771,24 +9815,44 @@ fn live_usage_pool_state(
     }
 }
 
-fn antigravity_pool_from_usage(
+fn antigravity_pools_from_usage(
     admission: &SupervisorAdmissionPolicyInput,
     usage: &crate::runtime_adapter::antigravity::AntigravityUsageObservation,
     now_unix_secs: i64,
-) -> Option<RuntimePoolState> {
-    let summary = usage.gemini_group_summary_at(now_unix_secs)?;
-    Some(live_usage_pool_state(
-        "antigravity",
-        admission,
-        LiveUsageSummary {
-            remaining_basis_points: summary.remaining_basis_points,
-            pressure_basis_points: summary.pressure_basis_points,
-            reset_remaining_basis_points: summary.reset_remaining_basis_points,
-            exhausted: summary.exhausted,
-        },
-        format!("antigravity-usage-sha256:{}", usage.source_sha256),
-        "Antigravity live usage observation supplies Gemini quota remaining and reset window",
-    ))
+) -> Vec<RuntimePoolState> {
+    let revision = format!("antigravity-usage-sha256:{}", usage.source_sha256);
+    let mut pools = Vec::new();
+    if let Some(summary) = usage.gemini_group_summary_at(now_unix_secs) {
+        pools.push(live_usage_pool_state(
+            "antigravity",
+            Some(crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP),
+            admission,
+            LiveUsageSummary {
+                remaining_basis_points: summary.remaining_basis_points,
+                pressure_basis_points: summary.pressure_basis_points,
+                reset_remaining_basis_points: summary.reset_remaining_basis_points,
+                exhausted: summary.exhausted,
+            },
+            revision.clone(),
+            "Antigravity live usage observation supplies Gemini group (5h + weekly) quota remaining and reset window",
+        ));
+    }
+    if let Some(summary) = usage.third_party_group_summary_at(now_unix_secs) {
+        pools.push(live_usage_pool_state(
+            "antigravity",
+            Some(crate::runtime_adapter::antigravity::ANTIGRAVITY_THIRD_PARTY_QUOTA_GROUP),
+            admission,
+            LiveUsageSummary {
+                remaining_basis_points: summary.remaining_basis_points,
+                pressure_basis_points: summary.pressure_basis_points,
+                reset_remaining_basis_points: summary.reset_remaining_basis_points,
+                exhausted: summary.exhausted,
+            },
+            revision,
+            "Antigravity live usage observation supplies external/third-party group (5h + weekly) quota remaining and reset window",
+        ));
+    }
+    pools
 }
 
 fn codex_pool_from_usage(
@@ -9799,6 +9863,7 @@ fn codex_pool_from_usage(
     let summary = usage.summary_at(now_unix_secs)?;
     Some(live_usage_pool_state(
         "codex",
+        None,
         admission,
         LiveUsageSummary {
             remaining_basis_points: summary.remaining_basis_points,
@@ -9819,6 +9884,7 @@ fn claude_pool_from_usage(
     let summary = usage.summary_at(now_unix_secs)?;
     Some(live_usage_pool_state(
         "claude-code",
+        None,
         admission,
         LiveUsageSummary {
             remaining_basis_points: summary.remaining_basis_points,
@@ -9839,6 +9905,7 @@ fn vibe_pool_from_usage(
     let summary = usage.summary_at(now_unix_secs)?;
     Some(live_usage_pool_state(
         "vibe",
+        None,
         admission,
         LiveUsageSummary {
             remaining_basis_points: summary.remaining_basis_points,
@@ -9851,57 +9918,81 @@ fn vibe_pool_from_usage(
     ))
 }
 
-/// Install (or retire) one runtime's usage-derived pool.
+/// Install (or retire) one runtime's usage-derived pool(s).
 ///
-/// Operator-configured pools (`pool_reference`) and CAM account observations
-/// (`account-observe-sha256:`) are authoritative and never overwritten. When
-/// every observed window has reset (`usage_pool` is `None`), a previously
-/// installed usage pool reverts to the neutral admission pool.
+/// Operator-configured pools (`pool_reference`), named account pools
+/// (`account_id`), and CAM account observations (`account-observe-sha256:`) are
+/// authoritative and never overwritten. When every observed window has reset
+/// (`usage_pools` is empty), previously installed usage pools revert to a
+/// single neutral admission pool.
+fn apply_runtime_usage_pools(
+    pools: &mut Vec<RuntimePoolState>,
+    admission: &SupervisorAdmissionPolicyInput,
+    runtime: &str,
+    usage_revision_prefix: &str,
+    usage_pools: Vec<RuntimePoolState>,
+) {
+    let is_replaceable = |pool: &RuntimePoolState| {
+        pool.runtime == runtime
+            && pool.pool_reference.is_none()
+            && pool.account_id.is_none()
+            && !pool
+                .observation_revision
+                .starts_with("account-observe-sha256:")
+    };
+    if pools
+        .iter()
+        .any(|pool| pool.runtime == runtime && !is_replaceable(pool))
+    {
+        return;
+    }
+    let Some(first_index) = pools.iter().position(is_replaceable) else {
+        return;
+    };
+    if !usage_pools.is_empty() {
+        pools.retain(|pool| !is_replaceable(pool));
+        pools.splice(first_index..first_index, usage_pools);
+    } else if pools.iter().any(|pool| {
+        is_replaceable(pool) && pool.observation_revision.starts_with(usage_revision_prefix)
+    }) {
+        // Every observed window has reset: drop the stale usage-derived discount
+        // or exhaustion instead of carrying it into reselection.
+        if let Ok(neutral_pool) = primary_pool_for_selection(runtime, admission, None) {
+            pools.retain(|pool| !is_replaceable(pool));
+            pools.insert(first_index, neutral_pool);
+        }
+    }
+}
+
 fn apply_runtime_usage_pool(
-    pools: &mut [RuntimePoolState],
+    pools: &mut Vec<RuntimePoolState>,
     admission: &SupervisorAdmissionPolicyInput,
     runtime: &str,
     usage_revision_prefix: &str,
     usage_pool: Option<RuntimePoolState>,
 ) {
-    let Some(existing) = pools.iter_mut().find(|pool| {
-        pool.runtime == runtime && pool.pool_reference.is_none() && pool.account_id.is_none()
-    }) else {
-        return;
-    };
-    if existing
-        .observation_revision
-        .starts_with("account-observe-sha256:")
-    {
-        return;
-    }
-    if let Some(usage_pool) = usage_pool {
-        *existing = usage_pool;
-    } else if existing
-        .observation_revision
-        .starts_with(usage_revision_prefix)
-    {
-        // Every observed window has reset: drop the stale usage-derived discount
-        // or exhaustion instead of carrying it into reselection.
-        if let Ok(neutral_pool) = primary_pool_for_selection(runtime, admission, None) {
-            *existing = neutral_pool;
-        }
-    }
+    apply_runtime_usage_pools(
+        pools,
+        admission,
+        runtime,
+        usage_revision_prefix,
+        usage_pool.into_iter().collect(),
+    );
 }
 
 fn apply_live_runtime_usage_pools(
-    pools: &mut [RuntimePoolState],
+    pools: &mut Vec<RuntimePoolState>,
     admission: &SupervisorAdmissionPolicyInput,
     advertised: &AdvertisedCatalogSet,
 ) {
     if let Some(usage) = advertised.antigravity_usage.as_ref() {
         let now = antigravity_usage_now_unix_secs(usage);
-        apply_runtime_usage_pool(
+        apply_runtime_usage_pools(
             pools,
             admission,
             "antigravity",
             "antigravity-usage-sha256:",
-            antigravity_pool_from_usage(admission, usage, now),
+            antigravity_pools_from_usage(admission, usage, now),
         );
     }
     if let Some(usage) = advertised.codex_usage.as_ref() {
@@ -9938,7 +10029,7 @@ fn apply_live_runtime_usage_pools(
 
 #[cfg(test)]
 fn apply_antigravity_usage_pool(
-    pools: &mut [RuntimePoolState],
+    pools: &mut Vec<RuntimePoolState>,
     admission: &SupervisorAdmissionPolicyInput,
     usage: Option<&crate::runtime_adapter::antigravity::AntigravityUsageObservation>,
 ) {
@@ -9958,9 +10049,10 @@ fn filter_exhausted_antigravity_third_party_models(
     };
     let now_unix_secs = antigravity_usage_now_unix_secs(usage);
     if usage.third_party_group_exhausted_at(now_unix_secs) {
-        catalog
-            .models
-            .retain(|model| model.model.starts_with("gemini-"));
+        catalog.models.retain(|model| {
+            crate::runtime_adapter::antigravity::antigravity_model_quota_group(&model.model)
+                == crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP
+        });
     }
 }
 
@@ -10004,7 +10096,11 @@ fn runtime_catalog_from_antigravity_observation_with_usage_at(
         observation
             .models()
             .iter()
-            .filter(|model| !exclude_third_party || model.id.starts_with("gemini-"))
+            .filter(|model| {
+                !exclude_third_party
+                    || crate::runtime_adapter::antigravity::antigravity_model_quota_group(&model.id)
+                        == crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP
+            })
             .map(|model| ScannedModelEntry {
                 model_id: model.id.as_str(),
                 observed_efforts: &model.supported_efforts,
@@ -16298,6 +16394,7 @@ pub(super) mod tests {
         let pool = |account: &str, open: bool| RuntimePoolState {
             runtime: "codex".to_string(),
             account_id: Some(account.to_string()),
+            quota_group: None,
             admission_open: open,
             pool_reference: None,
             pool_kind: None,
@@ -16337,6 +16434,7 @@ pub(super) mod tests {
         let pool = |account: &str, limit_closed: bool, exhausted: bool| RuntimePoolState {
             runtime: "codex".to_string(),
             account_id: Some(account.to_string()),
+            quota_group: None,
             admission_open: true,
             pool_reference: None,
             pool_kind: None,
@@ -17217,6 +17315,7 @@ pub(super) mod tests {
         let pool = |account: &str, open: bool| RuntimePoolState {
             runtime: "claude-code".to_string(),
             account_id: Some(account.to_string()),
+            quota_group: None,
             admission_open: open,
             pool_reference: None,
             pool_kind: None,
@@ -26895,11 +26994,23 @@ pub(super) mod tests {
         )?;
         let admission = test_admission();
 
-        // 1. antigravity_pool_from_usage projects Gemini remaining, pressure, and reset horizon
-        //    without setting operator quota fields or CAM account-observe provenance.
-        let pool = antigravity_pool_from_usage(&admission, &usage, now)
-            .context("expected Antigravity usage pool")?;
+        // 1. antigravity_pools_from_usage projects both Gemini and external/third-party
+        //    group remaining, pressure, and reset horizon without setting operator quota
+        //    fields or CAM account-observe provenance.
+        let usage_pools = antigravity_pools_from_usage(&admission, &usage, now);
+        assert_eq!(usage_pools.len(), 2);
+        let pool = usage_pools
+            .iter()
+            .find(|p| p.quota_group.as_deref() == Some("gemini"))
+            .context("expected Antigravity Gemini usage pool")?
+            .clone();
+        let third_party_pool = usage_pools
+            .iter()
+            .find(|p| p.quota_group.as_deref() == Some("third_party"))
+            .context("expected Antigravity third-party usage pool")?
+            .clone();
         assert_eq!(pool.runtime, "antigravity");
+        assert_eq!(pool.quota_group.as_deref(), Some("gemini"));
         assert!(pool.admission_open);
         assert!(pool.pool_reference.is_none());
         assert!(pool.pool_kind.is_none());
@@ -26918,21 +27029,30 @@ pub(super) mod tests {
         assert!(!pool
             .observation_revision
             .starts_with("account-observe-sha256:"));
+        assert_eq!(third_party_pool.runtime, "antigravity");
+        assert_eq!(third_party_pool.quota_group.as_deref(), Some("third_party"));
+        assert!(!third_party_pool.admission_open);
+        assert!(third_party_pool.exhausted);
+        assert_eq!(third_party_pool.entitlement_remaining_units, 0);
+        assert_eq!(third_party_pool.pool_pressure_basis_points, 10_000);
 
         // Exhausted Gemini bucket closes admission and marks exhausted=true.
         let exhausted_usage = crate::runtime_adapter::antigravity::parse_antigravity_usage(
             br#"{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-27T14:54:52Z"}]}]}"#,
             (now as u64) * 1_000,
         )?;
-        let exhausted_pool = antigravity_pool_from_usage(&admission, &exhausted_usage, now)
-            .context("expected exhausted Antigravity pool")?;
+        let exhausted_pools = antigravity_pools_from_usage(&admission, &exhausted_usage, now);
+        assert_eq!(exhausted_pools.len(), 1);
+        let exhausted_pool = &exhausted_pools[0];
+        assert_eq!(exhausted_pool.quota_group.as_deref(), Some("gemini"));
         assert!(!exhausted_pool.admission_open);
         assert!(exhausted_pool.exhausted);
         assert_eq!(exhausted_pool.entitlement_remaining_units, 0);
         assert_eq!(exhausted_pool.pool_pressure_basis_points, 10_000);
 
-        // 2. apply_antigravity_usage_pool replaces legacy antigravity pool, preserves non-antigravity
-        //    pools, is a no-op when usage is None, and never overwrites operator-configured pools.
+        // 2. apply_antigravity_usage_pool replaces legacy antigravity pool with independent
+        //    group pools, preserves non-antigravity pools, is a no-op when usage is None,
+        //    and never overwrites operator-configured pools.
         let codex_pool = primary_pool_for_selection("codex", &admission, None)?;
         let legacy_agy_pool = primary_pool_for_selection("antigravity", &admission, None)?;
         let mut pools = vec![codex_pool.clone(), legacy_agy_pool.clone()];
@@ -26940,8 +27060,10 @@ pub(super) mod tests {
         assert_eq!(pools[1], legacy_agy_pool);
 
         apply_antigravity_usage_pool(&mut pools, &admission, Some(&usage));
+        assert_eq!(pools.len(), 3);
         assert_eq!(pools[0], codex_pool);
         assert_eq!(pools[1], pool);
+        assert_eq!(pools[2], third_party_pool);
 
         // Once every observed window has reset, the neutral admission pool returns.
         let after_all_resets =
@@ -26951,6 +27073,7 @@ pub(super) mod tests {
             (after_all_resets as u64) * 1_000,
         )?;
         apply_antigravity_usage_pool(&mut pools, &admission, Some(&expired_usage));
+        assert_eq!(pools.len(), 2);
         assert_eq!(pools[0], codex_pool);
         assert_eq!(pools[1], legacy_agy_pool);
 
@@ -27061,15 +27184,275 @@ pub(super) mod tests {
         let agy_pool = input
             .pools
             .iter()
-            .find(|p| p.runtime == "antigravity")
-            .context("antigravity pool in SelectionInput")?;
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("gemini"))
+            .context("antigravity gemini pool in SelectionInput")?;
         assert_eq!(agy_pool.entitlement_remaining_units, 3_630);
         assert_eq!(agy_pool.reset_remaining_basis_points, Some(92));
+        let agy_3p_pool = input
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("third_party"))
+            .context("antigravity third_party pool in SelectionInput")?;
+        assert!(agy_3p_pool.exhausted);
+        assert_eq!(agy_3p_pool.entitlement_remaining_units, 0);
         let decision = selection::select(&input)?;
         assert_eq!(decision.status, DecisionStatus::Selected);
         let choice = decision.choice.context("selected antigravity choice")?;
         assert_eq!(choice.candidate.runtime, "antigravity");
         assert!(choice.candidate.model.starts_with("gemini-"));
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_independent_quota_groups_drive_live_selection_pressure_and_exhaustion(
+    ) -> Result<()> {
+        let _policy = bind_fixture_routing_policy()?;
+        let now =
+            parse_quota_rfc3339_seconds("2026-12-27T13:22:00Z").context("valid test timestamp")?;
+        let admission = test_admission();
+        let objective = crate::objective_profile::default_resolved_objective_profile()?;
+        let agy_catalog_obs = crate::runtime_adapter::antigravity::parse_antigravity_model_catalog(
+            br#"{"models":[{"id":"gemini-4-neon-high","thinking_levels":["high"]},{"id":"claude-opus-4-6-thinking","thinking_levels":["high"]}]}"#,
+            (now as u64) * 1_000,
+        )?;
+        let build_input = |usage: crate::runtime_adapter::antigravity::AntigravityUsageObservation|
+         -> Result<selection::SelectionInput> {
+            let advertised = AdvertisedCatalogSet {
+                antigravity: Some(agy_catalog_obs.clone()),
+                antigravity_usage: Some(usage),
+                ..AdvertisedCatalogSet::default()
+            };
+            selection_input_for_role(SelectionInputForRoleArgs {
+                role: AgentRole::Worker,
+                runtime: SupervisorRuntime::Antigravity,
+                catalog: &RuntimeModelCatalog::OperatorDeclared,
+                advertised: &advertised,
+                admission: &admission,
+                resolved_objective_profile: &objective,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    prior_failed_choices: Vec::new(),
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    review_author_runtime: None,
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: None,
+                history: None,
+            })
+        };
+
+        // Case A: Gemini = 63% weekly / 93% 5h, Claude/GPT = 2% weekly / 100% 5h.
+        // Both independent pools are emitted; Gemini is scored on 63% remaining (37% pressure)
+        // and Claude/GPT on 2% remaining (98% pressure).
+        let usage_a = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.63, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.93, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.02, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                }
+              ]
+            }"#,
+            (now as u64) * 1_000,
+        )?;
+        let input_a = build_input(usage_a)?;
+        let gemini_pool_a = input_a
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("gemini"))
+            .context("gemini pool A")?;
+        let third_party_pool_a = input_a
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("third_party"))
+            .context("third_party pool A")?;
+        assert_eq!(gemini_pool_a.entitlement_remaining_units, 6_300);
+        assert_eq!(gemini_pool_a.pool_pressure_basis_points, 3_700);
+        assert!(!gemini_pool_a.exhausted);
+        assert_eq!(third_party_pool_a.entitlement_remaining_units, 200);
+        assert_eq!(third_party_pool_a.pool_pressure_basis_points, 9_800);
+        assert!(!third_party_pool_a.exhausted);
+
+        let with_comparable_3p_prior = |input: &mut selection::SelectionInput| -> Result<()> {
+            let mut claude_prior = input
+                .priors
+                .models
+                .iter()
+                .find(|m| m.runtime == "antigravity" && m.model == "gemini-4-neon-high")
+                .cloned()
+                .context("gemini prior")?;
+            claude_prior.model = "claude-opus-4-6-thinking".to_string();
+            input
+                .priors
+                .models
+                .retain(|m| !(m.runtime == "antigravity" && m.model == "claude-opus-4-6-thinking"));
+            input.priors.models.push(claude_prior);
+            if let Some(catalog) = input
+                .catalogs
+                .iter_mut()
+                .find(|c| c.runtime == "antigravity")
+            {
+                if let Some(gemini_caps) = catalog
+                    .models
+                    .iter()
+                    .find(|m| m.model == "gemini-4-neon-high")
+                    .map(|m| m.capabilities.clone())
+                {
+                    if let Some(claude_model) = catalog
+                        .models
+                        .iter_mut()
+                        .find(|m| m.model == "claude-opus-4-6-thinking")
+                    {
+                        claude_model.capabilities = gemini_caps;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        // Equalize priors so pool pressure directly decides Gemini over near-exhausted Claude/GPT.
+        let mut equal_input_a = input_a.clone();
+        with_comparable_3p_prior(&mut equal_input_a)?;
+        let decision_a = selection::select(&equal_input_a)?;
+        assert_eq!(decision_a.status, DecisionStatus::Selected);
+        assert_eq!(
+            decision_a
+                .choice
+                .as_ref()
+                .map(|c| c.candidate.model.as_str()),
+            Some("gemini-4-neon-high")
+        );
+        let gemini_eval_a = decision_a
+            .candidate_set
+            .iter()
+            .find(|e| e.candidate.model == "gemini-4-neon-high")
+            .context("gemini eval A")?;
+        let claude_eval_a = decision_a
+            .candidate_set
+            .iter()
+            .find(|e| e.candidate.model == "claude-opus-4-6-thinking")
+            .context("claude eval A")?;
+        assert!(gemini_eval_a.eligible);
+        assert!(claude_eval_a.eligible);
+        assert!(
+            claude_eval_a
+                .score
+                .as_ref()
+                .context("claude score A")?
+                .pool_pressure_cost_microunits
+                > gemini_eval_a
+                    .score
+                    .as_ref()
+                    .context("gemini score A")?
+                    .pool_pressure_cost_microunits
+        );
+
+        // Case B: Gemini = 0% (exhausted) while Claude/GPT = 80% weekly / 90% 5h.
+        // Gemini candidates are rejected, while Antigravity Claude/GPT remains selectable!
+        let usage_b = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.80, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.90, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                }
+              ]
+            }"#,
+            (now as u64) * 1_000,
+        )?;
+        let mut input_b = build_input(usage_b)?;
+        with_comparable_3p_prior(&mut input_b)?;
+        let decision_b = selection::select(&input_b)?;
+        assert_eq!(decision_b.status, DecisionStatus::Selected);
+        assert_eq!(
+            decision_b
+                .choice
+                .as_ref()
+                .map(|c| c.candidate.model.as_str()),
+            Some("claude-opus-4-6-thinking")
+        );
+        assert!(decision_b
+            .candidate_set
+            .iter()
+            .filter(|e| e.candidate.model.starts_with("gemini-"))
+            .all(|e| !e.eligible));
+
+        // Case C: Gemini = 5% 5h / 90% weekly, Claude/GPT = 70% 5h / 70% weekly.
+        // Tight 5h pressure (95%) applies to Gemini independently of Claude/GPT (30%).
+        let usage_c = crate::runtime_adapter::antigravity::parse_antigravity_usage(
+            br#"{
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.90, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.05, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.70, "reset_time": "2027-01-01T13:22:00Z"},
+                    {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.70, "reset_time": "2026-12-27T17:22:00Z"}
+                  ]
+                }
+              ]
+            }"#,
+            (now as u64) * 1_000,
+        )?;
+        let mut input_c = build_input(usage_c)?;
+        with_comparable_3p_prior(&mut input_c)?;
+        let gemini_pool_c = input_c
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("gemini"))
+            .context("gemini pool C")?;
+        let third_party_pool_c = input_c
+            .pools
+            .iter()
+            .find(|p| p.runtime == "antigravity" && p.quota_group.as_deref() == Some("third_party"))
+            .context("third_party pool C")?;
+        assert_eq!(gemini_pool_c.entitlement_remaining_units, 500);
+        assert_eq!(gemini_pool_c.pool_pressure_basis_points, 9_500);
+        assert_eq!(third_party_pool_c.entitlement_remaining_units, 7_000);
+        assert_eq!(third_party_pool_c.pool_pressure_basis_points, 3_000);
+        let decision_c = selection::select(&input_c)?;
+        assert_eq!(decision_c.status, DecisionStatus::Selected);
+        assert_eq!(
+            decision_c
+                .choice
+                .as_ref()
+                .map(|c| c.candidate.model.as_str()),
+            Some("claude-opus-4-6-thinking")
+        );
+
         Ok(())
     }
 
@@ -28605,6 +28988,271 @@ pub(super) mod tests {
                 .runtime,
             "antigravity"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_pools_for_constructed_catalogs_resets_quota_group_for_secondaries() -> Result<()>
+    {
+        let mut primary = primary_pool_for_selection("antigravity", &test_admission(), None)?;
+        primary.quota_group =
+            Some(crate::runtime_adapter::antigravity::ANTIGRAVITY_GEMINI_QUOTA_GROUP.to_string());
+        let catalogs = vec![
+            RuntimeCatalog {
+                runtime: "antigravity".to_string(),
+                revision: "agy-rev".to_string(),
+                advertised_at: "2026-12-27T00:00:00Z".to_string(),
+                models: Vec::new(),
+            },
+            RuntimeCatalog {
+                runtime: "vibe".to_string(),
+                revision: "vibe-rev".to_string(),
+                advertised_at: "2026-12-27T00:00:00Z".to_string(),
+                models: Vec::new(),
+            },
+            RuntimeCatalog {
+                runtime: "codex".to_string(),
+                revision: "codex-rev".to_string(),
+                advertised_at: "2026-12-27T00:00:00Z".to_string(),
+                models: Vec::new(),
+            },
+        ];
+        let pools = pools_for_constructed_catalogs(&catalogs, "antigravity", primary);
+        assert_eq!(pools.len(), 3);
+        assert_eq!(
+            pools
+                .iter()
+                .find(|pool| pool.runtime == "antigravity")
+                .context("antigravity pool")?
+                .quota_group
+                .as_deref(),
+            Some("gemini")
+        );
+        assert_eq!(
+            pools
+                .iter()
+                .find(|pool| pool.runtime == "vibe")
+                .context("vibe pool")?
+                .quota_group,
+            None
+        );
+        assert_eq!(
+            pools
+                .iter()
+                .find(|pool| pool.runtime == "codex")
+                .context("codex pool")?
+                .quota_group,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_apply_runtime_usage_pools_preserves_authoritative_pools() -> Result<()> {
+        use crate::optimizer::quota_pools::{AccountId, PoolReference, ResetWindow};
+
+        let admission = test_admission();
+        let make_usage_pool = |group: &str| -> Result<RuntimePoolState> {
+            let mut p = primary_pool_for_selection("antigravity", &admission, None)?;
+            p.quota_group = Some(group.to_string());
+            p.observation_revision = format!("antigravity-usage-sha256:test:{group}");
+            Ok(p)
+        };
+        let usage_pools = vec![make_usage_pool("gemini")?, make_usage_pool("third_party")?];
+
+        // 1. Named account pool alongside a replaceable unnamed pool must NOT splice usage pools.
+        let mut named = primary_pool_for_selection("antigravity", &admission, None)?;
+        named.account_id = Some("acct-a".to_string());
+        let replaceable = primary_pool_for_selection("antigravity", &admission, None)?;
+        let mut pools_named = vec![named.clone(), replaceable.clone()];
+        apply_runtime_usage_pools(
+            &mut pools_named,
+            &admission,
+            "antigravity",
+            "antigravity-usage-sha256:",
+            usage_pools.clone(),
+        );
+        assert_eq!(pools_named, vec![named, replaceable.clone()]);
+
+        // 2. Pool with pool_reference must NOT splice usage pools.
+        let mut configured = primary_pool_for_selection("antigravity", &admission, None)?;
+        configured.pool_reference = Some(PoolReference {
+            runtime: crate::optimizer::ids::RuntimeSlug::new("antigravity")?,
+            account: AccountId::new("acct-op")?,
+            window: ResetWindow::None,
+        });
+        let mut pools_configured = vec![configured.clone(), replaceable.clone()];
+        apply_runtime_usage_pools(
+            &mut pools_configured,
+            &admission,
+            "antigravity",
+            "antigravity-usage-sha256:",
+            usage_pools.clone(),
+        );
+        assert_eq!(pools_configured, vec![configured, replaceable.clone()]);
+
+        // 3. CAM-observed pool (`account-observe-sha256:`) must NOT splice usage pools.
+        let mut cam = primary_pool_for_selection("antigravity", &admission, None)?;
+        cam.observation_revision = "account-observe-sha256:abc123".to_string();
+        let mut pools_cam = vec![cam.clone(), replaceable.clone()];
+        apply_runtime_usage_pools(
+            &mut pools_cam,
+            &admission,
+            "antigravity",
+            "antigravity-usage-sha256:",
+            usage_pools.clone(),
+        );
+        assert_eq!(pools_cam, vec![cam, replaceable]);
+
+        // 4. Purely replaceable pool IS replaced by the usage pools.
+        let mut pools_replaceable =
+            vec![primary_pool_for_selection("antigravity", &admission, None)?];
+        apply_runtime_usage_pools(
+            &mut pools_replaceable,
+            &admission,
+            "antigravity",
+            "antigravity-usage-sha256:",
+            usage_pools.clone(),
+        );
+        assert_eq!(pools_replaceable, usage_pools);
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_merge_account_pools_reconciles_grouped_and_ungrouped_per_account() -> Result<()>
+    {
+        let admission = test_admission();
+        let make_pool = |account: Option<&str>, group: Option<&str>, rev: &str| {
+            let mut p = primary_pool_for_selection("antigravity", &admission, None).expect("pool");
+            p.account_id = account.map(str::to_string);
+            p.quota_group = group.map(str::to_string);
+            p.observation_revision = rev.to_string();
+            p
+        };
+
+        // 1. Incoming grouped pools drop existing ungrouped pool for the same account,
+        //    leaving sibling accounts untouched.
+        let mut combined = vec![
+            make_pool(Some("acct-a"), None, "ungrouped-a"),
+            make_pool(Some("acct-b"), None, "ungrouped-b"),
+        ];
+        merge_account_pools(
+            &mut combined,
+            vec![
+                make_pool(Some("acct-a"), Some("gemini"), "gemini-a"),
+                make_pool(Some("acct-a"), Some("third_party"), "3p-a"),
+            ],
+        );
+        assert_eq!(combined.len(), 3);
+        assert!(combined
+            .iter()
+            .filter(|p| p.account_id.as_deref() == Some("acct-a"))
+            .all(|p| p.quota_group.is_some()));
+        assert_eq!(
+            combined
+                .iter()
+                .filter(|p| p.account_id.as_deref() == Some("acct-b"))
+                .count(),
+            1
+        );
+
+        // 2. Incoming ungrouped pool replaces existing grouped pools for that account.
+        merge_account_pools(
+            &mut combined,
+            vec![make_pool(Some("acct-a"), None, "ungrouped-a-v2")],
+        );
+        let acct_a: Vec<_> = combined
+            .iter()
+            .filter(|p| p.account_id.as_deref() == Some("acct-a"))
+            .collect();
+        assert_eq!(acct_a.len(), 1);
+        assert_eq!(acct_a[0].quota_group, None);
+        assert_eq!(acct_a[0].observation_revision, "ungrouped-a-v2");
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_closed_account_pool_keys_requires_all_groups_closed() -> Result<()> {
+        let admission = test_admission();
+        let make_pool = |account: &str, group: &str, closed: bool| -> Result<RuntimePoolState> {
+            let mut p = primary_pool_for_selection("antigravity", &admission, None)?;
+            p.account_id = Some(account.to_string());
+            p.quota_group = Some(group.to_string());
+            p.exhausted = closed;
+            p.admission_open = !closed;
+            Ok(p)
+        };
+
+        // 1. Account A has third_party closed but gemini open -> NOT closed.
+        let partial = vec![
+            make_pool("acct-a", "gemini", false)?,
+            make_pool("acct-a", "third_party", true)?,
+        ];
+        assert!(closed_account_pool_keys(&partial).is_empty());
+
+        // 2. Account A has BOTH gemini and third_party closed -> closed.
+        let both_closed = vec![
+            make_pool("acct-a", "gemini", true)?,
+            make_pool("acct-a", "third_party", true)?,
+        ];
+        assert_eq!(
+            closed_account_pool_keys(&both_closed),
+            BTreeSet::from([("antigravity".to_string(), "acct-a".to_string())])
+        );
+
+        // 3. With open sibling B (even if B's third_party is closed and only gemini is open),
+        //    fully closed A is skippable while partially closed B is NOT closed.
+        let with_sibling = vec![
+            make_pool("acct-a", "gemini", true)?,
+            make_pool("acct-a", "third_party", true)?,
+            make_pool("acct-b", "gemini", false)?,
+            make_pool("acct-b", "third_party", true)?,
+        ];
+        assert_eq!(
+            closed_accounts_with_open_sibling(&with_sibling, |_, _| true),
+            BTreeSet::from([("antigravity".to_string(), "acct-a".to_string())])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_review_lens_pool_mut_matches_unnamed_and_named_quota_groups() -> Result<()> {
+        let admission = test_admission();
+        let make_pool = |account: Option<&str>, group: &str| -> Result<RuntimePoolState> {
+            let mut p = primary_pool_for_selection("antigravity", &admission, None)?;
+            p.account_id = account.map(str::to_string);
+            p.quota_group = Some(group.to_string());
+            Ok(p)
+        };
+
+        // Unnamed 2-group Antigravity pools match by model's quota_group instead of bailing out.
+        let mut unnamed = vec![make_pool(None, "gemini")?, make_pool(None, "third_party")?];
+        let gemini_pool = review_lens_pool_mut(
+            &mut unnamed,
+            "antigravity",
+            "Gemini Neon (High)",
+            "acct-any",
+        )
+        .context("expected gemini pool match")?;
+        assert_eq!(gemini_pool.quota_group.as_deref(), Some("gemini"));
+
+        let third_party_pool =
+            review_lens_pool_mut(&mut unnamed, "antigravity", "claude-opus-5-5", "acct-any")
+                .context("expected third_party pool match")?;
+        assert_eq!(third_party_pool.quota_group.as_deref(), Some("third_party"));
+
+        // Named multi-account grouped pools match ONLY the observed account and its quota group.
+        let mut named = vec![
+            make_pool(Some("acct-a"), "gemini")?,
+            make_pool(Some("acct-a"), "third_party")?,
+            make_pool(Some("acct-b"), "gemini")?,
+            make_pool(Some("acct-b"), "third_party")?,
+        ];
+        let matched =
+            review_lens_pool_mut(&mut named, "antigravity", "Orchestrator (Carbon)", "acct-b")
+                .context("expected acct-b gemini pool match")?;
+        assert_eq!(matched.account_id.as_deref(), Some("acct-b"));
+        assert_eq!(matched.quota_group.as_deref(), Some("gemini"));
         Ok(())
     }
 }

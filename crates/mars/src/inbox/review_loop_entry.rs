@@ -354,6 +354,7 @@ pub fn select_critical_independent_auditor_with_cli_version(
         }],
         pools: vec![RuntimePoolState {
             account_id: None,
+            quota_group: None,
             runtime: "codex".to_string(),
             admission_open: true,
             pool_reference: None,
