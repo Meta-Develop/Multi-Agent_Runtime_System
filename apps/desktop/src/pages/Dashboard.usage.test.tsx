@@ -148,7 +148,7 @@ describe('Dashboard multi-account usage', () => {
     const cardA = screen.getByRole('article', { name: 'Acct a quota' })
     expect(within(cardA).getByText('Rank #2')).toBeVisible()
     expect(within(cardA).queryByText('Auto-selected')).toBeNull()
-    expect(within(cardA).getByText('Selected for app launch')).toBeVisible()
+    expect(within(cardA).queryByText('Selected for app launch')).toBeNull()
   })
 
   it('refreshes usage from the dashboard and re-ranks the cards', async () => {

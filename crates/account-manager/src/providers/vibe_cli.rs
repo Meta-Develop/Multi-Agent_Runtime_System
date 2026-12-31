@@ -579,7 +579,7 @@ impl VibeCliAdapter {
         let (budget, subscription) = match &self.billing_probe {
             Some(probe) => probe(&api_base, bearer.token.as_str(), timeout)?,
             None if self.home.is_some() => return None,
-            None => http_billing_probe(&api_base, &bearer.token, timeout)?,
+            None => http_billing_probe(&api_base, &bearer, timeout)?,
         };
         parse_vibe_billing_budget(&budget, subscription.as_deref())
     }
@@ -932,10 +932,28 @@ fn active_home_operations() -> Result<MutexGuard<'static, HashSet<PathBuf>>> {
 // Billing probe
 // ---------------------------------------------------------------------------
 
-/// Bearer token plus optional expiry (seconds) read from `oidc_tokens.json`.
+const MAX_TENANT_HEADER_BYTES: usize = 256;
+const ORGANIZATION_ID_HEADER: &str = "x-external-organization-id";
+const WORKSPACE_ID_HEADER: &str = "x-external-workspace-id";
+
+/// Bearer token plus optional expiry (seconds) and tenant identifiers read
+/// from `oidc_tokens.json`.
 struct Bearer {
     token: Zeroizing<String>,
     expires_at_secs: Option<f64>,
+    organization_id: Option<String>,
+    workspace_id: Option<String>,
+}
+
+fn validate_tenant_header(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_str)?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_TENANT_HEADER_BYTES
+        || !raw.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 fn bearer_from_token_object(object: &Map<String, Value>) -> Option<Bearer> {
@@ -956,9 +974,14 @@ fn bearer_from_token_object(object: &Map<String, Value>) -> Option<Bearer> {
                 value
             }
         });
+    let tenant = object.get("tenant").and_then(Value::as_object);
+    let organization_id = tenant.and_then(|map| validate_tenant_header(map.get("organization_id")));
+    let workspace_id = tenant.and_then(|map| validate_tenant_header(map.get("workspace_id")));
     Some(Bearer {
         token: Zeroizing::new(token.to_string()),
         expires_at_secs,
+        organization_id,
+        workspace_id,
     })
 }
 
@@ -1038,14 +1061,20 @@ async fn get_bounded(
     client: &reqwest::Client,
     url: &str,
     authorization: &reqwest::header::HeaderValue,
+    organization_id: Option<&reqwest::header::HeaderValue>,
+    workspace_id: Option<&reqwest::header::HeaderValue>,
 ) -> Option<Vec<u8>> {
-    let mut response = client
+    let mut request = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, authorization.clone())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .ok()?;
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(org_id) = organization_id {
+        request = request.header(ORGANIZATION_ID_HEADER, org_id.clone());
+    }
+    if let Some(ws_id) = workspace_id {
+        request = request.header(WORKSPACE_ID_HEADER, ws_id.clone());
+    }
+    let mut response = request.send().await.ok()?;
     if response.status() != reqwest::StatusCode::OK {
         return None;
     }
@@ -1059,10 +1088,21 @@ async fn get_bounded(
     Some(body)
 }
 
-async fn fetch_billing(api_base: String, token: Zeroizing<String>) -> Option<BillingBodies> {
+async fn fetch_billing(
+    api_base: String,
+    token: Zeroizing<String>,
+    organization_id: Option<String>,
+    workspace_id: Option<String>,
+) -> Option<BillingBodies> {
     let header = Zeroizing::new(format!("Bearer {}", token.as_str()));
     let mut authorization = reqwest::header::HeaderValue::from_str(&header).ok()?;
     authorization.set_sensitive(true);
+    let org_header = organization_id
+        .as_deref()
+        .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
+    let ws_header = workspace_id
+        .as_deref()
+        .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -1072,12 +1112,16 @@ async fn fetch_billing(api_base: String, token: Zeroizing<String>) -> Option<Bil
         &client,
         &format!("{api_base}/v1/billing/budget"),
         &authorization,
+        org_header.as_ref(),
+        ws_header.as_ref(),
     )
     .await?;
     let subscription = get_bounded(
         &client,
         &format!("{api_base}/v1/billing/subscription"),
         &authorization,
+        org_header.as_ref(),
+        ws_header.as_ref(),
     )
     .await;
     Some((budget, subscription))
@@ -1085,13 +1129,11 @@ async fn fetch_billing(api_base: String, token: Zeroizing<String>) -> Option<Bil
 
 /// Production billing transport. Runs on a dedicated thread with a private
 /// current-thread runtime so it is safe to call from any context.
-fn http_billing_probe(
-    api_base: &str,
-    token: &Zeroizing<String>,
-    timeout: Duration,
-) -> Option<BillingBodies> {
+fn http_billing_probe(api_base: &str, bearer: &Bearer, timeout: Duration) -> Option<BillingBodies> {
     let api_base = api_base.to_string();
-    let token = Zeroizing::new(token.as_str().to_string());
+    let token = Zeroizing::new(bearer.token.as_str().to_string());
+    let organization_id = bearer.organization_id.clone();
+    let workspace_id = bearer.workspace_id.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("vibe-usage-probe".into())
@@ -1102,10 +1144,13 @@ fn http_billing_probe(
                 .ok()
                 .and_then(|runtime| {
                     runtime.block_on(async {
-                        tokio::time::timeout(timeout, fetch_billing(api_base, token))
-                            .await
-                            .ok()
-                            .flatten()
+                        tokio::time::timeout(
+                            timeout,
+                            fetch_billing(api_base, token, organization_id, workspace_id),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
                     })
                 });
             let _ = sender.send(result);
@@ -1763,11 +1808,71 @@ mod tests {
         let bearer = extract_bearer(&flat).expect("flat");
         assert_eq!(bearer.token.as_str(), "t1");
         assert_eq!(bearer.expires_at_secs, Some(1.8e9));
+        assert_eq!(bearer.organization_id, None);
+        assert_eq!(bearer.workspace_id, None);
         let envelope: Value =
             serde_json::from_str(r#"{"cli-oidc:v1:tokens":"{\"access_token\":\"t2\"}"}"#)
                 .expect("envelope json");
         assert_eq!(extract_bearer(&envelope).expect("env").token.as_str(), "t2");
         assert!(extract_bearer(&serde_json::json!({"refresh_token":"r"})).is_none());
+    }
+
+    #[test]
+    fn bearer_extracts_and_validates_tenant_headers() {
+        let vibe_323_envelope: Value = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": serde_json::json!({
+                    "access_token": "FAKE-vibe-access",
+                    "expires_at": 4_102_444_800.0,
+                    "tenant": {
+                        "selection": "default",
+                        "organization_id": "  org_12345-abc  ",
+                        "workspace_id": "ws_67890-def"
+                    }
+                }).to_string()
+            }
+        });
+        let bearer = extract_bearer(&vibe_323_envelope).expect("vibe 3.2.3 envelope");
+        assert_eq!(bearer.token.as_str(), "FAKE-vibe-access");
+        assert_eq!(bearer.organization_id.as_deref(), Some("org_12345-abc"));
+        assert_eq!(bearer.workspace_id.as_deref(), Some("ws_67890-def"));
+
+        // Invalid tenant headers fail closed to None without panicking or dropping the bearer.
+        let oversized = "a".repeat(MAX_TENANT_HEADER_BYTES + 1);
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!("org with space"),
+            serde_json::json!("org\r\nX-Injected: 1"),
+            serde_json::json!("org\u{0000}null"),
+            serde_json::json!("org_日本語"),
+            serde_json::json!(oversized),
+            serde_json::json!(12345),
+        ] {
+            let doc = serde_json::json!({
+                "access_token": "FAKE-ok",
+                "tenant": {
+                    "organization_id": bad,
+                    "workspace_id": bad
+                }
+            });
+            let extracted = extract_bearer(&doc).expect("valid bearer with bad tenant");
+            assert_eq!(extracted.organization_id, None, "must reject {bad}");
+            assert_eq!(extracted.workspace_id, None, "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn budget_parser_handles_real_edu_live_response() {
+        let budget_body = br#"{"vibe_budget":{"usage_percentage":96.900384444,"initial_budget":150.0,"reset_at":"2027-01-01T00:00:00Z","payg_enabled":false}}"#;
+        let sub_body = br#"{"plan_name":"EDU","vibe_payg_enabled":false}"#;
+        let parsed = parse_vibe_billing_budget(budget_body, Some(sub_body)).expect("EDU budget");
+        assert_eq!(parsed.remaining_basis_points, 310);
+        assert_eq!(parsed.reset_time.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert!(!parsed.payg_enabled);
+        assert_eq!(parsed.plan_name.as_deref(), Some("EDU"));
+        assert_eq!(plan_label(&parsed).as_deref(), Some("EDU"));
     }
 
     #[cfg(unix)]

@@ -97,6 +97,7 @@ impl std::fmt::Debug for TestPathHook {
 }
 
 type ClaudeAmbientLiveSnapshot = ([u8; 32], Option<Vec<u8>>);
+type ClaudeLiveUsage = (Vec<QuotaSnapshot>, bool, Option<String>);
 
 /// Hermetic seam for the live usage probe: given a Claude config directory
 /// whose `.credentials.json` already passed token validation, return the raw
@@ -117,12 +118,17 @@ struct ClaudeCliAuthStatus {
 }
 
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
+const MAX_CLAUDE_CONTROL_USAGE_BYTES: usize = 512 * 1024;
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_AUTH_STATUS_BYTES: usize = 64 * 1024;
 const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLAUDE_CONTROL_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(target_os = "macos")]
 const CLAUDE_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_CONTROL_USAGE_REQUEST_ID: &str = "cam-usage";
+const CLAUDE_CONTROL_USAGE_REQUEST: &[u8] =
+    br#"{"type":"control_request","request_id":"cam-usage","request":{"subtype":"get_usage"}}"#;
 
 #[derive(Debug, Default)]
 pub struct ClaudeCodeAdapter {
@@ -705,7 +711,6 @@ fn parse_cli_auth_status(bytes: &[u8]) -> Option<ClaudeCliAuthStatus> {
     })
 }
 
-#[cfg(target_os = "macos")]
 fn reap_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -1798,23 +1803,46 @@ impl ClaudeCodeAdapter {
         account_id: &str,
         incarnation: Option<&str>,
         deadline: Option<Instant>,
-    ) -> Option<(Vec<QuotaSnapshot>, bool)> {
+    ) -> Option<ClaudeLiveUsage> {
         // An injected home is a hermetic test root: never reach the network
         // unless the test also injected a stub runner.
         if self.home.is_some() && self.quota_runner.is_none() {
             return None;
         }
-        let timeout = match deadline {
-            Some(deadline) => deadline
-                .checked_duration_since(Instant::now())?
-                .min(CLAUDE_USAGE_TIMEOUT),
+        let remaining = match deadline {
+            Some(deadline) => {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                if left.is_zero() {
+                    return None;
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        let now = OffsetDateTime::now_utc();
+        let Some(token) = read_claude_oauth_access_token(config_dir, now) else {
+            // Fallback for Keychain-backed Claude Code accounts (e.g. macOS)
+            // where `.credentials.json` is absent: query `claude` via the
+            // zero-token `get_usage` stream-json control request. Never spawn
+            // real `claude` in hermetic or stubbed-runner contexts.
+            if self.home.is_some() || self.quota_runner.is_some() {
+                return None;
+            }
+            let control_timeout = match remaining {
+                Some(left) => left.min(CLAUDE_CONTROL_USAGE_TIMEOUT),
+                None => CLAUDE_CONTROL_USAGE_TIMEOUT,
+            };
+            let (mut snapshots, extra_usage_enabled, subscription_plan) =
+                run_claude_control_usage_command(config_dir, account_id, now, control_timeout)?;
+            for snapshot in &mut snapshots {
+                snapshot.account_incarnation = incarnation.map(str::to_owned);
+            }
+            return Some((snapshots, extra_usage_enabled, subscription_plan));
+        };
+        let timeout = match remaining {
+            Some(left) => left.min(CLAUDE_USAGE_TIMEOUT),
             None => CLAUDE_USAGE_TIMEOUT,
         };
-        if timeout.is_zero() {
-            return None;
-        }
-        let now = OffsetDateTime::now_utc();
-        let token = read_claude_oauth_access_token(config_dir, now)?;
         let body = match self.quota_runner {
             Some(runner) => {
                 drop(token);
@@ -1827,7 +1855,7 @@ impl ClaudeCodeAdapter {
         for snapshot in &mut snapshots {
             snapshot.account_incarnation = incarnation.map(str::to_owned);
         }
-        Some((snapshots, extra_usage_enabled))
+        Some((snapshots, extra_usage_enabled, None))
     }
 
     /// Live usage for a complete managed OAuth account, read only from that
@@ -1836,7 +1864,7 @@ impl ClaudeCodeAdapter {
         &self,
         account: &StoredAccountMetadata,
         deadline: Option<Instant>,
-    ) -> Result<Option<(Vec<QuotaSnapshot>, bool)>> {
+    ) -> Result<Option<ClaudeLiveUsage>> {
         if account.provider_id != self.id()
             || !account_id_is_safe(&account.id)
             || account.state != StoredAccountState::Complete
@@ -2002,13 +2030,13 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         };
         Ok(self
             .live_usage(&home.join(".claude"), ON_DISK_ACCOUNT_ID, None, None)
-            .map(|(snapshots, _)| snapshots)
+            .map(|(snapshots, _, _)| snapshots)
             .unwrap_or_default())
     }
 
     fn quota_for_account(&self, account: &StoredAccountMetadata) -> Result<Vec<QuotaSnapshot>> {
         self.managed_live_usage(account, None)
-            .map(|usage| usage.map(|(snapshots, _)| snapshots).unwrap_or_default())
+            .map(|usage| usage.map(|(snapshots, _, _)| snapshots).unwrap_or_default())
     }
 
     fn quota_and_plan_for_account_with_deadline(
@@ -2016,7 +2044,8 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         account: &StoredAccountMetadata,
         deadline: Option<Instant>,
     ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
-        let Some((snapshots, extra_usage_enabled)) = self.managed_live_usage(account, deadline)?
+        let Some((snapshots, extra_usage_enabled, fallback_plan)) =
+            self.managed_live_usage(account, deadline)?
         else {
             return Ok((Vec::new(), None));
         };
@@ -2025,6 +2054,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         }
         let plan = self
             .plan_label_for_account(account)?
+            .or(fallback_plan)
             .map(|label| with_extra_usage_label(label, extra_usage_enabled));
         Ok((snapshots, plan))
     }
@@ -2679,6 +2709,198 @@ fn parse_claude_usage_window(
     }))
 }
 
+fn parse_claude_usage_object(
+    account_id: &str,
+    root: &Map<String, Value>,
+    now: OffsetDateTime,
+) -> std::result::Result<(Vec<QuotaSnapshot>, bool), String> {
+    let captured_at = now
+        .format(&Rfc3339)
+        .map_err(|_| "Claude Code usage capture time cannot be formatted".to_string())?;
+    let mut snapshots = Vec::new();
+    for (key, label, model) in [
+        ("five_hour", "5h", None),
+        ("seven_day", "7d", None),
+        ("seven_day_opus", "7d", Some("opus")),
+        ("seven_day_sonnet", "7d", Some("sonnet")),
+    ] {
+        if let Some(snapshot) =
+            parse_claude_usage_window(root, key, label, model, account_id, &captured_at)?
+        {
+            snapshots.push(snapshot);
+        }
+    }
+    if snapshots.is_empty() {
+        return Err("Claude Code usage response contains no subscription windows".to_string());
+    }
+    let extra_usage_enabled = root
+        .get("extra_usage")
+        .and_then(|value| value.get("is_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((snapshots, extra_usage_enabled))
+}
+
+fn normalize_claude_subscription_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "team" => "Team",
+        "pro" => "Pro",
+        "max" => "Max",
+        "enterprise" => "Enterprise",
+        "free" => "Free",
+        _ => return Some(trimmed.to_owned()),
+    };
+    Some(normalized.to_owned())
+}
+
+/// Parse one stream-json line from `claude`'s zero-token `get_usage` control
+/// response. Non-matching lines (such as `system`/`init` events), unavailable
+/// rate limits, mismatched request ids, or malformed payloads return `None`.
+pub fn parse_claude_control_usage_response(
+    account_id: &str,
+    line: &[u8],
+    now: OffsetDateTime,
+) -> Option<(Vec<QuotaSnapshot>, bool, Option<String>)> {
+    if line.is_empty() || line.len() > MAX_CLAUDE_CONTROL_USAGE_BYTES {
+        return None;
+    }
+    let Value::Object(root) = serde_json::from_slice::<Value>(line).ok()? else {
+        return None;
+    };
+    if root.get("type").and_then(Value::as_str) != Some("control_response") {
+        return None;
+    }
+    let envelope = root.get("response").and_then(Value::as_object)?;
+    if envelope.get("subtype").and_then(Value::as_str) != Some("success") {
+        return None;
+    }
+    if envelope.get("request_id").and_then(Value::as_str) != Some(CLAUDE_CONTROL_USAGE_REQUEST_ID) {
+        return None;
+    }
+    let payload = envelope.get("response").and_then(Value::as_object)?;
+    if payload
+        .get("rate_limits_available")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    let rate_limits = payload.get("rate_limits").and_then(Value::as_object)?;
+    let (snapshots, extra_usage_enabled) =
+        parse_claude_usage_object(account_id, rate_limits, now).ok()?;
+    let subscription_plan = payload
+        .get("subscription_type")
+        .and_then(Value::as_str)
+        .and_then(normalize_claude_subscription_type);
+    Some((snapshots, extra_usage_enabled, subscription_plan))
+}
+
+/// Query live usage via `claude`'s zero-token `get_usage` control request over
+/// stream-json without reading macOS Keychain directly. Always kills and reaps
+/// the child process as soon as a matching response arrives or on timeout/EOF.
+fn run_claude_control_usage_command(
+    config_dir: &Path,
+    account_id: &str,
+    now: OffsetDateTime,
+    timeout: Duration,
+) -> Option<ClaudeLiveUsage> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::mpsc;
+
+    if timeout.is_zero() {
+        return None;
+    }
+    let mut command = Command::new("claude");
+    command
+        .args([
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--setting-sources",
+            "",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .env("CLAUDE_CONFIG_DIR", config_dir)
+        .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    let mut child = command.spawn().ok()?;
+    let Some(mut stdin) = child.stdin.take() else {
+        reap_child(&mut child);
+        return None;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        reap_child(&mut child);
+        return None;
+    };
+    if stdin.write_all(CLAUDE_CONTROL_USAGE_REQUEST).is_err()
+        || stdin.write_all(b"\n").is_err()
+        || stdin.flush().is_err()
+    {
+        drop(stdin);
+        reap_child(&mut child);
+        return None;
+    }
+    let (sender, receiver) = mpsc::channel();
+    let owned_account_id = account_id.to_owned();
+    let reader = std::thread::Builder::new()
+        .name("claude-control-usage-reader".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout.take(MAX_CLAUDE_CONTROL_USAGE_BYTES as u64 + 1));
+            let mut total_bytes: usize = 0;
+            let mut line = Vec::new();
+            let mut parsed = None;
+            loop {
+                line.clear();
+                let Ok(read_bytes) = reader.read_until(b'\n', &mut line) else {
+                    break;
+                };
+                if read_bytes == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(read_bytes);
+                if total_bytes > MAX_CLAUDE_CONTROL_USAGE_BYTES {
+                    break;
+                }
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                if let Some(result) =
+                    parse_claude_control_usage_response(&owned_account_id, &line, now)
+                {
+                    parsed = Some(result);
+                    break;
+                }
+            }
+            let _ = sender.send(parsed);
+        });
+    if reader.is_err() {
+        drop(stdin);
+        reap_child(&mut child);
+        return None;
+    }
+    let result = receiver.recv_timeout(timeout).ok().flatten();
+    drop(stdin);
+    reap_child(&mut child);
+    result
+}
+
 /// Parse a Claude Code `GET /api/oauth/usage` body into verified quota
 /// snapshots plus whether pay-as-you-go extra usage is enabled.
 ///
@@ -2701,31 +2923,7 @@ pub fn parse_claude_oauth_usage_snapshots(
         Ok(_) => return Err("Claude Code usage response must be a JSON object".to_string()),
         Err(_) => return Err("Claude Code usage response is not valid JSON".to_string()),
     };
-    let captured_at = now
-        .format(&Rfc3339)
-        .map_err(|_| "Claude Code usage capture time cannot be formatted".to_string())?;
-    let mut snapshots = Vec::new();
-    for (key, label, model) in [
-        ("five_hour", "5h", None),
-        ("seven_day", "7d", None),
-        ("seven_day_opus", "7d", Some("opus")),
-        ("seven_day_sonnet", "7d", Some("sonnet")),
-    ] {
-        if let Some(snapshot) =
-            parse_claude_usage_window(&root, key, label, model, account_id, &captured_at)?
-        {
-            snapshots.push(snapshot);
-        }
-    }
-    if snapshots.is_empty() {
-        return Err("Claude Code usage response contains no subscription windows".to_string());
-    }
-    let extra_usage_enabled = root
-        .get("extra_usage")
-        .and_then(|value| value.get("is_enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok((snapshots, extra_usage_enabled))
+    parse_claude_usage_object(account_id, &root, now)
 }
 
 const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -5586,5 +5784,92 @@ mod tests {
             .expect("quota")
             .is_empty());
         assert!(adapter.quota().expect("ambient quota").is_empty());
+    }
+
+    #[test]
+    fn parse_claude_control_usage_response_parses_real_payload_and_ignores_other_lines() {
+        let now = OffsetDateTime::from_unix_timestamp(1_798_761_600).expect("valid timestamp");
+        let valid = br#"{
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "cam-usage",
+                "response": {
+                    "rate_limits_available": true,
+                    "subscription_type": "team",
+                    "rate_limits": {
+                        "five_hour": {
+                            "utilization": 10,
+                            "utilization_precise": 10.3,
+                            "resets_at": "2027-01-01T05:00:00Z"
+                        },
+                        "seven_day": {
+                            "utilization": 95,
+                            "utilization_precise": 95,
+                            "resets_at": "2027-01-07T00:00:00Z"
+                        },
+                        "seven_day_opus": null,
+                        "seven_day_sonnet": null,
+                        "extra_usage": {
+                            "is_enabled": true
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (snapshots, extra_usage, plan) =
+            parse_claude_control_usage_response("mac-work", valid, now)
+                .expect("valid control_response");
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].account_id, "mac-work");
+        assert_eq!(snapshots[0].window_label.as_deref(), Some("5h"));
+        assert!((snapshots[0].utilization - 0.103).abs() < 1e-5);
+        assert_eq!(
+            snapshots[0].resets_at.as_deref(),
+            Some("2027-01-01T05:00:00Z")
+        );
+        assert_eq!(snapshots[1].window_label.as_deref(), Some("7d"));
+        assert!((snapshots[1].utilization - 0.95).abs() < 1e-5);
+        assert_eq!(
+            snapshots[1].resets_at.as_deref(),
+            Some("2027-01-07T00:00:00Z")
+        );
+        assert!(extra_usage);
+        assert_eq!(plan.as_deref(), Some("Team"));
+
+        // Pro and Max subscription_type normalization.
+        for (raw, expected) in [("pro", "Pro"), ("max", "Max")] {
+            let line = format!(
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"cam-usage","response":{{"rate_limits_available":true,"subscription_type":"{raw}","rate_limits":{{"five_hour":{{"utilization_precise":12.5}}}}}}}}}}"#
+            );
+            let (_, extra, label) =
+                parse_claude_control_usage_response("acct", line.as_bytes(), now)
+                    .expect("subscription_type");
+            assert!(!extra);
+            assert_eq!(label.as_deref(), Some(expected));
+        }
+
+        // Rejected / ignored cases.
+        let ignored_cases: &[&[u8]] = &[
+            // Non-control system/init line.
+            br#"{"type":"system","subtype":"init","session_id":"abc"}"#,
+            // rate_limits_available: false.
+            br#"{"type":"control_response","response":{"subtype":"success","request_id":"cam-usage","response":{"rate_limits_available":false,"rate_limits":{"five_hour":{"utilization":10}}}}}"#,
+            // Mismatched request_id.
+            br#"{"type":"control_response","response":{"subtype":"success","request_id":"other-req","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10}}}}}"#,
+            // Non-success subtype.
+            br#"{"type":"control_response","response":{"subtype":"error","request_id":"cam-usage","error":"not authenticated"}}"#,
+            // Malformed JSON / empty / non-object.
+            b"",
+            b"{not valid json",
+            b"[]",
+        ];
+        for case in ignored_cases {
+            assert!(
+                parse_claude_control_usage_response("mac-work", case, now).is_none(),
+                "must ignore/reject: {}",
+                String::from_utf8_lossy(case)
+            );
+        }
     }
 }

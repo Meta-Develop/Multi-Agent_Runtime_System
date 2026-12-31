@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import InitialMark from '@/components/InitialMark'
 import {
   AccountUsageDetailView,
@@ -7,6 +7,7 @@ import {
 } from '@/components/AccountUsageDetail'
 import ManualResetControl from '@/components/ManualResetControl'
 import SelectionPolicyControl from '@/components/SelectionPolicyControl'
+import { sortProviderUsages } from '@/lib/providerOrdering'
 import { partitionFreshSnapshots } from '@/lib/quotaExpiry'
 import { groupQuotaSnapshots } from '@/lib/quotaGrouping'
 import {
@@ -494,10 +495,17 @@ function AccountUsageRow({
   account,
   nowMs,
   mode,
+  busy,
+  onPolicyChange,
 }: {
   account: RankedAccountUsage
   nowMs: number
   mode: AccountSelectionMode
+  busy: boolean
+  onPolicyChange: (
+    mode: AccountSelectionMode,
+    pinnedAccountId?: string,
+  ) => void | Promise<void>
 }) {
   const fresh = freshQuota(account, nowMs)
   const validFresh = fresh.filter(
@@ -558,12 +566,52 @@ function AccountUsageRow({
           </span>
           <span className="break-all font-medium">{name}</span>
           <span className={badgeClass(badge)}>{badge}</span>
-          {account.isAutoSelected && (
-            <span className="chip chip-accent">Auto-selected</span>
-          )}
-          {account.isPinned && <span className="chip chip-accent">Pinned</span>}
-          {account.isSelected && (
-            <span className="chip chip-muted">Selected for app launch</span>
+          {mode === 'auto' ? (
+            account.isAutoSelected ? (
+              <button
+                type="button"
+                className="chip chip-accent cursor-pointer hover:opacity-90"
+                disabled={busy}
+                aria-pressed={false}
+                title="Using automatic selection. Click to pin this account."
+                onClick={() => void onPolicyChange('pinned', account.accountId)}
+              >
+                Auto-selected
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="chip chip-muted cursor-pointer hover:border-border-strong hover:text-ink"
+                disabled={busy}
+                aria-pressed={false}
+                aria-label={`Pin ${name}`}
+                onClick={() => void onPolicyChange('pinned', account.accountId)}
+              >
+                Pin
+              </button>
+            )
+          ) : account.isPinned ? (
+            <button
+              type="button"
+              className="chip chip-accent cursor-pointer hover:opacity-90"
+              disabled={busy}
+              aria-pressed={true}
+              title="Pinned. Click to switch back to Auto."
+              onClick={() => void onPolicyChange('auto')}
+            >
+              Pinned
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="chip chip-muted cursor-pointer hover:border-border-strong hover:text-ink"
+              disabled={busy}
+              aria-pressed={false}
+              aria-label={`Pin ${name}`}
+              onClick={() => void onPolicyChange('pinned', account.accountId)}
+            >
+              Pin
+            </button>
           )}
         </div>
         {mode === 'auto' && account.rank > 1 && badge !== 'Throttled' && (
@@ -677,9 +725,6 @@ function AccountUsageRow({
           <p className="mt-1 text-xs text-ink-muted">
             Learned burn rate ~{percent(burnRate)}/h
           </p>
-        )}
-        {(account.burnDownBoost ?? 0) > 0.05 && (
-          <span className="chip chip-accent mt-1">Burn-down priority</span>
         )}
         {account.refreshFailed && (
           <p className="mt-1 text-xs text-warn" role="status">
@@ -870,6 +915,8 @@ export default function ProviderUsagePanel({
             account={account}
             nowMs={nowMs}
             mode={usage.selectionMode}
+            busy={busy}
+            onPolicyChange={onPolicyChange}
           />
         ))}
       </ul>
@@ -998,7 +1045,11 @@ export function MultiAccountUsage({
     })
   }
 
-  const visible = usages.filter((usage) => usage.accounts.length > 0)
+  const visible = useMemo(
+    () =>
+      sortProviderUsages(usages.filter((usage) => usage.accounts.length > 0)),
+    [usages],
+  )
   const nameOf = (id: string) => providerNames?.[id] ?? id
 
   if (

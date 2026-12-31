@@ -14,6 +14,7 @@ use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
 use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
 use coding_agent_manager_lib::providers::cursor::CursorAdapter;
+use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
 use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
@@ -22,7 +23,7 @@ use coding_agent_manager_lib::providers::managed_account_dir;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{self, ProviderAdapter};
 
-const PROVIDER_IDS: [&str; 8] = [
+const PROVIDER_IDS: [&str; 9] = [
     "claude-code",
     "codex-cli",
     "cursor",
@@ -31,6 +32,7 @@ const PROVIDER_IDS: [&str; 8] = [
     "github-copilot",
     "antigravity-cli",
     "vibe-cli",
+    "deepseek-cli",
 ];
 const CLAUDE_PLAN_LABEL: &str = "FAKE-CLAUDE-PLAN";
 const MALFORMED_MARKER: &str = "FAKE-CLAUDE-MALFORMED";
@@ -255,6 +257,12 @@ fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
                 .with_working_directory(workspace)
                 .with_program(root.join("bin/vibe"))
                 .with_login_runner(forbid_vendor_login),
+        ),
+        "deepseek-cli" => Box::new(
+            DeepSeekCliAdapter::with_home(home)
+                .with_data_dir(data_dir)
+                .with_working_directory(workspace)
+                .with_program(root.join("bin/dsh")),
         ),
         other => {
             panic!("`{other}` is registered but quota_visibility.rs has no hermetic adapter arm")

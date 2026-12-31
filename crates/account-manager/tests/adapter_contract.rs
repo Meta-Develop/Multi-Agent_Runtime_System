@@ -28,6 +28,7 @@ use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
 use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
 use coding_agent_manager_lib::providers::cursor::CursorAdapter;
+use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
 use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::grok_cli::GrokCliAdapter;
@@ -531,6 +532,7 @@ fn adapter_for_home(id: &str, home: impl Into<PathBuf>) -> Box<dyn ProviderAdapt
         "github-copilot" => Box::new(GithubCopilotAdapter::with_home(home)),
         "antigravity-cli" => Box::new(AntigravityCliAdapter::with_home(home)),
         "vibe-cli" => Box::new(VibeCliAdapter::with_home(home)),
+        "deepseek-cli" => Box::new(DeepSeekCliAdapter::with_home(home)),
         other => panic!(
             "`{other}` is in providers::registry() but adapter_contract.rs \
              has no with_home arm. Add one so the contract suite covers it; \

@@ -32,6 +32,9 @@ const PROVIDER_ALIASES: &[(&str, &str)] = &[
     ("cursor", "cursor"),
     ("copilot", "github-copilot"),
     ("github-copilot", "github-copilot"),
+    ("deepseek", "deepseek-cli"),
+    ("dsh", "deepseek-cli"),
+    ("deepseek-cli", "deepseek-cli"),
 ];
 
 /// Resolve a provider id or alias (case-insensitive) to its canonical id.
@@ -294,6 +297,7 @@ mod imp {
     use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
     use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
     use coding_agent_manager_lib::providers::cursor::CursorAdapter;
+    use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
     use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
     use coding_agent_manager_lib::providers::github_copilot::{
         GithubCopilotAdapter, TOKEN_IMPORT_ENV as COPILOT_TOKEN_ENV,
@@ -391,6 +395,7 @@ mod imp {
                     Box::new(AntigravityCliAdapter::default().with_data_dir(dir))
                 }
                 "vibe-cli" => Box::new(VibeCliAdapter::default().with_data_dir(dir)),
+                "deepseek-cli" => Box::new(DeepSeekCliAdapter::default().with_data_dir(dir)),
                 "github-copilot" => Box::new(GithubCopilotAdapter::default().with_data_dir(dir)),
                 other => bail!(
                     "provider `{other}` cannot be re-rooted at a custom --data-dir; use the default account directory"
@@ -522,6 +527,7 @@ mod imp {
         match provider {
             "gemini-cli" => Some("GEMINI_API_KEY"),
             "vibe-cli" => Some("MISTRAL_API_KEY"),
+            "deepseek-cli" => Some("DEEPSEEK_API_KEY"),
             "github-copilot" => Some(COPILOT_TOKEN_ENV[0]),
             _ => None,
         }
@@ -1764,6 +1770,9 @@ mod tests {
             ("cursor", "cursor"),
             ("copilot", "github-copilot"),
             ("github-copilot", "github-copilot"),
+            ("deepseek", "deepseek-cli"),
+            ("dsh", "deepseek-cli"),
+            ("deepseek-cli", "deepseek-cli"),
         ] {
             assert_eq!(resolve_provider(alias).as_deref(), Ok(canonical));
         }

@@ -31,7 +31,6 @@ export default function AccountQuotaCard({
   provider,
   accountId,
   displayName,
-  isSelectedForLaunch,
   isActive = false,
   planLabel,
   snapshots,
@@ -45,7 +44,7 @@ export default function AccountQuotaCard({
   provider: ProviderDescriptor
   accountId: string
   displayName: string
-  isSelectedForLaunch: boolean
+  isSelectedForLaunch?: boolean
   isActive?: boolean
   planLabel: string | null
   snapshots: QuotaSnapshot[]
@@ -101,9 +100,6 @@ export default function AccountQuotaCard({
                   <span className="chip chip-accent">Pinned</span>
                 )}
               </>
-            )}
-            {isSelectedForLaunch && (
-              <span className="chip chip-accent">Selected for app launch</span>
             )}
             {isActive && <span className="chip">Tool reports active</span>}
           </div>

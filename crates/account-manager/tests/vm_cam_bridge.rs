@@ -472,6 +472,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         "antigravity-cli",
         "vibe-cli",
         "github-copilot",
+        "deepseek-cli",
     ] {
         assert_eq!(
             execution_support(provider),

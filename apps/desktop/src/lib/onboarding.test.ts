@@ -143,6 +143,16 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('github-copilot')?.note).toMatch(
       /copilot_internal\/user/,
     )
+    expect(providerOnboardingGuide('deepseek-cli')).toMatchObject({
+      providerId: 'deepseek-cli',
+      cliInstallCommand: 'npm install -g @deepseek-ai/dsh',
+      cliLoginCommand: null,
+    })
+    expect(providerOnboardingGuide('deepseek-cli')?.note).toMatch(
+      /DEEPSEEK_API_KEY/,
+    )
+    expect(providerOnboardingGuide('deepseek-cli')?.note).toMatch(/0600/)
+    expect(providerOnboardingGuide('deepseek-cli')?.note).toMatch(/Keychain/i)
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()

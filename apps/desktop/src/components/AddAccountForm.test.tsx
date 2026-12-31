@@ -248,4 +248,33 @@ describe('AddAccountForm multi-account providers', () => {
       reauthenticate: true,
     })
   })
+
+  it('imports DEEPSEEK_API_KEY as the primary flow for DeepSeek Harness', async () => {
+    const user = userEvent.setup()
+    const onAdd = vi.fn().mockResolvedValue(true)
+    const deepseek = provider({
+      id: 'deepseek-cli',
+      displayName: 'DeepSeek Harness',
+      vendor: 'DeepSeek',
+      authKinds: ['api-key'],
+      capabilities: ['add-account', 'delete-account', 'launch-tool'],
+    })
+
+    render(
+      <AddAccountForm provider={deepseek} disabled={false} onAdd={onAdd} />,
+    )
+
+    expect(screen.getByText('DEEPSEEK_API_KEY')).toBeVisible()
+    expect(screen.getByText('0600')).toBeVisible()
+    expect(screen.getByText(/never stored in Keychain/i)).toBeVisible()
+    expect(screen.queryByText('Other sign-in options')).toBeNull()
+
+    await user.type(screen.getByLabelText('Nickname'), 'ds-work')
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Import API key for DeepSeek Harness',
+      }),
+    )
+    expect(onAdd).toHaveBeenLastCalledWith('ds-work', 'api-key')
+  })
 })

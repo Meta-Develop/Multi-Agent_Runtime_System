@@ -11,9 +11,20 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react'
-import { useCallback, useContext, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
+import {
+  sortProvidersForAccounts,
+  sortProviderUsages,
+} from '@/lib/providerOrdering'
 import { planLabelForAccount, snapshotMatchesAccount } from '@/lib/quotaExpiry'
 import { rememberedRun, runOutcome } from '@/lib/sessions'
 import { accountDisplayName } from '@/components/AccountActions'
@@ -178,7 +189,28 @@ export default function Dashboard() {
     }
   }, [refreshDependencies, retryVersion])
 
-  const rows = accountQuotaRows(providers, listings)
+  const orderedProviders = useMemo(() => {
+    const sortedUsages = sortProviderUsages(
+      accountUsage.filter((usage) => usage.accounts.length > 0),
+    )
+    const usageOrder = new Map<string, number>(
+      sortedUsages.map((usage, index) => [usage.providerId, index]),
+    )
+    const withUsage = providers
+      .filter((provider) => usageOrder.has(provider.id))
+      .sort(
+        (a, b) =>
+          (usageOrder.get(a.id) ?? Number.POSITIVE_INFINITY) -
+          (usageOrder.get(b.id) ?? Number.POSITIVE_INFINITY),
+      )
+    const withoutUsage = sortProvidersForAccounts(
+      providers.filter((provider) => !usageOrder.has(provider.id)),
+      listings,
+    )
+    return [...withUsage, ...withoutUsage]
+  }, [providers, listings, accountUsage])
+
+  const rows = accountQuotaRows(orderedProviders, listings)
   const currentListings = summaryErrors.some(
     ({ source }) => source === 'accounts',
   )

@@ -634,13 +634,14 @@ describe('usage helpers', () => {
 })
 
 describe('ProviderUsagePanel', () => {
-  it('displays the governing manual reset, learned burn velocity and priority', () => {
+  it('displays the governing manual reset and learned burn velocity without internal priority or launch chips', () => {
     const resetsAt = new Date(Date.now() + HOUR).toISOString()
     const announcement = manualReset('a', resetsAt)
     render(
       <ProviderUsagePanel
         usage={usage([
           row('a', 1, {
+            isSelected: true,
             quota: [snapshot('a', 0.3)],
             effectiveResetsAt: resetsAt,
             manualResetOverride: announcement,
@@ -668,7 +669,68 @@ describe('ProviderUsagePanel', () => {
       resetsAt,
     )
     expect(accounts.getByText('Learned burn rate ~12.4%/h')).toBeVisible()
-    expect(accounts.getByText('Burn-down priority')).toBeVisible()
+    expect(accounts.queryByText('Burn-down priority')).toBeNull()
+    expect(accounts.queryByText('Selected for app launch')).toBeNull()
+  })
+
+  it('lets users pin or unpin accounts directly from row selection buttons', async () => {
+    const user = userEvent.setup()
+    const onPolicyChange = vi.fn()
+    const { rerender } = render(
+      <ProviderUsagePanel
+        usage={usage([
+          row('best', 1, {
+            isAutoSelected: true,
+            quota: [snapshot('best', 0.2)],
+          }),
+          row('other', 2, { quota: [snapshot('other', 0.5)] }),
+        ])}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={onPolicyChange}
+      />,
+    )
+
+    const autoBtn = screen.getByRole('button', { name: 'Auto-selected' })
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'false')
+    await user.click(autoBtn)
+    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'best')
+
+    const pinOtherBtn = screen.getByRole('button', { name: 'Pin OTHER' })
+    expect(pinOtherBtn).toHaveAttribute('aria-pressed', 'false')
+    await user.click(pinOtherBtn)
+    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'other')
+
+    rerender(
+      <ProviderUsagePanel
+        usage={usage(
+          [
+            row('best', 1, { quota: [snapshot('best', 0.2)] }),
+            row('other', 2, {
+              isPinned: true,
+              quota: [snapshot('other', 0.5)],
+            }),
+          ],
+          {
+            selectionMode: 'pinned',
+            pinnedAccountId: 'other',
+            autoSelectedAccountId: null,
+          },
+        )}
+        providerName="Codex CLI"
+        busy={false}
+        onPolicyChange={onPolicyChange}
+      />,
+    )
+
+    const pinnedBtn = screen.getByRole('button', { name: 'Pinned' })
+    expect(pinnedBtn).toHaveAttribute('aria-pressed', 'true')
+    await user.click(pinnedBtn)
+    expect(onPolicyChange).toHaveBeenLastCalledWith('auto')
+
+    const pinBestBtn = screen.getByRole('button', { name: 'Pin BEST' })
+    await user.click(pinBestBtn)
+    expect(onPolicyChange).toHaveBeenLastCalledWith('pinned', 'best')
   })
 
   it('shows every account side by side with rank, utilization, reset and eligibility', () => {

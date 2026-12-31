@@ -10,6 +10,7 @@ use coding_agent_manager_lib::model::{
     StoredAccountMetadata, StoredAccountState,
 };
 use coding_agent_manager_lib::providers::antigravity_cli::AntigravityCliAdapter;
+use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
 use coding_agent_manager_lib::providers::github_copilot::GithubCopilotAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{
@@ -336,6 +337,38 @@ fn github_copilot_launch_replaces_its_token_and_removes_lower_precedence_variabl
     // An ApiKey + VendorHome binding is never a valid Copilot lifecycle.
     let mut invalid = selected_account("github-copilot", StoredAccountMaterial::VendorHome);
     invalid.auth_kind = AuthKind::ApiKey;
+    assert!(launch_spec_for(&adapter, &invalid).is_err());
+}
+
+#[test]
+fn deepseek_cli_launch_uses_private_file_secret_without_credential_store() {
+    let home = tempfile::tempdir().expect("home");
+    let data = home.path().join(".coding-agent-manager");
+    let adapter = DeepSeekCliAdapter::with_home(home.path()).with_data_dir(&data);
+    let account = selected_account("deepseek-cli", StoredAccountMaterial::VendorHome);
+    let managed = data.join("accounts/deepseek-cli").join(&account.id);
+    coding_agent_manager_lib::fsx::create_dir_all_private(&managed).expect("private dir");
+    coding_agent_manager_lib::fsx::write_atomic(
+        &managed.join("api-key"),
+        b"sk-FAKE-deepseek-launch-contract-key",
+    )
+    .expect("private api key");
+
+    let spec = launch_spec_for(&adapter, &account).expect("deepseek launch spec");
+    assert!(
+        !spec.requires_credential(),
+        "DeepSeek VendorHome must not touch CredentialStore"
+    );
+    assert!(
+        spec.has_private_file_secret(),
+        "DeepSeek launch must inject DEEPSEEK_API_KEY via private file secret"
+    );
+    assert!(
+        spec.plain_environment().is_empty(),
+        "no API key may appear in plain_environment"
+    );
+
+    let invalid = selected_account("deepseek-cli", StoredAccountMaterial::CredentialStore);
     assert!(launch_spec_for(&adapter, &invalid).is_err());
 }
 
