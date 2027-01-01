@@ -291,6 +291,28 @@ event` appends one disclosure-safe external orchestration event. Neither
   `mars agents` process registry, managed ones (`--role`) register there. See
   [Interactive sessions](../INTERACTIVE_SESSIONS.md).
 
+## External inference through OpenCode
+
+External inference providers default to the account-free OpenCode (`opencode`)
+execution harness. Fireworks Nexus requires a Fireworks account and the
+`opencode` binary. No OpenCode Zen account or `OPENCODE_API_KEY` is required.
+
+Use `mars account add fireworks-nexus --auth oauth` for managed browser login
+through `LoginService`, or import an API key from the environment with
+`mars account add fireworks-nexus --auth api-key --api-key-env FIREWORKS_API_KEY`.
+The aliases `fireworks` and `nexus` select the same accounts.
+MARS observes the coding model catalog and tracks quota through
+`nexusPlanUsage` when available. Run `mars account usage fireworks-nexus` for
+stored observations or add `--refresh` to request an update.
+
+MARS runs `opencode run --pure` with a `fireworks-ai/<model>` selection and
+injects provider routing and permissions through `OPENCODE_CONFIG_CONTENT`.
+For host-relayed Lima or VM runs, raw Fireworks credentials stay on the host.
+The guest receives only an ephemeral relay token and a loopback relay URL.
+For direct local runs, MARS injects only the selected provider's credential into
+the scoped OpenCode environment and redacts it from output, as it does for
+OpenCode Zen. Fireworks requires no Zen account or `OPENCODE_API_KEY`.
+
 ## Live assignment steering
 
 Operators with repository-local owner authority can queue authenticated corrective

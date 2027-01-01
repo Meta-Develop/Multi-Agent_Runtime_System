@@ -22,6 +22,7 @@ use crate::providers::antigravity_cli::AntigravityCliAdapter;
 use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::codex_cli::CodexCliAdapter;
 use crate::providers::cursor::CursorAdapter;
+use crate::providers::fireworks_nexus::FireworksNexusAdapter;
 use crate::providers::gemini_cli::GeminiCliAdapter;
 use crate::providers::github_copilot::GithubCopilotAdapter;
 use crate::providers::grok_cli::GrokCliAdapter;
@@ -152,6 +153,7 @@ pub struct GeminiLoginPort {
     cursor: CursorAdapter,
     antigravity: AntigravityCliAdapter,
     vibe: VibeCliAdapter,
+    fireworks_nexus: FireworksNexusAdapter,
     copilot: GithubCopilotAdapter,
 }
 
@@ -169,6 +171,7 @@ impl GeminiLoginPort {
             cursor: CursorAdapter::default(),
             antigravity: AntigravityCliAdapter::default(),
             vibe: VibeCliAdapter::default(),
+            fireworks_nexus: FireworksNexusAdapter::default(),
             copilot: GithubCopilotAdapter::default(),
         }
     }
@@ -191,6 +194,12 @@ impl GeminiLoginPort {
         self
     }
 
+    /// Use an explicitly configured Fireworks Nexus adapter for managed login.
+    pub fn with_fireworks_nexus_adapter(mut self, fireworks_nexus: FireworksNexusAdapter) -> Self {
+        self.fireworks_nexus = fireworks_nexus;
+        self
+    }
+
     /// Use an explicitly configured GitHub Copilot adapter for managed login.
     pub fn with_copilot_adapter(mut self, copilot: GithubCopilotAdapter) -> Self {
         self.copilot = copilot;
@@ -204,9 +213,6 @@ impl LoginPort for GeminiLoginPort {
         request: crate::login::LoginStartRequest,
         browser_mode: crate::login::LoginBrowserMode,
     ) -> crate::error::Result<crate::login::LoginStatus> {
-        if browser_mode == crate::login::LoginBrowserMode::Automatic {
-            return self.start(request);
-        }
         match request.provider_id.as_str() {
             "gemini-cli" => {
                 self.service
@@ -242,14 +248,20 @@ impl LoginPort for GeminiLoginPort {
                 &self.vibe,
                 browser_mode,
             ),
+            "fireworks-nexus" => self.service.start_pending_oauth_with_browser_mode(
+                request,
+                &self.fireworks_nexus,
+                browser_mode,
+            ),
             "github-copilot" => self.service.start_pending_oauth_with_browser_mode(
                 request,
                 &self.copilot,
                 browser_mode,
             ),
-            _ => Err(crate::error::Error::NotImplemented(
-                "caller-managed browser login",
-            )),
+            _ => Err(Error::NotImplemented(match browser_mode {
+                crate::login::LoginBrowserMode::Automatic => "login.start",
+                crate::login::LoginBrowserMode::CallerManaged => "caller-managed browser login",
+            })),
         }
     }
 
@@ -265,21 +277,7 @@ impl LoginPort for GeminiLoginPort {
         &self,
         request: crate::login::LoginStartRequest,
     ) -> crate::error::Result<crate::login::LoginStatus> {
-        match request.provider_id.as_str() {
-            "gemini-cli" => self.service.start(request, &self.adapter),
-            "codex-cli" => self
-                .service
-                .start_pending_oauth(request, &CodexCliAdapter::default()),
-            "claude-code" => self.service.start_pending_oauth(request, &self.claude),
-            "grok-cli" => self
-                .service
-                .start_pending_oauth(request, &GrokCliAdapter::default()),
-            "cursor" => self.service.start_pending_oauth(request, &self.cursor),
-            "antigravity-cli" => self.service.start_pending_oauth(request, &self.antigravity),
-            "vibe-cli" => self.service.start_pending_oauth(request, &self.vibe),
-            "github-copilot" => self.service.start_pending_oauth(request, &self.copilot),
-            _ => Err(Error::NotImplemented("login.start")),
-        }
+        self.start_with_browser_mode(request, crate::login::LoginBrowserMode::Automatic)
     }
 
     fn status(

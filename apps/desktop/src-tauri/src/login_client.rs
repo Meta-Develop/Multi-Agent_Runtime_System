@@ -28,13 +28,14 @@ fn browser_mode_for_provider(provider_id: &str) -> LoginBrowserMode {
             | "antigravity-cli"
             | "vibe-cli"
             | "github-copilot"
+            | "fireworks-nexus"
     ) {
         return LoginBrowserMode::CallerManaged;
     }
     #[cfg(not(unix))]
     if matches!(
         provider_id,
-        "gemini-cli" | "codex-cli" | "grok-cli" | "cursor" | "github-copilot"
+        "gemini-cli" | "codex-cli" | "grok-cli" | "cursor" | "github-copilot" | "fireworks-nexus"
     ) {
         return LoginBrowserMode::CallerManaged;
     }
@@ -241,6 +242,7 @@ mod tests {
             "grok-cli",
             "cursor",
             "github-copilot",
+            "fireworks-nexus",
         ] {
             assert_eq!(
                 browser_mode_for_provider(provider),

@@ -311,6 +311,7 @@ pub(super) fn validate_command(spec: &ExternalAgentCommand) -> Result<Vec<Resear
                 | ExternalAgentInvocation::Antigravity
                 | ExternalAgentInvocation::GithubCopilot
                 | ExternalAgentInvocation::OpenCode
+                | ExternalAgentInvocation::FireworksNexus
         )
         || spec
             .agent_lifecycle

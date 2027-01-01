@@ -9785,6 +9785,7 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::DeepSeek => Some("deepseek-cli"),
         SupervisorRuntime::GithubCopilot => Some("github-copilot"),
         SupervisorRuntime::OpenCode => Some("opencode-cli"),
+        SupervisorRuntime::FireworksNexus => Some("fireworks-nexus"),
         SupervisorRuntime::Fake => None,
     }
 }
@@ -12894,6 +12895,7 @@ pub(crate) fn vm_cam_observation_from_catalog(
         crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID => SupervisorRuntime::DeepSeek,
         crate::account_authority::GITHUB_COPILOT_PROVIDER_ID => SupervisorRuntime::GithubCopilot,
         crate::account_authority::OPENCODE_CLI_PROVIDER_ID => SupervisorRuntime::OpenCode,
+        crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID => SupervisorRuntime::FireworksNexus,
         other => bail!("attached VM CAM intake requires a host-brokerable runtime, got `{other}`"),
     };
     Ok((
@@ -34584,6 +34586,7 @@ mod run_worker_dispatch_gate_tests {
             SupervisorRuntime::DeepSeek,
             SupervisorRuntime::GithubCopilot,
             SupervisorRuntime::OpenCode,
+            SupervisorRuntime::FireworksNexus,
         ] {
             assert!(
                 !excluded_from_automatic_normal_intake(active),

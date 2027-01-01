@@ -23,6 +23,7 @@ pub(super) fn validate_researcher_assignment(assignment: &OrchestratorAssignment
                 | SupervisorRuntime::Vibe
                 | SupervisorRuntime::GithubCopilot
                 | SupervisorRuntime::OpenCode
+                | SupervisorRuntime::FireworksNexus
         )
     }) {
         bail!("researcher requires a supported strict Linux read-only runtime");
@@ -45,6 +46,7 @@ pub(super) fn configure_researcher_command(
                 | SupervisorRuntime::Vibe
                 | SupervisorRuntime::GithubCopilot
                 | SupervisorRuntime::OpenCode
+                | SupervisorRuntime::FireworksNexus
         )
     {
         bail!("researcher requires a supported strict Linux read-only runtime");

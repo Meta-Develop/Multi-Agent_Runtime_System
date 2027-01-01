@@ -41,6 +41,7 @@ pub mod claude_code;
 pub mod codex_cli;
 pub mod cursor;
 pub mod deepseek_cli;
+pub mod fireworks_nexus;
 pub mod gemini_cli;
 pub(crate) mod gemini_oauth;
 pub mod github_copilot;
@@ -49,6 +50,9 @@ pub mod opencode_cli;
 pub mod vibe_cli;
 
 pub(crate) use gemini_oauth::{OAuthLoginRunError, LOGIN_DEADLINE};
+
+/// Account-free harness for external inference through the MARS host relay.
+pub const DEFAULT_EXTERNAL_MODEL_HARNESS: &str = "opencode";
 
 /// Whether prepare already validated an existing managed OAuth marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +73,7 @@ pub enum ActivationMechanism {
     /// The adapter atomically updates the vendor's live configuration.
     ToolConfiguration,
     /// Core persists a selection which is consumed only by an app-launched
-    /// child process through [`ProviderAdapter::launch_spec`].
+    /// child process or a host relay for external inference.
     LaunchEnvironment,
 }
 
@@ -235,6 +239,11 @@ pub trait ProviderAdapter: Send + Sync {
     /// Stable identifier used in config, IPC, and on disk. Never renamed.
     fn id(&self) -> &'static str;
 
+    /// Optional default execution harness for an external inference provider.
+    fn default_execution_harness(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Static description of the provider, independent of machine state.
     fn descriptor(&self) -> ProviderDescriptor;
 
@@ -253,7 +262,7 @@ pub trait ProviderAdapter: Send + Sync {
     /// Whether activation writes vendor config or selects launch environment.
     ///
     /// Existing adapters keep their file-based behaviour by default. An
-    /// environment-selected adapter must also implement [`launch_spec`].
+    /// environment-selected adapter must implement local launch or declare a relay harness.
     fn activation_mechanism(&self) -> ActivationMechanism {
         ActivationMechanism::ToolConfiguration
     }
@@ -681,6 +690,25 @@ pub fn launch_spec_for(
     Ok(spec)
 }
 
+/// Validate host custody before launch. Guests receive only an ephemeral relay
+/// token and loopback URL. Direct local OpenCode runs scope the selected key to
+/// the child and redact output. Fireworks needs no OpenCode Zen key.
+pub fn validate_selection_for(
+    adapter: &dyn ProviderAdapter,
+    account: &StoredAccountMetadata,
+) -> Result<()> {
+    if adapter.default_execution_harness().is_none() {
+        return launch_spec_for(adapter, account).map(drop);
+    }
+    if account.provider_id != adapter.id()
+        || account.state != StoredAccountState::Complete
+        || adapter.observe_auth_for_account(account, None)?.outcome != ObservationOutcome::Observed
+    {
+        return Err(Error::UnknownAccount(account.id.clone()));
+    }
+    Ok(())
+}
+
 /// Validate an environment-driven selection before persisting it.
 ///
 /// Adapters may use `launch_spec` to refuse a vendor lock, active session, or
@@ -729,10 +757,10 @@ pub fn select_launch_account_fenced(
     let (current, initial_revision) = registry.selected_with_revision(adapter.id())?;
     if let Some(current) = current {
         if current.id != target.id {
-            let _validated_current = launch_spec_for(adapter, &current)?;
+            validate_selection_for(adapter, &current)?;
         }
     }
-    let _validated_target = launch_spec_for(adapter, &target)?;
+    validate_selection_for(adapter, &target)?;
     registry.select_complete_fenced(
         adapter.id(),
         account_id,
@@ -1349,6 +1377,7 @@ pub fn registry() -> Vec<Box<dyn ProviderAdapter>> {
         Box::new(vibe_cli::VibeCliAdapter::default()),
         Box::new(deepseek_cli::DeepSeekCliAdapter::default()),
         Box::new(opencode_cli::OpencodeCliAdapter::default()),
+        Box::new(fireworks_nexus::FireworksNexusAdapter::default()),
     ]
 }
 

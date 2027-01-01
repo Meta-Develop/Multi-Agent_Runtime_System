@@ -38,6 +38,9 @@ const PROVIDER_ALIASES: &[(&str, &str)] = &[
     ("deepseek-cli", "deepseek-cli"),
     ("opencode", "opencode-cli"),
     ("opencode-cli", "opencode-cli"),
+    ("fireworks", "fireworks-nexus"),
+    ("fireworks-nexus", "fireworks-nexus"),
+    ("nexus", "fireworks-nexus"),
 ];
 
 /// Resolve a provider id or alias (case-insensitive) to its canonical id.
@@ -166,7 +169,7 @@ struct AddArgs {
     #[arg(long, value_name = "NAME")]
     label: Option<String>,
     /// Authentication kind; defaults to the provider's OAuth flow when it has one.
-    #[arg(long, value_enum)]
+    #[arg(long, visible_alias = "auth", value_enum)]
     auth_kind: Option<AuthKindArg>,
     /// Name of the environment variable that holds the API key (the value is never printed).
     #[arg(long, value_name = "ENV_VAR")]
@@ -301,6 +304,7 @@ mod imp {
     use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
     use coding_agent_manager_lib::providers::cursor::CursorAdapter;
     use coding_agent_manager_lib::providers::deepseek_cli::DeepSeekCliAdapter;
+    use coding_agent_manager_lib::providers::fireworks_nexus::FireworksNexusAdapter;
     use coding_agent_manager_lib::providers::gemini_cli::GeminiCliAdapter;
     use coding_agent_manager_lib::providers::github_copilot::{
         GithubCopilotAdapter, TOKEN_IMPORT_ENV as COPILOT_TOKEN_ENV,
@@ -331,6 +335,7 @@ mod imp {
     /// Providers whose OAuth account enrollment runs through the managed login service.
     const LOGIN_SERVICE_PROVIDERS: &[&str] = &[
         "gemini-cli",
+        "fireworks-nexus",
         "codex-cli",
         "claude-code",
         "grok-cli",
@@ -404,6 +409,7 @@ mod imp {
                 "vibe-cli" => Box::new(VibeCliAdapter::default().with_data_dir(dir)),
                 "deepseek-cli" => Box::new(DeepSeekCliAdapter::default().with_data_dir(dir)),
                 "opencode-cli" => Box::new(OpencodeCliAdapter::default().with_data_dir(dir)),
+                "fireworks-nexus" => Box::new(FireworksNexusAdapter::default().with_data_dir(dir)),
                 "github-copilot" => Box::new(GithubCopilotAdapter::default().with_data_dir(dir)),
                 other => bail!(
                     "provider `{other}` cannot be re-rooted at a custom --data-dir; use the default account directory"
@@ -496,16 +502,22 @@ mod imp {
     fn list(args: ListArgs) -> Result<()> {
         let context = AccountContext::resolve(&args.common)?;
         let policies = context.policy_store()?;
+        let adapters = providers::registry();
         let mut providers_json = Vec::new();
         let mut text = String::new();
         for (provider, policy, accounts) in
             collect_list_entries(&context, &policies, args.provider.as_deref())?
         {
+            let harness = adapters
+                .iter()
+                .find(|adapter| adapter.id() == provider)
+                .and_then(|adapter| adapter.default_execution_harness());
             let pinned = policy.pinned_account_id.as_deref();
             text.push_str(&format!(
-                "{provider}  mode={}{}\n",
+                "{provider}  mode={}{}{}\n",
                 mode_name(policy.mode),
-                pinned.map_or(String::new(), |id| format!(" pinned={id}"))
+                pinned.map_or(String::new(), |id| format!(" pinned={id}")),
+                harness.map_or(String::new(), |name| format!(" harness={name}"))
             ));
             if accounts.is_empty() {
                 text.push_str("  (no accounts registered)\n");
@@ -529,6 +541,7 @@ mod imp {
             }
             providers_json.push(json!({
                 "provider_id": provider,
+                "default_execution_harness": harness,
                 "selection_mode": mode_name(policy.mode),
                 "pinned_account_id": policy.pinned_account_id,
                 "accounts": accounts.iter().map(|account| json!({
@@ -558,6 +571,7 @@ mod imp {
             "vibe-cli" => Some("MISTRAL_API_KEY"),
             "deepseek-cli" => Some("DEEPSEEK_API_KEY"),
             "opencode-cli" => Some("OPENCODE_API_KEY"),
+            "fireworks-nexus" => Some(providers::fireworks_nexus::API_KEY_ENV),
             "github-copilot" => Some(COPILOT_TOKEN_ENV[0]),
             _ => None,
         }
@@ -1843,6 +1857,7 @@ mod imp {
             assert!(!default_ids.iter().any(|id| id == "gemini-cli"));
             assert!(default_ids.iter().any(|id| id == "grok-cli"));
             assert!(default_ids.iter().any(|id| id == "opencode-cli"));
+            assert!(default_ids.iter().any(|id| id == "fireworks-nexus"));
 
             // Explicit filter still returns retired providers even when empty.
             for retired in RETIRED_PROVIDER_IDS {
@@ -1943,6 +1958,9 @@ mod tests {
             ("deepseek-cli", "deepseek-cli"),
             ("opencode", "opencode-cli"),
             ("opencode-cli", "opencode-cli"),
+            ("fireworks", "fireworks-nexus"),
+            ("fireworks-nexus", "fireworks-nexus"),
+            ("nexus", "fireworks-nexus"),
         ] {
             assert_eq!(resolve_provider(alias).as_deref(), Ok(canonical));
         }

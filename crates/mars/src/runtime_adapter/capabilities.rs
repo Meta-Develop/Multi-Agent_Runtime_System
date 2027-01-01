@@ -34,6 +34,7 @@ pub enum AdapterId {
     GithubCopilot,
     #[serde(rename = "opencode")]
     OpenCode,
+    FireworksNexus,
 }
 
 impl AdapterId {
@@ -86,7 +87,7 @@ impl AdapterId {
         Ok(self.managed_parent_control_protocol())
     }
 
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Codex,
         Self::Fake,
         Self::Grok,
@@ -98,6 +99,7 @@ impl AdapterId {
         Self::Antigravity,
         Self::GithubCopilot,
         Self::OpenCode,
+        Self::FireworksNexus,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -113,6 +115,7 @@ impl AdapterId {
             Self::Antigravity => "antigravity",
             Self::GithubCopilot => "github-copilot",
             Self::OpenCode => "opencode",
+            Self::FireworksNexus => "fireworks-nexus",
         }
     }
 
@@ -129,6 +132,7 @@ impl AdapterId {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "github-copilot" | "copilot" => Some(Self::GithubCopilot),
             "opencode" | "opencode-cli" => Some(Self::OpenCode),
+            "fireworks-nexus" | "fireworks" | "nexus" => Some(Self::FireworksNexus),
             _ => None,
         }
     }
@@ -146,7 +150,7 @@ impl AdapterId {
             Self::Vibe => "vibe",
             Self::Antigravity => "agy",
             Self::GithubCopilot => "copilot",
-            Self::OpenCode => "opencode",
+            Self::OpenCode | Self::FireworksNexus => "opencode",
         }
     }
 
@@ -160,7 +164,7 @@ impl AdapterId {
             Self::Vibe => Some("MARS_VIBE"),
             Self::Antigravity => Some("MARS_ANTIGRAVITY"),
             Self::GithubCopilot => Some("MARS_COPILOT"),
-            Self::OpenCode => Some("MARS_OPENCODE"),
+            Self::OpenCode | Self::FireworksNexus => Some("MARS_OPENCODE"),
             Self::Codex | Self::Fake => None,
         }
     }
@@ -182,6 +186,7 @@ impl AdapterId {
             RuntimeId::Antigravity => Self::Antigravity,
             RuntimeId::GithubCopilot => Self::GithubCopilot,
             RuntimeId::OpenCode => Self::OpenCode,
+            RuntimeId::FireworksNexus => Self::FireworksNexus,
         }
     }
 
@@ -198,6 +203,7 @@ impl AdapterId {
             Self::Antigravity => Some(RuntimeId::Antigravity),
             Self::GithubCopilot => Some(RuntimeId::GithubCopilot),
             Self::OpenCode => Some(RuntimeId::OpenCode),
+            Self::FireworksNexus => Some(RuntimeId::FireworksNexus),
         }
     }
 
@@ -230,7 +236,7 @@ impl AdapterId {
             Self::Vibe => RuntimeCapabilities::VIBE,
             Self::Antigravity => RuntimeCapabilities::ANTIGRAVITY,
             Self::GithubCopilot => RuntimeCapabilities::GITHUB_COPILOT,
-            Self::OpenCode => RuntimeCapabilities::OPENCODE,
+            Self::OpenCode | Self::FireworksNexus => RuntimeCapabilities::OPENCODE,
         }
     }
 
@@ -249,7 +255,7 @@ impl AdapterId {
             Self::Vibe => Some(RuntimeCapabilities::VIBE_MANAGED),
             Self::Antigravity => Some(RuntimeCapabilities::ANTIGRAVITY_MANAGED),
             Self::GithubCopilot => Some(RuntimeCapabilities::GITHUB_COPILOT_MANAGED),
-            Self::OpenCode => Some(RuntimeCapabilities::OPENCODE_MANAGED),
+            Self::OpenCode | Self::FireworksNexus => Some(RuntimeCapabilities::OPENCODE_MANAGED),
             Self::Fake => None,
         }
     }
@@ -267,7 +273,8 @@ impl AdapterId {
             | Self::Vibe
             | Self::Antigravity
             | Self::GithubCopilot
-            | Self::OpenCode => AdapterTrustClass::ExplicitCustom,
+            | Self::OpenCode
+            | Self::FireworksNexus => AdapterTrustClass::ExplicitCustom,
         }
     }
 
@@ -308,7 +315,7 @@ impl AdapterId {
                 env_var: "COPILOT_HOME",
                 relative_path: ".copilot",
             }),
-            Self::OpenCode => Some(PrivateRuntimeStateHome {
+            Self::OpenCode | Self::FireworksNexus => Some(PrivateRuntimeStateHome {
                 env_var: "XDG_DATA_HOME",
                 relative_path: ".local/share/opencode",
             }),

@@ -2867,3 +2867,72 @@ fn vibe_oauth_handoff_captures_stdout_authorization_url() {
         .is_ok());
     assert_eq!(published.lock().expect("slot").as_deref(), Some(expected));
 }
+
+#[test]
+fn fireworks_authorization_requires_pinned_https_and_public_material() {
+    for host in ["fireworks.ai", "app.fireworks.ai", "nexus.fireworks.ai"] {
+        let url = format!("https://{host}/authorize?state=FAKE-state");
+        assert_eq!(
+            vendor_authorization_url("fireworks-nexus", &format!("Visit {url}")),
+            Some(url)
+        );
+    }
+    for url in [
+        "http://fireworks.ai/login",
+        "https://fireworks.ai:444/login",
+        "https://fireworks.ai.example.org/",
+        "https://other@fireworks.ai/",
+        "https://@fireworks.ai/",
+        "https://app.fireworks.ai/?access_token=FAKE-invalid",
+        "https://nexus.fireworks.ai/#token=FAKE-invalid",
+    ] {
+        assert!(vendor_authorization_url("fireworks-nexus", url).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fireworks_login_service_cancels_and_replays_without_committing() {
+    use crate::providers::fireworks_nexus::FireworksNexusAdapter;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+    let (runtime, service) = service(&registry);
+    let adapter = FireworksNexusAdapter::with_home(dir.path())
+        .with_data_dir(&data)
+        .with_oauth_login_runner(Arc::new(|| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            let script = "echo https://fireworks.ai.example.org/; echo https://app.fireworks.ai/login; exec /bin/sleep 10";
+            cmd.args(["-c",script]);
+            cmd
+        }));
+    let mut request = start_request("work", "fireworks-cancel");
+    request.provider_id = "fireworks-nexus".into();
+    let start = || {
+        service
+            .start_pending_oauth_with_browser_mode(
+                request.clone(),
+                &adapter,
+                LoginBrowserMode::CallerManaged,
+            )
+            .unwrap()
+    };
+    let status = start();
+    assert_eq!(start().handle, status.handle);
+    let auth = (0..200)
+        .find_map(|_| {
+            thread::sleep(Duration::from_millis(10));
+            service
+                .authorization(&status.handle, &status.binding)
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(auth.authorization_url, "https://app.fireworks.ai/login");
+    service.cancel(&status.handle, &status.binding).unwrap();
+    wait_for_state(&runtime, &service, &status, LoginState::Cancelled);
+    assert!(service
+        .authorization(&status.handle, &status.binding)
+        .unwrap()
+        .is_none());
+    assert!(registry.complete("fireworks-nexus", "work").is_err());
+}

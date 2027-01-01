@@ -1786,7 +1786,8 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::Antigravity
         | SupervisorRuntime::GithubCopilot
-        | SupervisorRuntime::OpenCode => Ok(None),
+        | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus => Ok(None),
     }
 }
 
@@ -1890,7 +1891,8 @@ impl RuntimeModelCatalog {
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::Antigravity
             | SupervisorRuntime::GithubCopilot
-            | SupervisorRuntime::OpenCode => Ok(Self::OperatorDeclared),
+            | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus => Ok(Self::OperatorDeclared),
         }
     }
 

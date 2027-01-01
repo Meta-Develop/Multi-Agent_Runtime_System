@@ -1,6 +1,6 @@
 //! Shared explicit login lifecycle for managed accounts (MARS integration §5).
 //!
-//! Gemini, Codex, Claude, Grok, Cursor, Antigravity, Vibe, and GitHub Copilot
+//! Gemini, Codex, Claude, Grok, Cursor, Antigravity, Vibe, Fireworks Nexus, and GitHub Copilot
 //! OAuth share the handle / idempotency / cancel path. Legacy synchronous
 //! `add_managed_account` remains unchanged.
 
@@ -22,9 +22,10 @@ use crate::model::{AuthKind, StoredAccountMaterial, StoredAccountMetadata};
 use crate::providers::{
     antigravity_cli::AntigravityCliAdapter, claude_code::ClaudeCodeAdapter,
     codex_cli::CodexCliAdapter, complete_managed_login_account, cursor::CursorAdapter,
-    gemini_cli::GeminiCliAdapter, github_copilot::GithubCopilotAdapter, grok_cli::GrokCliAdapter,
-    vibe_cli::VibeCliAdapter, OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome,
-    ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
+    fireworks_nexus::FireworksNexusAdapter, gemini_cli::GeminiCliAdapter,
+    github_copilot::GithubCopilotAdapter, grok_cli::GrokCliAdapter, vibe_cli::VibeCliAdapter,
+    OAuthLoginRunError, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
+    StoredAccountRegistry, LOGIN_DEADLINE,
 };
 
 /// Adapter seams used by [`LoginService::start`]: identity, pending-home
@@ -380,6 +381,45 @@ impl PendingOAuthLogin for VibeCliAdapter {
     }
 }
 
+impl PendingOAuthLogin for FireworksNexusAdapter {
+    fn prepare_pending_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        FireworksNexusAdapter::prepare_pending_oauth_home(self, account)
+    }
+
+    fn prepare_reauth_oauth_home(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<PreparedPendingOAuthHome> {
+        FireworksNexusAdapter::prepare_reauth_oauth_home(self, account)
+    }
+
+    fn clone_for_login_task(&self) -> Self {
+        self.clone()
+    }
+
+    fn finish_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+    ) -> Result<()> {
+        FireworksNexusAdapter::finish_pending_oauth_login(self, home)
+    }
+
+    fn run_pending_oauth_login(
+        &self,
+        home: &Path,
+        _account: &StoredAccountMetadata,
+        plan: PendingOAuthHomePlan,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        handoff: Option<LoginUrlHandoff>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), OAuthLoginRunError>> + Send {
+        FireworksNexusAdapter::run_pending_oauth_login(self, home, plan, cancel, handoff)
+    }
+}
+
 impl PendingOAuthLogin for GithubCopilotAdapter {
     fn prepare_pending_oauth_home(
         &self,
@@ -586,6 +626,44 @@ impl Drop for LoginUrlHandoff {
 /// Accept only public authorization requests from the supported native flows.
 /// Callback codes, tokens, custom issuers and arbitrary browser targets fail closed.
 pub fn vendor_authorization_url(provider: &str, line: &str) -> Option<String> {
+    if provider == "fireworks-nexus" {
+        let text = line.trim();
+        if text.len() > 8192 || text.contains('\\') || text.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
+        let raw = text
+            .split_ascii_whitespace()
+            .find(|word| word.starts_with("https://"))?;
+        let authority = raw
+            .strip_prefix("https://")?
+            .split(['/', '?', '#'])
+            .next()?;
+        if !matches!(
+            authority.strip_suffix(":443").unwrap_or(authority),
+            "nexus.fireworks.ai" | "app.fireworks.ai" | "fireworks.ai"
+        ) {
+            return None;
+        }
+        let url = reqwest::Url::parse(raw).ok()?;
+        if url.fragment().is_some()
+            || url.query_pairs().any(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "code"
+                        | "access_token"
+                        | "token"
+                        | "id_token"
+                        | "refresh_token"
+                        | "api_key"
+                        | "code_verifier"
+                        | "client_secret"
+                )
+            })
+        {
+            return None;
+        }
+        return Some(url.to_string());
+    }
     if provider == "cursor" {
         return cursor_authorization_url(line);
     }
@@ -971,7 +1049,7 @@ pub(crate) async fn run_vendor_oauth_handoff(
     cancel: tokio::sync::watch::Receiver<bool>,
     handoff: LoginUrlHandoff,
 ) -> std::result::Result<(), OAuthLoginRunError> {
-    run_vendor_oauth_handoff_inner(command, provider, false, cancel, handoff).await
+    run_vendor_oauth_handoff_inner(command, provider, false, cancel, Some(handoff)).await
 }
 
 /// Device-code authorization variant of [`run_vendor_oauth_handoff`].
@@ -981,15 +1059,15 @@ pub(crate) async fn run_vendor_oauth_device_handoff(
     cancel: tokio::sync::watch::Receiver<bool>,
     handoff: LoginUrlHandoff,
 ) -> std::result::Result<(), OAuthLoginRunError> {
-    run_vendor_oauth_handoff_inner(command, provider, true, cancel, handoff).await
+    run_vendor_oauth_handoff_inner(command, provider, true, cancel, Some(handoff)).await
 }
 
-async fn run_vendor_oauth_handoff_inner(
+pub(crate) async fn run_vendor_oauth_handoff_inner(
     mut command: std::process::Command,
     provider: &'static str,
     device_auth: bool,
     mut cancel: tokio::sync::watch::Receiver<bool>,
-    handoff: LoginUrlHandoff,
+    handoff: Option<LoginUrlHandoff>,
 ) -> std::result::Result<(), OAuthLoginRunError> {
     #[cfg(not(unix))]
     {
@@ -1024,7 +1102,7 @@ async fn run_vendor_oauth_handoff_inner(
         let is_codex_device_auth = provider == "codex-cli" && device_auth;
         let captures_stdout = matches!(
             provider,
-            "cursor" | "claude-code" | "antigravity-cli" | "vibe-cli"
+            "cursor" | "claude-code" | "antigravity-cli" | "vibe-cli" | "fireworks-nexus"
         ) || is_codex_device_auth;
         command
             .stdin(Stdio::null())
@@ -1038,19 +1116,25 @@ async fn run_vendor_oauth_handoff_inner(
             })
             .stderr(Stdio::piped())
             .env("RUST_LOG", "off")
-            .env("NO_COLOR", "1")
+            .env("NO_COLOR", "1");
+        let caller_managed = handoff.is_some();
+        if caller_managed {
             // Native webbrowser honors BROWSER before WSL/desktop fallback.
             // A fixed no-op prevents vendor auto-opening; the GUI owner opens
             // the bound public action. No script, shell or URL logger is used.
-            .env("BROWSER", "/bin/true");
+            command.env("BROWSER", "/bin/true");
+        }
+        let handoff = handoff.unwrap_or_else(|| LoginUrlHandoff::new(|_| true));
         #[cfg(target_os = "macos")]
-        let _macos_open_guard = {
+        let _macos_open_guard = if caller_managed {
             let guard = MacosOpenSuppressionGuard::create()
                 .map_err(|_| failed("native login browser suppression unavailable"))?;
             guard
                 .prepend_to_command_path(&mut command)
                 .map_err(|_| failed("native login browser suppression unavailable"))?;
-            guard
+            Some(guard)
+        } else {
+            None
         };
         let child = command
             .spawn()
@@ -1357,21 +1441,6 @@ impl LoginService {
         validate_start_request(&request)?;
         if request.device_auth && request.provider_id != "codex-cli" {
             return Err(Error::NotImplemented("device auth login"));
-        }
-        if browser_mode == LoginBrowserMode::CallerManaged
-            && !matches!(
-                request.provider_id.as_str(),
-                "gemini-cli"
-                    | "codex-cli"
-                    | "claude-code"
-                    | "grok-cli"
-                    | "cursor"
-                    | "antigravity-cli"
-                    | "vibe-cli"
-                    | "github-copilot"
-            )
-        {
-            return Err(Error::NotImplemented("caller-managed browser login"));
         }
         if request.provider_id != adapter.id() {
             return Err(Error::UnknownProvider(request.provider_id));
@@ -1853,6 +1922,7 @@ fn oauth_material_present(provider_id: &str, home: &Path) -> bool {
         "antigravity-cli" => home
             .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
             .is_file(),
+        "fireworks-nexus" => crate::providers::fireworks_nexus::has_material(home),
         "vibe-cli" => home.join("oidc_tokens.json").is_file(),
         "github-copilot" => home.join("oauth-token").is_file(),
         _ => false,
@@ -1917,14 +1987,9 @@ impl RequestFingerprint {
     }
 }
 
-fn validate_start_request(request: &LoginStartRequest) -> Result<()> {
-    if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
-        return Err(login_refused(
-            &request.provider_id,
-            "idempotency key is missing or too long",
-        ));
-    }
-    if ![
+/// All managed login providers accept caller-managed authorization.
+pub(crate) fn supports_managed_login(provider: &str) -> bool {
+    [
         "gemini-cli",
         "codex-cli",
         "claude-code",
@@ -1932,10 +1997,20 @@ fn validate_start_request(request: &LoginStartRequest) -> Result<()> {
         "cursor",
         "antigravity-cli",
         "vibe-cli",
+        "fireworks-nexus",
         "github-copilot",
     ]
-    .contains(&request.provider_id.as_str())
-    {
+    .contains(&provider)
+}
+
+fn validate_start_request(request: &LoginStartRequest) -> Result<()> {
+    if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
+        return Err(login_refused(
+            &request.provider_id,
+            "idempotency key is missing or too long",
+        ));
+    }
+    if !supports_managed_login(&request.provider_id) {
         return Err(Error::NotImplemented("login.start"));
     }
     Ok(())

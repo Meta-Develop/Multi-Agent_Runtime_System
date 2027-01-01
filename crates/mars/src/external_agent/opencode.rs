@@ -3,15 +3,17 @@
 //! Each attempt receives private `0700` `XDG_DATA_HOME`, `XDG_CONFIG_HOME`,
 //! `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `HOME`, and `TMPDIR` below the output
 //! staging root.
-//! - On Linux with an active Lima host relay for `opencode-cli`, verifies relay
-//!   readiness fail-closed, strips `OPENCODE_API_KEY`, and injects
-//!   `OPENCODE_CONFIG_CONTENT` routing `provider.opencode.options` to the
+//! - On Linux with a Lima relay for the selected provider, verifies relay
+//!   readiness fail-closed, strips both API key variables, and injects
+//!   `OPENCODE_CONFIG_CONTENT` routing the selected provider to the
 //!   ephemeral host relay with zero guest credentials.
+//! - Local Fireworks launches require a matching managed Fireworks home.
 //! - When running locally with a CAM `opencode-cli` account (no VM relay),
 //!   reads `OPENCODE_API_KEY` from the verified managed `VendorHome` `0600`
 //!   `api-key` file (or ambient `OPENCODE_API_KEY` when unmanaged).
 
 use super::*;
+use crate::runtime_adapter::opencode::Provider;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 struct HostRelayEnvironment {
@@ -21,6 +23,7 @@ struct HostRelayEnvironment {
 
 /// Held private directories for one OpenCode attempt.
 pub(super) struct OpenCodeStaging {
+    provider: Provider,
     home: SecureOutputRoot,
     tmp: SecureOutputRoot,
     xdg_data: SecureOutputRoot,
@@ -63,14 +66,24 @@ impl OpenCodeStaging {
     }
 }
 
+#[derive(Clone)]
+enum AccountHome {
+    Zen(PathBuf),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Fireworks {
+        data_dir: PathBuf,
+        account_id: String,
+    },
+}
+
 thread_local! {
-    static ASSIGNED_ACCOUNT_HOME: std::cell::RefCell<Option<PathBuf>> =
+    static ASSIGNED_ACCOUNT_HOME: std::cell::RefCell<Option<AccountHome>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[must_use = "the assignment ends when the guard is dropped"]
 pub(crate) struct AssignedOpenCodeAccountHome {
-    previous: Option<PathBuf>,
+    previous: Option<AccountHome>,
 }
 
 impl Drop for AssignedOpenCodeAccountHome {
@@ -80,20 +93,26 @@ impl Drop for AssignedOpenCodeAccountHome {
     }
 }
 
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", test)),
-    allow(dead_code)
-)]
-pub(crate) fn assign_managed_account_home(home: &Path) -> Result<AssignedOpenCodeAccountHome> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn assign_managed_account_home(
+    provider: &str,
+    home: &Path,
+    data_dir: &Path,
+    account_id: &str,
+) -> Result<AssignedOpenCodeAccountHome> {
     if !home.is_absolute() {
         bail!("managed OpenCode account home must be an absolute path");
     }
-    let previous = ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow_mut().replace(home.to_path_buf()));
+    let assigned = match provider {
+        crate::account_authority::OPENCODE_CLI_PROVIDER_ID => AccountHome::Zen(home.to_owned()),
+        crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID => AccountHome::Fireworks {
+            data_dir: data_dir.to_owned(),
+            account_id: account_id.to_owned(),
+        },
+        _ => bail!("unsupported OpenCode account provider"),
+    };
+    let previous = ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow_mut().replace(assigned));
     Ok(AssignedOpenCodeAccountHome { previous })
-}
-
-fn assigned_account_home() -> Option<PathBuf> {
-    ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow().clone())
 }
 
 /// Checks whether a live host-relayed or local OpenCode credential is available on Linux.
@@ -110,20 +129,47 @@ pub(crate) fn has_usable_credential() -> bool {
 }
 
 /// Stages private `0700` OpenCode XDG directories below `staging_root`.
-pub(super) fn stage(staging_root: &mut SecureOutputRoot) -> Result<OpenCodeStaging> {
+pub(super) fn stage(
+    staging_root: &mut SecureOutputRoot,
+    invocation: ExternalAgentInvocation,
+) -> Result<OpenCodeStaging> {
+    let provider = match invocation {
+        ExternalAgentInvocation::OpenCode => Provider::Zen,
+        ExternalAgentInvocation::FireworksNexus => Provider::Fireworks,
+        _ => bail!("unsupported OpenCode invocation"),
+    };
     #[cfg(target_os = "linux")]
-    if let Some(relay) =
-        crate::macos_vm_cam::active_relay_for(crate::account_authority::OPENCODE_CLI_PROVIDER_ID)
-    {
+    if let Some(relay) = crate::macos_vm_cam::active_relay_for(provider.provider_id()) {
         relay.verify_ready()?;
         let token = std::str::from_utf8(relay.token.expose())
             .context("Lima host OpenCode relay token is not valid UTF-8")?;
-        return stage_host_relay(staging_root, relay.address, token);
+        return stage_host_relay(staging_root, provider, relay.address, token);
     }
-    let local_api_key = match assigned_account_home() {
-        Some(home) => crate::runtime_adapter::opencode::read_managed_home_api_key(&home)?
-            .map(zeroize::Zeroizing::new),
-        None => {
+    let assigned = ASSIGNED_ACCOUNT_HOME.with(|slot| slot.borrow().clone());
+    let local_api_key = match (provider, assigned) {
+        (Provider::Zen, Some(AccountHome::Zen(home))) => {
+            crate::runtime_adapter::opencode::read_managed_home_api_key(&home)?
+                .map(zeroize::Zeroizing::new)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        (
+            Provider::Fireworks,
+            Some(AccountHome::Fireworks {
+                data_dir,
+                account_id,
+            }),
+        ) => {
+            let bytes =
+                coding_agent_manager_lib::providers::fireworks_nexus::read_managed_credential(
+                    &data_dir,
+                    &account_id,
+                )?
+                .context("managed Fireworks Nexus credential missing")?;
+            Some(zeroize::Zeroizing::new(
+                std::str::from_utf8(&bytes)?.to_owned(),
+            ))
+        }
+        (Provider::Zen, None) => {
             #[cfg(test)]
             {
                 None
@@ -136,13 +182,15 @@ pub(super) fn stage(staging_root: &mut SecureOutputRoot) -> Result<OpenCodeStagi
                     .map(zeroize::Zeroizing::new)
             }
         }
+        _ => bail!("OpenCode launch requires a matching managed provider account"),
     };
-    stage_dirs(staging_root, None, local_api_key)
+    stage_dirs(staging_root, provider, None, local_api_key)
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn stage_host_relay(
     staging_root: &mut SecureOutputRoot,
+    provider: Provider,
     address: std::net::SocketAddr,
     token: &str,
 ) -> Result<OpenCodeStaging> {
@@ -151,6 +199,7 @@ pub(super) fn stage_host_relay(
     }
     stage_dirs(
         staging_root,
+        provider,
         Some(HostRelayEnvironment {
             address,
             token: zeroize::Zeroizing::new(token.to_string()),
@@ -161,6 +210,7 @@ pub(super) fn stage_host_relay(
 
 fn stage_dirs(
     staging_root: &mut SecureOutputRoot,
+    provider: Provider,
     #[cfg(any(target_os = "linux", all(test, unix)))] host_relay: Option<HostRelayEnvironment>,
     #[cfg(not(any(target_os = "linux", all(test, unix))))] _host_relay: Option<()>,
     local_api_key: Option<zeroize::Zeroizing<String>>,
@@ -193,6 +243,7 @@ fn stage_dirs(
         redaction_tokens.push(api_key.as_str().to_string());
     }
     Ok(OpenCodeStaging {
+        provider,
         home,
         tmp,
         xdg_data,
@@ -234,13 +285,13 @@ pub(super) fn apply_environment(
     #[cfg(any(target_os = "linux", all(test, unix)))]
     if let Some(relay) = &staging.host_relay {
         #[cfg(target_os = "linux")]
-        if let Some(active) = crate::macos_vm_cam::active_relay_for(
-            crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
-        ) {
+        if let Some(active) = crate::macos_vm_cam::active_relay_for(staging.provider.provider_id())
+        {
             active.verify_ready()?;
         }
-        return crate::runtime_adapter::opencode::apply_host_relay_token_environment(
+        return crate::runtime_adapter::opencode::apply_provider_relay(
             environment,
+            staging.provider,
             relay.address,
             relay.token.as_str(),
             read_only,
@@ -251,9 +302,19 @@ pub(super) fn apply_environment(
             "OPENCODE_API_KEY or a managed OpenCode account api-key is required for the OpenCode launch"
         );
     };
-    let config_content = crate::runtime_adapter::opencode::config_content(read_only, None)?;
+    environment.remove("OPENCODE_API_KEY");
+    environment.remove("FIREWORKS_API_KEY");
+    let config_content = crate::runtime_adapter::opencode::config_content_for_provider(
+        read_only,
+        staging.provider,
+        None,
+    )?;
     environment.insert("OPENCODE_CONFIG_CONTENT".to_string(), config_content);
-    environment.insert("OPENCODE_API_KEY".to_string(), api_key.as_str().to_string());
+    let key = match staging.provider {
+        Provider::Zen => "OPENCODE_API_KEY",
+        Provider::Fireworks => "FIREWORKS_API_KEY",
+    };
+    environment.insert(key.to_string(), api_key.as_str().to_string());
     Ok(())
 }
 
@@ -281,4 +342,93 @@ pub(super) fn seal_private_runtime_home(
     }
     spec.private_runtime_home = false;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fireworks_local_requires_matching_account() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().canonicalize()?;
+        let mut root = SecureOutputRoot::open_or_create(&data.join("output"))?;
+        let provider = crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID;
+        let home =
+            coding_agent_manager_lib::providers::managed_account_dir(&data, provider, "work");
+        for path in [
+            &data,
+            &data.join("accounts"),
+            &data.join("accounts").join(provider),
+            &home,
+        ] {
+            fs::create_dir_all(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let key = "FAKE-fireworks-test-key";
+        fs::write(home.join("api-key"), key)?;
+        fs::set_permissions(home.join("api-key"), fs::Permissions::from_mode(0o600))?;
+        let invocation = ExternalAgentInvocation::FireworksNexus;
+        assert!(stage(&mut root, invocation).is_err());
+        let _guard = assign_managed_account_home(provider, &home, &data, "work")?;
+        assert!(stage(&mut root, ExternalAgentInvocation::OpenCode).is_err());
+        let staged = stage(&mut root, invocation)?;
+        let mut env = BTreeMap::from([("OPENCODE_API_KEY".into(), "FAKE-zen".into())]);
+        apply_environment(&staged, true, &mut env)?;
+        assert!(!env.contains_key("OPENCODE_API_KEY"));
+        assert!(env["FIREWORKS_API_KEY"] == key);
+        staged.cleanup()
+    }
+
+    #[test]
+    fn fireworks_relay_isolated_and_redacted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let mut root = SecureOutputRoot::open_private(&dir.path().canonicalize()?)?;
+        let token = "FAKE-private-relay-token";
+        let staged = stage_host_relay(
+            &mut root,
+            Provider::Fireworks,
+            "127.0.0.1:9876".parse()?,
+            token,
+        )?;
+        for read_only in [true, false] {
+            let mut env = BTreeMap::from([
+                ("OPENCODE_API_KEY".into(), "FAKE-zen".into()),
+                ("FIREWORKS_API_KEY".into(), "FAKE-local".into()),
+            ]);
+            apply_environment(&staged, read_only, &mut env)?;
+            assert!(
+                !env.contains_key("OPENCODE_API_KEY") && !env.contains_key("FIREWORKS_API_KEY")
+            );
+            let config: serde_json::Value = serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"])?;
+            assert!(config["provider"].get("opencode").is_none());
+            let options = &config["provider"]["fireworks-ai"]["options"];
+            assert_eq!(options["baseURL"], "http://127.0.0.1:9876/v1");
+            assert!(options["apiKey"] == token);
+            let redactor = CredentialRedactor::from_runtime(&env, None, None)?;
+            assert!(redactor.redact_string(token) == "[REDACTED]");
+            assert!(staged.redaction_tokens().iter().any(|t| t == token));
+            assert_eq!(config["permission"]["task"], "deny");
+            for key in ["edit", "bash"] {
+                assert_eq!(
+                    config["permission"][key].as_str(),
+                    read_only.then_some("deny")
+                );
+            }
+            for key in [
+                "HOME",
+                "TMPDIR",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+            ] {
+                assert_eq!(fs::metadata(&env[key])?.permissions().mode() & 0o777, 0o700);
+            }
+        }
+        staged.cleanup()
+    }
 }

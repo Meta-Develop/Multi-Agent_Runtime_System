@@ -2905,3 +2905,35 @@ fn assess_session_with_no_catalog_cache_stays_offline_and_fast_for_auto_fetch_pr
         session.revoke();
     }
 }
+
+#[test]
+fn fireworks_relay_pins_inference_and_revokes_on_credential_replacement() {
+    for (kind, name, bytes) in [
+        (AuthKind::ApiKey, "api-key", "FAKE-fireworks-relay-key"),
+        (
+            AuthKind::OAuth,
+            "credentials.json",
+            r#"{"accessToken":"FAKE-fireworks-relay-key"}"#,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (registry, home) = setup_provider_home(root.path(), FIREWORKS_NEXUS, kind);
+        let path = home.join(name);
+        crate::fsx::write_atomic(&path, bytes.as_bytes()).unwrap();
+        let (session, _) = open_host_session(&registry, FIREWORKS_NEXUS, "egress").unwrap();
+        let custody = account_custody(&session, &registry, CustodyMode::OfflineAssessment).unwrap();
+        assert_eq!(
+            custody.upstream_base_url,
+            "https://api.fireworks.ai/inference/"
+        );
+        assert_eq!(custody.allowed_paths, FIREWORKS_ALLOWED_PATHS);
+        assert!(custody.allowed_path_prefixes.is_empty());
+        assert!(
+            matches!(custody.upstream_auth,RelayUpstreamAuth::Bearer(key) if key.expose()==b"FAKE-fireworks-relay-key")
+        );
+        let guard = custody.file_guard.unwrap();
+        assert!(guard.verify());
+        crate::fsx::write_atomic(&path, b"FAKE-fireworks-replacement").unwrap();
+        assert!(!guard.verify());
+    }
+}

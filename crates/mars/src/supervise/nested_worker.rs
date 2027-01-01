@@ -302,6 +302,9 @@ impl<'a> AssignmentAttemptAuthority<'a> {
                 crate::external_agent::ExternalAgentInvocation::GithubCopilot
             }
             SupervisorRuntime::OpenCode => crate::external_agent::ExternalAgentInvocation::OpenCode,
+            SupervisorRuntime::FireworksNexus => {
+                crate::external_agent::ExternalAgentInvocation::FireworksNexus
+            }
             SupervisorRuntime::Fake => bail!("assignment admission refuses a simulated runtime"),
         };
         if command.invocation != expected_invocation {

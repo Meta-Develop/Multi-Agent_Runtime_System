@@ -104,7 +104,8 @@ pub(crate) fn read_bounded_model_catalog_cache(path: &Path) -> std::io::Result<O
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if fd_meta.dev() != link_meta.dev()
+        if fd_meta.nlink() != 1
+            || fd_meta.dev() != link_meta.dev()
             || fd_meta.ino() != link_meta.ino()
             || fd_meta.uid() != unsafe { libc::geteuid() }
             || fd_meta.permissions().mode() & 0o077 != 0
@@ -238,18 +239,24 @@ pub(crate) fn parse_openai_models_response_at(
     bytes: &[u8],
     now: time::OffsetDateTime,
 ) -> Option<ModelsObservation> {
+    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    parse_model_entries(root.get("data")?.as_array()?, now, false)
+}
+
+pub(crate) fn parse_model_entries(
+    data: &[serde_json::Value],
+    now: time::OffsetDateTime,
+    allow_name: bool,
+) -> Option<ModelsObservation> {
     use crate::account_authority::{
         validate_observed_models, ModelAccessOutcome, ModelCatalogProvenance,
         ModelCatalogSourceKind, ObservedModel,
     };
     use std::collections::HashSet;
     use time::format_description::well_known::Rfc3339;
-
-    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
-        return None;
-    }
-    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let data = root.as_object()?.get("data")?.as_array()?;
     if data.is_empty() {
         return None;
     }
@@ -259,7 +266,11 @@ pub(crate) fn parse_openai_models_response_at(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let Some(raw_id) = obj.get("id").and_then(|v| v.as_str()) else {
+        let Some(raw_id) = obj
+            .get("id")
+            .or_else(|| if allow_name { obj.get("name") } else { None })
+            .and_then(|v| v.as_str())
+        else {
             continue;
         };
         let Some(valid_id) = validate_catalog_model_slug(raw_id) else {
@@ -369,6 +380,16 @@ pub(crate) fn http_openai_models_probe(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> std::result::Result<Vec<u8>, String> {
+    bounded_bearer_get(url, bearer_token, extra_headers, timeout).map(|(_, body)| body)
+}
+
+/// Retain response headers for providers that return identity outside the body.
+pub(crate) fn bounded_bearer_get(
+    url: &str,
+    bearer_token: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+) -> std::result::Result<(reqwest::header::HeaderMap, Vec<u8>), String> {
     use zeroize::Zeroizing;
 
     let parsed = reqwest::Url::parse(url).map_err(|_| "invalid models URL".to_string())?;
@@ -434,7 +455,7 @@ pub(crate) fn http_openai_models_probe(
                                 }
                                 body.extend_from_slice(&chunk);
                             }
-                            Ok(body)
+                            Ok((response.headers().clone(), body))
                         })
                         .await
                         .map_err(|_| "models catalog request timed out".to_string())?

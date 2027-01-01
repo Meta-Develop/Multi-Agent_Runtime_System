@@ -366,6 +366,17 @@ fn fixture_secrets_never_appear_in_errors_listings_or_sidecar_files() {
 #[test]
 fn adapter_switch_safety_is_unproven_until_activate_account_can_target_a_fixture() {
     for adapter in providers::registry() {
+        if adapter.id() == "fireworks-nexus" {
+            use providers::ProviderAdapter;
+            let root = tempfile::tempdir().unwrap();
+            let fixture = providers::fireworks_nexus::FireworksNexusAdapter::with_home(root.path())
+                .with_data_dir(root.path());
+            let registry = providers::StoredAccountRegistry::new(root.path().join("accounts.json"));
+            assert!(fixture.activate_account("absent").is_err());
+            assert!(providers::select_launch_account(&registry, &fixture, "absent").is_err());
+            assert!(!root.path().join("accounts").exists());
+            continue;
+        }
         assert_ne!(
             adapter.descriptor().maturity,
             Maturity::Supported,

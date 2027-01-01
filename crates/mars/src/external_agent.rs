@@ -638,7 +638,8 @@ fn selected_merge_account_matches(
         | ExternalAgentInvocation::Antigravity
         | ExternalAgentInvocation::DeepSeek
         | ExternalAgentInvocation::GithubCopilot
-        | ExternalAgentInvocation::OpenCode => command
+        | ExternalAgentInvocation::OpenCode
+        | ExternalAgentInvocation::FireworksNexus => command
             .managed_home_run_account_binding
             .as_ref()
             .is_some_and(|binding| {
@@ -686,7 +687,8 @@ impl ExternalAgentCommand {
             | ExternalAgentInvocation::Antigravity
             | ExternalAgentInvocation::DeepSeek
             | ExternalAgentInvocation::GithubCopilot
-            | ExternalAgentInvocation::OpenCode => self
+            | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::FireworksNexus => self
                 .managed_home_run_account_binding
                 .as_ref()
                 .map(|binding| binding.account_id.as_str()),
@@ -741,6 +743,12 @@ fn selected_merge_live_account_matches(command: &ExternalAgentCommand) -> bool {
         ExternalAgentInvocation::GithubCopilot => {
             crate::account_authority::managed_home_run_account_binding(
                 crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
+        }
+        ExternalAgentInvocation::FireworksNexus => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID,
                 &identity.run_id,
             ) == command.managed_home_run_account_binding
         }
@@ -1782,7 +1790,7 @@ fn bind_worker_journal_append_operation(
     let claude = spec.invocation == ExternalAgentInvocation::ClaudeCode;
     let antigravity = spec.invocation == ExternalAgentInvocation::Antigravity;
     let github_copilot = spec.invocation == ExternalAgentInvocation::GithubCopilot;
-    let opencode = spec.invocation == ExternalAgentInvocation::OpenCode;
+    let opencode = spec.invocation.uses_opencode();
     if runtime != ExternalExecutionRuntime::Verified
         || (!codex
             && !grok
@@ -1887,7 +1895,7 @@ fn bind_worker_journal_append_operation(
         } else if github_copilot {
             RuntimeId::GithubCopilot
         } else if opencode {
-            RuntimeId::OpenCode
+            spec.invocation.opencode_runtime()?
         } else {
             RuntimeId::Vibe
         })?;
@@ -2655,7 +2663,8 @@ impl ExternalAgentCommand {
             | ExternalAgentInvocation::Antigravity
             | ExternalAgentInvocation::DeepSeek
             | ExternalAgentInvocation::GithubCopilot
-            | ExternalAgentInvocation::OpenCode => self
+            | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::FireworksNexus => self
                 .managed_home_run_account_binding
                 .as_ref()
                 .map_or(Identity::Unspecified, |binding| {
@@ -4739,9 +4748,21 @@ pub enum ExternalAgentInvocation {
     Antigravity,
     GithubCopilot,
     OpenCode,
+    FireworksNexus,
 }
 
 impl ExternalAgentInvocation {
+    fn opencode_runtime(self) -> Result<RuntimeId> {
+        match self {
+            Self::OpenCode => Ok(RuntimeId::OpenCode),
+            Self::FireworksNexus => Ok(RuntimeId::FireworksNexus),
+            _ => bail!("expected an OpenCode harness invocation"),
+        }
+    }
+
+    fn uses_opencode(self) -> bool {
+        matches!(self, Self::OpenCode | Self::FireworksNexus)
+    }
     pub const fn is_adapter_subprocess(self) -> bool {
         matches!(
             self,
@@ -4754,6 +4775,7 @@ impl ExternalAgentInvocation {
                 | Self::Antigravity
                 | Self::GithubCopilot
                 | Self::OpenCode
+                | Self::FireworksNexus
         )
     }
 
@@ -4769,6 +4791,7 @@ impl ExternalAgentInvocation {
             Self::Antigravity => Some(AdapterId::Antigravity),
             Self::GithubCopilot => Some(AdapterId::GithubCopilot),
             Self::OpenCode => Some(AdapterId::OpenCode),
+            Self::FireworksNexus => Some(AdapterId::FireworksNexus),
         }
     }
 }
@@ -5676,6 +5699,7 @@ impl ExternalAgentCommand {
             ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
             ExternalAgentInvocation::GithubCopilot => RuntimeId::GithubCopilot,
             ExternalAgentInvocation::OpenCode => RuntimeId::OpenCode,
+            ExternalAgentInvocation::FireworksNexus => RuntimeId::FireworksNexus,
             _ => bail!("selected merge invocation is not a supervisor runtime"),
         };
         if runtime.as_str() != candidate.runtime
@@ -5745,6 +5769,7 @@ impl ExternalAgentCommand {
                 RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
                 RuntimeId::GithubCopilot => ExternalAgentInvocation::GithubCopilot,
                 RuntimeId::OpenCode => ExternalAgentInvocation::OpenCode,
+                RuntimeId::FireworksNexus => ExternalAgentInvocation::FireworksNexus,
                 RuntimeId::Codex | RuntimeId::Fake => {
                     return self;
                 }
@@ -5810,6 +5835,7 @@ impl ExternalAgentCommand {
                 | RuntimeId::Antigravity
                 | RuntimeId::GithubCopilot
                 | RuntimeId::OpenCode
+                | RuntimeId::FireworksNexus
         ) || !non_delegating_terminal_worker
         {
             let reason = if runtime == RuntimeId::ClaudeCode {
@@ -5822,7 +5848,7 @@ impl ExternalAgentCommand {
                 WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
             } else if runtime == RuntimeId::GithubCopilot {
                 WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED
-            } else if runtime == RuntimeId::OpenCode {
+            } else if runtime.uses_opencode() {
                 WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED
             } else {
                 WRITABLE_GROK_TERMINAL_WORKER_REQUIRED
@@ -5840,6 +5866,7 @@ impl ExternalAgentCommand {
             RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
             RuntimeId::GithubCopilot => ExternalAgentInvocation::GithubCopilot,
             RuntimeId::OpenCode => ExternalAgentInvocation::OpenCode,
+            RuntimeId::FireworksNexus => ExternalAgentInvocation::FireworksNexus,
             _ => unreachable!("filtered above"),
         };
         if self.invocation != expected_invocation {
@@ -5853,7 +5880,7 @@ impl ExternalAgentCommand {
                 WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE
             } else if runtime == RuntimeId::GithubCopilot {
                 WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_STALE
-            } else if runtime == RuntimeId::OpenCode {
+            } else if runtime.uses_opencode() {
                 WRITABLE_OPENCODE_SELECTION_EVIDENCE_STALE
             } else {
                 WRITABLE_GROK_SELECTION_EVIDENCE_STALE
@@ -5866,6 +5893,7 @@ impl ExternalAgentCommand {
                 | RuntimeId::Antigravity
                 | RuntimeId::GithubCopilot
                 | RuntimeId::OpenCode
+                | RuntimeId::FireworksNexus
         ) {
             let (reason, label) = match runtime {
                 RuntimeId::Vibe => (WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED, "Vibe"),
@@ -5876,7 +5904,9 @@ impl ExternalAgentCommand {
                     WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED,
                     "GitHub Copilot",
                 ),
-                RuntimeId::OpenCode => (WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED, "OpenCode"),
+                RuntimeId::OpenCode | RuntimeId::FireworksNexus => {
+                    (WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED, "OpenCode")
+                }
                 _ => unreachable!("filtered above"),
             };
             // Writable Vibe and Antigravity are admitted only for the writable
@@ -6280,8 +6310,8 @@ impl ExternalAgentCommand {
                     WRITABLE_GITHUB_COPILOT_ADAPTER_CONFIGURATION_UNVERIFIED.to_string()
                 });
         }
-        if runtime == RuntimeId::OpenCode {
-            if self.invocation != ExternalAgentInvocation::OpenCode
+        if runtime.uses_opencode() {
+            if self.invocation.adapter_id() != Some(AdapterId::from_runtime(runtime))
                 || self.workspace_access != WorkspaceAccess::ReadWrite
                 || self.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
             {
@@ -6291,7 +6321,7 @@ impl ExternalAgentCommand {
                 .writable_runtime_selection
                 .as_ref()
                 .with_context(|| WRITABLE_OPENCODE_SELECTION_EVIDENCE_MISSING.to_string())?;
-            if !selected.matches_command(self, RuntimeId::OpenCode)
+            if !selected.matches_command(self, runtime)
                 || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
             {
                 bail!("{WRITABLE_OPENCODE_SELECTION_EVIDENCE_STALE}: writable OpenCode selection evidence is missing or stale");
@@ -6397,6 +6427,7 @@ impl ExternalAgentCommand {
                 | RuntimeId::Antigravity
                 | RuntimeId::GithubCopilot
                 | RuntimeId::OpenCode
+                | RuntimeId::FireworksNexus
         ) {
             return Ok(capabilities);
         }
@@ -6404,7 +6435,7 @@ impl ExternalAgentCommand {
         let vibe = runtime == RuntimeId::Vibe;
         let antigravity = runtime == RuntimeId::Antigravity;
         let github_copilot = runtime == RuntimeId::GithubCopilot;
-        let opencode = runtime == RuntimeId::OpenCode;
+        let opencode = runtime.uses_opencode();
         let selected = self.writable_runtime_selection.as_ref().with_context(|| {
             if runtime == RuntimeId::ClaudeCode {
                 format!("{WRITABLE_CLAUDE_SELECTION_EVIDENCE_MISSING}: writable Claude selection evidence disappeared before confinement verification")
@@ -6673,6 +6704,9 @@ impl ExternalAgentCommand {
                 ExternalAgentInvocation::GithubCopilot => {
                     Some(crate::account_authority::GITHUB_COPILOT_PROVIDER_ID)
                 }
+                ExternalAgentInvocation::FireworksNexus => {
+                    Some(crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID)
+                }
                 ExternalAgentInvocation::OpenCode => {
                     Some(crate::account_authority::OPENCODE_CLI_PROVIDER_ID)
                 }
@@ -6923,8 +6957,8 @@ impl ExternalAgentCommand {
                     )?;
                 (capabilities, true)
             }
-            AdapterId::OpenCode => {
-                if self.invocation != ExternalAgentInvocation::OpenCode {
+            AdapterId::OpenCode | AdapterId::FireworksNexus => {
+                if self.invocation.adapter_id() != Some(AdapterId::from_runtime(runtime)) {
                     bail!("managed parent runtime differs from its command invocation");
                 }
                 let config = self
@@ -8279,7 +8313,7 @@ impl ExternalAgentRun {
         &self,
         spec: &ExternalAgentCommand,
     ) -> Result<()> {
-        if spec.invocation != ExternalAgentInvocation::OpenCode
+        if !spec.invocation.uses_opencode()
             || spec.workspace_access != WorkspaceAccess::ReadOnly
             || self.cwd != spec.cwd
             || self.exit_code != Some(0)
@@ -10277,7 +10311,8 @@ fn assignment_process_launch_kind_allowed_for_invocation(
                     | ExternalAgentInvocation::DeepSeek
                     | ExternalAgentInvocation::Antigravity
                     | ExternalAgentInvocation::GithubCopilot
-                    | ExternalAgentInvocation::OpenCode => true,
+                    | ExternalAgentInvocation::OpenCode
+                    | ExternalAgentInvocation::FireworksNexus => true,
                     ExternalAgentInvocation::CodexConsultant
                     | ExternalAgentInvocation::ClaudeConsultant => false,
                     ExternalAgentInvocation::Vibe => unreachable!("filtered above"),
@@ -10588,6 +10623,9 @@ fn assign_managed_launch_home_from(
         ExternalAgentInvocation::GithubCopilot => crate::macos_vm_cam::active_relay_for(
             crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
         ),
+        ExternalAgentInvocation::FireworksNexus => crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID,
+        ),
         ExternalAgentInvocation::OpenCode => crate::macos_vm_cam::active_relay_for(
             crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
         ),
@@ -10730,6 +10768,15 @@ fn assign_managed_launch_home_from_with_relay(
                 )?;
                 return Ok(None);
             }
+            ExternalAgentInvocation::FireworksNexus => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID,
+                    "Fireworks Nexus",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
             ExternalAgentInvocation::OpenCode => {
                 validate_host_relayed_managed_home_binding(
                     crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
@@ -10806,6 +10853,9 @@ fn assign_managed_launch_home_from_inner(
             crate::account_authority::GITHUB_COPILOT_PROVIDER_ID
         }
         ExternalAgentInvocation::OpenCode => crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+        ExternalAgentInvocation::FireworksNexus => {
+            crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID
+        }
         _ => return Ok(None),
     };
     let Some(frozen) = spec.managed_home_run_account_binding.as_ref() else {
@@ -10827,9 +10877,14 @@ fn assign_managed_launch_home_from_inner(
         ExternalAgentInvocation::GithubCopilot => Ok(Some(Box::new(
             github_copilot::assign_managed_account_home(&home)?,
         ))),
-        ExternalAgentInvocation::OpenCode => Ok(Some(Box::new(
-            opencode::assign_managed_account_home(&home)?,
-        ))),
+        ExternalAgentInvocation::OpenCode | ExternalAgentInvocation::FireworksNexus => {
+            Ok(Some(Box::new(opencode::assign_managed_account_home(
+                provider,
+                &home,
+                data_dir,
+                &frozen.account_id,
+            )?)))
+        }
         ExternalAgentInvocation::Vibe => {
             #[cfg(unix)]
             {
@@ -10991,6 +11046,7 @@ fn run_external_agent_runtime_inner(
                 AdapterId::Antigravity => Some(RuntimeId::Antigravity),
                 AdapterId::GithubCopilot => Some(RuntimeId::GithubCopilot),
                 AdapterId::OpenCode => Some(RuntimeId::OpenCode),
+                AdapterId::FireworksNexus => Some(RuntimeId::FireworksNexus),
                 _ => None,
             };
             let capabilities =
@@ -12533,8 +12589,8 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
-    if spec.invocation == ExternalAgentInvocation::OpenCode {
-        let staged_opencode = match output_staging.stage_opencode_launch() {
+    if spec.invocation.uses_opencode() {
+        let staged_opencode = match output_staging.stage_opencode_launch(spec.invocation) {
             Ok(staged) => staged,
             Err(error) => {
                 report.duration_ms = duration_millis(started.elapsed());
@@ -12944,6 +13000,7 @@ fn run_external_agent_runtime_inner(
                 | ExternalAgentInvocation::Antigravity
                 | ExternalAgentInvocation::GithubCopilot
                 | ExternalAgentInvocation::OpenCode
+                | ExternalAgentInvocation::FireworksNexus
         ) {
             // Output staging changes the pathname output argument. Authenticate
             // the original selected command, then deliver the held effective
@@ -12963,6 +13020,7 @@ fn run_external_agent_runtime_inner(
                 ExternalAgentInvocation::Antigravity
                     | ExternalAgentInvocation::GithubCopilot
                     | ExternalAgentInvocation::OpenCode
+                    | ExternalAgentInvocation::FireworksNexus
             ) && argv != original_argv
             {
                 record_external_error(
@@ -13598,9 +13656,7 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
-    if runtime == ExternalExecutionRuntime::Verified
-        && target_spec.invocation == ExternalAgentInvocation::OpenCode
-    {
+    if runtime == ExternalExecutionRuntime::Verified && target_spec.invocation.uses_opencode() {
         if let Err(error) = opencode::seal_private_runtime_home(&mut process_spec) {
             report.duration_ms = duration_millis(started.elapsed());
             record_environment_failure(
@@ -14709,6 +14765,7 @@ fn run_external_agent_runtime_inner(
             | ExternalAgentInvocation::DeepSeek
             | ExternalAgentInvocation::GithubCopilot
             | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::FireworksNexus
             | ExternalAgentInvocation::Grok
     ) {
         vibe::withhold_credential_journals(&mut worker_journal_artifacts, &credential_redactor);
@@ -16708,7 +16765,9 @@ fn runtime_adapter_captured_output_with_claude_evidence(
 
     if matches!(
         spec.invocation,
-        ExternalAgentInvocation::GithubCopilot | ExternalAgentInvocation::OpenCode
+        ExternalAgentInvocation::GithubCopilot
+            | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::FireworksNexus
     ) && !target_completed_successfully
     {
         return Ok(RuntimeAdapterCapturedOutput::Unavailable);
@@ -16987,8 +17046,7 @@ fn record_completed_target(
             || !output.stdout.is_truncated())
         && (context.spec.invocation != ExternalAgentInvocation::GithubCopilot
             || !output.stdout.is_truncated())
-        && (context.spec.invocation != ExternalAgentInvocation::OpenCode
-            || !output.stdout.is_truncated());
+        && (!context.spec.invocation.uses_opencode() || !output.stdout.is_truncated());
     let mut claude_native_evidence =
         (context.spec.invocation == ExternalAgentInvocation::ClaudeCode).then(|| {
             if context.spec.uses_live_claude_read_only_managed_oauth() {
@@ -17079,8 +17137,7 @@ fn record_completed_target(
             Some("GitHub Copilot stdout capture is truncated".into()),
         );
     }
-    if context.spec.invocation == ExternalAgentInvocation::OpenCode && output.stdout.is_truncated()
-    {
+    if context.spec.invocation.uses_opencode() && output.stdout.is_truncated() {
         report.error = append_external_error(
             report.error.take(),
             Some("OpenCode stdout capture is truncated".into()),
@@ -17171,6 +17228,7 @@ fn record_completed_target(
                     | ExternalAgentInvocation::Vibe
                     | ExternalAgentInvocation::GithubCopilot
                     | ExternalAgentInvocation::OpenCode
+                    | ExternalAgentInvocation::FireworksNexus
             ) {
                 // Keep the parent's intermediate report staging free of launch
                 // credentials too.
@@ -17855,11 +17913,14 @@ impl ExternalOutputStaging {
     }
 
     /// Stages the per-attempt private OpenCode XDG directories.
-    fn stage_opencode_launch(&mut self) -> Result<&opencode::OpenCodeStaging> {
+    fn stage_opencode_launch(
+        &mut self,
+        invocation: ExternalAgentInvocation,
+    ) -> Result<&opencode::OpenCodeStaging> {
         if self.opencode.is_some() {
             bail!("private output staging already holds an OpenCode launch");
         }
-        let staging = opencode::stage(&mut self.root)?;
+        let staging = opencode::stage(&mut self.root, invocation)?;
         Ok(self.opencode.insert(staging))
     }
 
@@ -20310,7 +20371,12 @@ pub(crate) mod preflight_quiescence_regression {
         copilot_staging.cleanup()?;
 
         // 4. OpenCode zero-credential staging & redaction (including OPENCODE_CONFIG_CONTENT)
-        let opencode_staging = opencode::stage_host_relay(&mut root, addr, opencode_token)?;
+        let opencode_staging = opencode::stage_host_relay(
+            &mut root,
+            crate::runtime_adapter::opencode::Provider::Zen,
+            addr,
+            opencode_token,
+        )?;
         let mut opencode_env = BTreeMap::from([(
             "OPENCODE_API_KEY".to_string(),
             "oc_ambient_leak_012345".to_string(),

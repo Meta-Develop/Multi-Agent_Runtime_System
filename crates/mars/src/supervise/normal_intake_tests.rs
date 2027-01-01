@@ -982,6 +982,7 @@ fn automatic_normal_intake_excludes_cursor_and_gemini_cli_runtimes() {
         SupervisorRuntime::DeepSeek,
         SupervisorRuntime::GithubCopilot,
         SupervisorRuntime::OpenCode,
+        SupervisorRuntime::FireworksNexus,
     ] {
         assert!(
             !excluded_from_automatic_normal_intake(runtime),

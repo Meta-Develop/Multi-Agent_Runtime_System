@@ -314,6 +314,9 @@ pub enum RuntimeId {
     #[serde(rename = "opencode")]
     #[value(name = "opencode", alias = "opencode-cli")]
     OpenCode,
+    #[serde(rename = "fireworks-nexus")]
+    #[value(name="fireworks-nexus",aliases=["fireworks","nexus"])]
+    FireworksNexus,
 }
 
 /// Common launch boundary implemented by every subprocess runtime adapter.
@@ -546,6 +549,10 @@ pub fn adapter_for(id: AdapterId) -> Box<dyn AgentRuntimeAdapter> {
         AdapterId::Antigravity => Box::new(AntigravityAdapter::from_environment()),
         AdapterId::GithubCopilot => Box::new(GithubCopilotAdapter::from_environment()),
         AdapterId::OpenCode => Box::new(OpenCodeAdapter::from_environment()),
+        AdapterId::FireworksNexus => Box::new(OpenCodeAdapter {
+            id,
+            config: RuntimeAdapterConfig::from_adapter_environment(id),
+        }),
     }
 }
 
@@ -643,12 +650,14 @@ impl AgentRuntimeAdapter for GithubCopilotAdapter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCodeAdapter {
+    id: AdapterId,
     config: RuntimeAdapterConfig,
 }
 
 impl OpenCodeAdapter {
     pub fn from_environment() -> Self {
         Self {
+            id: AdapterId::OpenCode,
             config: RuntimeAdapterConfig::from_adapter_environment(AdapterId::OpenCode),
         }
     }
@@ -656,7 +665,7 @@ impl OpenCodeAdapter {
 
 impl AgentRuntimeAdapter for OpenCodeAdapter {
     fn adapter_id(&self) -> AdapterId {
-        AdapterId::OpenCode
+        self.id
     }
 
     fn config(&self) -> &RuntimeAdapterConfig {
@@ -665,6 +674,9 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
 }
 
 impl RuntimeId {
+    pub(crate) const fn uses_opencode(self) -> bool {
+        matches!(self, Self::OpenCode | Self::FireworksNexus)
+    }
     pub const fn as_str(self) -> &'static str {
         AdapterId::from_runtime(self).as_str()
     }
@@ -701,6 +713,7 @@ impl RuntimeId {
                 | Self::Vibe
                 | Self::GithubCopilot
                 | Self::OpenCode
+                | Self::FireworksNexus
         )
     }
 
@@ -713,6 +726,7 @@ impl RuntimeId {
                 | Self::Antigravity
                 | Self::GithubCopilot
                 | Self::OpenCode
+                | Self::FireworksNexus
         )
     }
 }
@@ -962,7 +976,7 @@ impl RuntimeAdapterConfig {
                 OutputCaptureMode::Stdout,
                 true,
             ),
-            AdapterId::OpenCode => (
+            AdapterId::OpenCode | AdapterId::FireworksNexus => (
                 opencode::immutable_argument_template(),
                 OutputCaptureMode::Stdout,
                 true,
@@ -1025,7 +1039,9 @@ impl RuntimeAdapterConfig {
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
             AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             AdapterId::GithubCopilot => config.restore_immutable_github_copilot_descriptor(),
-            AdapterId::OpenCode => config.restore_immutable_opencode_descriptor(),
+            AdapterId::OpenCode | AdapterId::FireworksNexus => {
+                config.restore_immutable_opencode_descriptor()
+            }
             _ => {}
         }
         Ok(config)
@@ -1071,7 +1087,9 @@ impl RuntimeAdapterConfig {
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
             AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             AdapterId::GithubCopilot => config.restore_immutable_github_copilot_descriptor(),
-            AdapterId::OpenCode => config.restore_immutable_opencode_descriptor(),
+            AdapterId::OpenCode | AdapterId::FireworksNexus => {
+                config.restore_immutable_opencode_descriptor()
+            }
             _ => {}
         }
         config
@@ -1362,6 +1380,7 @@ impl RuntimeAdapterConfig {
                 | AdapterId::Antigravity
                 | AdapterId::GithubCopilot
                 | AdapterId::OpenCode
+                | AdapterId::FireworksNexus
         ) {
             return;
         }

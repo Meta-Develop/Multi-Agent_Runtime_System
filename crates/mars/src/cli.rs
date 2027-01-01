@@ -5472,6 +5472,7 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
             has_selected_cam_account(run_id, "github-copilot")
                 || has_ambient_local_auth_for_runtime(runtime)
         }
+        SupervisorRuntime::FireworksNexus => has_selected_cam_account(run_id, "fireworks-nexus"),
         SupervisorRuntime::OpenCode => {
             has_selected_cam_account(run_id, "opencode-cli")
                 || has_ambient_local_auth_for_runtime(runtime)
@@ -5530,7 +5531,8 @@ fn resolve_primary_runtime_executable(
             | SupervisorRuntime::Antigravity
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::GithubCopilot
-            | SupervisorRuntime::OpenCode => {
+            | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus => {
                 if supplied.is_absolute() {
                     crate::external_agent::qualify_runtime_executable_for_selection(
                         runtime, supplied, repo,
@@ -5569,7 +5571,8 @@ fn resolve_primary_runtime_executable(
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::DeepSeek
         | SupervisorRuntime::GithubCopilot
-        | SupervisorRuntime::OpenCode => {
+        | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus => {
             qualify_ambient_cam_runtime_executable(repo, runtime, None)
         }
         _ => resolve_secondary_runtime_executable(repo, runtime).ok_or_else(|| {
@@ -5765,7 +5768,8 @@ pub(crate) fn qualify_ambient_cam_runtime_executable(
         | SupervisorRuntime::Antigravity
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::GithubCopilot
-        | SupervisorRuntime::OpenCode => {
+        | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus => {
             // Validate adapter environment overrides without letting
             // `RuntimeAdapterConfig::defaults_for`'s bare default binary name
             // (`cursor-agent` / `gemini` / `agy` / `vibe` / `copilot` / `opencode`)
@@ -5829,7 +5833,8 @@ fn resolve_secondary_runtime_executable(
         | SupervisorRuntime::Antigravity
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::GithubCopilot
-        | SupervisorRuntime::OpenCode => {
+        | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus => {
             qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
         }
         SupervisorRuntime::DeepSeek => {
@@ -5896,6 +5901,7 @@ fn discover_installed_secondary_runtimes(
         SupervisorRuntime::DeepSeek,
         SupervisorRuntime::GithubCopilot,
         SupervisorRuntime::OpenCode,
+        SupervisorRuntime::FireworksNexus,
         SupervisorRuntime::Codex,
         SupervisorRuntime::Grok,
     ];

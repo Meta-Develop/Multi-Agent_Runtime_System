@@ -56,6 +56,7 @@ mod tests {
                 "vibe-cli",
                 "deepseek-cli",
                 "opencode-cli",
+                "fireworks-nexus",
             ]
         );
     }

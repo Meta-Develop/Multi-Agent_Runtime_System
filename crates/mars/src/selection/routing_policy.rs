@@ -852,6 +852,7 @@ pub(crate) fn runtime_protocol_for_account_provider(provider_id: &str) -> Option
         "deepseek-cli" => Some("deepseek"),
         "github-copilot" => Some("github-copilot"),
         "opencode-cli" => Some("opencode"),
+        "fireworks-nexus" => Some("fireworks-nexus"),
         _ => None,
     }
 }
@@ -1508,6 +1509,7 @@ mod tests {
             ("deepseek-cli", "deepseek"),
             ("github-copilot", "github-copilot"),
             ("opencode-cli", "opencode"),
+            ("fireworks-nexus", "fireworks-nexus"),
         ] {
             assert_eq!(
                 runtime_protocol_for_account_provider(provider_id),
@@ -1589,6 +1591,11 @@ mod tests {
             ("deepseek-cli", "deepseek", "deepseek-chat"),
             ("github-copilot", "github-copilot", "claude-sonnet-4.6"),
             ("opencode-cli", "opencode", "opencode/claude-sonnet-4-6"),
+            (
+                "fireworks-nexus",
+                "fireworks-nexus",
+                "fireworks-ai/test-model",
+            ),
         ] {
             let account_id = format!("{runtime}-primary");
             let observation = make_observation(provider_id, &account_id, model_id);

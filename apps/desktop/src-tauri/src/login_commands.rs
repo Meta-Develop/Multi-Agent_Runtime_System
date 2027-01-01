@@ -298,6 +298,7 @@ mod tests {
             "antigravity-cli",
             "vibe-cli",
             "github-copilot",
+            "fireworks-nexus",
         ] {
             validate_ipc_login_start(provider, AuthKind::OAuth)
                 .expect("supported OAuth descriptor");

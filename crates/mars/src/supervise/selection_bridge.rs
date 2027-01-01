@@ -3707,6 +3707,8 @@ impl SelectedReviewLens {
                         run_id,
                         crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
                     )?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::FireworksNexus) {
+                    bail!("Fireworks Nexus review requires a selected account");
                 } else {
                     require_local_auth_review(run_id)?;
                 }
@@ -3787,6 +3789,9 @@ pub(super) fn frozen_review_account_binding(
                 }
             }
         }
+        SupervisorRuntime::FireworksNexus => {
+            authority::frozen_run_selected_binding(authority::FIREWORKS_NEXUS_PROVIDER_ID, run)
+        }
         SupervisorRuntime::OpenCode => {
             match authority::frozen_run_selected_binding(authority::OPENCODE_CLI_PROVIDER_ID, run) {
                 Some(binding) => Some(binding),
@@ -3861,6 +3866,7 @@ fn require_managed_home_local_review(run_id: &str, provider_id: &str) -> Result<
     let runtime = match provider_id {
         crate::account_authority::GITHUB_COPILOT_PROVIDER_ID => SupervisorRuntime::GithubCopilot,
         crate::account_authority::OPENCODE_CLI_PROVIDER_ID => SupervisorRuntime::OpenCode,
+        crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID => SupervisorRuntime::FireworksNexus,
         crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID => SupervisorRuntime::Antigravity,
         crate::account_authority::VIBE_CLI_PROVIDER_ID => SupervisorRuntime::Vibe,
         other => bail!("local-auth review is unsupported for managed provider `{other}`"),
@@ -7406,6 +7412,7 @@ fn supports_planning_worker_launch(runtime: SupervisorRuntime) -> bool {
             | SupervisorRuntime::DeepSeek
             | SupervisorRuntime::GithubCopilot
             | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus
     )
 }
 
@@ -7420,6 +7427,7 @@ fn supports_unmanaged_child_orchestrator_launch(runtime: SupervisorRuntime) -> b
             | SupervisorRuntime::DeepSeek
             | SupervisorRuntime::GithubCopilot
             | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus
     )
 }
 
@@ -8477,6 +8485,11 @@ pub(super) fn immutable_bound_account(runtime: SupervisorRuntime, run_id: &str) 
             .map(|binding| binding.account_id),
             SupervisorRuntime::GithubCopilot => authority::managed_home_run_account_binding(
                 authority::GITHUB_COPILOT_PROVIDER_ID,
+                run_id,
+            )
+            .map(|binding| binding.account_id),
+            SupervisorRuntime::FireworksNexus => authority::managed_home_run_account_binding(
+                authority::FIREWORKS_NEXUS_PROVIDER_ID,
                 run_id,
             )
             .map(|binding| binding.account_id),
@@ -11917,6 +11930,7 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
         "antigravity" | "agy" => Ok(SupervisorRuntime::Antigravity),
         "github-copilot" | "copilot" => Ok(SupervisorRuntime::GithubCopilot),
         "opencode" | "opencode-cli" => Ok(SupervisorRuntime::OpenCode),
+        "fireworks-nexus" | "fireworks" | "nexus" => Ok(SupervisorRuntime::FireworksNexus),
         _ => bail!("selector runtime '{runtime}' is not executable by the supervisor"),
     }
 }

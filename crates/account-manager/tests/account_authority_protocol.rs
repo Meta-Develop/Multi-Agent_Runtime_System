@@ -386,7 +386,7 @@ fn dispatch_refuses_unknown_login_start() {
     assert_eq!(response["error"]["code"], "unsupported-operation");
     assert_eq!(
         response["error"]["message"],
-        "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, and Vibe only"
+        "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, Fireworks Nexus, and Vibe only"
     );
     assert!(login.starts.lock().expect("starts").is_empty());
 }
@@ -398,7 +398,7 @@ fn dispatch_accepts_claude_and_cursor_login_start() {
     let ctx = AuthorityContext::new(registry)
         .without_registry_fallback()
         .with_login(Arc::clone(&login) as Arc<dyn LoginPort>);
-    for provider_id in ["claude-code", "cursor", "github-copilot"] {
+    for provider_id in ["claude-code", "cursor", "github-copilot", "fireworks-nexus"] {
         let body = serde_json::json!({
             "protocolVersion": PROTOCOL_VERSION,
             "requestId": "login",
@@ -418,7 +418,7 @@ fn dispatch_accepts_claude_and_cursor_login_start() {
             "{provider_id}"
         );
     }
-    assert_eq!(login.starts.lock().expect("starts").len(), 3);
+    assert_eq!(login.starts.lock().expect("starts").len(), 4);
 }
 
 fn write_claude_managed_oauth(home: &std::path::Path) -> std::io::Result<i32> {
