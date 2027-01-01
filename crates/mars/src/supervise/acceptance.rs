@@ -512,6 +512,7 @@ fn managed_parent_continuation_admitted(
                 | SupervisorRuntime::Antigravity
                 | SupervisorRuntime::GithubCopilot
                 | SupervisorRuntime::OpenCode
+                | SupervisorRuntime::FireworksNexus
         )
         && !evidence_only
 }
@@ -592,7 +593,7 @@ fn collect_child_report_from_source(
                     || runtime == SupervisorRuntime::ClaudeCode
                     || runtime == SupervisorRuntime::Vibe
                     || runtime == SupervisorRuntime::GithubCopilot
-                    || runtime == SupervisorRuntime::OpenCode
+                    || runtime.uses_opencode()
                 {
                     read_researcher_native_report(external_run.output_last_message(), report_path)
                 } else {
@@ -891,7 +892,7 @@ fn collect_child_report_from_source(
                     }
                     Ok(())
                 })
-        } else if runtime == SupervisorRuntime::OpenCode {
+        } else if runtime.uses_opencode() {
             external_run
                 .verify_opencode_read_only_evidence(external_command)
                 .and_then(|_| {
@@ -1100,7 +1101,7 @@ fn collect_child_report_from_source(
             });
         }
     }
-    if runtime == SupervisorRuntime::OpenCode
+    if runtime.uses_opencode()
         && external_command.workspace_access == WorkspaceAccess::ReadOnly
         && assignment.role != AgentRole::Researcher
     {
@@ -1851,7 +1852,7 @@ pub(super) fn collect_parent_auditor_report(
             });
         }
     }
-    if runtime == SupervisorRuntime::OpenCode {
+    if runtime.uses_opencode() {
         let native = external_run
             .verify_opencode_read_only_evidence(external_command)
             .and_then(|_| {

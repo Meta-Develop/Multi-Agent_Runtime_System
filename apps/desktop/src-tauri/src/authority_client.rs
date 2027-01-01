@@ -559,6 +559,7 @@ impl AuthorityClient {
                     | "antigravity-cli"
                     | "vibe-cli"
                     | "github-copilot"
+                    | "fireworks-nexus"
             );
         let mut payload = serde_json::Map::from_iter([
             ("protocolVersion".to_string(), json!(PROTOCOL_VERSION)),
@@ -2268,6 +2269,7 @@ mod tests {
                 "antigravity-cli",
                 "vibe-cli",
                 "github-copilot",
+                "fireworks-nexus",
             ] {
                 let (_guard, root) = private_tempdir();
                 let socket = root.join("authority.sock");
@@ -2280,6 +2282,7 @@ mod tests {
                         "A".repeat(43)
                     ),
                     "github-copilot" => "https://github.com/login/device".to_string(),
+                    "fireworks-nexus" => "https://nexus.fireworks.ai/login".to_string(),
                     "antigravity-cli" => {
                         "https://accounts.google.com/o/oauth2/v2/auth?state=test-sentinel"
                             .to_string()

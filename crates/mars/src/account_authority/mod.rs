@@ -49,6 +49,7 @@ pub(crate) const DEEPSEEK_CLI_PROVIDER_ID: &str = "deepseek-cli";
 pub(crate) const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const OPENCODE_CLI_PROVIDER_ID: &str = "opencode-cli";
+pub const FIREWORKS_NEXUS_PROVIDER_ID: &str = "fireworks-nexus";
 
 #[cfg(target_os = "linux")]
 pub(crate) const CODEX_CLI_PROVIDER_ID: &str = "codex-cli";
@@ -206,7 +207,8 @@ pub(crate) fn cam_socket_for_run_selection(
         | ANTIGRAVITY_CLI_PROVIDER_ID
         | DEEPSEEK_CLI_PROVIDER_ID
         | GITHUB_COPILOT_PROVIDER_ID
-        | OPENCODE_CLI_PROVIDER_ID => managed_home_run_account_binding(provider_id, run_id)
+        | OPENCODE_CLI_PROVIDER_ID
+        | FIREWORKS_NEXUS_PROVIDER_ID => managed_home_run_account_binding(provider_id, run_id)
             .and_then(|frozen| frozen.authority_socket),
         _ => None,
     };
@@ -627,7 +629,8 @@ pub(crate) fn insert_observed_run_account_binding(
         | ANTIGRAVITY_CLI_PROVIDER_ID
         | DEEPSEEK_CLI_PROVIDER_ID
         | GITHUB_COPILOT_PROVIDER_ID
-        | OPENCODE_CLI_PROVIDER_ID => {
+        | OPENCODE_CLI_PROVIDER_ID
+        | FIREWORKS_NEXUS_PROVIDER_ID => {
             let managed_home = data_dir
                 .and_then(|data_dir| managed_home::resolve_managed_home(data_dir, binding).ok());
             let mut frozen = FrozenManagedHomeSelectedBinding::from_selected_binding(
@@ -670,7 +673,8 @@ pub(crate) fn frozen_run_authority_id(provider_id: &str, run_id: &str) -> Option
         | ANTIGRAVITY_CLI_PROVIDER_ID
         | DEEPSEEK_CLI_PROVIDER_ID
         | GITHUB_COPILOT_PROVIDER_ID
-        | OPENCODE_CLI_PROVIDER_ID => {
+        | OPENCODE_CLI_PROVIDER_ID
+        | FIREWORKS_NEXUS_PROVIDER_ID => {
             managed_home_run_account_binding(provider_id, run_id)?.authority_id
         }
         _ => None,
@@ -741,7 +745,8 @@ pub(crate) fn frozen_run_selected_binding(
         | ANTIGRAVITY_CLI_PROVIDER_ID
         | DEEPSEEK_CLI_PROVIDER_ID
         | GITHUB_COPILOT_PROVIDER_ID
-        | OPENCODE_CLI_PROVIDER_ID => {
+        | OPENCODE_CLI_PROVIDER_ID
+        | FIREWORKS_NEXUS_PROVIDER_ID => {
             managed_home_run_account_binding(provider_id, run_id).map(|frozen| {
                 binding(
                     frozen.provider_id,
@@ -765,6 +770,7 @@ pub(crate) fn is_managed_home_provider(provider_id: &str) -> bool {
             | DEEPSEEK_CLI_PROVIDER_ID
             | GITHUB_COPILOT_PROVIDER_ID
             | OPENCODE_CLI_PROVIDER_ID
+            | FIREWORKS_NEXUS_PROVIDER_ID
     )
 }
 
@@ -1305,6 +1311,7 @@ mod insert_only_recording_tests {
             DEEPSEEK_CLI_PROVIDER_ID,
             GITHUB_COPILOT_PROVIDER_ID,
             OPENCODE_CLI_PROVIDER_ID,
+            FIREWORKS_NEXUS_PROVIDER_ID,
         ] {
             let run = format!("insert-only-{provider}");
             let winners: Vec<_> = std::thread::scope(|scope| {

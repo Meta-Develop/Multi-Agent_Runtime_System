@@ -169,7 +169,9 @@ impl RuntimeIdentityObservation {
                     identity.model_basis = Some(IdentityBasis::Requested);
                 }
             }
-            SupervisorRuntime::GithubCopilot | SupervisorRuntime::OpenCode => {
+            SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus => {
                 if command.model.is_some() {
                     identity.model_basis = Some(IdentityBasis::Requested);
                 }

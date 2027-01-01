@@ -699,7 +699,8 @@ impl DispatchBudgetReservation<'_> {
             SupervisorRuntime::Vibe
             | SupervisorRuntime::Antigravity
             | SupervisorRuntime::GithubCopilot
-            | SupervisorRuntime::OpenCode => None,
+            | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus => None,
             _ => command.model.clone(),
         };
         let pricing = match launch_runtime {
@@ -712,7 +713,8 @@ impl DispatchBudgetReservation<'_> {
             SupervisorRuntime::Vibe
             | SupervisorRuntime::Antigravity
             | SupervisorRuntime::GithubCopilot
-            | SupervisorRuntime::OpenCode => None,
+            | SupervisorRuntime::OpenCode
+            | SupervisorRuntime::FireworksNexus => None,
             _ => model.as_deref().and_then(|model| {
                 self.ledger
                     .operator_pricing
@@ -1079,7 +1081,8 @@ fn test_runtime_model_catalog(
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::Antigravity
         | SupervisorRuntime::GithubCopilot
-        | SupervisorRuntime::OpenCode => Ok(RuntimeModelCatalog::OperatorDeclared),
+        | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus => Ok(RuntimeModelCatalog::OperatorDeclared),
     }
 }
 

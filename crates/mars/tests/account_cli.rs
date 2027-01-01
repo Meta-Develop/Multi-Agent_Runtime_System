@@ -190,7 +190,7 @@ fn list_reports_every_provider_in_auto_mode_on_an_empty_registry() {
     let sandbox = Sandbox::new();
     let document = sandbox.json(&["list"]);
     let providers = document["providers"].as_array().expect("providers");
-    assert_eq!(providers.len(), 8);
+    assert_eq!(providers.len(), 9);
     for entry in providers {
         assert_eq!(entry["selection_mode"], "auto", "{entry}");
         assert_eq!(entry["pinned_account_id"], Value::Null);
@@ -712,6 +712,9 @@ fn provider_aliases_resolve_and_invalid_providers_are_rejected() {
         ("cursor", "cursor"),
         ("copilot", "github-copilot"),
         ("github-copilot", "github-copilot"),
+        ("fireworks", "fireworks-nexus"),
+        ("nexus", "fireworks-nexus"),
+        ("fireworks-nexus", "fireworks-nexus"),
     ] {
         let document = sandbox.json(&["list", "--provider", alias]);
         let providers = document["providers"].as_array().expect("providers");
@@ -1196,4 +1199,47 @@ fn removing_an_account_clears_its_limits_and_local_usage() {
         !usage.contains("\"gone\"") && usage.contains("\"kept\""),
         "{usage}"
     );
+}
+
+#[test]
+fn fireworks_aliases_enroll_manage_and_remove_without_zen() {
+    let sandbox = Sandbox::new();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(sandbox.data_dir(), std::fs::Permissions::from_mode(0o700))
+        .expect("private CAM root");
+    let key = "FAKE-fireworks-only-test";
+    let added = sandbox.mars_env(
+        &[
+            "add",
+            "fireworks",
+            "--auth",
+            "api-key",
+            "--api-key-env",
+            "FIREWORKS_API_KEY",
+            "--label",
+            "work",
+        ],
+        &[("FIREWORKS_API_KEY", key), ("OPENCODE_API_KEY", "")],
+    );
+    assert!(!added.stdout.contains(key) && !added.stderr.contains(key));
+    assert!(added.ok, "{}", added.stderr);
+    let listing = sandbox.json(&["list", "--provider", "nexus"]);
+    let nexus = provider(&listing, "fireworks-nexus");
+    assert_eq!(nexus["default_execution_harness"], "opencode");
+    assert_eq!(account(nexus, "work")["auth_kind"], "api-key");
+    assert_eq!(
+        sandbox.json(&["use", "fireworks", "work"])["pinned_account_id"],
+        "work"
+    );
+    let usage = sandbox.json(&["usage", "fireworks-nexus"]);
+    assert_eq!(
+        account(provider(&usage, "fireworks-nexus"), "work")["utilization"],
+        Value::Null
+    );
+    assert!(sandbox.mars(&["auto", "nexus"]).ok);
+    assert!(sandbox.mars(&["remove", "fireworks", "work", "--yes"]).ok);
+    let empty = sandbox.json(&["list", "--provider", "nexus"]);
+    assert_eq!(provider(&empty, "fireworks-nexus")["accounts"], json!([]));
+    let oauth = sandbox.mars(&["add", "nexus", "--auth", "oauth"]);
+    assert!(!oauth.ok && oauth.stderr.contains("managed login service"));
 }

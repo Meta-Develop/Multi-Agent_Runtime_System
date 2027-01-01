@@ -5305,6 +5305,14 @@ fn validate_process_spec_bounds(spec: &ProcessSpec) -> std::io::Result<()> {
         pinned.executable.encode_descriptor(args, &environment)?;
     }
     validate_environment_bounds(&spec.environment)?;
+    if let EnvironmentMode::ClearAndSet(values) = &spec.environment {
+        if values.contains_key("FIREWORKS_API_KEY") && values.contains_key("OPENCODE_API_KEY") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "confined launch cannot mix Fireworks and OpenCode credentials",
+            ));
+        }
+    }
     for capture in [&spec.stdout, &spec.stderr] {
         if capture.max_bytes > MAX_REQUIRED_STREAM_BYTES
             || capture.max_tee_bytes > MAX_REQUIRED_STREAM_BYTES

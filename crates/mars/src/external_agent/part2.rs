@@ -625,7 +625,8 @@ const fn external_sandbox_requirement(
         | ExternalAgentInvocation::Vibe
         | ExternalAgentInvocation::Antigravity
         | ExternalAgentInvocation::GithubCopilot
-        | ExternalAgentInvocation::OpenCode => {
+        | ExternalAgentInvocation::OpenCode
+        | ExternalAgentInvocation::FireworksNexus => {
             EnvironmentSandboxCapability::VerifiedExternalCodex
         }
     };
@@ -695,6 +696,10 @@ fn insert_admitted_grok_home_environment(
 }
 
 fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, key: &str) -> bool {
+    // Only the selected managed account may supply Fireworks credentials.
+    if key.eq_ignore_ascii_case("FIREWORKS_API_KEY") {
+        return false;
+    }
     // Only the validated Worker publication may supply Cargo shell settings.
     if key.eq_ignore_ascii_case("CARGO_HOME") || key.eq_ignore_ascii_case("CARGO_NET_OFFLINE") {
         return false;
@@ -795,7 +800,7 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
                     | "GITHUB_TOKEN"
             )
         }
-        ExternalAgentInvocation::OpenCode => {
+        ExternalAgentInvocation::OpenCode | ExternalAgentInvocation::FireworksNexus => {
             // The private OpenCode XDG dirs, privacy pins, config overlay, and API key are parent-owned.
             !matches!(
                 key,
@@ -2367,7 +2372,8 @@ pub(crate) fn qualify_runtime_executable_for_selection(
             | RuntimeId::Vibe
             | RuntimeId::DeepSeek
             | RuntimeId::GithubCopilot
-            | RuntimeId::OpenCode => {}
+            | RuntimeId::OpenCode
+            | RuntimeId::FireworksNexus => {}
             RuntimeId::ClaudeCode => {
                 let (path, digest) = resolve_claude_native_program_identity(program, cwd)?;
                 if !claude::admitted_native_executable(&path, &digest) {
@@ -7772,7 +7778,11 @@ impl ExternalProviderProfile {
                     spec.selected_writable_capabilities(RuntimeId::GithubCopilot, None)?;
                     Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
                 }
-                (ExternalAgentInvocation::OpenCode, WorkspaceAccess::ReadOnly, _) => {
+                (
+                    ExternalAgentInvocation::OpenCode | ExternalAgentInvocation::FireworksNexus,
+                    WorkspaceAccess::ReadOnly,
+                    _,
+                ) => {
                     let config = spec
                         .runtime_adapter
                         .as_ref()
@@ -7786,8 +7796,12 @@ impl ExternalProviderProfile {
                     })?;
                     Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
                 }
-                (ExternalAgentInvocation::OpenCode, WorkspaceAccess::ReadWrite, _) => {
-                    spec.selected_writable_capabilities(RuntimeId::OpenCode, None)?;
+                (
+                    ExternalAgentInvocation::OpenCode | ExternalAgentInvocation::FireworksNexus,
+                    WorkspaceAccess::ReadWrite,
+                    _,
+                ) => {
+                    spec.selected_writable_capabilities(spec.invocation.opencode_runtime()?, None)?;
                     Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
                 }
                 (_, WorkspaceAccess::ReadOnly, _) => {
@@ -7953,7 +7967,8 @@ fn external_side_effect_profile_with_claude_relay(
         | ExternalAgentInvocation::Vibe
         | ExternalAgentInvocation::Antigravity
         | ExternalAgentInvocation::GithubCopilot
-        | ExternalAgentInvocation::OpenCode => {
+        | ExternalAgentInvocation::OpenCode
+        | ExternalAgentInvocation::FireworksNexus => {
             let mut profile = ExternalProviderProfile::for_command(spec, claude)?;
             let state = external_control_state_binding(&spec.cwd)?;
             if protected_controls.worker_memory_max_bytes.is_some()
@@ -8073,6 +8088,7 @@ fn external_side_effect_profile_with_claude_relay(
                     | ExternalAgentInvocation::Antigravity
                     | ExternalAgentInvocation::GithubCopilot
                     | ExternalAgentInvocation::OpenCode
+                    | ExternalAgentInvocation::FireworksNexus
             ) {
                 // ProtectHome hides custom installations. Expose the executable itself,
                 // not adjacent home files, and keep it read-only even inside the workspace.
@@ -9004,6 +9020,7 @@ impl CredentialRedactor {
             "COPILOT_PROVIDER_BEARER_TOKEN",
             "COPILOT_GITHUB_TOKEN",
             "OPENCODE_API_KEY",
+            "FIREWORKS_API_KEY",
         ] {
             if let Some(value) = environment.get(key) {
                 add_credential_pattern(&mut patterns, value.as_bytes())?;
@@ -9021,6 +9038,7 @@ impl CredentialRedactor {
                                 | "COPILOT_PROVIDER_BEARER_TOKEN"
                                 | "COPILOT_GITHUB_TOKEN"
                                 | "OPENCODE_API_KEY"
+                                | "FIREWORKS_API_KEY"
                         ) {
                             // final.text contains a JSON ResearcherReport inside the NDJSON
                             // envelope; tool results can likewise contain JSON text. Redact
@@ -9039,7 +9057,7 @@ impl CredentialRedactor {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(config_content) {
                 if let Some(api_key) = parsed
                     .get("provider")
-                    .and_then(|p| p.get("opencode"))
+                    .and_then(|p| p.get("opencode").or_else(|| p.get("fireworks-ai")))
                     .and_then(|o| o.get("options"))
                     .and_then(|opts| opts.get("apiKey"))
                     .and_then(serde_json::Value::as_str)
@@ -9367,7 +9385,8 @@ fn command_argv_with_controls_and_service_tier_input(
         | ExternalAgentInvocation::Vibe
         | ExternalAgentInvocation::Antigravity
         | ExternalAgentInvocation::GithubCopilot
-        | ExternalAgentInvocation::OpenCode => runtime_adapter_argv(spec),
+        | ExternalAgentInvocation::OpenCode
+        | ExternalAgentInvocation::FireworksNexus => runtime_adapter_argv(spec),
     }
 }
 
@@ -9424,6 +9443,7 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
             ExternalAgentInvocation::GithubCopilot => RuntimeId::GithubCopilot,
             ExternalAgentInvocation::OpenCode => RuntimeId::OpenCode,
+            ExternalAgentInvocation::FireworksNexus => RuntimeId::FireworksNexus,
             _ => RuntimeId::Codex,
         })
     });
@@ -9447,7 +9467,7 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             }
         }
     }
-    if spec.invocation == ExternalAgentInvocation::OpenCode {
+    if spec.invocation.uses_opencode() {
         match spec.workspace_access {
             WorkspaceAccess::ReadOnly => {
                 config.validate_immutable_opencode_read_only_descriptor()?
@@ -9457,12 +9477,15 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             }
         }
     }
+    let fireworks_model = (spec.invocation == ExternalAgentInvocation::FireworksNexus)
+        .then(|| crate::runtime_adapter::opencode::fireworks_model(spec.model.as_deref()))
+        .transpose()?;
     // Vibe renders its private export directory through the immutable
     // {vibe_output_dir} placeholder: the renderer derives it from the staged
     // output leaf, so the context carries the staged leaf itself.
     let context = LaunchContext {
         prompt: &spec.prompt,
-        model: spec.model.as_deref(),
+        model: fireworks_model.as_deref().or(spec.model.as_deref()),
         effort: spec.reasoning_effort.as_deref(),
         cwd: &spec.cwd,
         output: &spec.output_last_message,

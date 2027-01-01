@@ -79,6 +79,42 @@ pub fn validate_model(model: Option<&str>) -> Result<&str> {
     Ok(model)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provider {
+    Zen,
+    Fireworks,
+}
+
+impl Provider {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn provider_id(self) -> &'static str {
+        match self {
+            Self::Zen => crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+            Self::Fireworks => crate::account_authority::FIREWORKS_NEXUS_PROVIDER_ID,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Zen => "opencode",
+            Self::Fireworks => "fireworks-ai",
+        }
+    }
+}
+
+pub(crate) fn fireworks_model(model: Option<&str>) -> Result<String> {
+    let raw = model.context("Fireworks Nexus requires an explicit model")?;
+    let slug = raw.strip_prefix("fireworks-ai/").unwrap_or(raw);
+    let leaf = slug
+        .strip_prefix("accounts/fireworks/models/")
+        .unwrap_or(slug);
+    validate_model(Some(leaf))?;
+    if leaf.contains('/') {
+        bail!("Fireworks Nexus requires a Fireworks model slug");
+    }
+    Ok(format!("fireworks-ai/{slug}"))
+}
+
 /// Validate an optional reasoning effort passed to `--variant`.
 pub fn validate_effort(effort: Option<&str>) -> Result<Option<&str>> {
     let Some(effort) = effort.filter(|value| !value.is_empty()) else {
@@ -148,6 +184,14 @@ pub fn apply_base_environment(
 /// `task` subagents in writable mode) and optionally pointing OpenCode at the
 /// Lima host relay.
 pub fn config_content(read_only: bool, host_relay: Option<(SocketAddr, &str)>) -> Result<String> {
+    config_content_for_provider(read_only, Provider::Zen, host_relay)
+}
+
+pub(crate) fn config_content_for_provider(
+    read_only: bool,
+    provider: Provider,
+    host_relay: Option<(SocketAddr, &str)>,
+) -> Result<String> {
     let permission = if read_only {
         serde_json::json!({
             "edit": "deny",
@@ -161,6 +205,12 @@ pub fn config_content(read_only: bool, host_relay: Option<(SocketAddr, &str)>) -
     };
     let mut payload = serde_json::Map::new();
     payload.insert("permission".to_string(), permission);
+    if provider == Provider::Fireworks {
+        payload.insert(
+            "enabled_providers".into(),
+            serde_json::json!([provider.key()]),
+        );
+    }
     if let Some((address, token)) = host_relay {
         if !token_acceptable(token) {
             bail!("Lima host OpenCode relay token is outside safe bounds");
@@ -168,7 +218,7 @@ pub fn config_content(read_only: bool, host_relay: Option<(SocketAddr, &str)>) -
         payload.insert(
             "provider".to_string(),
             serde_json::json!({
-                "opencode": {
+                (provider.key()): {
                     "options": {
                         "baseURL": format!("http://{address}/v1"),
                         "apiKey": token,
@@ -201,7 +251,18 @@ pub fn apply_host_relay_token_environment(
     token: &str,
     read_only: bool,
 ) -> Result<()> {
-    let config_content = host_relay_config_content(address, token, read_only)?;
+    apply_provider_relay(environment, Provider::Zen, address, token, read_only)
+}
+
+pub(crate) fn apply_provider_relay(
+    environment: &mut BTreeMap<String, String>,
+    provider: Provider,
+    address: SocketAddr,
+    token: &str,
+    read_only: bool,
+) -> Result<()> {
+    let config_content = config_content_for_provider(read_only, provider, Some((address, token)))?;
+    environment.remove("FIREWORKS_API_KEY");
     environment.remove("OPENCODE_API_KEY");
     environment.insert("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string());
     environment.insert(
@@ -314,6 +375,19 @@ pub fn read_managed_home_api_key(managed_home: &Path) -> Result<Option<String>> 
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn fireworks_models_stay_on_provider() -> Result<()> {
+        for slug in ["test-model", "accounts/fireworks/models/test-model"] {
+            let expected = format!("fireworks-ai/{slug}");
+            assert_eq!(fireworks_model(Some(slug))?, expected);
+            assert_eq!(fireworks_model(Some(&expected))?, expected);
+        }
+        for invalid in ["opencode/test", "fireworks-ai/", "a/../b", "--flag", "a b"] {
+            assert!(fireworks_model(Some(invalid)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn templates_enforce_pure_and_auto_distinction() {

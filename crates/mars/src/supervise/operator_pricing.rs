@@ -203,6 +203,7 @@ fn selected_account(run_id: &str, runtime: SupervisorRuntime) -> Option<String> 
         | SupervisorRuntime::Antigravity
         | SupervisorRuntime::GithubCopilot
         | SupervisorRuntime::OpenCode
+        | SupervisorRuntime::FireworksNexus
         | SupervisorRuntime::Fake => None,
     }
 }

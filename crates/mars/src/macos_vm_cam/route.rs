@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
 #[cfg(target_os = "macos")]
-const HOST_BROKERABLE_PROVIDERS: [&str; 8] = [
+const HOST_BROKERABLE_PROVIDERS: [&str; 9] = [
     "claude-code",
     "vibe-cli",
     "codex-cli",
@@ -18,6 +18,7 @@ const HOST_BROKERABLE_PROVIDERS: [&str; 8] = [
     "deepseek-cli",
     "github-copilot",
     "opencode-cli",
+    "fireworks-nexus",
 ];
 
 #[cfg(target_os = "macos")]
@@ -649,6 +650,7 @@ mod guest {
                         | "deepseek-cli"
                         | "github-copilot"
                         | "opencode-cli"
+                        | "fireworks-nexus"
                 ),
                 "Lima host CAM run has no supported broker binding for {provider_id}"
             );
@@ -922,6 +924,7 @@ mod tests {
             "deepseek-cli",
             "github-copilot",
             "opencode-cli",
+            "fireworks-nexus",
         ] {
             assert_eq!(
                 super::super::execution_support(brokered),
@@ -1177,6 +1180,7 @@ mod tests {
             "deepseek-cli",
             "github-copilot",
             "opencode-cli",
+            "fireworks-nexus",
         ] {
             assert_eq!(
                 plan_bridge_action("doctor", brokered).unwrap(),
@@ -1315,6 +1319,13 @@ mod tests {
                 "github-copilot",
                 "private-copilot",
                 "Copilot",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "fireworks-nexus",
+                "private-nexus",
+                "Fireworks Nexus",
                 AuthKind::OAuth,
                 StoredAccountMaterial::VendorHome,
             ),

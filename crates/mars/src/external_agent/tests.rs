@@ -16,11 +16,14 @@ fn github_copilot_and_opencode_send_large_multiline_prompts_only_on_stdin() -> R
     for (runtime, model) in [
         (RuntimeId::GithubCopilot, "albatross"),
         (RuntimeId::OpenCode, "opencode/gpt-5.4"),
+        (RuntimeId::FireworksNexus, "test-model"),
     ] {
         let read_only = RuntimeAdapterConfig::defaults(runtime);
         let writable = match runtime {
             RuntimeId::GithubCopilot => read_only.clone().with_github_copilot_writable_template(),
-            RuntimeId::OpenCode => read_only.clone().with_opencode_writable_template(),
+            RuntimeId::OpenCode | RuntimeId::FireworksNexus => {
+                read_only.clone().with_opencode_writable_template()
+            }
             _ => unreachable!(),
         };
         for (access, config) in [
@@ -39,6 +42,11 @@ fn github_copilot_and_opencode_send_large_multiline_prompts_only_on_stdin() -> R
             .with_model_selection(Some(model.into()), Some("high".into()))
             .with_runtime_adapter(runtime, config);
             let argv = runtime_adapter_argv(&spec)?;
+            if runtime == RuntimeId::FireworksNexus {
+                assert!(argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-m" && pair[1] == "fireworks-ai/test-model"));
+            }
             assert!(argv
                 .iter()
                 .all(|arg| !arg.as_encoded_bytes().iter().any(u8::is_ascii_control)));

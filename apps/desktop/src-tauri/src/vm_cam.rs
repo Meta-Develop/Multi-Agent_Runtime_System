@@ -23,7 +23,7 @@ use crate::account_authority::{authority_id_for, StoredAccountRegistry};
 use crate::session_client::{failure, SessionError, SessionRun};
 use crate::session_routes::{Execution, Identity, RouteHandle, RouteKind, SessionState};
 
-const BROKERED_PROVIDERS: [&str; 8] = [
+const BROKERED_PROVIDERS: [&str; 9] = [
     "claude-code",
     "vibe-cli",
     "codex-cli",
@@ -32,6 +32,7 @@ const BROKERED_PROVIDERS: [&str; 8] = [
     "deepseek-cli",
     "github-copilot",
     "opencode-cli",
+    "fireworks-nexus",
 ];
 const KEYCHAIN_CUSTODY_REASON: &str = "Host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account.";
 
