@@ -60,12 +60,15 @@ const MAX_VM_USERINFO_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RELAY_HOPS: usize = 16;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-const VM_STRIPPED_TENANT_HEADERS: [&str; 5] = [
+const VM_STRIPPED_TENANT_HEADERS: [&str; 8] = [
     "x-external-organization-id",
     "x-external-workspace-id",
     "openai-organization",
     "openai-project",
     "chatgpt-account-id",
+    "copilot-integration-id",
+    "editor-version",
+    "openai-intent",
 ];
 
 const PREFIXES: [&str; 6] = [
@@ -1433,7 +1436,11 @@ impl RelayServer {
         for path in allowed_paths {
             let bare_path = path.split_once('?').map_or(*path, |(p, _)| p);
             if !vm_path_is_safe(bare_path)
-                || (route_for_path(bare_path).is_none() && bare_path != "/v1/models")
+                || (route_for_path(bare_path).is_none()
+                    && !matches!(
+                        bare_path,
+                        "/v1/models" | "/models" | "/chat/completions" | "/responses" | "/messages"
+                    ))
             {
                 return Err(relay_error("VM relay allowed path is not supported"));
             }
@@ -1912,16 +1919,29 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
             return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
         }
         if exact_match {
-            if path == "/v1/models" && request.method() == Method::GET {
-                return handle_vm_passthrough_request(&state, scope, request, target, false).await;
+            if matches!(path, "/v1/models" | "/models") {
+                if request.method() == Method::GET {
+                    return handle_vm_passthrough_request(&state, scope, request, target, false)
+                        .await;
+                }
+                return json_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "VM relay method is not allowed",
+                );
             }
             if request.method() != Method::POST {
-                return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+                return json_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "VM relay method is not allowed",
+                );
             }
             if let Some(inbound) = route_for_path(path) {
                 if inbound.dialect == target.dialect {
                     return handle_fixed_request(&state, request, inbound, Some(target)).await;
                 }
+                return handle_vm_passthrough_request(&state, scope, request, target, true).await;
+            }
+            if matches!(path, "/chat/completions" | "/responses" | "/messages") {
                 return handle_vm_passthrough_request(&state, scope, request, target, true).await;
             }
             return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
@@ -2001,11 +2021,11 @@ async fn handle_fixed_request(
     };
     if let Some(scope) = &state.vm_provider {
         #[derive(serde::Deserialize)]
-        struct RequestedModel<'a> {
-            model: &'a str,
+        struct RequestedModel {
+            model: String,
         }
-        if !serde_json::from_slice::<RequestedModel<'_>>(&body)
-            .is_ok_and(|request| scope.models.contains(request.model))
+        if !serde_json::from_slice::<RequestedModel>(&body)
+            .is_ok_and(|request| scope.models.contains(&request.model))
         {
             return json_error(StatusCode::FORBIDDEN, "VM relay model is not allowed");
         }
@@ -2159,11 +2179,11 @@ async fn handle_vm_passthrough_request(
     };
     if enforce_model_allowlist {
         #[derive(serde::Deserialize)]
-        struct RequestedModel<'a> {
-            model: &'a str,
+        struct RequestedModel {
+            model: String,
         }
-        if !serde_json::from_slice::<RequestedModel<'_>>(&body)
-            .is_ok_and(|request| scope.models.contains(request.model))
+        if !serde_json::from_slice::<RequestedModel>(&body)
+            .is_ok_and(|request| scope.models.contains(&request.model))
         {
             return json_error(StatusCode::FORBIDDEN, "VM relay model is not allowed");
         }
@@ -2175,12 +2195,18 @@ async fn handle_vm_passthrough_request(
         );
     }
     let path = parts.uri.path();
+    let base_prefix = target.base_url.path().trim_end_matches('/');
+    let joined_path = if base_prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{base_prefix}{path}")
+    };
     let mut endpoint = target.base_url.clone();
-    endpoint.set_path(path);
+    endpoint.set_path(&joined_path);
     endpoint.set_query(parts.uri.query());
     if endpoint.origin().ascii_serialization() != scope.upstream_origin
         || !vm_path_is_safe(endpoint.path())
-        || endpoint.path() != path
+        || endpoint.path() != joined_path
     {
         return json_error(StatusCode::BAD_GATEWAY, "VM relay upstream origin mismatch");
     }
@@ -3654,6 +3680,34 @@ mod tests {
         assert_eq!(
             endpoint.as_str(),
             "https://relay-upstream.invalid/v1beta/models/gemini-FAKE%2Fmodel:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn upstream_endpoint_preserves_base_path_without_corrupting_root_targets() {
+        let opencode = RelayTarget::new(
+            "https://opencode.ai/zen/",
+            WireFormat::OpenAiChatCompletions,
+        )
+        .unwrap();
+        assert_eq!(
+            upstream_endpoint(&opencode, None, false).unwrap().as_str(),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        let deepseek = RelayTarget::new(
+            "https://api.deepseek.com/",
+            WireFormat::OpenAiChatCompletions,
+        )
+        .unwrap();
+        assert_eq!(
+            upstream_endpoint(&deepseek, None, false).unwrap().as_str(),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        let anthropic =
+            RelayTarget::new("https://api.anthropic.com/", WireFormat::AnthropicMessages).unwrap();
+        assert_eq!(
+            upstream_endpoint(&anthropic, None, false).unwrap().as_str(),
+            "https://api.anthropic.com/v1/messages"
         );
     }
 

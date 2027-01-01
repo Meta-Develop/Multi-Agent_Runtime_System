@@ -110,6 +110,7 @@ pub use managed_targets::{
     resolve_routed_targets_preferring_environment, ManagedRelayEndpointPolicy,
     ANTHROPIC_OFFICIAL_API_BASE_URL, GEMINI_OFFICIAL_API_BASE_URL,
 };
+pub(crate) use server::endpoint_host_is_loopback;
 pub use server::routed_targets_from_environment;
 pub use server::{
     refresh_relay_account_limits, relay_status, start_relay, start_routed_relay,

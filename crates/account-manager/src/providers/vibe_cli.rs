@@ -709,7 +709,11 @@ impl VibeCliAdapter {
     }
 
     fn can_probe_models(&self) -> bool {
-        self.home.is_none() || self.models_probe.is_some()
+        self.models_probe.is_some()
+            || super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            )
     }
 
     fn probe_models(
@@ -721,7 +725,11 @@ impl VibeCliAdapter {
             return None;
         }
         let deadline = Instant::now() + timeout;
-        let can_refresh = self.home.is_none() && self.models_probe.is_none();
+        let can_refresh = self.models_probe.is_none()
+            && super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            );
         let mut bearer = read_bearer(vibe_home)?;
         let mut refreshed = false;
 
@@ -748,7 +756,7 @@ impl VibeCliAdapter {
                 }
                 probe(&api_base, bearer.token.as_str(), remaining)?
             }
-            None if self.home.is_some() => return None,
+            None if !can_refresh => return None,
             None => {
                 let remaining = deadline.checked_duration_since(Instant::now())?;
                 if remaining.is_zero() {
@@ -2422,7 +2430,6 @@ impl ProviderAdapter for VibeCliAdapter {
         match fs::symlink_metadata(&home) {
             Ok(_) => {
                 let _operation = HomeOperationGuard::acquire(&home)?;
-                // Delete means forget metadata: the vendor home stays put.
                 gate_managed_home(&home, false)?;
                 if account.auth_kind == AuthKind::ApiKey {
                     validate_existing_api_key_slot(&home)?;
@@ -2440,6 +2447,17 @@ impl ProviderAdapter for VibeCliAdapter {
                 error.kind()
             ))),
         }
+    }
+
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(());
+        }
+        let data_dir = self.resolved_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
     }
 
     fn activate_account(&self, _account_id: &str) -> Result<()> {

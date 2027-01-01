@@ -471,15 +471,24 @@ fn complete_pending_home_is_revalidated_without_second_login() {
 }
 
 #[test]
-fn delete_forgets_metadata_and_retains_vendor_home() {
+fn delete_removes_metadata_and_managed_home_while_preserving_ambient_files() {
     let fixture = Fixture::new();
     let adapter = fixture.adapter();
     fixture.add(&adapter, ACCOUNT);
-    let before = tree_bytes(&fixture.home(ACCOUNT));
+    let ambient_before = tree_bytes(&fixture.user_home.join(".grok"));
+    assert!(fixture.home(ACCOUNT).join("auth.json").is_file());
 
-    delete_managed_account(&fixture.registry, &adapter, ACCOUNT, None).expect("forget account");
+    delete_managed_account(&fixture.registry, &adapter, ACCOUNT, None).expect("remove account");
 
-    assert_eq!(tree_bytes(&fixture.home(ACCOUNT)), before);
+    assert!(
+        !fixture.home(ACCOUNT).exists(),
+        "managed Grok home must be cleanly removed on delete"
+    );
+    assert_eq!(
+        tree_bytes(&fixture.user_home.join(".grok")),
+        ambient_before,
+        "ambient ~/.grok must remain untouched"
+    );
     assert!(fixture
         .registry
         .load()

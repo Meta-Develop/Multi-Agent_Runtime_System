@@ -337,6 +337,13 @@ fn token_accounts_store_in_vendor_home_without_credential_store_and_legacy_store
 
     delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
     assert!(fixture.registry.account(PROVIDER_ID, "work").is_err());
+    assert!(
+        !fixture
+            .data_dir
+            .join("accounts/github-copilot/work")
+            .exists(),
+        "managed directory must be removed by delete_managed_account"
+    );
     assert_eq!(
         fs::read(&personal_path).expect("sibling key retained"),
         FAKE_TOKEN_PERSONAL.as_bytes()
@@ -436,13 +443,78 @@ fn oauth_device_flow_accounts_store_the_token_in_vendor_home_and_coexist_with_to
     assert_eq!(selected, vec!["key"], "exactly one account is selected");
     assert!(!surfaces(&accounts).contains("FAKE-"));
 
-    // Deleting VendorHome OAuth account succeeds without CredentialStore and delete_account removes dir.
+    // Deleting VendorHome OAuth account succeeds without CredentialStore and removes the managed dir.
     delete_managed_account(&fixture.registry, &adapter, "oidc", None).expect("delete oidc");
     assert!(fixture.registry.account(PROVIDER_ID, "oidc").is_err());
-    adapter.delete_account("oidc").expect("remove vendor home");
     assert!(
         !token_path.parent().expect("dir").exists(),
-        "delete_account must remove the managed directory"
+        "delete_managed_account must remove the managed directory"
+    );
+    assert!(
+        adapter.delete_account("oidc").is_err(),
+        "second delete must return UnknownAccount"
+    );
+}
+
+#[test]
+fn observe_models_fetches_and_caches_copilot_catalog_and_respects_offline_hermetic_mode() {
+    use coding_agent_manager_lib::account_authority::{ModelAccessOutcome, ObservationOutcome};
+
+    let fixture = Fixture::new();
+    fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
+    let account = fixture.account("oidc");
+    let adapter = fixture.adapter();
+
+    // Hermetic adapter without probe stays strictly offline.
+    let offline = adapter
+        .observe_models_for_account(&account)
+        .expect("offline observe");
+    assert_eq!(offline.outcome, ObservationOutcome::Unknown);
+
+    let probe_adapter = fixture.adapter().with_models_probe(Arc::new(|token, _| {
+        assert_eq!(token, FAKE_TOKEN_OAUTH);
+        Ok(br#"{"data":[{"id":"gpt-4o"},{"id":"claude-3.7-sonnet"}]}"#.to_vec())
+    }));
+    let observed = probe_adapter
+        .observe_models_for_account(&account)
+        .expect("probed observe");
+    assert_eq!(observed.outcome, ObservationOutcome::Observed);
+    let content = observed.content.expect("models content");
+    assert_eq!(content.models.len(), 2);
+    assert_eq!(content.models[0].model_id, "claude-3.7-sonnet");
+    assert_eq!(content.models[1].model_id, "gpt-4o");
+    assert_eq!(content.models[0].access, ModelAccessOutcome::UnknownAccess);
+    assert!(!content.provenance.expect("provenance").stale);
+
+    let cache_path = fixture
+        .data_dir
+        .join("accounts/github-copilot/oidc/model_catalog_cache.json");
+    assert!(cache_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cache_path)
+                .expect("cache meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Subsequent observation reads fresh cache offline without invoking the probe.
+    let cached = adapter
+        .observe_models_for_account(&account)
+        .expect("cached observe");
+    assert_eq!(cached.outcome, ObservationOutcome::Observed);
+    assert!(
+        !cached
+            .content
+            .expect("cached content")
+            .provenance
+            .expect("provenance")
+            .stale
     );
 }
 

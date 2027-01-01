@@ -311,7 +311,7 @@ fn managed_homes_are_owner_only() {
 }
 
 #[test]
-fn delete_forgets_metadata_and_retains_the_vendor_home() {
+fn delete_removes_metadata_and_managed_home_while_preserving_sibling_and_ambient() {
     let fixture = Fixture::new();
     let adapter = fixture.adapter();
     fixture.add(&adapter, "personal");
@@ -319,7 +319,7 @@ fn delete_forgets_metadata_and_retains_the_vendor_home() {
     select_launch_account(&fixture.registry, &adapter, "work").expect("select work");
     let ambient_before = tree_bytes(&fixture.ambient_dir());
     let personal_before = tree_bytes(&fixture.home("personal"));
-    let work_token = fs::read(fixture.token("work")).expect("work token");
+    assert!(fixture.token("work").is_file());
 
     delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
 
@@ -336,10 +336,9 @@ fn delete_forgets_metadata_and_retains_the_vendor_home() {
             .is_none(),
         "deleting the selected account must clear the selection"
     );
-    assert_eq!(
-        fs::read(fixture.token("work")).expect("retained token"),
-        work_token,
-        "delete must retain the vendor home"
+    assert!(
+        !fixture.home("work").exists(),
+        "delete must remove the app-owned managed directory"
     );
     assert_eq!(tree_bytes(&fixture.home("personal")), personal_before);
     assert_eq!(tree_bytes(&fixture.ambient_dir()), ambient_before);

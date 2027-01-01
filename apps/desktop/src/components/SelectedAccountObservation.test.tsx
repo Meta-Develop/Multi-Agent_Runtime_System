@@ -112,7 +112,7 @@ describe('selected account observation', () => {
       'Catalog observed',
     )
     expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
-      'a separately authenticated, CAM-managed guest account is required',
+      'VM execution is brokered from this host account',
     )
     expect(screen.getByTestId('vm-execution-readiness')).toHaveTextContent(
       'Host authentication and catalog observations do not confirm VM execution readiness',
@@ -126,20 +126,16 @@ describe('selected account observation', () => {
       'gemini-cli',
       'a separately authenticated, CAM-managed guest account is required',
     ],
-    [
-      'grok-cli',
-      'a separately authenticated, CAM-managed guest account is required',
-    ],
+    ['grok-cli', 'VM execution is brokered from this host account'],
     [
       'cursor',
       'a separately authenticated, CAM-managed guest account is required',
     ],
     ['antigravity-cli', 'VM execution is brokered from this host account'],
     ['vibe-cli', 'VM execution is brokered from this host account'],
-    [
-      'github-copilot',
-      'a separately authenticated, CAM-managed guest account is required',
-    ],
+    ['github-copilot', 'VM execution is brokered from this host account'],
+    ['deepseek-cli', 'VM execution is brokered from this host account'],
+    ['opencode-cli', 'VM execution is brokered from this host account'],
     ['future-runtime', 'unsupported for this provider'],
   ])(
     'shows the actual VM execution requirement for %s without probing',

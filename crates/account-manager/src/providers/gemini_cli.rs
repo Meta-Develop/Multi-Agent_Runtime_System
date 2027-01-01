@@ -831,6 +831,15 @@ impl ProviderAdapter for GeminiCliAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        self.validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(());
+        }
+        let data_dir = self.required_data_dir()?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
+    }
+
     fn activate_account(&self, _account_id: &str) -> Result<()> {
         // Environment-selected activation belongs to core. Direct adapter
         // activation would have no child to receive the selected key.

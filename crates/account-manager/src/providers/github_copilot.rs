@@ -64,7 +64,9 @@ use super::{
     LaunchSpec, ManagedAccountPlan, OAuthLoginRunError, PendingOAuthHomePlan,
     PreparedPendingOAuthHome, ProviderAdapter, StoredAccountRegistry, LOGIN_DEADLINE,
 };
-use crate::account_authority::{AuthObservation, CategoryObservation};
+use crate::account_authority::{
+    AuthObservation, CategoryObservation, ModelsObservation, ObservationError, ObservationErrorKind,
+};
 use crate::error::{Error, Result};
 use crate::fsx;
 use crate::login::{
@@ -117,6 +119,10 @@ const DEVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub type QuotaRunner =
     Arc<dyn Fn(&str, Duration) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
 
+/// Injectable models catalog transport: `(token, timeout) -> response body`.
+pub type ModelsProbe =
+    Arc<dyn Fn(&str, Duration) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
+
 /// Injectable device-flow runner standing in for [`run_github_device_flow`].
 pub type DeviceFlowRunner =
     Arc<dyn Fn() -> std::result::Result<Zeroizing<String>, String> + Send + Sync>;
@@ -144,6 +150,7 @@ pub struct GithubCopilotAdapter {
     device_flow: Option<DeviceFlowRunner>,
     device_flow_transport: Option<DeviceFlowTransport>,
     quota_runner: Option<QuotaRunner>,
+    models_probe: Option<ModelsProbe>,
     #[allow(dead_code)]
     credential_store_factory: Option<CredentialStoreFactory>,
 }
@@ -223,6 +230,14 @@ impl GithubCopilotAdapter {
         self
     }
 
+    /// Inject the models catalog transport. Without one, a hermetic adapter
+    /// never touches the network.
+    #[doc(hidden)]
+    pub fn with_models_probe(mut self, probe: ModelsProbe) -> Self {
+        self.models_probe = Some(probe);
+        self
+    }
+
     /// Clone adapter configuration for a background login task.
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
@@ -234,8 +249,52 @@ impl GithubCopilotAdapter {
             device_flow: self.device_flow.clone(),
             device_flow_transport: self.device_flow_transport.clone(),
             quota_runner: self.quota_runner.clone(),
+            models_probe: self.models_probe.clone(),
             credential_store_factory: self.credential_store_factory.clone(),
         }
+    }
+
+    fn can_probe_models(&self) -> bool {
+        self.models_probe.is_some()
+            || super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            )
+    }
+
+    fn fetch_and_cache_models(
+        &self,
+        account: &StoredAccountMetadata,
+        home: &Path,
+    ) -> Option<ModelsObservation> {
+        if !self.can_probe_models() {
+            return None;
+        }
+        let store = if account.material == StoredAccountMaterial::CredentialStore
+            && super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            ) {
+            crate::storage::default_store().ok()
+        } else {
+            None
+        };
+        let token = self.load_account_token(account, store.as_deref()).ok()??;
+        let body = match &self.models_probe {
+            Some(probe) => probe(token.as_str(), PROBE_TIMEOUT),
+            None => {
+                let secret = Secret::new(token.as_bytes().to_vec());
+                fetch_copilot_models_with_exchange(&secret, None, PROBE_TIMEOUT)
+            }
+        }
+        .ok()?;
+        let observed = super::catalog_refresh::parse_openai_models_response_at(
+            &body,
+            OffsetDateTime::now_utc(),
+        )?;
+        super::catalog_refresh::write_model_catalog_cache_atomic(home, PROVIDER_ID, &observed)
+            .ok()?;
+        Some(observed)
     }
 
     fn validate_pending_oauth_account(&self, account: &StoredAccountMetadata) -> Result<()> {
@@ -1625,6 +1684,36 @@ pub fn parse_copilot_user_quota(
     Ok((snapshots, plan))
 }
 
+pub(crate) fn fetch_copilot_models_with_exchange(
+    github_token: &Secret,
+    exchange_url_override: Option<&str>,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    let start = Instant::now();
+    let exchanged = crate::account_authority::vm_relay::exchange_copilot_session_token_blocking(
+        github_token,
+        exchange_url_override,
+        timeout,
+    )
+    .map_err(|_| "the GitHub Copilot session token exchange failed".to_string())?;
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .filter(|d| !d.is_zero())
+        .unwrap_or_else(|| Duration::from_secs(2));
+    let session_token = std::str::from_utf8(exchanged.token.expose())
+        .map_err(|_| "the exchanged Copilot session token is not UTF-8".to_string())?;
+    let models_url = format!("{}models", exchanged.api_base_url);
+    super::catalog_refresh::http_openai_models_probe(
+        &models_url,
+        session_token,
+        &[
+            ("Copilot-Integration-Id", "vscode-chat"),
+            ("Editor-Version", "vscode/1.99.0"),
+        ],
+        remaining,
+    )
+}
+
 impl ProviderAdapter for GithubCopilotAdapter {
     fn id(&self) -> &'static str {
         PROVIDER_ID
@@ -1824,6 +1913,15 @@ impl ProviderAdapter for GithubCopilotAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(());
+        }
+        let data_dir = self.require_data_dir()?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
+    }
+
     fn delete_account(&self, account_id: &str) -> Result<()> {
         if !account_id_is_safe(account_id) {
             return Err(config_write(
@@ -1913,6 +2011,71 @@ impl ProviderAdapter for GithubCopilotAdapter {
             snapshot.account_incarnation = Some(account.account_incarnation.clone());
         }
         Ok((snapshots, plan))
+    }
+
+    fn observe_models_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<CategoryObservation<ModelsObservation>> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
+            return Err(config_read(
+                "model metadata requires a complete managed GitHub Copilot account",
+            ));
+        }
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        match fs::symlink_metadata(&home) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CategoryObservation::unknown());
+            }
+            _ => {}
+        }
+        if let Err(error) = validate_managed_home_ancestors(&data_dir, &home) {
+            return Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            ));
+        }
+        let cache_path = home.join(super::catalog_refresh::MODEL_CATALOG_CACHE_FILE);
+        match super::catalog_refresh::read_bounded_model_catalog_cache(&cache_path) {
+            Ok(None) => match self.fetch_and_cache_models(account, &home) {
+                Some(models) => Ok(CategoryObservation::observed(models)),
+                None => Ok(CategoryObservation::unknown()),
+            },
+            Ok(Some(bytes)) => {
+                match super::catalog_refresh::parse_model_catalog_cache_at(
+                    &bytes,
+                    OffsetDateTime::now_utc(),
+                ) {
+                    Some(models) => {
+                        let is_stale = models.provenance.as_ref().is_some_and(|p| p.stale);
+                        if is_stale {
+                            if let Some(fresh) = self.fetch_and_cache_models(account, &home) {
+                                return Ok(CategoryObservation::observed(fresh));
+                            }
+                        }
+                        Ok(CategoryObservation::observed(models))
+                    }
+                    None => {
+                        if let Some(fresh) = self.fetch_and_cache_models(account, &home) {
+                            return Ok(CategoryObservation::observed(fresh));
+                        }
+                        Ok(CategoryObservation::failed(ObservationError {
+                            kind: ObservationErrorKind::ConfigRead,
+                            message:
+                                "managed GitHub Copilot model_catalog_cache.json has invalid catalog metadata"
+                                    .to_string(),
+                        }))
+                    }
+                }
+            }
+            Err(_) => Ok(CategoryObservation::failed(ObservationError {
+                kind: ObservationErrorKind::ConfigRead,
+                message:
+                    "managed GitHub Copilot model_catalog_cache.json failed bounded no-follow read"
+                        .to_string(),
+            })),
+        }
     }
 
     fn observe_auth_for_account(

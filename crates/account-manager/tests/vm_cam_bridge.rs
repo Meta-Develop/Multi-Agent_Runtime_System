@@ -461,7 +461,16 @@ fn malformed_duplicate_and_oversized_requests_fail_without_provider_access() {
 
 #[test]
 fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
-    for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+    for brokered in [
+        "claude-code",
+        "vibe-cli",
+        "codex-cli",
+        "antigravity-cli",
+        "grok-cli",
+        "deepseek-cli",
+        "github-copilot",
+        "opencode-cli",
+    ] {
         assert_eq!(
             execution_support(brokered),
             VmCamExecutionSupport::HostBrokerRequired,
@@ -469,14 +478,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         );
         assert_eq!(guest_login_guidance(brokered), None, "{brokered}");
     }
-    for provider in [
-        "gemini-cli",
-        "grok-cli",
-        "cursor",
-        "github-copilot",
-        "deepseek-cli",
-        "opencode-cli",
-    ] {
+    for provider in ["gemini-cli", "cursor"] {
         assert_eq!(
             execution_support(provider),
             VmCamExecutionSupport::GuestLoginRequired,
@@ -508,54 +510,39 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
 
 #[test]
 fn execution_support_for_distinguishes_codex_api_key_vs_oauth_and_vibe_and_agy() {
-    assert_eq!(
-        execution_support_for("claude-code", None),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("claude-code", Some(AuthKind::ApiKey)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("vibe-cli", None),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("vibe-cli", Some(AuthKind::OAuth)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("vibe-cli", Some(AuthKind::ApiKey)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("codex-cli", Some(AuthKind::ApiKey)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("codex-cli", Some(AuthKind::OAuth)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("codex-cli", None),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("antigravity-cli", Some(AuthKind::OAuth)),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(
-        execution_support_for("antigravity-cli", None),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(guest_login_guidance("antigravity-cli"), None);
-    assert_eq!(guest_login_guidance("codex-cli"), None);
+    for provider in [
+        "claude-code",
+        "vibe-cli",
+        "codex-cli",
+        "antigravity-cli",
+        "grok-cli",
+        "deepseek-cli",
+        "github-copilot",
+        "opencode-cli",
+    ] {
+        assert_eq!(
+            execution_support_for(provider, None),
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            execution_support_for(provider, Some(AuthKind::OAuth)),
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}/oauth"
+        );
+        assert_eq!(
+            execution_support_for(provider, Some(AuthKind::ApiKey)),
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}/api-key"
+        );
+        assert_eq!(guest_login_guidance(provider), None, "{provider}");
+    }
     assert!(guest_login_guidance("gemini-cli")
         .unwrap()
         .contains("mars account add gemini"));
-    assert!(guest_login_guidance("github-copilot")
+    assert!(guest_login_guidance("cursor")
         .unwrap()
-        .contains("mars account add copilot"));
+        .contains("mars account add cursor"));
 }
 
 #[test]
@@ -2128,4 +2115,116 @@ fn codex_api_key_host_relay_forwards_responses_and_models_and_strips_chatgpt_acc
     drop(relay);
     let _ = shutdown_tx.send(());
     upstream_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn integration_assess_session_stays_offline_for_tempdir_registry_without_catalog_cache() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use coding_agent_manager_lib::account_authority::vm_relay::{
+        assess_session, open_host_session, VmHostBrokerState,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
+
+    let future_ts = (OffsetDateTime::now_utc() + TimeDuration::hours(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let grok_auth = serde_json::to_vec(&json!({
+        "https://accounts.x.ai::client-1": {
+            "key": "FAKE-grok-integration-offline-token",
+            "expires_at": future_ts
+        }
+    }))
+    .unwrap();
+
+    let cases: [(&str, AuthKind, &str, &[u8], &str); 4] = [
+        (
+            "github-copilot",
+            AuthKind::OAuth,
+            "oauth-token",
+            b"gho_FAKE_github_oauth_token_integration",
+            "model_catalog_cache.json",
+        ),
+        (
+            "deepseek-cli",
+            AuthKind::ApiKey,
+            "api-key",
+            b"sk-FAKE-deepseek-key-integration-0123",
+            "model_catalog_cache.json",
+        ),
+        (
+            "opencode-cli",
+            AuthKind::ApiKey,
+            "api-key",
+            b"oc-FAKE-opencode-key-integration-0123",
+            "model_catalog_cache.json",
+        ),
+        (
+            "grok-cli",
+            AuthKind::OAuth,
+            "auth.json",
+            &grok_auth,
+            "models_cache.json",
+        ),
+    ];
+
+    for (provider, auth_kind, cred_file, cred_bytes, cache_file) in cases {
+        let data = tempfile::tempdir().unwrap();
+        let data_root = data.path().canonicalize().unwrap();
+        fs::set_permissions(&data_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data_root));
+        registry
+            .begin_add(
+                provider,
+                "work",
+                "Work",
+                auth_kind,
+                StoredAccountMaterial::VendorHome,
+            )
+            .unwrap();
+        registry.complete_add(provider, "work").unwrap();
+        registry
+            .select_complete_revision(provider, "work", None)
+            .unwrap();
+
+        let home = providers::managed_account_dir(&data_root, provider, "work");
+        fs::create_dir_all(&home).unwrap();
+        for dir in [
+            data_root.join("accounts"),
+            data_root.join("accounts").join(provider),
+            home.clone(),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cred_path = home.join(cred_file);
+        fs::write(&cred_path, cred_bytes).unwrap();
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (session, _) = open_host_session(&registry, provider, "egress").unwrap();
+        let started = Instant::now();
+        let assessment = assess_session(&session, &registry);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            assessment.state,
+            VmHostBrokerState::CatalogUnobserved,
+            "{provider} integration assess_session without cache must report CatalogUnobserved (got {:?}: {})",
+            assessment.state,
+            assessment.reason
+        );
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "{provider} integration assess_session took {:?}, expected <100ms strictly offline",
+            elapsed
+        );
+        assert!(
+            !home.join(cache_file).exists(),
+            "{provider} integration offline assess_session must not write {cache_file}"
+        );
+        session.revoke();
+    }
 }

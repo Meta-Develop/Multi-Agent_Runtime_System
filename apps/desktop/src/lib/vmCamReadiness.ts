@@ -34,7 +34,7 @@ export interface VmCamReadiness {
 
 /** Explicit Start selection; the digest fences the launch to the reviewed binding. */
 export interface HostBrokerSelection {
-  provider_id: 'claude-code' | 'vibe-cli' | 'codex-cli' | 'antigravity-cli'
+  provider_id: (typeof HOST_BROKERED_PROVIDERS)[number]
   binding_sha256: string
 }
 
@@ -44,6 +44,10 @@ export const HOST_BROKERED_PROVIDERS = [
   'vibe-cli',
   'codex-cli',
   'antigravity-cli',
+  'grok-cli',
+  'deepseek-cli',
+  'github-copilot',
+  'opencode-cli',
 ] as const
 const DIGEST = /^[0-9a-f]{64}$/
 
@@ -137,14 +141,7 @@ export function vmReadinessSummary(readiness: VmCamReadiness): string {
   return parts.join(' ')
 }
 
-export const GUEST_LOGIN_PROVIDERS = [
-  'gemini-cli',
-  'grok-cli',
-  'cursor',
-  'github-copilot',
-  'deepseek-cli',
-  'opencode-cli',
-] as const
+export const GUEST_LOGIN_PROVIDERS = ['gemini-cli', 'cursor'] as const
 
 /** Before an explicit check, state only the provider's execution contract. */
 export function vmExecutionRequirement(providerId: string): string {

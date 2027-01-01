@@ -301,11 +301,18 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Read-only refusal/gating hook run before deletion becomes durable.
     ///
-    /// A vendor-home implementation may check locks or active sessions, but
-    /// must retain that home. Core deletes credential-store material and then
-    /// forgets metadata. The default fails closed.
+    /// Implementations may check locks or active sessions before metadata and
+    /// app-owned isolated material are removed. The default fails closed.
     fn validate_stored_account_delete(&self, _account: &StoredAccountMetadata) -> Result<()> {
         Err(Error::NotImplemented("validate_stored_account_delete"))
+    }
+
+    /// Remove this application's isolated managed account directory under
+    /// `{data_dir}/accounts/{provider_id}/{account_id}` during commit for
+    /// `VendorHome` accounts. Must never follow symlinks or touch ambient user
+    /// directories. Defaults to a no-op for adapters without managed home cleanup.
+    fn cleanup_managed_account_dir(&self, _account: &StoredAccountMetadata) -> Result<()> {
+        Ok(())
     }
 
     /// Make `account_id` the account the tool will use on its next start.
@@ -332,7 +339,9 @@ pub trait ProviderAdapter: Send + Sync {
     }
 
     /// Legacy adapter-owned deletion. Provider-specific semantics apply; core-
-    /// managed environment accounts use the hook above and retain vendor homes.
+    /// managed environment accounts remove the managed account directory under
+    /// `{data_dir}/accounts/{provider}/{id}` while leaving ambient user homes
+    /// untouched.
     ///
     /// The default returns [`Error::NotImplemented`] so an adapter that has
     /// not grown this method cannot be mistaken for one that has (NFR-8).
@@ -847,7 +856,9 @@ pub fn complete_managed_login_account(
     )
 }
 
-/// Run the provider-neutral delete transaction while retaining vendor homes.
+/// Run the provider-neutral delete transaction, removing the managed account
+/// directory under `{data_dir}/accounts/{provider}/{id}` while leaving ambient
+/// user homes untouched.
 pub fn delete_managed_account(
     registry: &StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
@@ -873,8 +884,10 @@ pub fn delete_managed_account(
 }
 
 /// Run the provider-neutral delete transaction in one incarnation-fenced locked
-/// registry transaction while retaining vendor homes, loading a credential store
-/// lazily only when needed and returning the deleted account's `account_incarnation`.
+/// registry transaction, removing the managed account directory under
+/// `{data_dir}/accounts/{provider}/{id}` while leaving ambient user homes
+/// untouched, loading a credential store lazily only when needed and returning
+/// the deleted account's `account_incarnation`.
 pub fn delete_managed_account_fenced(
     registry: &StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
@@ -956,6 +969,8 @@ fn delete_managed_account_impl(
         |account| {
             if account.material == StoredAccountMaterial::CredentialStore {
                 delete_secret()?;
+            } else if account.material == StoredAccountMaterial::VendorHome {
+                adapter.cleanup_managed_account_dir(account)?;
             }
             Ok(())
         },
@@ -1552,6 +1567,73 @@ pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Opti
 /// friends) is not one of these directories.
 pub fn managed_account_dir(data_dir: &Path, provider_id: &str, account_id: &str) -> PathBuf {
     data_dir.join("accounts").join(provider_id).join(account_id)
+}
+
+/// Safely remove this application's isolated managed account directory at
+/// `{data_dir}/accounts/{provider_id}/{account_id}` without ever following
+/// symlinks or touching any ambient user directory.
+///
+/// Every existing path component (`data_dir`, `accounts`, `{provider_id}`,
+/// `{account_id}`) is verified via `symlink_metadata` to be a real non-symlink
+/// directory before removal. Missing directories are treated as already clean.
+pub(crate) fn remove_managed_account_dir_safe(
+    data_dir: &Path,
+    provider_id: &str,
+    account_id: &str,
+) -> Result<()> {
+    if !account_id_is_safe(account_id)
+        || !account_id_is_safe(provider_id)
+        || !data_dir.is_absolute()
+    {
+        return Err(metadata_write_error(
+            provider_id,
+            "refusing to remove managed account directory with an unsafe path",
+        ));
+    }
+    let accounts_dir = data_dir.join("accounts");
+    let provider_dir = accounts_dir.join(provider_id);
+    let home = managed_account_dir(data_dir, provider_id, account_id);
+    if home == provider_dir {
+        return Err(metadata_write_error(
+            provider_id,
+            "refusing to remove the provider accounts tree",
+        ));
+    }
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts_dir.as_path(), "managed accounts directory"),
+        (provider_dir.as_path(), "provider accounts directory"),
+        (home.as_path(), "managed account directory"),
+    ] {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(metadata_write_error(
+                        provider_id,
+                        format!("{label} is not a real non-symlink directory"),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(metadata_write_error(
+                    provider_id,
+                    format!("{label} cannot be inspected ({})", error.kind()),
+                ));
+            }
+        }
+    }
+    match std::fs::remove_dir_all(&home) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(metadata_write_error(
+            provider_id,
+            format!(
+                "managed account directory could not be removed ({})",
+                error.kind()
+            ),
+        )),
+    }
 }
 
 /// Application-assigned account ids are path components. Reject anything
@@ -2339,5 +2421,34 @@ mod tests {
             !constructed,
             "prepare_external must not invoke construct when rejecting SetPrivateFileSecret"
         );
+    }
+
+    #[test]
+    fn remove_managed_account_dir_safe_rejects_unsafe_provider_and_account_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("cam-data");
+        let valid_home = managed_account_dir(&data_dir, "claude-code", "work");
+        std::fs::create_dir_all(&valid_home).expect("mkdir valid");
+
+        for bad_provider in ["", "../escape", "claude/code", "claude code"] {
+            assert!(
+                remove_managed_account_dir_safe(&data_dir, bad_provider, "work").is_err(),
+                "unsafe provider_id `{bad_provider}` must be rejected"
+            );
+        }
+        for bad_account in ["", "../escape", "work/sub", "work id"] {
+            assert!(
+                remove_managed_account_dir_safe(&data_dir, "claude-code", bad_account).is_err(),
+                "unsafe account_id `{bad_account}` must be rejected"
+            );
+        }
+        assert!(
+            valid_home.is_dir(),
+            "failed unsafe removals must leave valid home untouched"
+        );
+
+        remove_managed_account_dir_safe(&data_dir, "claude-code", "work")
+            .expect("valid removal succeeds");
+        assert!(!valid_home.exists());
     }
 }

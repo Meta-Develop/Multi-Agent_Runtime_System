@@ -1446,7 +1446,6 @@ impl ProviderAdapter for AntigravityCliAdapter {
         match fs::symlink_metadata(&home) {
             Ok(_) => {
                 let _operation = HomeOperationGuard::acquire(&home)?;
-                // Delete means forget metadata: the vendor home stays put.
                 gate_managed_home(&home, false)
             }
             Err(error)
@@ -1460,6 +1459,14 @@ impl ProviderAdapter for AntigravityCliAdapter {
                 error.kind()
             ))),
         }
+    }
+
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        let data_dir = self.resolved_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
     }
 
     fn activate_account(&self, _account_id: &str) -> Result<()> {

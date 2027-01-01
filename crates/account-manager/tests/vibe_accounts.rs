@@ -343,7 +343,7 @@ fn oauth_accounts_are_isolated_listed_switched_and_launched() {
 }
 
 #[test]
-fn oauth_delete_forgets_metadata_and_retains_the_vendor_home() {
+fn oauth_delete_removes_metadata_and_managed_home_while_preserving_sibling_and_ambient() {
     let fixture = Fixture::new();
     let adapter = fixture.adapter();
     fixture.add_oauth(&adapter, "personal");
@@ -351,7 +351,7 @@ fn oauth_delete_forgets_metadata_and_retains_the_vendor_home() {
     select_launch_account(&fixture.registry, &adapter, "work").expect("select work");
     let ambient_before = tree_bytes(&fixture.ambient_dir());
     let personal_before = tree_bytes(&fixture.home("personal"));
-    let work_tokens = fs::read(fixture.tokens("work")).expect("work tokens");
+    assert!(fixture.tokens("work").is_file());
 
     delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
 
@@ -364,9 +364,9 @@ fn oauth_delete_forgets_metadata_and_retains_the_vendor_home() {
         .selected(PROVIDER_ID)
         .expect("selection lookup")
         .is_none());
-    assert_eq!(
-        fs::read(fixture.tokens("work")).expect("retained tokens"),
-        work_tokens
+    assert!(
+        !fixture.home("work").exists(),
+        "delete must remove the app-owned managed directory"
     );
     assert_eq!(tree_bytes(&fixture.home("personal")), personal_before);
     assert_eq!(tree_bytes(&fixture.ambient_dir()), ambient_before);
@@ -578,13 +578,19 @@ fn api_key_accounts_store_in_vendor_home_without_credential_store_and_legacy_sto
     assert!(spec.environment_removals().is_empty());
     assert_eq!(tree_bytes(&fixture.ambient_dir()), ambient_before);
 
-    // Deleting a VendorHome API-key account succeeds with credential_store = None.
+    // Deleting a VendorHome API-key account succeeds with credential_store = None
+    // and cleanly removes its managed directory without touching siblings or ambient files.
     delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
     assert!(fixture.registry.account(PROVIDER_ID, "work").is_err());
+    assert!(
+        !fixture.home("work").exists(),
+        "managed Vibe API-key home must be removed on delete"
+    );
     assert_eq!(
         fs::read(&personal_key_path).expect("sibling key retained"),
         FAKE_KEY_PERSONAL.as_bytes()
     );
+    assert_eq!(tree_bytes(&fixture.ambient_dir()), ambient_before);
 
     // Legacy CredentialStore-backed API-key accounts remain launchable, observable, and deletable.
     fixture

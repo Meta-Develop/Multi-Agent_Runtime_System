@@ -52,21 +52,58 @@ const CLAUDE_CODE: &str = "claude-code";
 const VIBE_CLI: &str = "vibe-cli";
 const CODEX_CLI: &str = "codex-cli";
 const ANTIGRAVITY_CLI: &str = "antigravity-cli";
+const GROK_CLI: &str = "grok-cli";
+const DEEPSEEK_CLI: &str = "deepseek-cli";
+const GITHUB_COPILOT: &str = "github-copilot";
+const OPENCODE_CLI: &str = "opencode-cli";
 const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com/";
 const DEFAULT_VIBE_API_ORIGIN: &str = "https://api.mistral.ai";
 const CODEX_CHATGPT_API_BASE_URL: &str = "https://chatgpt.com/";
 const CODEX_OPENAI_API_BASE_URL: &str = "https://api.openai.com/";
 const ANTIGRAVITY_API_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com/";
 const ANTIGRAVITY_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+const GROK_OIDC_API_BASE_URL: &str = "https://cli-chat-proxy.grok.com/";
+const GROK_API_KEY_BASE_URL: &str = "https://api.x.ai/";
+const DEEPSEEK_API_BASE_URL: &str = "https://api.deepseek.com/";
+const GITHUB_COPILOT_TOKEN_EXCHANGE_URL: &str = "https://api.github.com/copilot_internal/v2/token";
+const GITHUB_COPILOT_DEFAULT_API_BASE_URL: &str = "https://api.githubcopilot.com/";
+const OPENCODE_API_BASE_URL: &str = "https://opencode.ai/zen/";
 const CLAUDE_ALLOWED_PATHS: &[&str] = &["/v1/messages", "/v1/messages?beta=true"];
 const VIBE_ALLOWED_PATHS: &[&str] = &["/v1/chat/completions"];
 const CODEX_API_KEY_ALLOWED_PATHS: &[&str] =
     &["/v1/responses", "/v1/chat/completions", "/v1/models"];
 const CODEX_OAUTH_ALLOWED_PREFIXES: &[&str] = &["/backend-api/"];
 const ANTIGRAVITY_ALLOWED_PREFIXES: &[&str] = &["/v1internal:"];
+const GROK_ALLOWED_PATHS: &[&str] = &["/v1/chat/completions", "/v1/responses", "/v1/models"];
+const DEEPSEEK_ALLOWED_PATHS: &[&str] = &[
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/models",
+    "/v1/models",
+];
+const GITHUB_COPILOT_ALLOWED_PATHS: &[&str] = &[
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/responses",
+    "/v1/responses",
+    "/models",
+    "/v1/models",
+];
+const OPENCODE_ALLOWED_PATHS: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/models",
+];
 const ORGANIZATION_ID_HEADER: &str = "x-external-organization-id";
 const WORKSPACE_ID_HEADER: &str = "x-external-workspace-id";
 const CHATGPT_ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
+const COPILOT_INTEGRATION_ID_HEADER: &str = "copilot-integration-id";
+const COPILOT_EDITOR_VERSION_HEADER: &str = "editor-version";
+const COPILOT_OPENAI_INTENT_HEADER: &str = "openai-intent";
+const COPILOT_EXCHANGE_USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
+const COPILOT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_COPILOT_EXCHANGE_BYTES: usize = 64 * 1024;
 const ANTIGRAVITY_TOKEN_RELATIVE_PATH: &str =
     ".gemini/antigravity-cli/antigravity-oauth-token-unified";
 const ANTIGRAVITY_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -261,38 +298,58 @@ fn authority_context_for_registry(
 ) -> AuthorityContext {
     let mut context = AuthorityContext::new(StoredAccountRegistry::new(registry.metadata_path()));
     if let Some(data_dir) = registry.metadata_path().parent() {
+        let is_production_data_dir =
+            crate::paths::project_dirs().is_some_and(|dirs| data_dir == dirs.data_dir());
         let adapter: Option<Arc<dyn crate::providers::ProviderAdapter>> = match provider_id {
-            "claude-code" => Some(Arc::new(
-                crate::providers::claude_code::ClaudeCodeAdapter::default().with_data_dir(data_dir),
-            )),
-            "codex-cli" => Some(Arc::new(
-                crate::providers::codex_cli::CodexCliAdapter::default().with_data_dir(data_dir),
-            )),
-            "grok-cli" => Some(Arc::new(
-                crate::providers::grok_cli::GrokCliAdapter::default().with_data_dir(data_dir),
-            )),
-            "cursor" => Some(Arc::new(
-                crate::providers::cursor::CursorAdapter::default().with_data_dir(data_dir),
-            )),
-            "antigravity-cli" => Some(Arc::new(
+            "claude-code" => Some(Arc::new(if is_production_data_dir {
+                crate::providers::claude_code::ClaudeCodeAdapter::default()
+            } else {
+                crate::providers::claude_code::ClaudeCodeAdapter::default().with_data_dir(data_dir)
+            })),
+            "codex-cli" => Some(Arc::new(if is_production_data_dir {
+                crate::providers::codex_cli::CodexCliAdapter::default()
+            } else {
+                crate::providers::codex_cli::CodexCliAdapter::default().with_data_dir(data_dir)
+            })),
+            "grok-cli" => Some(Arc::new(if is_production_data_dir {
+                crate::providers::grok_cli::GrokCliAdapter::default()
+            } else {
+                crate::providers::grok_cli::GrokCliAdapter::default().with_data_dir(data_dir)
+            })),
+            "cursor" => Some(Arc::new(if is_production_data_dir {
+                crate::providers::cursor::CursorAdapter::default()
+            } else {
+                crate::providers::cursor::CursorAdapter::default().with_data_dir(data_dir)
+            })),
+            "antigravity-cli" => Some(Arc::new(if is_production_data_dir {
                 crate::providers::antigravity_cli::AntigravityCliAdapter::default()
-                    .with_data_dir(data_dir),
-            )),
-            "vibe-cli" => Some(Arc::new(
-                crate::providers::vibe_cli::VibeCliAdapter::default().with_data_dir(data_dir),
-            )),
-            "deepseek-cli" => Some(Arc::new(
+            } else {
+                crate::providers::antigravity_cli::AntigravityCliAdapter::default()
+                    .with_data_dir(data_dir)
+            })),
+            "vibe-cli" => Some(Arc::new(if is_production_data_dir {
+                crate::providers::vibe_cli::VibeCliAdapter::default()
+            } else {
+                crate::providers::vibe_cli::VibeCliAdapter::default().with_data_dir(data_dir)
+            })),
+            "deepseek-cli" => Some(Arc::new(if is_production_data_dir {
                 crate::providers::deepseek_cli::DeepSeekCliAdapter::default()
-                    .with_data_dir(data_dir),
-            )),
-            "opencode-cli" => Some(Arc::new(
+            } else {
+                crate::providers::deepseek_cli::DeepSeekCliAdapter::default()
+                    .with_data_dir(data_dir)
+            })),
+            "opencode-cli" => Some(Arc::new(if is_production_data_dir {
                 crate::providers::opencode_cli::OpencodeCliAdapter::default()
-                    .with_data_dir(data_dir),
-            )),
-            "github-copilot" => Some(Arc::new(
+            } else {
+                crate::providers::opencode_cli::OpencodeCliAdapter::default()
+                    .with_data_dir(data_dir)
+            })),
+            "github-copilot" => Some(Arc::new(if is_production_data_dir {
                 crate::providers::github_copilot::GithubCopilotAdapter::default()
-                    .with_data_dir(data_dir),
-            )),
+            } else {
+                crate::providers::github_copilot::GithubCopilotAdapter::default()
+                    .with_data_dir(data_dir)
+            })),
             _ => None,
         };
         if let Some(adapter) = adapter {
@@ -550,6 +607,19 @@ impl CustodyFileGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CustodyMode<'a> {
+    /// Strict offline disk and lease verification used by `assess_host_broker`,
+    /// `assess_session`, and `preflight_relay`. Never contacts any network
+    /// endpoint or spawns provider CLIs in any build configuration.
+    OfflineAssessment,
+    /// Live relay startup mode used by `VmHostRelay::start_for_provider*` (and
+    /// explicit loopback refresh test helpers).
+    LiveRelay {
+        oauth_token_url_override: Option<&'a str>,
+    },
+}
+
 struct Custody {
     upstream_base_url: String,
     dialect: WireFormat,
@@ -720,7 +790,7 @@ fn claude_custody(
     session: &VmCamSession,
     data: &Path,
     account: &StoredAccountMetadata,
-    oauth_token_url_override: Option<&str>,
+    mode: CustodyMode<'_>,
 ) -> Result<Custody, VmRelayError> {
     use crate::providers::claude_code::claude_oauth::{
         is_loopback_url, refresh_oauth_token_and_persist_blocking, REFRESH_TIMEOUT,
@@ -783,16 +853,21 @@ fn claude_custody(
             }
 
             // Otherwise, the available file-backed grant is expired or within the
-            // 60s refresh skew window. Refresh into `.relay-oauth.json` when a
-            // refresh token is present and network refresh is permitted.
-            let refresh_allowed = match oauth_token_url_override {
-                Some(url) => {
+            // 60s refresh skew window. Refresh into `.relay-oauth.json` only in
+            // `LiveRelay` mode when a refresh token is present.
+            let (refresh_allowed, oauth_token_url_override) = match mode {
+                CustodyMode::OfflineAssessment => (false, None),
+                CustodyMode::LiveRelay {
+                    oauth_token_url_override: Some(url),
+                } => {
                     if !is_loopback_url(url) {
                         return Err(VmRelayError::HostCredentialUnavailable);
                     }
-                    true
+                    (true, Some(url))
                 }
-                None => !cfg!(test),
+                CustodyMode::LiveRelay {
+                    oauth_token_url_override: None,
+                } => (!cfg!(test), None),
             };
             if refresh_allowed {
                 let refresh_candidate =
@@ -1525,6 +1600,7 @@ fn antigravity_custody(
     session: &VmCamSession,
     data: &Path,
     account: &StoredAccountMetadata,
+    mode: CustodyMode<'_>,
 ) -> Result<Custody, VmRelayError> {
     let binding = session.binding();
     let home =
@@ -1540,7 +1616,7 @@ fn antigravity_custody(
     let is_expired_or_skewed =
         expiry_millis.is_some_and(|exp| exp <= now.saturating_add(OAUTH_EXPIRY_SKEW_MILLIS));
     if is_expired_or_skewed {
-        if cfg!(test) {
+        if matches!(mode, CustodyMode::OfflineAssessment) || cfg!(test) {
             return Err(VmRelayError::HostCredentialUnavailable);
         }
         session.verify_active()?;
@@ -1584,13 +1660,614 @@ fn antigravity_custody(
     })
 }
 
+/// Exchanged Copilot session token and validated API origin.
+pub(crate) struct CopilotSessionToken {
+    pub(crate) token: Secret,
+    pub(crate) api_base_url: String,
+    pub(crate) expires_at_millis: u64,
+}
+
+fn validate_copilot_api_endpoint(raw: &str, allow_loopback: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    match url.scheme() {
+        "https" => {
+            if url.port().is_some() {
+                return None;
+            }
+            let bare = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+            let valid_copilot_host = bare == "api.githubcopilot.com"
+                || bare
+                    .strip_suffix(".githubcopilot.com")
+                    .is_some_and(|prefix| {
+                        !prefix.is_empty()
+                            && prefix.split('.').all(|label| {
+                                !label.is_empty()
+                                    && !label.starts_with('-')
+                                    && !label.ends_with('-')
+                                    && label
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                            })
+                    });
+            if !valid_copilot_host {
+                return None;
+            }
+        }
+        "http" if allow_loopback => {
+            if !crate::relay::endpoint_host_is_loopback(&url) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let canonical = format!("{}/", url.as_str().trim_end_matches('/'));
+    Some(canonical)
+}
+
+/// Exchange a GitHub OAuth/PAT token on the host for a short-lived Copilot
+/// session token via `GET /copilot_internal/v2/token`.
+///
+/// The raw GitHub token never leaves the host or reaches `api.githubcopilot.com`.
+pub(crate) fn exchange_copilot_session_token_blocking(
+    github_token: &Secret,
+    exchange_url_override: Option<&str>,
+    timeout: Duration,
+) -> Result<CopilotSessionToken, VmRelayError> {
+    use crate::providers::claude_code::claude_oauth::is_loopback_url;
+
+    let (exchange_url, allow_loopback) = match exchange_url_override {
+        Some(url) => {
+            if !is_loopback_url(url) {
+                return Err(VmRelayError::HostCredentialUnavailable);
+            }
+            (url.to_owned(), true)
+        }
+        None => (GITHUB_COPILOT_TOKEN_EXCHANGE_URL.to_owned(), false),
+    };
+    let raw_token = std::str::from_utf8(github_token.expose())
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if !validate_secret_header_value(raw_token.as_bytes()) {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    let auth_header_text = Zeroizing::new(format!("token {raw_token}"));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("copilot-token-exchange".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)
+                .and_then(|runtime| {
+                    runtime.block_on(async move {
+                        tokio::time::timeout(timeout, async move {
+                            let mut auth_val =
+                                reqwest::header::HeaderValue::from_str(&auth_header_text)
+                                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                            auth_val.set_sensitive(true);
+                            let mut builder = reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .retry(reqwest::retry::never());
+                            if allow_loopback {
+                                builder = builder.no_proxy();
+                            }
+                            let client = builder
+                                .build()
+                                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                            let mut response = client
+                                .get(&exchange_url)
+                                .header(reqwest::header::AUTHORIZATION, auth_val)
+                                .header(reqwest::header::ACCEPT, "application/json")
+                                .header(reqwest::header::USER_AGENT, COPILOT_EXCHANGE_USER_AGENT)
+                                .send()
+                                .await
+                                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                            if response.status() != reqwest::StatusCode::OK {
+                                return Err(VmRelayError::HostCredentialUnavailable);
+                            }
+                            let mut body = Zeroizing::new(Vec::new());
+                            while let Some(chunk) = response
+                                .chunk()
+                                .await
+                                .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+                            {
+                                if body.len().saturating_add(chunk.len())
+                                    > MAX_COPILOT_EXCHANGE_BYTES
+                                {
+                                    return Err(VmRelayError::HostCredentialUnavailable);
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Ok(body)
+                        })
+                        .await
+                        .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+                    })
+                });
+            let _ = sender.send(result);
+        })
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let body = receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)??;
+    let parsed = serde_json::from_slice::<Value>(&body)
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let root = parsed
+        .as_object()
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    let raw_session_token = root
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    if !validate_secret_header_value(raw_session_token.as_bytes()) {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    let expires_at_secs = root
+        .get("expires_at")
+        .and_then(Value::as_u64)
+        .filter(|secs| *secs > 0)
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    let expires_at_millis = expires_at_secs
+        .checked_mul(1_000)
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if expires_at_millis <= now.saturating_add(GRANT_MARGIN_MILLIS) {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    }
+    let raw_api_endpoint = match root
+        .get("endpoints")
+        .and_then(Value::as_object)
+        .and_then(|endpoints| endpoints.get("api"))
+    {
+        None | Some(Value::Null) => GITHUB_COPILOT_DEFAULT_API_BASE_URL,
+        Some(Value::String(raw)) => raw.as_str(),
+        Some(_) => return Err(VmRelayError::HostCredentialUnavailable),
+    };
+    let api_base_url = validate_copilot_api_endpoint(raw_api_endpoint, allow_loopback)
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    let mut token_bytes = Zeroizing::new(raw_session_token.as_bytes().to_vec());
+    Ok(CopilotSessionToken {
+        token: Secret::new(std::mem::take(&mut *token_bytes)),
+        api_base_url,
+        expires_at_millis,
+    })
+}
+
+fn parse_grok_expires_at_millis(value: Option<&Value>) -> Result<Option<u64>, VmRelayError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let parsed = OffsetDateTime::parse(raw.trim(), &Rfc3339)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let millis = parsed.unix_timestamp_nanos() / 1_000_000;
+            u64::try_from(millis)
+                .map(Some)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)
+        }
+        Some(Value::Number(num)) => {
+            if let Some(val) = num.as_u64() {
+                if val == 0 {
+                    return Err(VmRelayError::HostCredentialUnavailable);
+                }
+                let millis = if val > 100_000_000_000 {
+                    val
+                } else {
+                    val.checked_mul(1_000)
+                        .ok_or(VmRelayError::HostCredentialUnavailable)?
+                };
+                return Ok(Some(millis));
+            }
+            let val = num
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or(VmRelayError::HostCredentialUnavailable)?;
+            let millis = if val > 1.0e11 { val } else { val * 1000.0 };
+            if !millis.is_finite() || millis <= 0.0 || millis > u64::MAX as f64 {
+                return Err(VmRelayError::HostCredentialUnavailable);
+            }
+            Ok(Some(millis as u64))
+        }
+        Some(_) => Err(VmRelayError::HostCredentialUnavailable),
+    }
+}
+
+fn extract_header_safe_string_field(raw: &str) -> Option<Secret> {
+    if !raw
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if !validate_secret_header_value(trimmed.as_bytes()) {
+        return None;
+    }
+    let mut bytes = Zeroizing::new(trimmed.as_bytes().to_vec());
+    Some(Secret::new(std::mem::take(&mut *bytes)))
+}
+
+fn grok_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if !matches!(
+        (account.auth_kind, account.material),
+        (
+            AuthKind::OAuth | AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore
+        )
+    ) {
+        return Err(VmRelayError::HostSignInRequired);
+    }
+
+    if account.material == StoredAccountMaterial::VendorHome {
+        require_private_managed_home(data, &home).map_err(|_| VmRelayError::HostSignInRequired)?;
+    }
+
+    let auth_path = home.join("auth.json");
+    match fs::symlink_metadata(&auth_path) {
+        Ok(_) => {
+            if account.material != StoredAccountMaterial::VendorHome {
+                require_private_managed_home(data, &home)
+                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            }
+            let mut file = open_credential_file(&auth_path)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let (raw_bytes, identity) = read_private_file_bytes(&mut file)?;
+            let bytes = Zeroizing::new(raw_bytes);
+            let root = serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            let map = root
+                .as_object()
+                .ok_or(VmRelayError::HostCredentialUnavailable)?;
+
+            let mut scopes: Vec<&String> = map.keys().collect();
+            scopes.sort();
+
+            for scope in &scopes {
+                if matches!(
+                    scope.as_str(),
+                    "xai::api_key" | "https://accounts.x.ai/sign-in"
+                ) {
+                    continue;
+                }
+                let Some(entry) = map.get(*scope).and_then(Value::as_object) else {
+                    continue;
+                };
+                let token_field = entry
+                    .get("key")
+                    .or_else(|| entry.get("access_token"))
+                    .and_then(Value::as_str);
+                let Some(raw_token) = token_field else {
+                    continue;
+                };
+                let secret = extract_header_safe_string_field(raw_token)
+                    .ok_or(VmRelayError::HostCredentialUnavailable)?;
+                let deadline = match parse_grok_expires_at_millis(entry.get("expires_at"))? {
+                    Some(exp_millis) => {
+                        if exp_millis <= now.saturating_add(GRANT_MARGIN_MILLIS) {
+                            return Err(VmRelayError::HostCredentialUnavailable);
+                        }
+                        exp_millis.min(now + MAX_RELAY_LIFETIME_MILLIS)
+                    }
+                    None => now + MAX_RELAY_LIFETIME_MILLIS,
+                };
+                session.verify_active()?;
+                return Ok(Custody {
+                    upstream_base_url: GROK_OIDC_API_BASE_URL.to_owned(),
+                    dialect: WireFormat::OpenAiChatCompletions,
+                    upstream_auth: RelayUpstreamAuth::bearer(secret),
+                    allowed_paths: GROK_ALLOWED_PATHS,
+                    allowed_path_prefixes: Vec::new(),
+                    userinfo_upstream_url: None,
+                    extra_headers: Vec::new(),
+                    deadline_unix_millis: deadline,
+                    file_guard: Some(CustodyFileGuard::PrivateFile {
+                        path: auth_path,
+                        file: Mutex::new(file),
+                        identity,
+                    }),
+                });
+            }
+
+            if let Some(api_entry) = map.get("xai::api_key") {
+                let raw_key = match api_entry {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(obj) => obj
+                        .get("key")
+                        .or_else(|| obj.get("api_key"))
+                        .and_then(Value::as_str),
+                    _ => None,
+                };
+                if let Some(raw_key) = raw_key {
+                    let secret = extract_header_safe_string_field(raw_key)
+                        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+                    session.verify_active()?;
+                    return Ok(Custody {
+                        upstream_base_url: GROK_API_KEY_BASE_URL.to_owned(),
+                        dialect: WireFormat::OpenAiChatCompletions,
+                        upstream_auth: RelayUpstreamAuth::bearer(secret),
+                        allowed_paths: GROK_ALLOWED_PATHS,
+                        allowed_path_prefixes: Vec::new(),
+                        userinfo_upstream_url: None,
+                        extra_headers: Vec::new(),
+                        deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+                        file_guard: Some(CustodyFileGuard::PrivateFile {
+                            path: auth_path,
+                            file: Mutex::new(file),
+                            identity,
+                        }),
+                    });
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+    }
+
+    if let Some((secret, path, file, identity)) =
+        try_private_api_key_in_home(data, &home, &["api-key", "api_key", ".api-key"])?
+    {
+        session.verify_active()?;
+        return Ok(Custody {
+            upstream_base_url: GROK_API_KEY_BASE_URL.to_owned(),
+            dialect: WireFormat::OpenAiChatCompletions,
+            upstream_auth: RelayUpstreamAuth::bearer(secret),
+            allowed_paths: GROK_ALLOWED_PATHS,
+            allowed_path_prefixes: Vec::new(),
+            userinfo_upstream_url: None,
+            extra_headers: Vec::new(),
+            deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+            file_guard: Some(CustodyFileGuard::PrivateFile {
+                path,
+                file: Mutex::new(file),
+                identity,
+            }),
+        });
+    }
+
+    if account.auth_kind == AuthKind::ApiKey
+        && account.material == StoredAccountMaterial::CredentialStore
+    {
+        let secret = read_credential_store_api_key(&binding.provider_id, &binding.account_id)?;
+        session.verify_active()?;
+        return Ok(Custody {
+            upstream_base_url: GROK_API_KEY_BASE_URL.to_owned(),
+            dialect: WireFormat::OpenAiChatCompletions,
+            upstream_auth: RelayUpstreamAuth::bearer(secret),
+            allowed_paths: GROK_ALLOWED_PATHS,
+            allowed_path_prefixes: Vec::new(),
+            userinfo_upstream_url: None,
+            extra_headers: Vec::new(),
+            deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+            file_guard: None,
+        });
+    }
+
+    Err(VmRelayError::HostCredentialUnavailable)
+}
+
+fn deepseek_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if account.auth_kind != AuthKind::ApiKey
+        || !matches!(
+            account.material,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore
+        )
+    {
+        return Err(VmRelayError::HostSignInRequired);
+    }
+    let (secret, file_guard) = if let Some((secret, path, file, identity)) =
+        try_private_api_key_in_home(data, &home, &["api-key", "api_key", ".api-key"])?
+    {
+        (
+            secret,
+            Some(CustodyFileGuard::PrivateFile {
+                path,
+                file: Mutex::new(file),
+                identity,
+            }),
+        )
+    } else if account.material == StoredAccountMaterial::CredentialStore {
+        (
+            read_credential_store_api_key(&binding.provider_id, &binding.account_id)?,
+            None,
+        )
+    } else {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    };
+    session.verify_active()?;
+    Ok(Custody {
+        upstream_base_url: DEEPSEEK_API_BASE_URL.to_owned(),
+        dialect: WireFormat::OpenAiChatCompletions,
+        upstream_auth: RelayUpstreamAuth::bearer(secret),
+        allowed_paths: DEEPSEEK_ALLOWED_PATHS,
+        allowed_path_prefixes: Vec::new(),
+        userinfo_upstream_url: None,
+        extra_headers: Vec::new(),
+        deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+        file_guard,
+    })
+}
+
+fn github_copilot_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+    mode: CustodyMode<'_>,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    let candidates: &[&str] = match (account.auth_kind, account.material) {
+        (
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore,
+        ) => &["oauth-token", "api-key", "api_key", ".api-key"],
+        (
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore,
+        ) => &["api-key", "oauth-token", "api_key", ".api-key"],
+        _ => return Err(VmRelayError::HostSignInRequired),
+    };
+    let (github_token, file_guard) = if let Some((secret, path, file, identity)) =
+        try_private_api_key_in_home(data, &home, candidates)?
+    {
+        (
+            secret,
+            Some(CustodyFileGuard::PrivateFile {
+                path,
+                file: Mutex::new(file),
+                identity,
+            }),
+        )
+    } else if account.material == StoredAccountMaterial::CredentialStore {
+        (
+            read_credential_store_api_key(&binding.provider_id, &binding.account_id)?,
+            None,
+        )
+    } else {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    };
+
+    session.verify_active()?;
+    let (copilot_session_token, upstream_base_url, deadline) = match mode {
+        CustodyMode::OfflineAssessment => (
+            Secret::new(b"offline-assessment-only".to_vec()),
+            GITHUB_COPILOT_DEFAULT_API_BASE_URL.to_owned(),
+            now + MAX_RELAY_LIFETIME_MILLIS,
+        ),
+        CustodyMode::LiveRelay {
+            oauth_token_url_override,
+        } => {
+            let exchanged = exchange_copilot_session_token_blocking(
+                &github_token,
+                oauth_token_url_override,
+                COPILOT_EXCHANGE_TIMEOUT,
+            )?;
+            let post_now =
+                now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+            if exchanged.expires_at_millis <= post_now.saturating_add(GRANT_MARGIN_MILLIS) {
+                return Err(VmRelayError::HostCredentialUnavailable);
+            }
+            let deadline = exchanged
+                .expires_at_millis
+                .saturating_sub(GRANT_MARGIN_MILLIS)
+                .min(post_now.saturating_add(MAX_RELAY_LIFETIME_MILLIS));
+            (exchanged.token, exchanged.api_base_url, deadline)
+        }
+    };
+
+    session.verify_active()?;
+    let extra_headers = vec![
+        (
+            HeaderName::from_static(COPILOT_INTEGRATION_ID_HEADER),
+            HeaderValue::from_static("vscode-chat"),
+        ),
+        (
+            HeaderName::from_static(COPILOT_EDITOR_VERSION_HEADER),
+            HeaderValue::from_static("vscode/1.99.0"),
+        ),
+        (
+            HeaderName::from_static(COPILOT_OPENAI_INTENT_HEADER),
+            HeaderValue::from_static("conversation-panel"),
+        ),
+    ];
+    Ok(Custody {
+        upstream_base_url,
+        dialect: WireFormat::OpenAiChatCompletions,
+        upstream_auth: RelayUpstreamAuth::bearer(copilot_session_token),
+        allowed_paths: GITHUB_COPILOT_ALLOWED_PATHS,
+        allowed_path_prefixes: Vec::new(),
+        userinfo_upstream_url: None,
+        extra_headers,
+        deadline_unix_millis: deadline,
+        file_guard,
+    })
+}
+
+fn opencode_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    let binding = session.binding();
+    let home =
+        crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
+    let now = now_unix_millis().map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if account.auth_kind != AuthKind::ApiKey
+        || !matches!(
+            account.material,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore
+        )
+    {
+        return Err(VmRelayError::HostSignInRequired);
+    }
+    let (secret, file_guard) = if let Some((secret, path, file, identity)) =
+        try_private_api_key_in_home(data, &home, &["api-key", "api_key", ".api-key"])?
+    {
+        (
+            secret,
+            Some(CustodyFileGuard::PrivateFile {
+                path,
+                file: Mutex::new(file),
+                identity,
+            }),
+        )
+    } else if account.material == StoredAccountMaterial::CredentialStore {
+        (
+            read_credential_store_api_key(&binding.provider_id, &binding.account_id)?,
+            None,
+        )
+    } else {
+        return Err(VmRelayError::HostCredentialUnavailable);
+    };
+    session.verify_active()?;
+    Ok(Custody {
+        upstream_base_url: OPENCODE_API_BASE_URL.to_owned(),
+        dialect: WireFormat::OpenAiChatCompletions,
+        upstream_auth: RelayUpstreamAuth::bearer(secret),
+        allowed_paths: OPENCODE_ALLOWED_PATHS,
+        allowed_path_prefixes: Vec::new(),
+        userinfo_upstream_url: None,
+        extra_headers: Vec::new(),
+        deadline_unix_millis: now + MAX_RELAY_LIFETIME_MILLIS,
+        file_guard,
+    })
+}
+
 /// Verify the bound account's private managed home and current access grant
 /// without exposing either. Expired file-backed Claude OAuth grants with a
-/// refresh token are refreshed into `.relay-oauth.json` (`0600`) on the host.
+/// refresh token are refreshed into `.relay-oauth.json` (`0600`) on the host
+/// during live relay startup; offline assessments never contact any network
+/// endpoint or spawn provider CLIs.
 fn account_custody(
     session: &VmCamSession,
     registry: &StoredAccountRegistry,
-    oauth_token_url_override: Option<&str>,
+    mode: CustodyMode<'_>,
 ) -> Result<Custody, VmRelayError> {
     let binding = session.binding();
     if !safe_account_component(&binding.account_id) {
@@ -1612,10 +2289,14 @@ fn account_custody(
         .parent()
         .ok_or(VmRelayError::HostSignInRequired)?;
     match binding.provider_id.as_str() {
-        CLAUDE_CODE => claude_custody(session, data, &account, oauth_token_url_override),
+        CLAUDE_CODE => claude_custody(session, data, &account, mode),
         VIBE_CLI => vibe_custody(session, data, &account),
         CODEX_CLI => codex_custody(session, data, &account),
-        ANTIGRAVITY_CLI => antigravity_custody(session, data, &account),
+        ANTIGRAVITY_CLI => antigravity_custody(session, data, &account, mode),
+        GROK_CLI => grok_custody(session, data, &account),
+        DEEPSEEK_CLI => deepseek_custody(session, data, &account),
+        GITHUB_COPILOT => github_copilot_custody(session, data, &account, mode),
+        OPENCODE_CLI => opencode_custody(session, data, &account),
         _ => Err(VmRelayError::HostSignInRequired),
     }
 }
@@ -1648,17 +2329,17 @@ fn relay_token() -> Result<String, VmRelayError> {
     Ok(token)
 }
 
-/// Secret-free proof that a relay could be attached for this catalog now.
+/// Secret-free offline proof that a relay could be attached for this catalog now.
 pub fn preflight_relay(
     session: &VmCamSession,
     registry: &StoredAccountRegistry,
     catalog: &VmCamCatalog,
 ) -> Result<u64, VmRelayError> {
-    preflight_relay_inner(session, registry, catalog, None)
+    preflight_relay_inner(session, registry, catalog, CustodyMode::OfflineAssessment)
 }
 
 /// Test helper: preflight a relay with an explicit loopback OAuth token refresh
-/// URL override.
+/// or Copilot session exchange URL override.
 #[doc(hidden)]
 pub fn preflight_relay_with_oauth_token_url(
     session: &VmCamSession,
@@ -1666,21 +2347,28 @@ pub fn preflight_relay_with_oauth_token_url(
     catalog: &VmCamCatalog,
     oauth_token_url_override: &str,
 ) -> Result<u64, VmRelayError> {
-    preflight_relay_inner(session, registry, catalog, Some(oauth_token_url_override))
+    preflight_relay_inner(
+        session,
+        registry,
+        catalog,
+        CustodyMode::LiveRelay {
+            oauth_token_url_override: Some(oauth_token_url_override),
+        },
+    )
 }
 
 fn preflight_relay_inner(
     session: &VmCamSession,
     registry: &StoredAccountRegistry,
     catalog: &VmCamCatalog,
-    oauth_token_url_override: Option<&str>,
+    mode: CustodyMode<'_>,
 ) -> Result<u64, VmRelayError> {
     catalog.validate(
         &authority_id_for(registry.metadata_path()),
         session.binding(),
     )?;
     relay_models(catalog)?;
-    Ok(account_custody(session, registry, oauth_token_url_override)?.deadline_unix_millis)
+    Ok(account_custody(session, registry, mode)?.deadline_unix_millis)
 }
 
 /// One host relay for one guest run. Dropping it revokes the session lease and
@@ -1694,7 +2382,8 @@ pub struct VmHostRelay {
 
 impl VmHostRelay {
     /// Start a host relay for any host-brokerable provider (`claude-code`,
-    /// `vibe-cli`, `codex-cli`, or `antigravity-cli`) on a private runtime.
+    /// `vibe-cli`, `codex-cli`, `antigravity-cli`, `grok-cli`, `deepseek-cli`,
+    /// `github-copilot`, or `opencode-cli`) on a private runtime.
     pub fn start_for_provider(
         session: &Arc<VmCamSession>,
         registry: &StoredAccountRegistry,
@@ -1803,8 +2492,27 @@ impl VmHostRelay {
             extra_headers,
             deadline_unix_millis: deadline,
             file_guard,
-        } = account_custody(session, registry, oauth_token_url_override)?;
-        let upstream_base_url = loopback_upstream_override.unwrap_or(upstream_base_url);
+        } = account_custody(
+            session,
+            registry,
+            CustodyMode::LiveRelay {
+                oauth_token_url_override,
+            },
+        )?;
+        let upstream_base_url = match loopback_upstream_override {
+            Some(loopback_origin) => {
+                if let (Ok(orig), Ok(mut override_url)) = (
+                    reqwest::Url::parse(&upstream_base_url),
+                    reqwest::Url::parse(&loopback_origin),
+                ) {
+                    override_url.set_path(orig.path());
+                    override_url.into()
+                } else {
+                    loopback_origin
+                }
+            }
+            None => upstream_base_url,
+        };
         let userinfo_upstream_url = match (userinfo_upstream_url, loopback_userinfo_override) {
             (Some(_), Some(override_url)) => Some(override_url),
             (existing, _) => existing,
@@ -2008,8 +2716,12 @@ fn relay_state(error: VmRelayError) -> VmHostBrokerState {
     }
 }
 
-/// Read-only host assessment for one provider. Opens no listener and contacts
-/// no provider; the selected-use lease is released before returning.
+/// Host assessment for one provider. Opens no listener, verifies credential
+/// custody strictly offline, and releases the selected-use lease before
+/// returning. Catalog observation is hermetic and offline for cached catalogs
+/// and for all isolated/test registries; for an uncached or stale catalog in
+/// the production application data directory, observation delegates to the
+/// provider adapter (which may populate its local catalog cache).
 pub fn assess_host_broker(
     registry: &StoredAccountRegistry,
     provider_id: &str,
@@ -2075,8 +2787,12 @@ pub fn assess_host_broker(
     assessment
 }
 
-/// Assess an already opened host session. Opens no listener, contacts no
-/// provider and leaves the caller's session (and lease) untouched.
+/// Assess an already opened host session. Opens no listener, verifies
+/// credential custody strictly offline, and leaves the caller's session (and
+/// lease) untouched. Catalog observation is hermetic and offline for cached
+/// catalogs and for all isolated/test registries; for an uncached or stale
+/// catalog in the production application data directory, observation delegates
+/// to the provider adapter (which may populate its local catalog cache).
 pub fn assess_session(
     session: &VmCamSession,
     registry: &StoredAccountRegistry,
@@ -2112,7 +2828,8 @@ pub fn assess_session(
     // Sign-in custody is checked before the catalog so a missing login is never
     // reported as a catalog problem.
     let mut outcome = || -> Result<u64, VmRelayError> {
-        let deadline = account_custody(session, registry, None)?.deadline_unix_millis;
+        let deadline = account_custody(session, registry, CustodyMode::OfflineAssessment)?
+            .deadline_unix_millis;
         let catalog = session.catalog()?;
         assessment.catalog_sha256 = Some(catalog.sha256.clone());
         assessment.catalog_observed_at = Some(catalog.observed_at.clone());

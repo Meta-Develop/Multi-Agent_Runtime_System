@@ -1488,10 +1488,6 @@ function AccountTable({
                           canReauthenticate={rowCanReauth(account)}
                           isIncomplete={account.isIncomplete}
                           canDelete={canDelete && account.isStored}
-                          forgetsMetadataOnly={retainsVendorHome(
-                            provider,
-                            account,
-                          )}
                           disabled={busy}
                           onRequest={(kind) =>
                             onRequest(
@@ -1523,23 +1519,17 @@ function AccountTable({
                         label={
                           pendingKind === 'switch'
                             ? `Confirm switch to ${accountDisplayName(account)}`
-                            : retainsVendorHome(provider, account)
-                              ? `Confirm forgetting ${accountDisplayName(account)}`
-                              : `Confirm deletion of ${accountDisplayName(account)}`
+                            : `Confirm removal of ${accountDisplayName(account)}`
                         }
                         confirmLabel={
                           pendingKind === 'switch'
                             ? `Confirm switch to ${accountDisplayName(account)}`
-                            : retainsVendorHome(provider, account)
-                              ? `Confirm forgetting ${accountDisplayName(account)}`
-                              : `Confirm deletion of ${accountDisplayName(account)}`
+                            : `Confirm removal of ${accountDisplayName(account)}`
                         }
                         cancelLabel={
                           pendingKind === 'switch'
                             ? 'Cancel switch'
-                            : retainsVendorHome(provider, account)
-                              ? 'Cancel forgetting'
-                              : 'Cancel deletion'
+                            : 'Cancel removal'
                         }
                         disabled={busy}
                         onCancel={onCancelPending}
@@ -1737,18 +1727,9 @@ function deleteConfirmation(
   account: Account,
 ): ReactNode {
   const name = accountDisplayName(account)
-  if (retainsVendorHome(provider, account)) {
-    return (
-      <>
-        Forget {name} from this application&apos;s metadata? The vendor-written
-        isolated home and credential deliberately remain on disk. This does not
-        sign out {provider.displayName} or destroy its credential.
-      </>
-    )
-  }
   return (
     <>
-      Forget this application&apos;s stored copy of {name}?{' '}
+      Remove this application&apos;s stored copy of {name}?{' '}
       {provider.displayName} is not signed out, and its own files are left
       untouched.
     </>
@@ -1774,18 +1755,4 @@ function hasCapability(
   capability: ProviderCapability,
 ): boolean {
   return provider.capabilities.includes(capability)
-}
-
-function retainsVendorHome(
-  provider: ProviderDescriptor,
-  account: Account,
-): boolean {
-  return (
-    provider.id === 'grok-cli' ||
-    provider.id === 'antigravity-cli' ||
-    provider.id === 'deepseek-cli' ||
-    provider.id === 'opencode-cli' ||
-    (provider.id === 'vibe-cli' && account.authKind === 'oauth') ||
-    (provider.id === 'github-copilot' && account.authKind === 'oauth')
-  )
 }

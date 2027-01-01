@@ -23,7 +23,16 @@ use crate::account_authority::{authority_id_for, StoredAccountRegistry};
 use crate::session_client::{failure, SessionError, SessionRun};
 use crate::session_routes::{Execution, Identity, RouteHandle, RouteKind, SessionState};
 
-const BROKERED_PROVIDERS: [&str; 4] = ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"];
+const BROKERED_PROVIDERS: [&str; 8] = [
+    "claude-code",
+    "vibe-cli",
+    "codex-cli",
+    "antigravity-cli",
+    "grok-cli",
+    "deepseek-cli",
+    "github-copilot",
+    "opencode-cli",
+];
 const KEYCHAIN_CUSTODY_REASON: &str = "Host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account.";
 
 /// Renderer-selected host broker for a Start. It carries no account id: the
@@ -160,7 +169,7 @@ pub(crate) fn attach_start(
     if !selection.valid() {
         return Err(failure(
             "host_broker_invalid",
-            "Only claude-code, vibe-cli, codex-cli, and antigravity-cli host accounts can be brokered into a Lima VM.",
+            "Only active host-brokered providers can be brokered into a Lima VM.",
             false,
         ));
     }
@@ -491,14 +500,7 @@ mod tests {
         let no_store = || -> Result<StoredAccountRegistry, SessionError> {
             panic!("guest-login providers never open the host store")
         };
-        for provider in [
-            "gemini-cli",
-            "grok-cli",
-            "cursor",
-            "github-copilot",
-            "deepseek-cli",
-            "opencode-cli",
-        ] {
+        for provider in ["gemini-cli", "cursor"] {
             let view = readiness(provider, None, &state, no_store, |_| {
                 panic!("no guest probe")
             });
@@ -536,14 +538,14 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("mars account add gemini"));
-        let grok = readiness("grok-cli", None, &state, no_store, |_| {
+        let cursor = readiness("cursor", None, &state, no_store, |_| {
             panic!("no guest probe")
         });
-        assert!(grok
+        assert!(cursor
             .guest_login_guidance
             .as_deref()
             .unwrap()
-            .contains("mars account add grok"));
+            .contains("mars account add cursor"));
 
         let other = readiness("future-runtime", None, &state, no_store, |_| {
             panic!("no guest probe")
@@ -610,7 +612,7 @@ mod tests {
 
     #[test]
     fn broker_selection_accepts_host_brokerable_providers_with_a_digest_fence() {
-        for provider in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+        for provider in BROKERED_PROVIDERS {
             let valid = HostBrokerSelection {
                 provider_id: provider.into(),
                 binding_sha256: "0123456789abcdef".repeat(4),
@@ -623,15 +625,15 @@ mod tests {
         };
         for invalid in [
             HostBrokerSelection {
-                provider_id: "grok-cli".into(),
+                provider_id: "gemini-cli".into(),
                 ..base.clone()
             },
             HostBrokerSelection {
-                provider_id: "deepseek-cli".into(),
+                provider_id: "cursor".into(),
                 ..base.clone()
             },
             HostBrokerSelection {
-                provider_id: "github-copilot".into(),
+                provider_id: "unknown-provider".into(),
                 ..base.clone()
             },
             HostBrokerSelection {

@@ -2982,6 +2982,21 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(());
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_write(
+                "application data directory is unavailable; cannot clean up managed account",
+            ));
+        };
+        super::remove_managed_account_dir_safe(&data_dir, self.id(), &account.id)
+    }
+
     fn observe_auth_for_account(
         &self,
         account: &StoredAccountMetadata,
@@ -7251,5 +7266,9 @@ mod tests {
         delete_managed_account(&registry, &adapter, "api-work", None)
             .expect("delete without CredentialStore");
         assert!(registry.account("claude-code", "api-work").is_err());
+        assert!(
+            !managed_account_dir(&data, "claude-code", "api-work").exists(),
+            "delete_managed_account must remove Claude's managed account directory"
+        );
     }
 }
