@@ -1,8 +1,8 @@
 {
   "login": "fixture-user",
   "copilot_plan": "individual_pro",
-  "quota_reset_date_utc": "2027-01-01T00:00:00.000Z",
-  "quota_reset_date": "2027-01-02",
+  "quota_reset_date_utc": "2099-01-01T00:00:00.000Z",
+  "quota_reset_date": "2099-01-02",
   "quota_snapshots": {
     "premium_interactions": {
       "entitlement": 1500,

@@ -705,7 +705,7 @@ fn parser_maps_every_bounded_bucket_and_skips_unlimited_ones() {
         assert_eq!(snapshot.window_label.as_deref(), Some("monthly"));
         assert_eq!(
             snapshot.resets_at.as_deref(),
-            Some("2027-01-01T00:00:00.000Z"),
+            Some("2099-01-01T00:00:00.000Z"),
             "the RFC 3339 reset wins over the date-only field"
         );
         assert_eq!(snapshot.captured_at, captured);
