@@ -1463,10 +1463,7 @@ fn read_antigravity_oauth_token(
     Ok((bearer, expiry_millis, file, identity))
 }
 
-fn refresh_antigravity_token_via_cli(home: &Path) -> bool {
-    let Some(program) = crate::providers::resolve_binary_on_path("agy") else {
-        return false;
-    };
+fn antigravity_refresh_command(program: &Path, home: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .args(["usage", "--json"])
@@ -1475,6 +1472,8 @@ fn refresh_antigravity_token_via_cli(home: &Path) -> bool {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_STATE_HOME")
+        .env_remove("CLOUD_CODE_URL")
+        .env_remove("USER_INFO_OVERRIDE_URL")
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
@@ -1487,6 +1486,14 @@ fn refresh_antigravity_token_via_cli(home: &Path) -> bool {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    command
+}
+
+fn refresh_antigravity_token_via_cli(home: &Path) -> bool {
+    let Some(program) = crate::providers::resolve_binary_on_path("agy") else {
+        return false;
+    };
+    let mut command = antigravity_refresh_command(&program, home);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
