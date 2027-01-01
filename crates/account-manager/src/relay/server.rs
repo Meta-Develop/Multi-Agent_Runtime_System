@@ -55,9 +55,18 @@ use crate::storage::Secret;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VM_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VM_USERINFO_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RELAY_HOPS: usize = 16;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const VM_STRIPPED_TENANT_HEADERS: [&str; 5] = [
+    "x-external-organization-id",
+    "x-external-workspace-id",
+    "openai-organization",
+    "openai-project",
+    "chatgpt-account-id",
+];
 
 const PREFIXES: [&str; 6] = [
     "/v1/chat/completions",
@@ -1287,8 +1296,45 @@ struct VmProviderScope {
     admitted: Box<dyn Fn() -> bool + Send + Sync>,
     models: HashSet<String>,
     allowed_paths: Vec<String>,
+    allowed_path_prefixes: Vec<String>,
+    userinfo_upstream_url: Option<reqwest::Url>,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
     upstream_origin: String,
+}
+
+fn vm_path_is_safe(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains("//")
+        || path.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.contains("%2e")
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+        && !lower.contains("%00")
+}
+
+fn validate_vm_userinfo_url(endpoint: &reqwest::Url) -> Result<()> {
+    if !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.fragment().is_some()
+        || !endpoint.origin().is_tuple()
+    {
+        return Err(relay_error(
+            "VM relay userinfo URL must have a concrete origin and contain no credentials or fragment",
+        ));
+    }
+    match endpoint.scheme() {
+        "https" => Ok(()),
+        "http" if endpoint_host_is_loopback(endpoint) => Ok(()),
+        _ => Err(relay_error(
+            "VM relay userinfo URL must use HTTPS (HTTP is allowed only on loopback)",
+        )),
+    }
 }
 
 impl ServerState {
@@ -1344,10 +1390,41 @@ impl RelayServer {
         models: impl IntoIterator<Item = String>,
         admission: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::start_vm_provider_scoped(
+            auth_token,
+            upstream_base_url,
+            dialect,
+            upstream_auth,
+            allowed_paths,
+            &[],
+            None,
+            extra_headers,
+            models,
+            admission,
+        )
+        .await
+    }
+
+    /// Serve one provider's host-brokered VM capability with exact allowed
+    /// paths, prefix-matched native protocol routes, and an optional pinned
+    /// `GET /userinfo` upstream route.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_vm_provider_scoped(
+        auth_token: String,
+        upstream_base_url: &str,
+        dialect: WireFormat,
+        upstream_auth: RelayUpstreamAuth,
+        allowed_paths: &[&str],
+        allowed_path_prefixes: &[String],
+        userinfo_upstream_url: Option<&str>,
+        extra_headers: Vec<(HeaderName, HeaderValue)>,
+        models: impl IntoIterator<Item = String>,
+        admission: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
         if auth_token.len() != 64 || !auth_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(relay_error("invalid VM relay capability"));
         }
-        if allowed_paths.is_empty() {
+        if allowed_paths.is_empty() && allowed_path_prefixes.is_empty() {
             return Err(relay_error(
                 "VM relay requires at least one allowed request path",
             ));
@@ -1355,11 +1432,33 @@ impl RelayServer {
         let mut normalized_paths = Vec::with_capacity(allowed_paths.len());
         for path in allowed_paths {
             let bare_path = path.split_once('?').map_or(*path, |(p, _)| p);
-            if !path.starts_with('/') || route_for_path(bare_path).is_none() {
+            if !vm_path_is_safe(bare_path)
+                || (route_for_path(bare_path).is_none() && bare_path != "/v1/models")
+            {
                 return Err(relay_error("VM relay allowed path is not supported"));
             }
             normalized_paths.push((*path).to_owned());
         }
+        let mut normalized_prefixes = Vec::with_capacity(allowed_path_prefixes.len());
+        for prefix in allowed_path_prefixes {
+            if prefix.len() <= 1
+                || prefix.contains('?')
+                || prefix.contains('#')
+                || !vm_path_is_safe(prefix)
+            {
+                return Err(relay_error("VM relay allowed path prefix is not supported"));
+            }
+            normalized_prefixes.push(prefix.clone());
+        }
+        let parsed_userinfo_url = match userinfo_upstream_url {
+            Some(raw) => {
+                let url = reqwest::Url::parse(raw)
+                    .map_err(|_| relay_error("VM relay userinfo URL is invalid"))?;
+                validate_vm_userinfo_url(&url)?;
+                Some(url)
+            }
+            None => None,
+        };
         for (name, _) in &extra_headers {
             if is_reserved_protocol_header(name)
                 || is_vendor_auth_header(name)
@@ -1394,6 +1493,8 @@ impl RelayServer {
                 admitted: Box::new(admission),
                 models,
                 allowed_paths: normalized_paths,
+                allowed_path_prefixes: normalized_prefixes,
+                userinfo_upstream_url: parsed_userinfo_url,
                 extra_headers,
                 upstream_origin,
             }),
@@ -1497,6 +1598,22 @@ impl RelayServer {
             local_address.port(),
             ipv6_accepts_ipv4,
         )?;
+        if let Some(userinfo_url) = vm_provider
+            .as_ref()
+            .and_then(|scope| scope.userinfo_upstream_url.as_ref())
+        {
+            if endpoint_targets_listener_with_options(
+                userinfo_url,
+                local_address.ip(),
+                local_address.port(),
+                ipv6_accepts_ipv4,
+                None,
+            ) {
+                return Err(relay_error(
+                    "relay upstream endpoint cannot target the relay listener itself",
+                ));
+            }
+        }
         let via_pseudonym = generate_via_pseudonym()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1752,20 +1869,73 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
                 "VM relay admission expired",
             );
         }
-        match (
-            request.method(),
-            request.uri().path_and_query().map(|path| path.as_str()),
-        ) {
-            (&Method::GET, Some("/mars-vm/ready")) => {
-                return StatusCode::NO_CONTENT.into_response();
-            }
-            (&Method::POST, Some(path_and_query))
-                if scope
-                    .allowed_paths
-                    .iter()
-                    .any(|allowed| allowed == path_and_query) => {}
-            _ => return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed"),
+        let path = request.uri().path();
+        let path_and_query = request.uri().path_and_query().map(|pq| pq.as_str());
+        if request.method() == Method::GET && path_and_query == Some("/mars-vm/ready") {
+            return StatusCode::NO_CONTENT.into_response();
         }
+        match inspect_inbound_via(request.headers(), &state.via_pseudonym) {
+            InboundViaCheck::Ok => {}
+            InboundViaCheck::LoopDetected => {
+                return json_error(StatusCode::LOOP_DETECTED, "relay forwarding loop detected");
+            }
+            InboundViaCheck::Malformed => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "relay received malformed Via header",
+                );
+            }
+        }
+        let RelayRequestMode::Fixed(Some(target)) = &state.mode else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "relay target is not configured",
+            );
+        };
+        if request.method() == Method::GET && path_and_query == Some("/userinfo") {
+            if let Some(userinfo_url) = &scope.userinfo_upstream_url {
+                return handle_vm_userinfo_request(&state, scope, request, target, userinfo_url)
+                    .await;
+            }
+            return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+        }
+        if !vm_path_is_safe(path) {
+            return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+        }
+        let exact_match = path_and_query
+            .is_some_and(|pq| scope.allowed_paths.iter().any(|allowed| allowed == pq));
+        let prefix_match = scope
+            .allowed_path_prefixes
+            .iter()
+            .any(|prefix| path == prefix || path.starts_with(prefix));
+        if !exact_match && !prefix_match {
+            return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+        }
+        if exact_match {
+            if path == "/v1/models" && request.method() == Method::GET {
+                return handle_vm_passthrough_request(&state, scope, request, target, false).await;
+            }
+            if request.method() != Method::POST {
+                return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+            }
+            if let Some(inbound) = route_for_path(path) {
+                if inbound.dialect == target.dialect {
+                    return handle_fixed_request(&state, request, inbound, Some(target)).await;
+                }
+                return handle_vm_passthrough_request(&state, scope, request, target, true).await;
+            }
+            return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed");
+        }
+        if !matches!(
+            *request.method(),
+            Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ) {
+            return json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "VM relay method is not allowed",
+            );
+        }
+        return handle_vm_passthrough_request(&state, scope, request, target, false).await;
     }
     match inspect_inbound_via(request.headers(), &state.via_pseudonym) {
         InboundViaCheck::Ok => {}
@@ -1816,7 +1986,7 @@ async fn handle_fixed_request(
 
     let (parts, body) = request.into_parts();
     let body_limit = if state.vm_provider.is_some() {
-        8 * 1024 * 1024
+        MAX_VM_REQUEST_BYTES
     } else {
         MAX_REQUEST_BYTES
     };
@@ -1902,12 +2072,7 @@ async fn handle_fixed_request(
         }
     };
     if let Some(scope) = &state.vm_provider {
-        for name in [
-            "x-external-organization-id",
-            "x-external-workspace-id",
-            "openai-organization",
-            "openai-project",
-        ] {
+        for name in VM_STRIPPED_TENANT_HEADERS {
             headers.remove(name);
         }
         for (name, value) in &scope.extra_headers {
@@ -1920,6 +2085,190 @@ async fn handle_fixed_request(
         Err(_) => return json_error(StatusCode::BAD_GATEWAY, "relay upstream request failed"),
     };
     upstream_response(state, inbound.dialect, target.dialect, upstream).await
+}
+
+fn vm_passthrough_headers(
+    inbound: &HeaderMap,
+    inbound_version: Version,
+    target: &RelayTarget,
+    scope: &VmProviderScope,
+    via_pseudonym: &str,
+    default_json_content_type: bool,
+    apply_extra_headers: bool,
+) -> Result<HeaderMap> {
+    let connection_scoped = connection_scoped_headers(inbound);
+    let mut outbound = HeaderMap::new();
+    for (name, value) in inbound {
+        if is_hop_by_hop(name)
+            || connection_scoped.contains(name)
+            || name == HOST
+            || name == CONTENT_LENGTH
+            || name == VIA
+            || name == AUTHORIZATION
+            || is_vendor_auth_header(name)
+            || VM_STRIPPED_TENANT_HEADERS
+                .iter()
+                .any(|stripped| name.as_str().eq_ignore_ascii_case(stripped))
+        {
+            continue;
+        }
+        outbound.append(name.clone(), value.clone());
+    }
+    if let Some(auth) = &target.auth {
+        apply_upstream_auth(&mut outbound, auth)?;
+    }
+    if apply_extra_headers {
+        for (name, value) in &scope.extra_headers {
+            outbound.insert(name.clone(), value.clone());
+        }
+    }
+    if default_json_content_type {
+        outbound
+            .entry(CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/json"));
+    }
+    outbound.insert(
+        VIA,
+        outbound_via_header(
+            inbound,
+            inbound_version,
+            &connection_scoped,
+            via_pseudonym,
+            true,
+        )?,
+    );
+    Ok(outbound)
+}
+
+async fn handle_vm_passthrough_request(
+    state: &ServerState,
+    scope: &VmProviderScope,
+    request: Request,
+    target: &RelayTarget,
+    enforce_model_allowlist: bool,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, MAX_VM_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "relay request body is too large",
+            );
+        }
+    };
+    if enforce_model_allowlist {
+        #[derive(serde::Deserialize)]
+        struct RequestedModel<'a> {
+            model: &'a str,
+        }
+        if !serde_json::from_slice::<RequestedModel<'_>>(&body)
+            .is_ok_and(|request| scope.models.contains(request.model))
+        {
+            return json_error(StatusCode::FORBIDDEN, "VM relay model is not allowed");
+        }
+    }
+    if !(scope.admitted)() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "VM relay admission expired",
+        );
+    }
+    let path = parts.uri.path();
+    let mut endpoint = target.base_url.clone();
+    endpoint.set_path(path);
+    endpoint.set_query(parts.uri.query());
+    if endpoint.origin().ascii_serialization() != scope.upstream_origin
+        || !vm_path_is_safe(endpoint.path())
+        || endpoint.path() != path
+    {
+        return json_error(StatusCode::BAD_GATEWAY, "VM relay upstream origin mismatch");
+    }
+    let default_json_content_type =
+        !body.is_empty() && matches!(parts.method, Method::POST | Method::PUT | Method::PATCH);
+    let headers = match vm_passthrough_headers(
+        &parts.headers,
+        parts.version,
+        target,
+        scope,
+        &state.via_pseudonym,
+        default_json_content_type,
+        true,
+    ) {
+        Ok(headers) => headers,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "relay upstream credential header is invalid",
+            );
+        }
+    };
+    let mut outbound = state
+        .upstream_client(&endpoint)
+        .request(parts.method, endpoint)
+        .headers(headers);
+    if !body.is_empty() {
+        outbound = outbound.body(body);
+    }
+    let upstream = match outbound.send().await {
+        Ok(response) => response,
+        Err(_) => return json_error(StatusCode::BAD_GATEWAY, "relay upstream request failed"),
+    };
+    upstream_response(state, target.dialect, target.dialect, upstream).await
+}
+
+async fn handle_vm_userinfo_request(
+    state: &ServerState,
+    scope: &VmProviderScope,
+    request: Request,
+    target: &RelayTarget,
+    userinfo_url: &reqwest::Url,
+) -> Response<Body> {
+    let (parts, _body) = request.into_parts();
+    if !(scope.admitted)() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "VM relay admission expired",
+        );
+    }
+    let headers = match vm_passthrough_headers(
+        &parts.headers,
+        parts.version,
+        target,
+        scope,
+        &state.via_pseudonym,
+        false,
+        false,
+    ) {
+        Ok(headers) => headers,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "relay upstream credential header is invalid",
+            );
+        }
+    };
+    let upstream = match state
+        .upstream_client(userinfo_url)
+        .get(userinfo_url.clone())
+        .headers(headers)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return json_error(StatusCode::BAD_GATEWAY, "relay upstream request failed"),
+    };
+    let status = upstream.status();
+    if !status.is_success() {
+        return upstream_error(status, upstream.headers());
+    }
+    let resp_headers = response_headers(upstream.headers());
+    let body = match collect_limited(upstream.bytes_stream(), MAX_VM_USERINFO_RESPONSE_BYTES).await
+    {
+        Ok(body) => body,
+        Err(error) => return *error,
+    };
+    build_response(status, resp_headers, Body::from(body))
 }
 
 async fn handle_routed_request(

@@ -461,7 +461,7 @@ fn malformed_duplicate_and_oversized_requests_fail_without_provider_access() {
 
 #[test]
 fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
-    for brokered in ["claude-code", "vibe-cli"] {
+    for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
         assert_eq!(
             execution_support(brokered),
             VmCamExecutionSupport::HostBrokerRequired,
@@ -470,11 +470,9 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         assert_eq!(guest_login_guidance(brokered), None, "{brokered}");
     }
     for provider in [
-        "codex-cli",
         "gemini-cli",
         "grok-cli",
         "cursor",
-        "antigravity-cli",
         "github-copilot",
         "deepseek-cli",
         "opencode-cli",
@@ -532,26 +530,32 @@ fn execution_support_for_distinguishes_codex_api_key_vs_oauth_and_vibe_and_agy()
     );
     assert_eq!(
         execution_support_for("codex-cli", Some(AuthKind::ApiKey)),
-        VmCamExecutionSupport::GuestLoginRequired
+        VmCamExecutionSupport::HostBrokerRequired
     );
     assert_eq!(
         execution_support_for("codex-cli", Some(AuthKind::OAuth)),
-        VmCamExecutionSupport::GuestLoginRequired
+        VmCamExecutionSupport::HostBrokerRequired
     );
     assert_eq!(
         execution_support_for("codex-cli", None),
-        VmCamExecutionSupport::GuestLoginRequired
+        VmCamExecutionSupport::HostBrokerRequired
     );
     assert_eq!(
         execution_support_for("antigravity-cli", Some(AuthKind::OAuth)),
-        VmCamExecutionSupport::GuestLoginRequired
+        VmCamExecutionSupport::HostBrokerRequired
     );
-    assert!(guest_login_guidance("antigravity-cli")
+    assert_eq!(
+        execution_support_for("antigravity-cli", None),
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(guest_login_guidance("antigravity-cli"), None);
+    assert_eq!(guest_login_guidance("codex-cli"), None);
+    assert!(guest_login_guidance("gemini-cli")
         .unwrap()
-        .contains("mars account add agy"));
-    assert!(guest_login_guidance("codex-cli")
+        .contains("mars account add gemini"));
+    assert!(guest_login_guidance("github-copilot")
         .unwrap()
-        .contains("mars account add codex"));
+        .contains("mars account add copilot"));
 }
 
 #[test]
@@ -1229,6 +1233,7 @@ fn start_vm_provider_strips_spoofed_guest_tenant_headers_when_empty_or_partial()
             ("x-external-workspace-id", "spoofed-ws"),
             ("openai-organization", "spoofed-openai-org"),
             ("openai-project", "spoofed-openai-proj"),
+            ("chatgpt-account-id", "spoofed-chatgpt-acct"),
         ];
 
         // Case 1: empty extra_headers -> all 4 guest-supplied tenant headers must be stripped.
@@ -1324,6 +1329,7 @@ fn start_vm_provider_strips_spoofed_guest_tenant_headers_when_empty_or_partial()
             "x-external-workspace-id",
             "openai-organization",
             "openai-project",
+            "chatgpt-account-id",
         ] {
             assert!(
                 !captured[1].iter().any(|(k, _)| k == name),
@@ -1936,4 +1942,190 @@ fn claude_native_pkce_login_lands_relay_oauth_and_auto_refreshes_for_live_host_r
     drop(relay);
     let _ = shutdown_tx.send(());
     server_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_api_key_host_relay_forwards_responses_and_models_and_strips_chatgpt_account_id() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use coding_agent_manager_lib::account_authority::vm_relay::{open_host_session, VmHostRelay};
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::{mpsc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            "codex-cli",
+            "codex-api",
+            "Codex API",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add("codex-cli", "codex-api").unwrap();
+    registry.select_complete("codex-cli", "codex-api").unwrap();
+
+    let (session, binding) = open_host_session(&registry, "codex-cli", "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), "codex-cli", "codex-api");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(home.join("auth.json"))
+            .unwrap();
+        serde_json::to_writer(file, &json!({"OPENAI_API_KEY": "FAKE-openai-api-key"})).unwrap();
+    }
+
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+
+    type CapturedRequestHeaders = Vec<(String, Vec<(String, String)>)>;
+    let seen_paths_and_headers: Arc<Mutex<CapturedRequestHeaders>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_clone_1 = Arc::clone(&seen_paths_and_headers);
+    let seen_clone_2 = Arc::clone(&seen_paths_and_headers);
+
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let upstream_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new()
+                .route(
+                    "/v1/responses",
+                    post(move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen_clone_1);
+                        async move {
+                            let hdrs = headers
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.to_str()
+                                        .ok()
+                                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                                })
+                                .collect();
+                            seen.lock().unwrap().push(("/v1/responses".into(), hdrs));
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(r#"{"id":"resp_api","status":"completed"}"#))
+                                .unwrap()
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/models",
+                    get(move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen_clone_2);
+                        async move {
+                            let hdrs = headers
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.to_str()
+                                        .ok()
+                                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                                })
+                                .collect();
+                            seen.lock().unwrap().push(("/v1/models".into(), hdrs));
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(r#"{"data":[{"id":"FAKE-model"}]}"#))
+                                .unwrap()
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let upstream_port = port_rx.recv().unwrap();
+
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &session,
+        &registry,
+        catalog,
+        upstream_port,
+    )
+    .unwrap();
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", packet.relay_port);
+
+        let resp = client
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth(&packet.relay_token)
+            .header("chatgpt-account-id", "spoofed-acct")
+            .json(&json!({"model": "FAKE-model", "input": "hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let models = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&packet.relay_token)
+            .header("chatgpt-account-id", "spoofed-acct")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models.status(), StatusCode::OK);
+
+        let disallowed = client
+            .post(format!("{base}/v1/unauthorized"))
+            .bearer_auth(&packet.relay_token)
+            .json(&json!({"model": "FAKE-model"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disallowed.status(), StatusCode::NOT_FOUND);
+    });
+    drop(client_rt);
+
+    let captured = seen_paths_and_headers.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for (path, hdrs) in captured.iter() {
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer FAKE-openai-api-key"),
+            "{path} missing host API key auth: {hdrs:?}"
+        );
+        assert!(
+            !hdrs.iter().any(|(k, _)| k == "chatgpt-account-id"),
+            "{path} leaked spoofed chatgpt-account-id: {hdrs:?}"
+        );
+    }
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    upstream_thread.join().unwrap();
 }

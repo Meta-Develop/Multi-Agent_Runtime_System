@@ -254,17 +254,28 @@ fn run_fixed_version_probe(
     )
     .with_stdin(StdinMode::Null)
     .with_timeout(Some(timeout));
-    // Version probes keep the runtime's private home and receive access-only auth.
+    // Version probes keep the runtime's private home and receive access-only auth
+    // (or the synthetic host-relay auth + config when Codex runs via a Lima host relay).
     #[cfg(target_os = "linux")]
     let process_spec = if let Some(auth) = codex_auth {
-        let bytes = codex_auth_writeback::access_only_codex_auth(&auth.bytes).map_err(|error| {
-            EnvironmentProbeFailure {
-                category: EnvironmentFailureCategory::ProbeFailed,
-                summary: error.to_string(),
-                timed_out: false,
-            }
-        })?;
-        with_codex_runtime_auth_file(process_spec, bytes, None)
+        if auth.is_host_relayed() {
+            with_codex_host_relay_files(process_spec, auth, None).map_err(|error| {
+                EnvironmentProbeFailure {
+                    category: EnvironmentFailureCategory::ProbeFailed,
+                    summary: error.to_string(),
+                    timed_out: false,
+                }
+            })?
+        } else {
+            let bytes = codex_auth_writeback::access_only_codex_auth(&auth.bytes).map_err(
+                |error| EnvironmentProbeFailure {
+                    category: EnvironmentFailureCategory::ProbeFailed,
+                    summary: error.to_string(),
+                    timed_out: false,
+                },
+            )?;
+            with_codex_runtime_auth_file(process_spec, bytes, None)
+        }
     } else {
         process_spec
     };
@@ -450,6 +461,87 @@ fn with_codex_runtime_auth_file(
         Some(_) => process_spec.with_staged_codex_home_file("auth.json", bytes),
         None => process_spec.with_private_runtime_file("auth.json", bytes),
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_codex_host_relay_dummy_jwt() -> Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let header = serde_json::to_vec(&serde_json::json!({
+        "alg": "none",
+        "typ": "JWT",
+    }))
+    .context("encode synthetic Codex relay JWT header")?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "exp": 4_102_444_800u64,
+        "sub": "mars-host-relay",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "mars-host-relay",
+            "chatgpt_plan_type": "pro",
+        },
+    }))
+    .context("encode synthetic Codex relay JWT payload")?;
+    Ok(format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(header),
+        URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn codex_host_relay_auth_json(relay_token: &str) -> Result<Vec<u8>> {
+    if relay_token.len() < MIN_CREDENTIAL_BYTES
+        || relay_token.len() > MAX_CREDENTIAL_BYTES
+        || relay_token.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("Lima host Codex relay token is outside safe bounds");
+    }
+    let id_token = build_codex_host_relay_dummy_jwt()?;
+    serde_json::to_vec(&serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": id_token,
+            "access_token": relay_token,
+            "refresh_token": "mars-host-relay",
+            "account_id": "mars-host-relay",
+        },
+        "last_refresh": "2027-01-01T00:00:00Z",
+    }))
+    .context("encode synthetic host-relayed Codex auth.json")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn codex_host_relay_config_toml(relay_address: std::net::SocketAddr) -> String {
+    format!(
+        "chatgpt_base_url = \"http://{relay_address}/backend-api\"\nopenai_base_url = \"http://{relay_address}/v1\"\n"
+    )
+}
+
+#[cfg(test)]
+fn codex_host_relay_stage_files(
+    relay_address: std::net::SocketAddr,
+    relay_token: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let auth_json = codex_host_relay_auth_json(relay_token)?;
+    let config_toml = codex_host_relay_config_toml(relay_address).into_bytes();
+    Ok((auth_json, config_toml))
+}
+
+#[cfg(target_os = "linux")]
+fn with_codex_host_relay_files(
+    process_spec: ProcessSpec,
+    auth: &ValidatedCodexAuth,
+    staged_codex_home: Option<&Path>,
+) -> Result<ProcessSpec> {
+    let relay = auth
+        .host_relay()
+        .context("host-relayed Codex staging requires an active Lima host relay")?;
+    let config_bytes = codex_host_relay_config_toml(relay.address).into_bytes();
+    let prepared = with_codex_runtime_auth_file(process_spec, auth.bytes.clone(), staged_codex_home);
+    Ok(match staged_codex_home {
+        Some(_) => prepared.with_staged_codex_home_file("config.toml", config_bytes),
+        None => prepared.with_private_runtime_file("config.toml", config_bytes),
+    })
 }
 
 fn credential_present(
@@ -638,8 +730,16 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
                 && !key.starts_with("XDG_")
         }
         ExternalAgentInvocation::Antigravity => {
-            // The private home and file-backed OAuth selection are parent-owned.
-            !matches!(key, "HOME" | "TMPDIR" | "SSH_CONNECTION") && !key.starts_with("XDG_")
+            // The private home, file-backed OAuth selection, and host relay URLs are parent-owned.
+            !matches!(
+                key,
+                "HOME"
+                    | "TMPDIR"
+                    | "SSH_CONNECTION"
+                    | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+                    | "CLOUD_CODE_URL"
+                    | "USER_INFO_OVERRIDE_URL"
+            ) && !key.starts_with("XDG_")
         }
         _ => true,
     }
@@ -1288,6 +1388,11 @@ fn prepare_codex_runtime_model_catalog_process(
 /// launches then read the selected account home, never the ambient credential.
 #[cfg(target_os = "linux")]
 fn codex_launch_credentials_are_cam_managed() -> Result<bool> {
+    if crate::macos_vm_cam::active_relay_for(crate::account_authority::CODEX_CLI_PROVIDER_ID)
+        .is_some()
+    {
+        return Ok(true);
+    }
     if crate::account_authority::configured_cam_authority_socket().is_some() {
         return Ok(true);
     }
@@ -8410,6 +8515,8 @@ fn ensure_trusted_codex_auth_file_metadata(
 struct ValidatedCodexAuth {
     #[cfg(target_os = "linux")]
     managed_authority: Option<crate::account_authority::codex::CodexLaunchAuthority>,
+    #[cfg(target_os = "linux")]
+    host_relay: Option<std::sync::Arc<crate::macos_vm_cam::GuestRelay>>,
     path: PathBuf,
     bytes: Vec<u8>,
     length: u64,
@@ -8429,6 +8536,55 @@ impl std::fmt::Debug for ValidatedCodexAuth {
 }
 
 impl ValidatedCodexAuth {
+    #[cfg(target_os = "linux")]
+    fn is_host_relayed(&self) -> bool {
+        self.host_relay.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_relay(&self) -> Option<&crate::macos_vm_cam::GuestRelay> {
+        self.host_relay.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn selection_evidence(&self) -> Option<FrozenCodexSelectedBinding> {
+        if let Some(authority) = self.managed_authority.as_ref() {
+            return Some(authority.selection_evidence());
+        }
+        let relay = self.host_relay.as_ref()?;
+        let catalog = &relay.catalog;
+        let binding = &catalog.binding;
+        Some(FrozenCodexSelectedBinding {
+            authority_socket: None,
+            authority_id: catalog.authority_id.clone(),
+            provider_id: binding.provider_id.clone(),
+            account_id: binding.account_id.clone(),
+            account_incarnation: binding.account_incarnation.clone(),
+            selection_revision: binding.selection_revision,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn from_host_relay(relay: std::sync::Arc<crate::macos_vm_cam::GuestRelay>) -> Result<Self> {
+        relay
+            .verify_ready()
+            .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+        let token = std::str::from_utf8(relay.token.expose())
+            .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+        let bytes = codex_host_relay_auth_json(token)
+            .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+        Ok(Self {
+            managed_authority: None,
+            host_relay: Some(relay),
+            path: PathBuf::new(),
+            bytes,
+            length: 0,
+            modified: None,
+            device: 0,
+            inode: 0,
+        })
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     fn load_for_command(spec: &ExternalAgentCommand) -> Result<Option<Self>> {
         Self::load_for_command_with_admission(
@@ -8450,6 +8606,19 @@ impl ValidatedCodexAuth {
         let observed = spec.codex_account_observation_for_launch()?;
         if observed != spec.codex_run_account_binding {
             return Err(CodexAuthValidationFailureCause::ManagedSelectionNotCarried.into());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(relay) =
+            crate::macos_vm_cam::active_relay_for(crate::account_authority::CODEX_CLI_PROVIDER_ID)
+        {
+            if spec.codex_run_account_binding.is_none()
+                && crate::account_authority::configured_cam_authority_socket().is_some()
+            {
+                return Err(CodexAuthValidationFailureCause::ManagedSelectionNotCarried.into());
+            }
+            validate_host_relayed_codex_binding(spec.codex_run_account_binding.as_ref(), &relay)
+                .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+            return Self::from_host_relay(relay).map(Some);
         }
         match spec.codex_run_account_binding.as_ref() {
             Some(CodexRunAccountBinding::Missing) => {
@@ -8606,6 +8775,8 @@ impl ValidatedCodexAuth {
             Ok(Some(Self {
                 #[cfg(target_os = "linux")]
                 managed_authority: None,
+                #[cfg(target_os = "linux")]
+                host_relay: None,
                 path,
                 bytes,
                 length: metadata.len(),
@@ -8621,6 +8792,12 @@ impl ValidatedCodexAuth {
     }
 
     fn verify_source_unchanged(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = &self.host_relay {
+            return relay
+                .verify_ready()
+                .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable);
+        }
         #[cfg(target_os = "linux")]
         if self.managed_authority.is_none()
             && crate::account_authority::cam_socket_for_frozen_selection(None)
@@ -8756,18 +8933,29 @@ impl CredentialRedactor {
             }
         }
         if let Some(auth) = codex_auth {
-            let auth_pattern_start = patterns.len();
-            if auth.bytes.len() <= MAX_CREDENTIAL_BYTES {
-                add_credential_pattern(&mut patterns, &auth.bytes)?;
+            #[cfg(target_os = "linux")]
+            if let Some(relay) = auth.host_relay() {
+                let token = std::str::from_utf8(relay.token.expose())
+                    .context("Lima host Codex relay token is not valid UTF-8")?;
+                add_credential_pattern(&mut patterns, token.as_bytes())?;
+                if let Ok(quoted) = serde_json::to_string(token) {
+                    if let Some(escaped) = quoted
+                        .strip_prefix('"')
+                        .and_then(|value| value.strip_suffix('"'))
+                    {
+                        add_credential_pattern(&mut patterns, escaped.as_bytes())?;
+                        let nested = serde_json::to_string(escaped)?;
+                        add_credential_pattern(
+                            &mut patterns,
+                            &nested.as_bytes()[1..nested.len() - 1],
+                        )?;
+                    }
+                }
+            } else {
+                add_codex_auth_json_redaction_patterns(auth, &mut patterns)?;
             }
-            let value = serde_json::from_slice::<serde_json::Value>(&auth.bytes)
-                .context("Codex auth material is not valid JSON for bounded redaction")?;
-            collect_json_credential_patterns(&value, false, &mut patterns)?;
-            if auth.bytes.len() > MAX_CREDENTIAL_BYTES && patterns.len() == auth_pattern_start {
-                bail!(
-                    "oversized Codex auth material did not expose any bounded redaction patterns"
-                );
-            }
+            #[cfg(not(target_os = "linux"))]
+            add_codex_auth_json_redaction_patterns(auth, &mut patterns)?;
         }
         if let Some(oauth) = claude_oauth {
             add_credential_pattern(&mut patterns, oauth)?;
@@ -8809,6 +8997,23 @@ impl CredentialRedactor {
     fn redact_string(&self, value: &str) -> String {
         String::from_utf8_lossy(&self.redact_bytes(value.as_bytes())).into_owned()
     }
+}
+
+fn add_codex_auth_json_redaction_patterns(
+    auth: &ValidatedCodexAuth,
+    patterns: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    let auth_pattern_start = patterns.len();
+    if auth.bytes.len() <= MAX_CREDENTIAL_BYTES {
+        add_credential_pattern(patterns, &auth.bytes)?;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&auth.bytes)
+        .context("Codex auth material is not valid JSON for bounded redaction")?;
+    collect_json_credential_patterns(&value, false, patterns)?;
+    if auth.bytes.len() > MAX_CREDENTIAL_BYTES && patterns.len() == auth_pattern_start {
+        bail!("oversized Codex auth material did not expose any bounded redaction patterns");
+    }
+    Ok(())
 }
 
 fn add_sensitive_runtime_path_pattern(patterns: &mut Vec<Vec<u8>>, value: &[u8]) -> Result<()> {
@@ -9318,6 +9523,23 @@ fn codex_hardened_argv_with_service_tier(
     if service_tier == Some(CodexServiceTierOverride::Priority) {
         argv.push(OsString::from("-c"));
         argv.push(OsString::from("service_tier=\"priority\""));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(relay) =
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::CODEX_CLI_PROVIDER_ID)
+    {
+        // `codex exec` passes `--ignore-user-config`, so mirror the staged
+        // `CODEX_HOME/config.toml` base URLs on argv for exec launches too.
+        argv.push(OsString::from("-c"));
+        argv.push(OsString::from(format!(
+            "chatgpt_base_url={}",
+            toml_basic_string(&format!("http://{}/backend-api", relay.address))
+        )));
+        argv.push(OsString::from("-c"));
+        argv.push(OsString::from(format!(
+            "openai_base_url={}",
+            toml_basic_string(&format!("http://{}/v1", relay.address))
+        )));
     }
     argv
 }
@@ -10420,6 +10642,7 @@ mod selected_codex_auth_tests {
             let metadata = fs::metadata(&path)?;
             let auth = ValidatedCodexAuth {
                 managed_authority: None,
+                host_relay: None,
                 bytes: fs::read(&path)?,
                 path,
                 length: metadata.len(),
@@ -11069,6 +11292,8 @@ mod fixed_version_probe_redaction_tests {
         let oversized_auth = ValidatedCodexAuth {
             #[cfg(target_os = "linux")]
             managed_authority: None,
+            #[cfg(target_os = "linux")]
+            host_relay: None,
             path: PathBuf::from("/private/oversized-auth.json"),
             length: oversized_bytes.len() as u64,
             modified: None,
@@ -11211,5 +11436,62 @@ mod output_summary_tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn codex_host_relay_staging_writes_synthetic_auth_and_config_without_secrets() -> Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let relay_token = "a1b2c3d4".repeat(8);
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41003);
+        let (auth_bytes, config_bytes) = codex_host_relay_stage_files(address, &relay_token)?;
+
+        let auth: serde_json::Value = serde_json::from_slice(&auth_bytes)?;
+        assert_eq!(auth["auth_mode"], "chatgpt");
+        assert_eq!(auth["last_refresh"], "2027-01-01T00:00:00Z");
+        assert_eq!(auth["tokens"]["access_token"], relay_token);
+        assert_eq!(auth["tokens"]["refresh_token"], "mars-host-relay");
+        assert_eq!(auth["tokens"]["account_id"], "mars-host-relay");
+
+        let id_token = auth["tokens"]["id_token"]
+            .as_str()
+            .expect("synthetic id_token");
+        let parts: Vec<&str> = id_token.split('.').collect();
+        assert_eq!(parts.len(), 3, "unsigned JWT must have 3 dot-separated parts");
+        assert!(parts[2].is_empty(), "unsigned dummy JWT has empty signature");
+        let header: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0])?)?;
+        assert_eq!(header["alg"], "none");
+        assert_eq!(header["typ"], "JWT");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
+        assert_eq!(payload["exp"], 4_102_444_800u64);
+        assert_eq!(payload["sub"], "mars-host-relay");
+        assert_eq!(
+            payload["https://api.openai.com/auth"]["chatgpt_account_id"],
+            "mars-host-relay"
+        );
+        assert_eq!(
+            payload["https://api.openai.com/auth"]["chatgpt_plan_type"],
+            "pro"
+        );
+
+        let config = std::str::from_utf8(&config_bytes)?;
+        assert_eq!(
+            config,
+            "chatgpt_base_url = \"http://127.0.0.1:41003/backend-api\"\nopenai_base_url = \"http://127.0.0.1:41003/v1\"\n"
+        );
+
+        // Short or control-containing relay tokens fail closed.
+        assert!(codex_host_relay_stage_files(address, "short").is_err());
+        assert!(codex_host_relay_stage_files(address, &format!("{relay_token}\n")).is_err());
+
+        // Ephemeral relay token redaction works cleanly via CredentialRedactor.
+        let redactor =
+            CredentialRedactor::default().with_vibe_oidc_tokens(std::slice::from_ref(&relay_token))?;
+        let redacted = redactor.redact_string(&format!("Bearer {relay_token}"));
+        assert!(!redacted.contains(&relay_token));
+        assert!(redacted.contains("[REDACTED]"));
+        Ok(())
     }
 }

@@ -7122,6 +7122,8 @@ fn credential_redaction_covers_reports_json_logs_and_materialized_auth_values() 
     let auth = ValidatedCodexAuth {
         #[cfg(target_os = "linux")]
         managed_authority: None,
+        #[cfg(target_os = "linux")]
+        host_relay: None,
         path: PathBuf::from("/private/auth.json"),
         length: auth_bytes.len() as u64,
         modified: None,
@@ -7162,6 +7164,8 @@ fn credential_redaction_covers_reports_json_logs_and_materialized_auth_values() 
     let oversized_auth = ValidatedCodexAuth {
         #[cfg(target_os = "linux")]
         managed_authority: None,
+        #[cfg(target_os = "linux")]
+        host_relay: None,
         path: PathBuf::from("/private/oversized-auth.json"),
         length: oversized_bytes.len() as u64,
         modified: None,
@@ -7181,6 +7185,8 @@ fn credential_redaction_covers_reports_json_logs_and_materialized_auth_values() 
     let short_auth = ValidatedCodexAuth {
         #[cfg(target_os = "linux")]
         managed_authority: None,
+        #[cfg(target_os = "linux")]
+        host_relay: None,
         path: PathBuf::from("/private/short-auth.json"),
         length: short_auth_bytes.len() as u64,
         modified: None,
@@ -7200,6 +7206,8 @@ fn credential_redaction_covers_reports_json_logs_and_materialized_auth_values() 
     let opaque_auth = ValidatedCodexAuth {
         #[cfg(target_os = "linux")]
         managed_authority: None,
+        #[cfg(target_os = "linux")]
+        host_relay: None,
         path: PathBuf::from("/private/opaque-auth.json"),
         length: opaque_bytes.len() as u64,
         modified: None,
@@ -13088,6 +13096,7 @@ fn grok_configuration_preflight_rejects_foreign_source_and_non_grok_profiles() -
     ));
     let codex_auth = ValidatedCodexAuth {
         managed_authority: None,
+        host_relay: None,
         path: temp.path().join("codex-auth.json"),
         length: 2,
         modified: None,

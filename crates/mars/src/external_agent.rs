@@ -10220,14 +10220,21 @@ fn assign_managed_launch_home_from(
     data_dir: Option<&Path>,
 ) -> Result<ManagedHomeAssignment> {
     #[cfg(target_os = "linux")]
-    let vibe_relay = if spec.invocation == ExternalAgentInvocation::Vibe {
-        crate::macos_vm_cam::active_relay_for(crate::account_authority::VIBE_CLI_PROVIDER_ID)
-    } else {
-        None
+    let relay = match spec.invocation {
+        ExternalAgentInvocation::Vibe => {
+            crate::macos_vm_cam::active_relay_for(crate::account_authority::VIBE_CLI_PROVIDER_ID)
+        }
+        ExternalAgentInvocation::Antigravity => crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+        ),
+        ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+            crate::macos_vm_cam::active_relay_for(crate::account_authority::CODEX_CLI_PROVIDER_ID)
+        }
+        _ => None,
     };
     #[cfg(target_os = "linux")]
     {
-        assign_managed_launch_home_from_with_relay(spec, data_dir, vibe_relay.as_deref())
+        assign_managed_launch_home_from_with_relay(spec, data_dir, relay.as_deref())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -10236,29 +10243,97 @@ fn assign_managed_launch_home_from(
 }
 
 #[cfg(target_os = "linux")]
-fn assign_managed_launch_home_from_with_relay(
-    spec: &ExternalAgentCommand,
-    data_dir: Option<&Path>,
-    vibe_relay: Option<&crate::macos_vm_cam::GuestRelay>,
-) -> Result<ManagedHomeAssignment> {
-    if spec.invocation == ExternalAgentInvocation::Vibe {
-        if let Some(relay) = vibe_relay {
-            let Some(frozen) = spec.managed_home_run_account_binding.as_ref() else {
-                return Ok(None);
-            };
-            let catalog = &relay.catalog;
-            let binding = &catalog.binding;
+fn validate_host_relayed_managed_home_binding(
+    expected_provider_id: &str,
+    label: &str,
+    frozen: Option<&crate::account_authority::FrozenManagedHomeSelectedBinding>,
+    relay: &crate::macos_vm_cam::GuestRelay,
+) -> Result<()> {
+    let catalog = &relay.catalog;
+    let binding = &catalog.binding;
+    if binding.provider_id != expected_provider_id {
+        bail!("Lima {label} launch authority disagrees with the host catalog binding");
+    }
+    if let Some(frozen) = frozen {
+        if frozen.authority_socket.is_some()
+            || frozen.authority_id.as_deref() != Some(catalog.authority_id.as_str())
+            || frozen.provider_id != binding.provider_id
+            || frozen.account_id != binding.account_id
+            || frozen.account_incarnation != binding.account_incarnation
+            || frozen.selection_revision != binding.selection_revision
+        {
+            bail!("Lima {label} launch authority disagrees with the host catalog binding");
+        }
+    }
+    relay.verify_ready()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_host_relayed_codex_binding(
+    binding_state: Option<&CodexRunAccountBinding>,
+    relay: &crate::macos_vm_cam::GuestRelay,
+) -> Result<()> {
+    let catalog = &relay.catalog;
+    let binding = &catalog.binding;
+    if binding.provider_id != crate::account_authority::CODEX_CLI_PROVIDER_ID {
+        bail!("Lima Codex launch authority disagrees with the host catalog binding");
+    }
+    match binding_state {
+        Some(CodexRunAccountBinding::Selected(frozen)) => {
             if frozen.authority_socket.is_some()
-                || frozen.authority_id.as_deref() != Some(catalog.authority_id.as_str())
+                || frozen.authority_id != catalog.authority_id
                 || frozen.provider_id != binding.provider_id
                 || frozen.account_id != binding.account_id
                 || frozen.account_incarnation != binding.account_incarnation
                 || frozen.selection_revision != binding.selection_revision
             {
-                bail!("Lima Vibe launch authority disagrees with the host catalog binding");
+                bail!("Lima Codex launch authority disagrees with the host catalog binding");
             }
-            relay.verify_ready()?;
-            return Ok(None);
+        }
+        Some(CodexRunAccountBinding::Missing | CodexRunAccountBinding::LocalAuth) => {
+            bail!("Lima Codex launch authority disagrees with the host catalog binding");
+        }
+        None => {}
+    }
+    relay.verify_ready()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assign_managed_launch_home_from_with_relay(
+    spec: &ExternalAgentCommand,
+    data_dir: Option<&Path>,
+    relay: Option<&crate::macos_vm_cam::GuestRelay>,
+) -> Result<ManagedHomeAssignment> {
+    if let Some(relay) = relay {
+        match spec.invocation {
+            ExternalAgentInvocation::Vibe => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::VIBE_CLI_PROVIDER_ID,
+                    "Vibe",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            ExternalAgentInvocation::Antigravity => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                    "Antigravity",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
+                validate_host_relayed_codex_binding(
+                    spec.codex_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            _ => {}
         }
     }
     assign_managed_launch_home_from_inner(spec, data_dir)
@@ -11219,11 +11294,11 @@ fn run_external_agent_runtime_inner(
     };
 
     #[cfg(target_os = "linux")]
-    if let Some(authority) = codex_auth
+    if let Some(selection) = codex_auth
         .as_ref()
-        .and_then(|auth| auth.managed_authority.as_ref())
+        .and_then(ValidatedCodexAuth::selection_evidence)
     {
-        report.stdout.run_metadata.managed_codex_selection = Some(authority.selection_evidence());
+        report.stdout.run_metadata.managed_codex_selection = Some(selection);
     }
 
     #[cfg(target_os = "linux")]
@@ -13058,32 +13133,52 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(target_os = "linux")]
     let (process_spec, codex_auth_lease) = if let Some(auth) = &codex_auth {
-        use codex_auth_writeback::{access_only_codex_auth_for_deadline, CodexAuthLeaseFailure};
-
         let staged_home = staged_codex_home.as_deref();
-        let handoff = match (codex_auth_lease, staged_home) {
-            (Some(lease), Some(_)) => lease.prepare_target(auth, launch_deadline, |bytes| {
-                // The runner publishes this owner-private file before opening the start gate.
-                Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
-            }),
-            (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
-            (None, _) => {
-                access_only_codex_auth_for_deadline(&auth.bytes, launch_deadline).map(|bytes| {
-                    (
-                        with_codex_runtime_auth_file(process_spec, bytes, staged_home),
-                        None,
-                    )
-                })
+        if auth.is_host_relayed() {
+            let prepared = auth
+                .verify_source_unchanged()
+                .and_then(|()| with_codex_host_relay_files(process_spec, auth, staged_home));
+            match prepared {
+                Ok(prepared) => (prepared, None),
+                Err(error) => {
+                    record_external_error(
+                        &mut report,
+                        format!(
+                            "failed to establish host-relayed Codex credential custody: {error:#}"
+                        ),
+                    );
+                    return report;
+                }
             }
-        };
-        match handoff {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                record_external_error(
-                    &mut report,
-                    format!("failed to establish Codex credential custody: {error:#}"),
-                );
-                return report;
+        } else {
+            use codex_auth_writeback::{
+                access_only_codex_auth_for_deadline, CodexAuthLeaseFailure,
+            };
+
+            let handoff = match (codex_auth_lease, staged_home) {
+                (Some(lease), Some(_)) => lease.prepare_target(auth, launch_deadline, |bytes| {
+                    // The runner publishes this owner-private file before opening the start gate.
+                    Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
+                }),
+                (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
+                (None, _) => {
+                    access_only_codex_auth_for_deadline(&auth.bytes, launch_deadline).map(|bytes| {
+                        (
+                            with_codex_runtime_auth_file(process_spec, bytes, staged_home),
+                            None,
+                        )
+                    })
+                }
+            };
+            match handoff {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    record_external_error(
+                        &mut report,
+                        format!("failed to establish Codex credential custody: {error:#}"),
+                    );
+                    return report;
+                }
             }
         }
     } else {
@@ -14046,6 +14141,13 @@ fn admit_codex_launch_auth(
             Ok(source.is_some())
         })?;
     let lease = match &auth {
+        Some(auth) if auth.is_host_relayed() => {
+            // Host-relayed Codex has no guest-local managed home or write-back custody.
+            if let Some(source) = source {
+                source.require_settled()?;
+            }
+            None
+        }
         Some(auth) => CodexAuthLease::bind(
             source,
             auth,
@@ -18650,6 +18752,243 @@ mod preflight_quiescence_regression {
         assert!(
             assign_managed_launch_home_from_with_relay(&spec, None, Some(&expired_relay)).is_err()
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assign_managed_launch_home_validates_host_relayed_codex_and_antigravity() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogProvenance,
+            ModelCatalogSourceKind, ModelsObservation, ObservedModel, SelectedAccountBinding,
+        };
+        use coding_agent_manager_lib::storage::Secret;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let make_catalog =
+            |provider_id: &str,
+             account_id: &str,
+             model_id: &str|
+             -> Result<(SelectedAccountBinding, crate::macos_vm_cam::VmCamCatalog)> {
+                let binding = SelectedAccountBinding {
+                    provider_id: provider_id.to_string(),
+                    account_id: account_id.to_string(),
+                    account_incarnation: format!("inc-{provider_id}-1"),
+                    selection_revision: 9,
+                };
+                let catalog = crate::macos_vm_cam::VmCamCatalog::from_observation(
+                    &format!("host-authority-{provider_id}"),
+                    &binding,
+                    &AccountObserveResult {
+                        binding: binding.clone(),
+                        observed_at: "2026-12-24T00:00:00Z".to_string(),
+                        auth: None,
+                        models: Some(CategoryObservation::observed(ModelsObservation {
+                            models: vec![ObservedModel {
+                                model_id: model_id.to_string(),
+                                supported_efforts: Some(vec!["high".to_string()]),
+                                default_effort: Some("high".to_string()),
+                                access: ModelAccessOutcome::UnknownAccess,
+                            }],
+                            provenance: Some(ModelCatalogProvenance {
+                                source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                                fetched_at: Some("2026-12-24T00:00:00Z".to_string()),
+                                client_version: Some("fixture".to_string()),
+                                stale: false,
+                                principal_binding: None,
+                                access_basis: None,
+                            }),
+                        })),
+                        quota: None,
+                    },
+                )?;
+                Ok((binding, catalog))
+            };
+
+        let spawn_ready_server =
+            |count: usize| -> Result<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let address = listener.local_addr()?;
+                let handle = std::thread::spawn(move || {
+                    for _ in 0..count {
+                        if let Ok((mut stream, _)) = listener.accept() {
+                            let mut req = Vec::new();
+                            let mut buf = [0u8; 256];
+                            while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 1024 {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                });
+                Ok((address, handle))
+            };
+
+        let scratch = tempfile::tempdir()?;
+
+        // 1. Host-relayed Codex (both CodexSupervisor and CodexConsultant).
+        let (codex_binding, codex_catalog) = make_catalog(
+            crate::account_authority::CODEX_CLI_PROVIDER_ID,
+            "host-codex",
+            "gpt-5.4",
+        )?;
+        let (codex_addr, codex_server) = spawn_ready_server(2)?;
+        let codex_relay = crate::macos_vm_cam::GuestRelay {
+            catalog: codex_catalog.clone(),
+            address: codex_addr,
+            token: Secret::new("c".repeat(64).into_bytes()),
+            deadline_unix_millis: u64::MAX,
+        };
+        let frozen_codex = crate::account_authority::FrozenCodexSelectedBinding {
+            authority_socket: None,
+            authority_id: codex_catalog.authority_id.clone(),
+            provider_id: codex_binding.provider_id.clone(),
+            account_id: codex_binding.account_id.clone(),
+            account_incarnation: codex_binding.account_incarnation.clone(),
+            selection_revision: codex_binding.selection_revision,
+        };
+        let mut codex_spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/codex",
+            scratch.path(),
+            scratch.path().join("prompt.md"),
+            scratch.path().join("events.jsonl"),
+            scratch.path().join("last-message.raw"),
+            Duration::from_secs(10),
+        );
+        codex_spec.codex_run_account_binding =
+            Some(CodexRunAccountBinding::Selected(frozen_codex.clone()));
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))?
+                .is_none()
+        );
+        codex_spec.invocation = ExternalAgentInvocation::CodexConsultant;
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))?
+                .is_none()
+        );
+        let _ = codex_server.join();
+
+        let mut wrong_codex = frozen_codex.clone();
+        wrong_codex.account_id = "other-codex".to_string();
+        codex_spec.codex_run_account_binding = Some(CodexRunAccountBinding::Selected(wrong_codex));
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))
+                .is_err()
+        );
+        let mut wrong_codex_auth = frozen_codex.clone();
+        wrong_codex_auth.authority_id = "wrong-authority".to_string();
+        codex_spec.codex_run_account_binding =
+            Some(CodexRunAccountBinding::Selected(wrong_codex_auth));
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))
+                .is_err()
+        );
+        let mut codex_with_socket = frozen_codex.clone();
+        codex_with_socket.authority_socket = Some(PathBuf::from("/tmp/cam.sock"));
+        codex_spec.codex_run_account_binding =
+            Some(CodexRunAccountBinding::Selected(codex_with_socket));
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))
+                .is_err()
+        );
+        codex_spec.codex_run_account_binding = Some(CodexRunAccountBinding::LocalAuth);
+        assert!(
+            assign_managed_launch_home_from_with_relay(&codex_spec, None, Some(&codex_relay))
+                .is_err()
+        );
+        codex_spec.codex_run_account_binding = Some(CodexRunAccountBinding::Selected(frozen_codex));
+        let expired_codex_relay = crate::macos_vm_cam::GuestRelay {
+            catalog: codex_catalog,
+            address: codex_addr,
+            token: Secret::new("c".repeat(64).into_bytes()),
+            deadline_unix_millis: 1,
+        };
+        assert!(assign_managed_launch_home_from_with_relay(
+            &codex_spec,
+            None,
+            Some(&expired_codex_relay)
+        )
+        .is_err());
+
+        // 2. Host-relayed Antigravity.
+        let (agy_binding, agy_catalog) = make_catalog(
+            crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+            "host-agy",
+            "gemini-2.5-pro",
+        )?;
+        let (agy_addr, agy_server) = spawn_ready_server(1)?;
+        let agy_relay = crate::macos_vm_cam::GuestRelay {
+            catalog: agy_catalog.clone(),
+            address: agy_addr,
+            token: Secret::new("a".repeat(64).into_bytes()),
+            deadline_unix_millis: u64::MAX,
+        };
+        let frozen_agy =
+            crate::account_authority::FrozenManagedHomeSelectedBinding::from_selected_binding(
+                Some(agy_catalog.authority_id.clone()),
+                &agy_binding,
+                None,
+            );
+        let mut agy_spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/agy",
+            scratch.path(),
+            scratch.path().join("prompt.md"),
+            scratch.path().join("events.jsonl"),
+            scratch.path().join("last-message.raw"),
+            Duration::from_secs(10),
+        );
+        agy_spec.invocation = ExternalAgentInvocation::Antigravity;
+        agy_spec.managed_home_run_account_binding = Some(frozen_agy.clone());
+        assert!(
+            assign_managed_launch_home_from_with_relay(&agy_spec, None, Some(&agy_relay))?
+                .is_none()
+        );
+        let _ = agy_server.join();
+
+        let mut wrong_agy = frozen_agy.clone();
+        wrong_agy.account_id = "other-agy".to_string();
+        agy_spec.managed_home_run_account_binding = Some(wrong_agy);
+        assert!(
+            assign_managed_launch_home_from_with_relay(&agy_spec, None, Some(&agy_relay)).is_err()
+        );
+        let mut wrong_agy_auth = frozen_agy.clone();
+        wrong_agy_auth.authority_id = Some("wrong-authority".to_string());
+        agy_spec.managed_home_run_account_binding = Some(wrong_agy_auth);
+        assert!(
+            assign_managed_launch_home_from_with_relay(&agy_spec, None, Some(&agy_relay)).is_err()
+        );
+        let mut agy_with_socket = frozen_agy.clone();
+        agy_with_socket.authority_socket = Some(PathBuf::from("/tmp/cam.sock"));
+        agy_spec.managed_home_run_account_binding = Some(agy_with_socket);
+        assert!(
+            assign_managed_launch_home_from_with_relay(&agy_spec, None, Some(&agy_relay)).is_err()
+        );
+        agy_spec.managed_home_run_account_binding = Some(frozen_agy);
+        let expired_agy_relay = crate::macos_vm_cam::GuestRelay {
+            catalog: agy_catalog,
+            address: agy_addr,
+            token: Secret::new("a".repeat(64).into_bytes()),
+            deadline_unix_millis: 1,
+        };
+        assert!(assign_managed_launch_home_from_with_relay(
+            &agy_spec,
+            None,
+            Some(&expired_agy_relay)
+        )
+        .is_err());
+
+        // Cross-provider relay mismatch fails closed.
+        assert!(assign_managed_launch_home_from_with_relay(
+            &agy_spec,
+            None,
+            Some(&expired_codex_relay)
+        )
+        .is_err());
         Ok(())
     }
 }

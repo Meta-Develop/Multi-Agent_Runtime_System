@@ -121,10 +121,7 @@ describe('selected account observation', () => {
 
   it.each([
     ['claude-code', 'check VM readiness to verify the selected account'],
-    [
-      'codex-cli',
-      'a separately authenticated, CAM-managed guest account is required',
-    ],
+    ['codex-cli', 'VM execution is brokered from this host account'],
     [
       'gemini-cli',
       'a separately authenticated, CAM-managed guest account is required',
@@ -137,10 +134,7 @@ describe('selected account observation', () => {
       'cursor',
       'a separately authenticated, CAM-managed guest account is required',
     ],
-    [
-      'antigravity-cli',
-      'a separately authenticated, CAM-managed guest account is required',
-    ],
+    ['antigravity-cli', 'VM execution is brokered from this host account'],
     ['vibe-cli', 'VM execution is brokered from this host account'],
     [
       'github-copilot',

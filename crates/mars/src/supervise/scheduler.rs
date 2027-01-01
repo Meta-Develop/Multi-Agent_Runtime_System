@@ -12884,7 +12884,9 @@ pub(crate) fn vm_cam_observation_from_catalog(
     catalog.validate(&catalog.authority_id, &catalog.binding)?;
     let runtime = match catalog.binding.provider_id.as_str() {
         crate::account_authority::CLAUDE_CODE_PROVIDER_ID => SupervisorRuntime::ClaudeCode,
-        "vibe-cli" => SupervisorRuntime::Vibe,
+        crate::account_authority::VIBE_CLI_PROVIDER_ID => SupervisorRuntime::Vibe,
+        crate::account_authority::CODEX_CLI_PROVIDER_ID => SupervisorRuntime::Codex,
+        crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID => SupervisorRuntime::Antigravity,
         other => bail!("attached VM CAM intake requires a host-brokerable runtime, got `{other}`"),
     };
     Ok((
@@ -14126,6 +14128,19 @@ fn exact_account_launch_ready(
     child_timeout_seconds: u64,
 ) -> bool {
     let provider_id = observation.binding.provider_id.as_str();
+    if let Some(relay) = crate::macos_vm_cam::active_relay_for(provider_id) {
+        if relay.catalog.binding != observation.binding || relay.verify_ready().is_err() {
+            return false;
+        }
+        #[cfg(not(test))]
+        if runtime == SupervisorRuntime::ClaudeCode {
+            let deadline = crate::execution_backend::unix_millis()
+                .ok()
+                .and_then(|now| now.checked_add(child_timeout_seconds.checked_mul(1_000)?));
+            return deadline.is_some_and(|deadline| deadline < relay.deadline_unix_millis);
+        }
+        return true;
+    }
     if crate::account_authority::is_managed_home_provider(provider_id)
         && !project_dirs().is_some_and(|dirs| {
             crate::account_authority::managed_home::resolve_managed_home(
@@ -14362,6 +14377,11 @@ fn freeze_selected_binding_from_registry(
 
 #[cfg(target_os = "linux")]
 pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Result<()> {
+    if let Some(catalog) = vm_cam_catalog_for_runtime(SupervisorRuntime::Codex)? {
+        // A bound run re-observes its exact frozen binding against the catalog.
+        vm_cam_selection_observation(&catalog, run_id)?;
+        return Ok(());
+    }
     if vm_cam_catalog_for_selection()?.is_some() && vm_cam_catalog_is_exclusive() {
         return Ok(());
     }
@@ -23796,13 +23816,16 @@ mod selection_policy_tests {
             let (vibe_runtime, _) =
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("vibe-cli")?)?;
             assert_eq!(vibe_runtime, SupervisorRuntime::Vibe);
+            let (codex_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("codex-cli")?)?;
+            assert_eq!(codex_runtime, SupervisorRuntime::Codex);
+            let (antigravity_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("antigravity-cli")?)?;
+            assert_eq!(antigravity_runtime, SupervisorRuntime::Antigravity);
             assert!(
-                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("codex-cli")?).is_err()
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("gemini-cli")?).is_err()
             );
-            assert!(
-                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("antigravity-cli")?)
-                    .is_err()
-            );
+            assert!(vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("grok-cli")?).is_err());
             Ok(())
         }
 
@@ -23960,77 +23983,89 @@ mod selection_policy_tests {
         }
 
         #[test]
-        fn vm_cam_revision_metadata_validates_multi_relay_claude_and_vibe_catalogs() -> Result<()> {
+        fn vm_cam_revision_metadata_validates_multi_relay_all_four_brokered_catalogs() -> Result<()>
+        {
             let claude_catalog = vm_cam_catalog_fixture("claude-code")?;
             let vibe_catalog = vm_cam_catalog_fixture("vibe-cli")?;
+            let codex_catalog = vm_cam_catalog_fixture("codex-cli")?;
+            let antigravity_catalog = vm_cam_catalog_fixture("antigravity-cli")?;
             let (_, expected_claude) = vm_cam_observation_from_catalog(&claude_catalog)?;
             let (_, expected_vibe) = vm_cam_observation_from_catalog(&vibe_catalog)?;
-            let guest_codex = account_observation_fixture("codex-cli", "guest-codex");
+            let (_, expected_codex) = vm_cam_observation_from_catalog(&codex_catalog)?;
+            let (_, expected_antigravity) = vm_cam_observation_from_catalog(&antigravity_catalog)?;
+            let guest_gemini = account_observation_fixture("gemini-cli", "guest-gemini");
             let mismatched_claude = account_observation_fixture("claude-code", "guest-claude");
             let mismatched_vibe = account_observation_fixture("vibe-cli", "guest-vibe");
+            let mismatched_codex = account_observation_fixture("codex-cli", "guest-codex");
+            let mismatched_antigravity =
+                account_observation_fixture("antigravity-cli", "guest-antigravity");
+            let all_four = vec![
+                claude_catalog.clone(),
+                vibe_catalog.clone(),
+                codex_catalog.clone(),
+                antigravity_catalog.clone(),
+            ];
 
             {
-                let _attached = TestVmCamAttachmentGuard::bind_many_with_exclusivity(
-                    vec![claude_catalog.clone(), vibe_catalog.clone()],
-                    false,
-                );
+                let _attached =
+                    TestVmCamAttachmentGuard::bind_many_with_exclusivity(all_four.clone(), false);
+                for (expected, catalog) in [
+                    (&expected_claude, &claude_catalog),
+                    (&expected_vibe, &vibe_catalog),
+                    (&expected_codex, &codex_catalog),
+                    (&expected_antigravity, &antigravity_catalog),
+                ] {
+                    assert_eq!(
+                        super::super::super::selection_bridge::vm_cam_revision_metadata(expected)?,
+                        format!(";vm-cam-catalog-sha256={}", catalog.sha256)
+                    );
+                }
                 assert_eq!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &expected_claude
-                    )?,
-                    format!(";vm-cam-catalog-sha256={}", claude_catalog.sha256)
-                );
-                assert_eq!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &expected_vibe
-                    )?,
-                    format!(";vm-cam-catalog-sha256={}", vibe_catalog.sha256)
-                );
-                assert_eq!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)?,
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_gemini)?,
                     ""
                 );
-                assert!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &mismatched_claude
-                    )
-                    .is_err()
-                );
-                assert!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &mismatched_vibe
-                    )
-                    .is_err()
-                );
+                for mismatched in [
+                    &mismatched_claude,
+                    &mismatched_vibe,
+                    &mismatched_codex,
+                    &mismatched_antigravity,
+                ] {
+                    assert!(
+                        super::super::super::selection_bridge::vm_cam_revision_metadata(mismatched)
+                            .is_err()
+                    );
+                }
             }
 
             {
-                let _attached = TestVmCamAttachmentGuard::bind_many_with_exclusivity(
-                    vec![claude_catalog.clone(), vibe_catalog.clone()],
-                    true,
-                );
-                assert_eq!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &expected_claude
-                    )?,
-                    format!(";vm-cam-catalog-sha256={}", claude_catalog.sha256)
-                );
-                assert_eq!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &expected_vibe
-                    )?,
-                    format!(";vm-cam-catalog-sha256={}", vibe_catalog.sha256)
-                );
+                let _attached =
+                    TestVmCamAttachmentGuard::bind_many_with_exclusivity(all_four, true);
+                for (expected, catalog) in [
+                    (&expected_claude, &claude_catalog),
+                    (&expected_vibe, &vibe_catalog),
+                    (&expected_codex, &codex_catalog),
+                    (&expected_antigravity, &antigravity_catalog),
+                ] {
+                    assert_eq!(
+                        super::super::super::selection_bridge::vm_cam_revision_metadata(expected)?,
+                        format!(";vm-cam-catalog-sha256={}", catalog.sha256)
+                    );
+                }
                 assert!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_codex)
+                    super::super::super::selection_bridge::vm_cam_revision_metadata(&guest_gemini)
                         .is_err()
                 );
-                assert!(
-                    super::super::super::selection_bridge::vm_cam_revision_metadata(
-                        &mismatched_vibe
-                    )
-                    .is_err()
-                );
+                for mismatched in [
+                    &mismatched_claude,
+                    &mismatched_vibe,
+                    &mismatched_codex,
+                    &mismatched_antigravity,
+                ] {
+                    assert!(
+                        super::super::super::selection_bridge::vm_cam_revision_metadata(mismatched)
+                            .is_err()
+                    );
+                }
             }
             Ok(())
         }

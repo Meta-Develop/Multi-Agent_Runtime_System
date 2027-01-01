@@ -5436,7 +5436,8 @@ pub(crate) fn has_ambient_local_auth_for_runtime(runtime: supervise::SupervisorR
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match runtime {
         SupervisorRuntime::Antigravity => {
-            home.as_deref().is_some_and(antigravity_local_auth_present)
+            crate::external_agent::antigravity::has_usable_credential()
+                || home.as_deref().is_some_and(antigravity_local_auth_present)
         }
         SupervisorRuntime::Vibe => crate::external_agent::vibe::has_usable_credential(),
         SupervisorRuntime::DeepSeek => {
