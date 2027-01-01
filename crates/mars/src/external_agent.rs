@@ -14593,15 +14593,13 @@ fn run_external_agent_runtime_inner(
         Err(error) => {
             retain_pre_release_refusal_evidence(&mut report, &error, target_profile_kind);
             report.timed_out = matches!(&error, ProcessRunError::SetupTimeout { .. });
-            let preparation_failure =
-                target_process_environment_failure(&error, target_spec.invocation);
-            if let Some((category, requirement)) = preparation_failure {
-                record_environment_failure(
-                    &mut report,
-                    category,
-                    requirement,
-                    credential_redactor.redact_string(&error.to_string()),
-                );
+            let summary = credential_redactor.redact_string(&error.to_string());
+            if let Some((category, requirement)) =
+                target_process_environment_failure(&error, target_spec.invocation)
+            {
+                record_environment_failure(&mut report, category, requirement, summary);
+            } else {
+                report.error = append_external_error(report.error.take(), Some(summary));
             }
             let mut sandbox_denials = Vec::new();
             if let Some(denial) = sandbox_denial_from_process_error(&error) {
@@ -14662,10 +14660,6 @@ fn run_external_agent_runtime_inner(
             }
             deduplicate_sandbox_denials(&mut sandbox_denials);
             report.stdout.run_metadata.sandbox_denials = sandbox_denials;
-            report.error = append_external_error(
-                report.error.take(),
-                Some(credential_redactor.redact_string(&error.to_string())),
-            );
             let staged_output = output_staging.reservation().and_then(|staged_output| {
                 capture_redacted_staged_output(
                     staged_output,
@@ -18334,8 +18328,8 @@ fn retain_pre_release_refusal_evidence(
     error: &ProcessRunError,
     profile: SideEffectConfinementProfileKind,
 ) {
+    let definitely_before_start = process_run_error_definitely_before_process_start(error);
     if let Some(evidence) = error.pre_release_refusal_evidence(profile) {
-        let definitely_before_start = process_run_error_definitely_before_process_start(error);
         report.process_tree = Some(match evidence.process_tree {
             // An empty tree alone cannot establish quiescence when launcher cleanup failed.
             ProcessTreeEvidence::VerifiedEmpty(backend) if !definitely_before_start => {
@@ -18345,14 +18339,19 @@ fn retain_pre_release_refusal_evidence(
         });
         report.side_effects = Some(evidence.side_effects);
         report.timed_out = matches!(error, ProcessRunError::SetupTimeout { .. });
-        report.stdout.target_launch_attempted = !definitely_before_start;
+    } else if let Some(evidence) = error.pre_release_rollback_evidence() {
+        report.process_tree = Some(if evidence.rollback_verified() {
+            evidence.process_tree
+        } else {
+            let (ProcessTreeEvidence::VerifiedEmpty(backend)
+            | ProcessTreeEvidence::TrustedBestEffort(backend)
+            | ProcessTreeEvidence::Unverified(backend)) = evidence.process_tree;
+            ProcessTreeEvidence::Unverified(backend)
+        });
+        report.side_effects = Some(evidence.side_effects);
     }
-    // The caller marks the launch before entering the runner. A refusal that proves no
-    // target started has no process tree to attest, whether or not it is also an
-    // environment failure; leaving the mark set would strand the invocation scratches.
-    if process_run_error_definitely_before_process_start(error) {
-        report.stdout.target_launch_attempted = false;
-    }
+    // A spawned wrapper still needs a target receipt, even after verified rollback.
+    report.stdout.target_launch_attempted = !definitely_before_start;
 }
 
 fn retain_environment_preflight_process_evidence(
@@ -19267,6 +19266,79 @@ mod preflight_quiescence_regression {
             assert_eq!(report.stdout.target_launch_attempted, !quiescent);
             assert_eq!(report.scratch_quiescence_verified(), quiescent);
         }
+    }
+
+    #[test]
+    fn target_registration_failure_requires_verified_rollback() {
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            ".",
+            "prompt",
+            "log",
+            "output",
+            Duration::from_secs(1),
+        );
+        let profile = SideEffectConfinementProfileKind::ExternalCodex;
+        let backend = ContainmentBackend::SystemdUserService;
+        let check = |error: ProcessRunError, expected| {
+            let mut report = explicit_custom_policy_refusal(&command);
+            report.stdout.target_launch_attempted = true;
+            retain_pre_release_refusal_evidence(&mut report, &error, profile);
+            assert!(report.stdout.target_launch_attempted);
+            assert_eq!(report.scratch_quiescence_verified(), expected, "{error:?}");
+            if let Some(evidence) = error.pre_release_rollback_evidence() {
+                assert_eq!(report.side_effects, Some(evidence.side_effects));
+                assert_eq!(
+                    report.process_tree,
+                    Some(if expected {
+                        ProcessTreeEvidence::VerifiedEmpty(backend)
+                    } else {
+                        ProcessTreeEvidence::Unverified(backend)
+                    })
+                );
+            }
+        };
+        for (tree_verified, effects_verified, cleanup_failed, stdin_failed) in [
+            (true, true, false, false),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let error = ProcessRunError::agent_registration_failed(
+                "target".into(),
+                "codex".into(),
+                "registration failed".into(),
+                crate::process_runner::ProcessFailureEvidence {
+                    stdout: CapturedBytes::default(),
+                    stderr: CapturedBytes::default(),
+                    process_tree: if tree_verified {
+                        ProcessTreeEvidence::VerifiedEmpty(backend)
+                    } else {
+                        ProcessTreeEvidence::Unverified(backend)
+                    },
+                    side_effects: if effects_verified {
+                        SideEffectConfinementEvidence::Verified(profile)
+                    } else {
+                        SideEffectConfinementEvidence::Unverified(profile)
+                    },
+                    process_error: cleanup_failed.then(|| "rollback failed".into()),
+                    stdin_error: stdin_failed.then(|| "stdin failed".into()),
+                },
+            );
+            check(
+                error,
+                tree_verified && effects_verified && !cleanup_failed && !stdin_failed,
+            );
+        }
+        check(
+            ProcessRunError::ProcessOwnership {
+                label: "target".into(),
+                command: "codex".into(),
+                source: std::io::Error::other("cleanup verified empty"),
+            },
+            false,
+        );
     }
 
     #[test]
