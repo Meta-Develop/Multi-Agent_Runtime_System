@@ -23829,10 +23829,22 @@ mod selection_policy_tests {
             let (antigravity_runtime, _) =
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("antigravity-cli")?)?;
             assert_eq!(antigravity_runtime, SupervisorRuntime::Antigravity);
+            let (grok_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("grok-cli")?)?;
+            assert_eq!(grok_runtime, SupervisorRuntime::Grok);
+            let (deepseek_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("deepseek-cli")?)?;
+            assert_eq!(deepseek_runtime, SupervisorRuntime::DeepSeek);
+            let (copilot_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("github-copilot")?)?;
+            assert_eq!(copilot_runtime, SupervisorRuntime::GithubCopilot);
+            let (opencode_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("opencode-cli")?)?;
+            assert_eq!(opencode_runtime, SupervisorRuntime::OpenCode);
             assert!(
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("gemini-cli")?).is_err()
             );
-            assert!(vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("grok-cli")?).is_err());
+            assert!(vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("cursor")?).is_err());
             Ok(())
         }
 

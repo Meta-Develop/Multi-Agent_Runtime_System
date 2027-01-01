@@ -2390,8 +2390,7 @@ impl ExternalGrokProfile {
         &self.config.visible_read_only_files
     }
 
-    #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, target_os = "linux")))]
     pub(crate) fn visible_read_write_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_write_roots
     }

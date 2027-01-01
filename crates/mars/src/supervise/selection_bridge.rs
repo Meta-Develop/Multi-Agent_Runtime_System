@@ -3438,7 +3438,12 @@ pub(super) fn review_launchable_runtimes(
             launchable.insert(runtime_name(*observed_runtime));
         }
     }
-    for local_runtime in [SupervisorRuntime::Antigravity, SupervisorRuntime::Vibe] {
+    for local_runtime in [
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::GithubCopilot,
+        SupervisorRuntime::OpenCode,
+    ] {
         if super::runtime_executables::bound_catalog_program(local_runtime).is_some_and(|program| {
             super::runtime_executables::validate_executable(&program).is_ok()
         }) {
@@ -6276,6 +6281,10 @@ fn account_catalog_set_for_primary(
     bail!("account catalog set is missing the selected primary runtime binding");
 }
 
+fn deepseek_account_admitted_for_role(role: AgentRole, task: &TaskProfile) -> bool {
+    role == AgentRole::Researcher && task.authority_role == AuthorityRole::TerminalLeaf
+}
+
 fn selection_input_for_role_with_assessment_and_accounts(
     args: SelectionInputForRoleArgs<'_>,
     accounts: &[(SupervisorRuntime, AccountObserveResult)],
@@ -6287,10 +6296,26 @@ fn selection_input_for_role_with_assessment_and_accounts(
     if accounts.is_empty() {
         return selection_input_for_role_with_assessment(args, assessment, final_features, frozen);
     }
+    let mut seen_accounts = BTreeSet::new();
+    for (runtime, observation) in &accounts {
+        if !seen_accounts.insert((runtime.as_str(), account_identity(observation))) {
+            bail!("account catalog set repeats a runtime account selection");
+        }
+    }
+    let task = task_profile_with_assessment(args.role, assessment, final_features, frozen)?;
+    let accounts: Vec<_> = accounts
+        .into_iter()
+        .filter(|(runtime, _)| {
+            *runtime != SupervisorRuntime::DeepSeek
+                || deepseek_account_admitted_for_role(args.role, &task)
+        })
+        .collect();
+    if accounts.is_empty() {
+        return selection_input_for_role_with_assessment(args, assessment, final_features, frozen);
+    }
     let has_primary_account = accounts
         .iter()
         .any(|(observed, _)| *observed == args.runtime);
-    let mut runtimes = BTreeSet::new();
     let mut combined: Option<SelectionInput> = if has_primary_account {
         None
     } else {
@@ -6310,9 +6335,6 @@ fn selection_input_for_role_with_assessment_and_accounts(
     let mut account_catalogs: BTreeMap<&'static str, Vec<(String, RuntimeCatalog)>> =
         BTreeMap::new();
     for (runtime, observation) in &accounts {
-        if !runtimes.insert((runtime.as_str(), account_identity(observation))) {
-            bail!("account catalog set repeats a runtime account selection");
-        }
         let mut input = selection_input_for_role_with_assessment(
             SelectionInputForRoleArgs {
                 runtime: *runtime,
@@ -6564,6 +6586,11 @@ fn account_selection_catalogs(
             if !runtimes.insert((runtime.as_str(), account_identity(observation))) {
                 bail!("account catalog set repeats a runtime account selection");
             }
+            if *runtime == SupervisorRuntime::DeepSeek
+                && !deepseek_account_admitted_for_role(role, task)
+            {
+                continue;
+            }
             for catalog in catalogs_from_account_observation(observation, *runtime, task, priors)? {
                 let account = account_identity(observation);
                 match per_runtime
@@ -6770,9 +6797,7 @@ fn constructed_selection_catalogs(
     priors: &selection::PriorDataset,
     account_observation: Option<&AccountObserveResult>,
 ) -> Result<Vec<RuntimeCatalog>> {
-    if runtime == SupervisorRuntime::DeepSeek
-        && matches!(role, AgentRole::Supervisor | AgentRole::ChildOrchestrator)
-    {
+    if runtime == SupervisorRuntime::DeepSeek && !deepseek_account_admitted_for_role(role, task) {
         bail!("DeepSeek is a terminal-only secondary runtime and cannot supply supervisor or Manager authority");
     }
     #[cfg(target_os = "linux")]
@@ -29619,6 +29644,203 @@ pub(super) mod tests {
                 .context("expected acct-b gemini pool match")?;
         assert_eq!(matched.account_id.as_deref(), Some("acct-b"));
         assert_eq!(matched.quota_group.as_deref(), Some("gemini"));
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_account_role_gating_admits_only_terminal_researcher() -> Result<()> {
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::ChildOrchestrator,
+            AgentRole::Worker,
+            AgentRole::Auditor,
+            AgentRole::GateClassifier,
+        ] {
+            let task = task_profile_for_role(role);
+            assert!(
+                !deepseek_account_admitted_for_role(role, &task),
+                "DeepSeek account must not be admitted for {role:?}"
+            );
+            let priors = selector_priors_with_terminal_worker_economics()?;
+            assert!(
+                constructed_selection_catalogs(
+                    role,
+                    SupervisorRuntime::DeepSeek,
+                    &RuntimeModelCatalog::OperatorDeclared,
+                    &AdvertisedCatalogSet::empty(),
+                    &task,
+                    &priors,
+                    None,
+                )
+                .is_err(),
+                "constructed_selection_catalogs must fail closed for DeepSeek on {role:?}"
+            );
+        }
+        let researcher_task = task_profile_for_role(AgentRole::Researcher);
+        assert!(deepseek_account_admitted_for_role(
+            AgentRole::Researcher,
+            &researcher_task
+        ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_provider_accounts_gate_deepseek_by_role() -> Result<()> {
+        let accounts = vec![
+            (
+                SupervisorRuntime::Codex,
+                qualified_account_fixture("codex-cli", "gpt-6.3-astra", "high"),
+            ),
+            (
+                SupervisorRuntime::DeepSeek,
+                qualified_account_fixture("deepseek-cli", "deepseek-chat", "high"),
+            ),
+            (
+                SupervisorRuntime::GithubCopilot,
+                qualified_account_fixture("github-copilot", "claude-sonnet-4.6", "high"),
+            ),
+            (
+                SupervisorRuntime::OpenCode,
+                qualified_account_fixture("opencode-cli", "opencode/claude-sonnet-4-6", "high"),
+            ),
+        ];
+        let catalog = RuntimeModelCatalog::OperatorDeclared;
+        let advertised = AdvertisedCatalogSet::empty();
+        let admission = test_admission();
+        let objective = default_resolved_profile();
+        let priors = selector_priors_with_terminal_worker_economics()?;
+        let make_args = |role: AgentRole| SelectionInputForRoleArgs {
+            role,
+            runtime: SupervisorRuntime::Codex,
+            catalog: &catalog,
+            advertised: &advertised,
+            admission: &admission,
+            resolved_objective_profile: &objective,
+            quota_context: None,
+            quota_ledger: None,
+            account_observation: Some(&accounts[0].1),
+            signals: DynamicSignals {
+                retry_count: 0,
+                budget_signal: BudgetSignal::Continue,
+                previous_choice: None,
+                prior_failed_choices: Vec::new(),
+                previous_catalog_digest: None,
+                environment_rejections: Vec::new(),
+                review_author_runtime: None,
+                accepted_task_cost_context: None,
+                accepted_task_cost_observations: Vec::new(),
+            },
+            debug_override: None,
+            history: None,
+        };
+
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::ChildOrchestrator,
+            AgentRole::Worker,
+            AgentRole::Auditor,
+            AgentRole::GateClassifier,
+        ] {
+            let input = selection_input_for_role_with_assessment_and_accounts(
+                make_args(role),
+                &accounts,
+                None,
+                None,
+                None,
+            )?;
+            let catalog_runtimes: BTreeSet<&str> = input
+                .catalogs
+                .iter()
+                .map(|entry| entry.runtime.as_str())
+                .collect();
+            assert!(
+                !catalog_runtimes.contains("deepseek"),
+                "role {role:?} must not expose deepseek catalog: {catalog_runtimes:?}"
+            );
+            assert!(
+                !input.constraints.allowed_runtimes.contains("deepseek"),
+                "role {role:?} must not allow deepseek runtime"
+            );
+            assert!(catalog_runtimes.contains("codex"));
+            assert!(catalog_runtimes.contains("github-copilot"));
+            assert!(catalog_runtimes.contains("opencode"));
+
+            let rebuilt =
+                account_selection_catalogs(role, &accounts, &task_profile_for_role(role), &priors)?;
+            assert!(
+                rebuilt
+                    .catalogs
+                    .iter()
+                    .all(|entry| entry.runtime != "deepseek"),
+                "account_selection_catalogs must omit deepseek for {role:?}"
+            );
+            assert!(
+                constructed_selection_catalogs(
+                    role,
+                    SupervisorRuntime::DeepSeek,
+                    &catalog,
+                    &advertised,
+                    &task_profile_for_role(role),
+                    &priors,
+                    Some(&accounts[1].1),
+                )
+                .is_err(),
+                "constructed_selection_catalogs must refuse DeepSeek observation for {role:?}"
+            );
+        }
+
+        let researcher_input = selection_input_for_role_with_assessment_and_accounts(
+            make_args(AgentRole::Researcher),
+            &accounts,
+            None,
+            None,
+            None,
+        )?;
+        let researcher_runtimes: BTreeSet<&str> = researcher_input
+            .catalogs
+            .iter()
+            .map(|entry| entry.runtime.as_str())
+            .collect();
+        assert!(researcher_runtimes.contains("deepseek"));
+        assert!(researcher_input
+            .constraints
+            .allowed_runtimes
+            .contains("deepseek"));
+        assert!(researcher_runtimes.contains("codex"));
+        assert!(researcher_runtimes.contains("github-copilot"));
+        assert!(researcher_runtimes.contains("opencode"));
+
+        let researcher_rebuilt = account_selection_catalogs(
+            AgentRole::Researcher,
+            &accounts,
+            &task_profile_for_role(AgentRole::Researcher),
+            &priors,
+        )?;
+        assert!(researcher_rebuilt
+            .catalogs
+            .iter()
+            .any(|entry| entry.runtime == "deepseek"));
+
+        // Duplicate DeepSeek account observations must still fail closed even on
+        // roles where DeepSeek is filtered out.
+        let mut duplicate_deepseek = accounts.clone();
+        duplicate_deepseek.push(accounts[1].clone());
+        assert!(selection_input_for_role_with_assessment_and_accounts(
+            make_args(AgentRole::Supervisor),
+            &duplicate_deepseek,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(account_selection_catalogs(
+            AgentRole::Worker,
+            &duplicate_deepseek,
+            &task_profile_for_role(AgentRole::Worker),
+            &priors,
+        )
+        .is_err());
         Ok(())
     }
 }

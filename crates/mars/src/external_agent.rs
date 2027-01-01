@@ -1028,6 +1028,7 @@ impl BoundWorkerJournalAppend {
             argv: argv.clone(),
             argv_sha256: argv_digest(argv)?,
             profile: None,
+            sealed_host_relay_home: None,
         })
     }
 }
@@ -1046,6 +1047,7 @@ struct BoundGrokWorkerJournalLaunch {
     argv: Vec<OsString>,
     argv_sha256: String,
     profile: Option<ExternalGrokProfile>,
+    sealed_host_relay_home: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1058,11 +1060,52 @@ impl BoundGrokWorkerJournalLaunch {
         let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
             bail!("Grok journal launch lost its native profile");
         };
-        if self.profile.is_some() || !credentials.present_in(profile) {
+        if self.profile.is_some()
+            || self.sealed_host_relay_home.is_some()
+            || !credentials.present_in(profile)
+        {
             bail!("Grok journal launch did not bind the exact held credential profile");
         }
         self.profile = Some(grok.clone());
         Ok(())
+    }
+
+    fn seal_host_relay_profile(
+        &mut self,
+        profile: &SideEffectConfinementProfile,
+        relay: &crate::macos_vm_cam::GuestRelay,
+        staged_grok_home: &Path,
+    ) -> Result<()> {
+        relay.verify_ready()?;
+        let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
+            bail!("Grok journal launch lost its native profile");
+        };
+        if self.profile.is_some()
+            || self.sealed_host_relay_home.is_some()
+            || !grok
+                .visible_read_write_roots()
+                .iter()
+                .any(|root| root == staged_grok_home)
+        {
+            bail!("Grok journal launch did not bind the exact staged host-relay profile");
+        }
+        self.profile = Some(grok.clone());
+        self.sealed_host_relay_home = Some(staged_grok_home.to_path_buf());
+        Ok(())
+    }
+
+    fn host_relay_profile_present_in(&self, profile: &SideEffectConfinementProfile) -> bool {
+        let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
+            return false;
+        };
+        let Some(staged_home) = self.sealed_host_relay_home.as_ref() else {
+            return false;
+        };
+        self.profile.as_ref() == Some(grok)
+            && grok
+                .visible_read_write_roots()
+                .iter()
+                .any(|root| root == staged_home)
     }
 
     fn revalidate(
@@ -1942,7 +1985,7 @@ fn bind_worker_journal_append_operation(
             SideEffectConfinementProfile::ExternalCodex(codex_profile.clone())
         }
         Some(SideEffectConfinementProfile::ExternalCodex(codex_profile))
-            if deepseek || antigravity =>
+            if deepseek || antigravity || github_copilot || opencode =>
         {
             // The adapter receives the effective prompt on stdin. Expose only the
             // held appender image without changing its immutable native argv.
@@ -12059,13 +12102,92 @@ fn run_external_agent_runtime_inner(
         (None, profile) => profile,
     };
     #[cfg(target_os = "linux")]
+    let (side_effect_profile, grok_host_relay_launch) =
+        if let Some(relay) = grok_host_relay.as_ref() {
+            let staged_grok_home = match output_staging.stage_grok_relay_home() {
+                Ok(path) => path.to_path_buf(),
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::SandboxUnavailable,
+                        Some(external_sandbox_requirement(spec.invocation)),
+                        format!("Grok host-relay private GROK_HOME staging refused: {error:#}"),
+                    );
+                    return report;
+                }
+            };
+            let token = match std::str::from_utf8(relay.token.expose()) {
+                Ok(token)
+                    if (16..=4096).contains(&token.len())
+                        && !token.bytes().any(|byte| byte.is_ascii_control()) =>
+                {
+                    token.to_string()
+                }
+                Ok(_) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        "Lima host Grok relay token is outside safe bounds".to_string(),
+                    );
+                    return report;
+                }
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        format!("Lima host Grok relay token is not valid UTF-8: {error}"),
+                    );
+                    return report;
+                }
+            };
+            let Some(home_str) = staged_grok_home.to_str().map(str::to_owned) else {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    "staged Grok relay GROK_HOME is not valid UTF-8".to_string(),
+                );
+                return report;
+            };
+            let side_effect_profile = match side_effect_profile {
+                Some(SideEffectConfinementProfile::ExternalGrok(profile)) => {
+                    Some(SideEffectConfinementProfile::ExternalGrok(
+                        profile.with_visible_read_write_root(staged_grok_home.clone()),
+                    ))
+                }
+                other => other,
+            };
+            (
+                side_effect_profile,
+                Some((
+                    staged_grok_home,
+                    home_str,
+                    token,
+                    format!("http://{}", relay.address),
+                )),
+            )
+        } else {
+            (side_effect_profile, None)
+        };
+    #[cfg(target_os = "linux")]
     if let Some(binding) = grok_worker_journal.as_mut() {
         let sealed = match (
             side_effect_profile.as_ref(),
             bound_grok_credentials.as_ref(),
+            grok_host_relay.as_ref(),
+            grok_host_relay_launch.as_ref(),
         ) {
-            (Some(profile), Some(credentials)) => {
+            (Some(profile), Some(credentials), None, None) => {
                 binding.seal_credential_profile(profile, credentials)
+            }
+            (Some(profile), None, Some(relay), Some((staged_grok_home, _, _, _))) => {
+                binding.seal_host_relay_profile(profile, relay, staged_grok_home)
             }
             _ => Err(anyhow::anyhow!(
                 "Grok journal launch lacks held credential/profile custody"
@@ -12175,74 +12297,15 @@ fn run_external_agent_runtime_inner(
     #[cfg(target_os = "linux")]
     let mut side_effect_profile = side_effect_profile;
     #[cfg(target_os = "linux")]
-    if let Some(relay) = grok_host_relay.as_ref() {
-        let staged_grok_home = match output_staging.stage_grok_relay_home() {
-            Ok(path) => path.to_path_buf(),
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::SandboxUnavailable,
-                    Some(external_sandbox_requirement(spec.invocation)),
-                    format!("Grok host-relay private GROK_HOME staging refused: {error:#}"),
-                );
-                return report;
-            }
-        };
-        let token = match std::str::from_utf8(relay.token.expose()) {
-            Ok(token)
-                if (16..=4096).contains(&token.len())
-                    && !token.bytes().any(|byte| byte.is_ascii_control()) =>
-            {
-                token.to_string()
-            }
-            Ok(_) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::MissingCredential,
-                    None,
-                    "Lima host Grok relay token is outside safe bounds".to_string(),
-                );
-                return report;
-            }
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::MissingCredential,
-                    None,
-                    format!("Lima host Grok relay token is not valid UTF-8: {error}"),
-                );
-                return report;
-            }
-        };
-        let Some(home_str) = staged_grok_home.to_str() else {
-            report.duration_ms = duration_millis(started.elapsed());
-            record_environment_failure(
-                &mut report,
-                EnvironmentFailureCategory::SandboxUnavailable,
-                Some(external_sandbox_requirement(spec.invocation)),
-                "staged Grok relay GROK_HOME is not valid UTF-8".to_string(),
-            );
-            return report;
-        };
-        let base_url = format!("http://{}", relay.address);
+    if let Some((_, home_str, token, base_url)) = grok_host_relay_launch {
         external_environment.remove("GROK_AUTH_PATH");
         external_environment.remove("MARS_GROK_AUTH_PATH");
-        external_environment.insert("HOME".to_string(), home_str.to_string());
-        external_environment.insert("GROK_HOME".to_string(), home_str.to_string());
+        external_environment.insert("HOME".to_string(), home_str.clone());
+        external_environment.insert("GROK_HOME".to_string(), home_str);
         external_environment.insert("GROK_XAI_API_BASE_URL".to_string(), base_url.clone());
         external_environment.insert("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), base_url.clone());
         external_environment.insert("GROK_MODELS_BASE_URL".to_string(), base_url);
         external_environment.insert("XAI_API_KEY".to_string(), token);
-        if let Some(SideEffectConfinementProfile::ExternalGrok(profile)) =
-            side_effect_profile.take()
-        {
-            side_effect_profile = Some(SideEffectConfinementProfile::ExternalGrok(
-                profile.with_visible_read_write_root(staged_grok_home),
-            ));
-        }
     }
     if spec.invocation == ExternalAgentInvocation::DeepSeek {
         #[cfg(target_os = "linux")]
@@ -13628,10 +13691,15 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         }
-        if !bound_grok_credentials
-            .as_ref()
-            .is_some_and(|credentials| credentials.present_in(&process_spec.side_effects))
-        {
+        let credential_custody_valid = if let Some(relay) = grok_host_relay.as_ref() {
+            binding.host_relay_profile_present_in(&process_spec.side_effects)
+                && relay.verify_ready().is_ok()
+        } else {
+            bound_grok_credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.present_in(&process_spec.side_effects))
+        };
+        if !credential_custody_valid {
             report.duration_ms = duration_millis(started.elapsed());
             record_external_error(
                 &mut report,
@@ -14606,7 +14674,11 @@ fn run_external_agent_runtime_inner(
         capture_worker_journal_artifacts(&protected_controls, report.scratch_quiescence_verified());
     if matches!(
         spec.invocation,
-        ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+        ExternalAgentInvocation::Vibe
+            | ExternalAgentInvocation::DeepSeek
+            | ExternalAgentInvocation::GithubCopilot
+            | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::Grok
     ) {
         vibe::withhold_credential_journals(&mut worker_journal_artifacts, &credential_redactor);
     }
