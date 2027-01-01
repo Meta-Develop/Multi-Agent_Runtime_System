@@ -4,6 +4,65 @@ use super::*;
 #[path = "tests/claude_identity.rs"]
 pub(crate) mod claude_identity;
 
+#[test]
+fn github_copilot_and_opencode_send_large_multiline_prompts_only_on_stdin() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path();
+    let prompt_path = cwd.join("prompt.md");
+    let prompt = "Inspect the assigned worktree.\nReport the findings.\n".repeat(640);
+    assert!(prompt.len() > 8 * 1024);
+    fs::write(&prompt_path, &prompt)?;
+
+    for (runtime, model) in [
+        (RuntimeId::GithubCopilot, "albatross"),
+        (RuntimeId::OpenCode, "opencode/gpt-5.4"),
+    ] {
+        let read_only = RuntimeAdapterConfig::defaults(runtime);
+        let writable = match runtime {
+            RuntimeId::GithubCopilot => read_only.clone().with_github_copilot_writable_template(),
+            RuntimeId::OpenCode => read_only.clone().with_opencode_writable_template(),
+            _ => unreachable!(),
+        };
+        for (access, config) in [
+            (WorkspaceAccess::ReadOnly, read_only),
+            (WorkspaceAccess::ReadWrite, writable),
+        ] {
+            let spec = ExternalAgentCommand::for_supervised_launch(
+                cwd.join(config.binary_path()),
+                cwd,
+                &prompt_path,
+                cwd.join("events.jsonl"),
+                cwd.join("last-message.raw"),
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(access)
+            .with_model_selection(Some(model.into()), Some("high".into()))
+            .with_runtime_adapter(runtime, config);
+            let argv = runtime_adapter_argv(&spec)?;
+            assert!(argv
+                .iter()
+                .all(|arg| !arg.as_encoded_bytes().iter().any(u8::is_ascii_control)));
+            let mut effective = prompt.as_bytes().to_vec();
+            if access == WorkspaceAccess::ReadWrite {
+                effective.extend_from_slice(b"\nParent-bound Worker journal append operation:\n");
+            }
+            let stdin = external_agent_stdin_mode(&spec, false, effective.clone())?;
+            let process = ProcessSpec::direct(
+                "external agent",
+                &spec.program,
+                argv,
+                cwd,
+                OUTPUT_TEE_LIMIT_BYTES,
+            )
+            .with_stdin(stdin)
+            .with_stdin_limit(external_agent_stdin_limit(spec.invocation));
+            assert_eq!(process.stdin, StdinMode::Bytes(effective));
+            crate::process_runner::validate_process_spec_bounds_for_test(&process)?;
+        }
+    }
+    Ok(())
+}
+
 thread_local! {
     static GROK_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

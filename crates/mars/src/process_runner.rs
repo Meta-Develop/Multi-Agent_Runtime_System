@@ -6634,7 +6634,7 @@ pub(crate) fn external_codex_systemd_properties_for_test(
         .collect())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn validate_process_spec_bounds_for_test(spec: &ProcessSpec) -> io::Result<()> {
     validate_process_spec_bounds(spec)
 }

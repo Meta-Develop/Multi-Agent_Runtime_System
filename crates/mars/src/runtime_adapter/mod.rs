@@ -960,12 +960,12 @@ impl RuntimeAdapterConfig {
             AdapterId::GithubCopilot => (
                 github_copilot::immutable_argument_template(),
                 OutputCaptureMode::Stdout,
-                false,
+                true,
             ),
             AdapterId::OpenCode => (
                 opencode::immutable_argument_template(),
                 OutputCaptureMode::Stdout,
-                false,
+                true,
             ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
@@ -1150,7 +1150,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
         self
     }
 
@@ -1159,7 +1159,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
     }
 
     pub(crate) fn validate_immutable_github_copilot_read_only_descriptor(&self) -> Result<()> {
@@ -1227,7 +1227,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
         self
     }
 
@@ -1236,7 +1236,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
     }
 
     pub(crate) fn validate_immutable_opencode_read_only_descriptor(&self) -> Result<()> {

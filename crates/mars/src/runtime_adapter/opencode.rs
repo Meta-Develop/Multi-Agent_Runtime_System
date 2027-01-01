@@ -1,8 +1,9 @@
 //! Pure launch contract and environment helpers for OpenCode CLI (`opencode`).
 //!
 //! Protocol pin: OpenCode CLI **1.19.6**.
+//! - Both access modes read the prompt from piped stdin.
 //! - Non-interactive read-only Researcher/Auditor mode invokes
-//!   `opencode run --pure --agent plan -m <model> [--variant <effort>] -- <prompt>`
+//!   `opencode run --pure --agent plan -m <model> [--variant <effort>]`
 //!   with `OPENCODE_CONFIG_CONTENT` denying `edit`, `bash`, and `task`.
 //! - Non-interactive writable terminal Worker mode uses `--auto` with
 //!   `OPENCODE_CONFIG_CONTENT` denying `task` subagents under MARS outer
@@ -37,8 +38,6 @@ pub fn immutable_argument_template() -> Vec<String> {
         "{model}",
         "--variant",
         "{effort}",
-        "--",
-        "{prompt_text}",
     ]
     .into_iter()
     .map(str::to_string)
@@ -56,8 +55,6 @@ pub fn writable_argument_template() -> Vec<String> {
         "{model}",
         "--variant",
         "{effort}",
-        "--",
-        "{prompt_text}",
     ]
     .into_iter()
     .map(str::to_string)
@@ -332,8 +329,6 @@ mod tests {
                 "{model}",
                 "--variant",
                 "{effort}",
-                "--",
-                "{prompt_text}",
             ]
         );
         assert!(!ro.contains(&"--auto".to_string()));
@@ -349,8 +344,6 @@ mod tests {
                 "{model}",
                 "--variant",
                 "{effort}",
-                "--",
-                "{prompt_text}",
             ]
         );
         assert!(!rw.contains(&"--agent".to_string()));
