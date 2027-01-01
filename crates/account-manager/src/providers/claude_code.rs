@@ -462,32 +462,31 @@ impl ClaudeCodeAdapter {
                 )));
             }
             #[cfg(target_os = "macos")]
-            if let Some(handoff) = handoff {
-                return claude_oauth::run_managed_oauth_login_with_handoff(
-                    home,
-                    cancel,
-                    Some(handoff),
-                )
-                .await;
+            {
+                return claude_oauth::run_managed_oauth_login_with_handoff(home, cancel, handoff)
+                    .await;
             }
-            let mut command = Command::new("claude");
-            command
-                .args(["auth", "login"])
-                .env("CLAUDE_CONFIG_DIR", home)
-                .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
-                .current_dir(home);
-            if let Some(handoff) = handoff {
-                return crate::login::run_vendor_oauth_handoff(
-                    command,
-                    "claude-code",
-                    cancel,
-                    handoff,
-                )
-                .await;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut command = Command::new("claude");
+                command
+                    .args(["auth", "login"])
+                    .env("CLAUDE_CONFIG_DIR", home)
+                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
+                    .current_dir(home);
+                if let Some(handoff) = handoff {
+                    return crate::login::run_vendor_oauth_handoff(
+                        command,
+                        "claude-code",
+                        cancel,
+                        handoff,
+                    )
+                    .await;
+                }
+                return self
+                    .run_cancellable_claude_login(command, cancel, super::LOGIN_DEADLINE)
+                    .await;
             }
-            return self
-                .run_cancellable_claude_login(command, cancel, super::LOGIN_DEADLINE)
-                .await;
         }
         let adapter = self.clone_for_login_task();
         let home = home.to_path_buf();
@@ -501,6 +500,7 @@ impl ClaudeCodeAdapter {
         }
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     async fn run_cancellable_claude_login(
         &self,
         mut command: Command,
@@ -1947,7 +1947,10 @@ impl ClaudeCodeAdapter {
         let now = OffsetDateTime::now_utc();
         let token = match read_claude_oauth_access_token(config_dir, now) {
             Some(token) => Some(token),
-            None if self.home.is_none() && self.quota_runner.is_none() => {
+            None if self.home.is_none()
+                && self.quota_runner.is_none()
+                && account_id != ON_DISK_ACCOUNT_ID =>
+            {
                 let refresh_timeout = match remaining {
                     Some(left) => left.min(claude_oauth::REFRESH_TIMEOUT),
                     None => claude_oauth::REFRESH_TIMEOUT,

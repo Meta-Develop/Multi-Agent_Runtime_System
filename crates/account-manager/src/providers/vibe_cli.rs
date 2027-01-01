@@ -3247,6 +3247,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
     }
 
+    #[cfg(unix)]
     fn complete_oauth_account(id: &str) -> StoredAccountMetadata {
         StoredAccountMetadata {
             id: id.to_string(),
