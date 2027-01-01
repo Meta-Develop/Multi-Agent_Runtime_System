@@ -454,31 +454,70 @@ fn append_phase_heartbeat(
         None,
     );
     #[cfg(not(test))]
-    eprintln!("{}", format_stderr_phase_heartbeat(phase, node, status));
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            format_stderr_phase_heartbeat(phase, node, status)
+        );
+    }
+}
+
+fn sanitize_heartbeat_token(raw: &str) -> &str {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        raw
+    } else {
+        "<redacted>"
+    }
 }
 
 fn format_stderr_phase_heartbeat(phase: &str, node: &str, status: &str) -> String {
+    let phase = sanitize_heartbeat_token(phase);
+    let node = sanitize_heartbeat_token(node);
+    let status = sanitize_heartbeat_token(status);
     format!("mars: heartbeat phase={phase} assignment={node} status={status}")
-        .replace(['\r', '\n'], " ")
 }
 
 #[test]
 fn stderr_phase_heartbeat_is_single_line() {
-    for (phase, status) in [
-        ("spawn", "started"),
-        ("status", "running"),
-        ("accept", "accepted"),
-        ("reject", "rejected"),
+    for (phase, node, status) in [
+        ("spawn", "worker-1", "started"),
+        ("status", "assignment-001.attempt-1", "in_progress"),
+        ("accept", "worker-1", "accepted"),
+        ("reject", "worker-1", "rejected"),
     ] {
         assert_eq!(
-            format_stderr_phase_heartbeat(phase, "worker-1", status),
-            format!("mars: heartbeat phase={phase} assignment=worker-1 status={status}")
+            format_stderr_phase_heartbeat(phase, node, status),
+            format!("mars: heartbeat phase={phase} assignment={node} status={status}")
         );
     }
-    assert_eq!(
-        format_stderr_phase_heartbeat("sta\rtus", "worker\n1", "in\r\nprogress"),
-        "mars: heartbeat phase=sta tus assignment=worker 1 status=in  progress"
-    );
+    let limit = "a".repeat(64);
+    assert_eq!(sanitize_heartbeat_token(&limit), limit);
+    for invalid in [
+        "sta\rtus",
+        "worker\n1",
+        "in\r\nprogress",
+        "\x1b[31mred",
+        "nul\0byte",
+        "\x07",
+        "\t",
+        "Bearer sk-secret",
+        "a=b",
+        "é",
+        "",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            format_stderr_phase_heartbeat(invalid, invalid, invalid),
+            "mars: heartbeat phase=<redacted> assignment=<redacted> status=<redacted>"
+        );
+    }
 }
 
 fn heartbeat_kind_name(kind: OrchestrationEventKind) -> &'static str {

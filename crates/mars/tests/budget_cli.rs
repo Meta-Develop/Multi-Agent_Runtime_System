@@ -344,8 +344,24 @@ fn assert_budget_ledger_refusal(output: Output, terminal_cause: &str) -> Result<
     );
     let stderr =
         String::from_utf8(output.stderr).context("budget-ledger refusal stderr is UTF-8")?;
-    let lines = stderr
-        .lines()
+    let (heartbeats, errors): (Vec<_>, Vec<_>) = stderr
+        .split('\n')
+        .partition(|line| line.starts_with("mars: heartbeat "));
+    for line in heartbeats {
+        let assignment = line
+            .strip_prefix("mars: heartbeat phase=gate assignment=")
+            .and_then(|rest| rest.strip_suffix(" status=gate"))
+            .context("expected a single preclaim gate heartbeat line")?;
+        assert!(
+            assignment == "<redacted>"
+                || ((1..=64).contains(&assignment.len())
+                    && assignment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        );
+    }
+    let lines = errors
+        .into_iter()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
