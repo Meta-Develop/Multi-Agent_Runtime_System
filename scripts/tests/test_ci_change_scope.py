@@ -1,4 +1,4 @@
-"""Exercise path scopes, shallow PR checkouts, and required workflow contracts."""
+"""Exercise path scopes, shallow PR checkouts, and hosted workflow contracts."""
 
 import importlib.util
 import json
@@ -22,7 +22,8 @@ SPEC.loader.exec_module(SCOPE)
 ACCOUNT_FRONTEND = "run_account_manager_frontend"
 ACCOUNT_RUST = "run_account_manager_rust"
 FULL = {"full_mode", "run_rust_fast", ACCOUNT_FRONTEND, ACCOUNT_RUST, "run_supply_chain", "run_msrv"}
-REQUIRED = {
+HOSTED_JOBS = {
+    "ci-failure-intake-test.yml": ("intake-tests", "Offline CI failure intake"),
     "ci.yml": ("required-rust-gate", "Required Rust CI gate"),
     "account-manager.yml": ("required-account-manager-gate", "Required account manager CI gate"),
     "supply-chain.yml": ("audit", "Cargo.lock, RustSec, licenses, bans, and sources"),
@@ -278,30 +279,26 @@ class WorkflowScopeTests(unittest.TestCase):
         source = subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e",
             "puts JSON.generate(ARGV.to_h { |path| [File.basename(path), Psych.safe_load(File.read(path))] })",
-            *[str(ROOT / ".github/workflows" / name) for name in REQUIRED],
+            *[str(ROOT / ".github/workflows" / name) for name in HOSTED_JOBS],
         ], text=True)
         cls.workflows = json.loads(source)
 
-    def test_yaml_required_contexts_and_triggers(self):
-        contexts = [context for _, context in REQUIRED.values()]
+    def test_yaml_hosted_contexts_and_triggers(self):
+        contexts = [context for _, context in HOSTED_JOBS.values()]
         docs = (ROOT / ".github/REQUIRED_CHECKS.md").read_text(encoding="utf-8")
         self.assertCountEqual(re.findall(r"^- `([^`]+)`$", docs, re.MULTILINE), contexts)
         found = []
-        for filename, (job, context) in REQUIRED.items():
+        for filename, (job, context) in HOSTED_JOBS.items():
             with self.subTest(workflow=filename):
                 workflow = self.workflows[filename]
                 self.assertEqual(workflow["jobs"][job]["name"], context)
                 found.extend(job["name"] for job in workflow["jobs"].values() if job.get("name") in contexts)
                 triggers = workflow["true"]
-                self.assertEqual(triggers["pull_request"], {
-                    "types": ["opened", "synchronize", "reopened", "labeled", "unlabeled"],
-                })
-                push = {"branches": ["main"], "tags": ["**"]}
-                if filename != "ci.yml":
-                    push["paths-ignore"] = ["maco-coordination.json"]
-                self.assertEqual(triggers["push"], push)
-                self.assertIn("workflow_dispatch", triggers)
-                self.assertEqual("schedule" in triggers, filename == "supply-chain.yml")
+                expected = {"workflow_dispatch"}
+                if filename == "supply-chain.yml":
+                    expected.add("schedule")
+                    self.assertEqual(triggers["schedule"], [{"cron": "17 3 * * 1"}])
+                self.assertEqual(set(triggers), expected)
         self.assertCountEqual(found, contexts)
 
     def test_classification_is_unconditional_and_uses_the_merge_checkout(self):
@@ -409,7 +406,7 @@ class WorkflowScopeTests(unittest.TestCase):
             cases.append(("account-manager.yml", modes, required))
 
         for filename, modes, required in cases:
-            gate = self.workflows[filename]["jobs"][REQUIRED[filename][0]]
+            gate = self.workflows[filename]["jobs"][HOSTED_JOBS[filename][0]]
             self.assertEqual(gate["if"], "always()")
             step, = gate["steps"]
             self.assertNotIn("if", step)
