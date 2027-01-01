@@ -990,7 +990,7 @@ fn automatic_normal_intake_excludes_cursor_and_gemini_cli_runtimes() {
 #[test]
 fn catalog_model_from_observed_without_prior_allows_long_context_by_default() -> Result<()> {
     let observed = ObservedModel {
-        model_id: "live-unpriored-model".to_string(),
+        model_id: FRONTIER_PROFILE_MODEL.to_string(),
         access: ModelAccessOutcome::Available,
         supported_efforts: Some(vec!["low".into(), "high".into()]),
         default_effort: Some("high".into()),
