@@ -3794,11 +3794,9 @@ fn serializable_external_command(
     rendered: &[String],
     command: &ExternalAgentCommand,
 ) -> Vec<String> {
+    let executable_placeholder = external_executable_placeholder(command.invocation);
     let path_replacements = [
-        (
-            &command.program,
-            external_executable_placeholder(command.invocation),
-        ),
+        (&command.program, executable_placeholder),
         (&command.cwd, "<child-worktree>"),
         (&command.output_last_message, "<incoming-report>"),
         (&command.json_log, "<parent-capture>"),
@@ -3815,11 +3813,16 @@ fn serializable_external_command(
     .collect::<BTreeMap<_, _>>();
     rendered
         .iter()
-        .map(|argument| {
-            path_replacements
-                .get(argument)
-                .cloned()
-                .unwrap_or_else(|| argument.clone())
+        .enumerate()
+        .map(|(index, argument)| {
+            if index == 0 {
+                executable_placeholder.to_string()
+            } else {
+                path_replacements
+                    .get(argument)
+                    .cloned()
+                    .unwrap_or_else(|| argument.clone())
+            }
         })
         .collect()
 }
@@ -3859,6 +3862,22 @@ fn serializable_external_command_labels_each_runtime() {
             "{invocation:?}"
         );
     }
+
+    command.invocation = Cursor;
+    command.program = PathBuf::from("/usr/local/bin/cursor-agent");
+    let resolved_rendered = [
+        "/opt/cursor/node".to_string(),
+        "/opt/cursor/index.js".to_string(),
+        command.cwd.display().to_string(),
+    ];
+    assert_eq!(
+        serializable_external_command(&resolved_rendered, &command),
+        [
+            "<cursor-executable>",
+            "/opt/cursor/index.js",
+            "<child-worktree>",
+        ]
+    );
 }
 
 #[cfg(test)]
