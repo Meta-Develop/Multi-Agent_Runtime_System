@@ -1105,14 +1105,21 @@ impl WorktreeManager {
         let path = fs::canonicalize(parent)
             .context("resolve snapshot worktree parent directory")?
             .join(leaf);
-        require_outside_git_metadata(&canonical_git_dirs(&repo)?, &path)?;
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Ok(_) => bail!("snapshot worktree destination {path:?} already exists"),
-            Err(error) => return Err(error).context("inspect snapshot worktree destination"),
+        let git_dirs = canonical_git_dirs(&repo)?;
+        require_outside_git_metadata(&git_dirs, &path)?;
+        let common_dir = &git_dirs[0];
+        // Git scans sibling registrations while adding a worktree. Serialize
+        // metadata changes only, leaving file checkout parallel.
+        {
+            let _admin = lock_snapshot_worktree_admin(common_dir)?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) => bail!("snapshot worktree destination {path:?} already exists"),
+                Err(error) => return Err(error).context("inspect snapshot worktree destination"),
+            }
+            workdir.verify()?;
+            register_snapshot_worktree(workdir.path(), &path, expected, managed_branch)?;
         }
-        workdir.verify()?;
-        register_snapshot_worktree(workdir.path(), &path, expected, managed_branch)?;
 
         let checkout_dir = DirectoryBindingGuard::bind(&path)?;
         let materialized: Result<Repository> = (|| {
@@ -1142,6 +1149,7 @@ impl WorktreeManager {
         // Remove the staging checkout before managed create recovery can
         // publish it. Recovery still owns its branch and reservations.
         let cleanup = (|| {
+            let _admin = lock_snapshot_worktree_admin(common_dir)?;
             workdir.verify()?;
             checkout_dir.verify()?;
             drop(checkout_dir);
@@ -1183,6 +1191,85 @@ fn verify_snapshot_worktree_head(
         "linked snapshot worktree {path:?} is not at recorded commit {expected}"
     );
     Ok(())
+}
+
+// Keep this file in place so every waiter locks the same inode. Each
+// acquisition opens a separate handle, including callers in the same process.
+const SNAPSHOT_ADMIN_LOCK: &str = "mars-snapshot-worktree.lock";
+
+#[cfg(any(unix, windows))]
+fn lock_snapshot_worktree_admin(common_dir: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    // Git metadata can be group-writable even when managed state cannot.
+    let binding = DirectoryBindingGuard::bind(common_dir)?;
+    let path = binding.path().join(SNAPSHOT_ADMIN_LOCK);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(&path)?;
+    binding.verify()?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "unsafe snapshot worktree lock {path:?}"
+    );
+    #[cfg(windows)]
+    ensure!(
+        metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && crate::file_identity::windows_file_link_count(&file)? == 1,
+        "unsafe snapshot worktree lock {path:?}"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                // A waiter may still hold an unlinked or replaced file.
+                #[cfg(unix)]
+                {
+                    let current = fs::symlink_metadata(&path)?;
+                    ensure!(
+                        current.dev() == metadata.dev()
+                            && current.ino() == metadata.ino()
+                            && current.nlink() == 1,
+                        "snapshot worktree lock changed while waiting: {path:?}"
+                    );
+                }
+                binding.verify()?;
+                return Ok(file);
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    started.elapsed() < super::WORKTREE_STATUS_COMMAND_TIMEOUT,
+                    "timed out waiting for snapshot worktree lock {path:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_snapshot_worktree_admin(_common_dir: &Path) -> Result<fs::File> {
+    bail!("snapshot worktree locking is unsupported on this platform")
 }
 
 fn register_snapshot_worktree(
@@ -1528,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn materializes_two_worktrees_concurrently_from_one_snapshot() -> Result<()> {
+    fn materializes_worktrees_concurrently_from_one_snapshot() -> Result<()> {
         use std::sync::Barrier;
 
         let fixture = Fixture::new()?;
@@ -1536,7 +1623,8 @@ mod tests {
         let snapshot = fixture.capture(&fixture.options())?;
         let expected = snapshot.commit_oid()?;
         let expected_tree = fixture.repo.find_commit(expected)?.tree_id();
-        let barrier = Barrier::new(2);
+        const WORKERS: usize = 8;
+        let barrier = Barrier::new(WORKERS);
         let root = &fixture.root;
         let snapshot = &snapshot;
         let barrier = &barrier;
@@ -1552,17 +1640,64 @@ mod tests {
                 assert_eq!(fs::read(path.join("modified"))?, b"captured bytes\n");
                 Ok(())
             };
-            let first_path = fixture.temp.path().join("worker-a");
-            let second_path = fixture.temp.path().join("worker-b");
-            let first = scope.spawn(move || materialize(first_path));
-            let second = scope.spawn(move || materialize(second_path));
-            let first = first.join().expect("first materialization thread panicked");
-            let second = second
-                .join()
-                .expect("second materialization thread panicked");
-            first?;
-            second
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|i| {
+                    let path = fixture.temp.path().join(format!("worker-{i}"));
+                    scope.spawn(move || materialize(path))
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("materialization thread panicked")?;
+            }
+            Ok(())
         })
+    }
+
+    #[test]
+    fn snapshot_admin_lock_is_exclusive_and_released_on_drop() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let common_dir = fs::canonicalize(fixture.repo.commondir())?;
+        let guard = lock_snapshot_worktree_admin(&common_dir)?;
+        let peer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(common_dir.join(SNAPSHOT_ADMIN_LOCK))?;
+        assert!(matches!(peer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(guard);
+        peer.try_lock()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materializes_snapshot_with_group_writable_git_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        fs::set_permissions(fixture.repo.commondir(), fs::Permissions::from_mode(0o775))?;
+        let path = fixture.temp.path().join("worker");
+        let worker = WorktreeManager::new(&fixture.root)
+            .materialize_snapshot_worktree_for_base(&path, &snapshot)?;
+        assert_eq!(worker.head()?.target(), Some(snapshot.commit_oid()?));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_snapshot_worktree_lock() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.capture(&fixture.options())?;
+        let path = fixture.temp.path().join("worker");
+        let target = fixture.temp.path().join("missing");
+        std::os::unix::fs::symlink(&target, fixture.repo.commondir().join(SNAPSHOT_ADMIN_LOCK))?;
+        let manager = WorktreeManager::new(&fixture.root);
+        assert!(manager
+            .materialize_snapshot_worktree_for_base(&path, &snapshot)
+            .is_err());
+        assert!(!target.try_exists()?);
+        assert!(!path.try_exists()?);
+        Ok(())
     }
 
     #[cfg(unix)]
