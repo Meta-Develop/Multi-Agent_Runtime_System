@@ -9402,3 +9402,67 @@ fn grok_continuation_refuses_uncontained_or_substituted_process_specs() {
     spec.stdin = StdinMode::Null;
     assert!(validate_process_spec_bounds(&spec).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn grok_continuation_accepts_verified_host_relayed_private_home_and_rejects_mismatches() {
+    let staged_home = "/tmp/mars-grok-relay-home";
+    let base_env = BTreeMap::from([
+        ("HOME".to_string(), staged_home.to_string()),
+        ("GROK_HOME".to_string(), staged_home.to_string()),
+        (
+            "GROK_XAI_API_BASE_URL".to_string(),
+            "http://127.0.0.1:41234/v1".to_string(),
+        ),
+    ]);
+    let mut spec = ProcessSpec::direct(
+        "continuation",
+        "/bin/true",
+        ["--prompt-file", "p"],
+        "/tmp",
+        1024,
+    )
+    .with_environment(EnvironmentMode::ClearAndSet(base_env.clone()))
+    .with_private_runtime_home(false)
+    .with_private_runtime_grok_home(false)
+    .with_stdin(StdinMode::Interactive)
+    .with_side_effect_confinement(SideEffectConfinementProfile::ExternalGrok(
+        ExternalGrokProfile::read_write("/tmp").with_visible_read_write_root(staged_home),
+    ));
+    spec.grok_worker_continuation = true;
+    assert!(validate_process_spec_bounds(&spec).is_ok());
+
+    let mut mismatched_home = spec.clone();
+    let mut env = base_env.clone();
+    env.insert(
+        "GROK_HOME".to_string(),
+        "/tmp/mars-other-grok-home".to_string(),
+    );
+    mismatched_home.environment = EnvironmentMode::ClearAndSet(env);
+    assert!(validate_process_spec_bounds(&mismatched_home).is_err());
+
+    let mut missing_rw_root = spec.clone();
+    missing_rw_root.side_effects =
+        SideEffectConfinementProfile::ExternalGrok(ExternalGrokProfile::read_write("/tmp"));
+    assert!(validate_process_spec_bounds(&missing_rw_root).is_err());
+
+    let mut missing_relay_url = spec.clone();
+    let mut env = base_env.clone();
+    env.insert("GROK_XAI_API_BASE_URL".to_string(), "   ".to_string());
+    missing_relay_url.environment = EnvironmentMode::ClearAndSet(env);
+    assert!(validate_process_spec_bounds(&missing_relay_url).is_err());
+
+    let mut relative_home = spec.clone();
+    let mut env = base_env.clone();
+    env.insert("HOME".to_string(), "relative-grok-home".to_string());
+    env.insert("GROK_HOME".to_string(), "relative-grok-home".to_string());
+    relative_home.environment = EnvironmentMode::ClearAndSet(env);
+    relative_home.side_effects = SideEffectConfinementProfile::ExternalGrok(
+        ExternalGrokProfile::read_write("/tmp").with_visible_read_write_root("relative-grok-home"),
+    );
+    assert!(validate_process_spec_bounds(&relative_home).is_err());
+
+    let mut inherited_env = spec.clone();
+    inherited_env.environment = EnvironmentMode::InheritAndSet(base_env);
+    assert!(validate_process_spec_bounds(&inherited_env).is_err());
+}

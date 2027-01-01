@@ -1987,8 +1987,10 @@ fn bind_worker_journal_append_operation(
         Some(SideEffectConfinementProfile::ExternalCodex(codex_profile))
             if deepseek || antigravity || github_copilot || opencode =>
         {
-            // The adapter receives the effective prompt on stdin. Expose only the
-            // held appender image without changing its immutable native argv.
+            // DeepSeek and Antigravity receive the effective prompt on stdin, while
+            // GitHub Copilot and OpenCode receive it via their bound final argv
+            // element. All four expose only the held appender image read-only
+            // without a Codex inner rule.
             SideEffectConfinementProfile::ExternalCodex(
                 codex_profile
                     .clone()
@@ -16675,6 +16677,14 @@ fn runtime_adapter_captured_output_with_claude_evidence(
         return Ok(RuntimeAdapterCapturedOutput::Captured(result.clone()));
     }
 
+    if matches!(
+        spec.invocation,
+        ExternalAgentInvocation::GithubCopilot | ExternalAgentInvocation::OpenCode
+    ) && !target_completed_successfully
+    {
+        return Ok(RuntimeAdapterCapturedOutput::Unavailable);
+    }
+
     let Some(config) = &spec.runtime_adapter else {
         return Ok(RuntimeAdapterCapturedOutput::ExistingStagedOutput);
     };
@@ -17030,6 +17040,21 @@ fn record_completed_target(
         report.error = append_external_error(
             report.error.take(),
             Some("Vibe stdout capture is truncated".into()),
+        );
+    }
+    if context.spec.invocation == ExternalAgentInvocation::GithubCopilot
+        && output.stdout.is_truncated()
+    {
+        report.error = append_external_error(
+            report.error.take(),
+            Some("GitHub Copilot stdout capture is truncated".into()),
+        );
+    }
+    if context.spec.invocation == ExternalAgentInvocation::OpenCode && output.stdout.is_truncated()
+    {
+        report.error = append_external_error(
+            report.error.take(),
+            Some("OpenCode stdout capture is truncated".into()),
         );
     }
     if let Some(evidence) = context.grok_acp_parent_evidence {
