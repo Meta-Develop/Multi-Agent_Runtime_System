@@ -130,6 +130,8 @@ fn default_exclusive() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct VmRunPacket {
     pub catalog: VmCamCatalog,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
     pub relay_port: u16,
     pub relay_token: String,
     pub relay_deadline_unix_millis: u64,
@@ -142,6 +144,7 @@ impl std::fmt::Debug for VmRunPacket {
         formatter
             .debug_struct("VmRunPacket")
             .field("catalog_sha256", &self.catalog.sha256)
+            .field("auth_kind", &self.auth_kind)
             .field("relay_port", &self.relay_port)
             .field("relay_token", &"<redacted>")
             .field(
@@ -157,6 +160,7 @@ impl VmRunPacket {
     pub fn into_attachment(self) -> VmRelayAttachment {
         VmRelayAttachment {
             catalog: self.catalog,
+            auth_kind: self.auth_kind,
             relay_port: self.relay_port,
             relay_token: self.relay_token,
             relay_deadline_unix_millis: self.relay_deadline_unix_millis,
@@ -175,6 +179,8 @@ impl From<VmRunPacket> for VmRelayAttachment {
 #[serde(deny_unknown_fields)]
 pub struct VmRelayAttachment {
     pub catalog: VmCamCatalog,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<AuthKind>,
     pub relay_port: u16,
     pub relay_token: String,
     pub relay_deadline_unix_millis: u64,
@@ -186,6 +192,7 @@ impl std::fmt::Debug for VmRelayAttachment {
             .debug_struct("VmRelayAttachment")
             .field("provider_id", &self.catalog.binding.provider_id)
             .field("catalog_sha256", &self.catalog.sha256)
+            .field("auth_kind", &self.auth_kind)
             .field("relay_port", &self.relay_port)
             .field("relay_token", &"<redacted>")
             .field(
@@ -2328,6 +2335,14 @@ fn account_custody(
     registry: &StoredAccountRegistry,
     mode: CustodyMode<'_>,
 ) -> Result<Custody, VmRelayError> {
+    account_custody_with_auth_kind(session, registry, mode).map(|(_, custody)| custody)
+}
+
+fn account_custody_with_auth_kind(
+    session: &VmCamSession,
+    registry: &StoredAccountRegistry,
+    mode: CustodyMode<'_>,
+) -> Result<(AuthKind, Custody), VmRelayError> {
     let binding = session.binding();
     if !safe_account_component(&binding.account_id) {
         return Err(VmRelayError::HostSignInRequired);
@@ -2347,7 +2362,7 @@ fn account_custody(
         .metadata_path()
         .parent()
         .ok_or(VmRelayError::HostSignInRequired)?;
-    match binding.provider_id.as_str() {
+    let custody = match binding.provider_id.as_str() {
         CLAUDE_CODE => claude_custody(session, data, &account, mode),
         VIBE_CLI => vibe_custody(session, data, &account),
         CODEX_CLI => codex_custody(session, data, &account),
@@ -2358,7 +2373,8 @@ fn account_custody(
         FIREWORKS_NEXUS => fireworks_nexus_custody(session, data, &account),
         OPENCODE_CLI => opencode_custody(session, data, &account),
         _ => Err(VmRelayError::HostSignInRequired),
-    }
+    }?;
+    Ok((account.auth_kind, custody))
 }
 
 fn relay_models(catalog: &VmCamCatalog) -> Result<Vec<String>, VmRelayError> {
@@ -2542,6 +2558,13 @@ impl VmHostRelay {
             session.binding(),
         )?;
         let models = relay_models(&catalog)?;
+        let (auth_kind, custody) = account_custody_with_auth_kind(
+            session,
+            registry,
+            CustodyMode::LiveRelay {
+                oauth_token_url_override,
+            },
+        )?;
         let Custody {
             upstream_base_url,
             dialect,
@@ -2552,13 +2575,7 @@ impl VmHostRelay {
             extra_headers,
             deadline_unix_millis: deadline,
             file_guard,
-        } = account_custody(
-            session,
-            registry,
-            CustodyMode::LiveRelay {
-                oauth_token_url_override,
-            },
-        )?;
+        } = custody;
         let upstream_base_url = match loopback_upstream_override {
             Some(loopback_origin) => {
                 if let (Ok(orig), Ok(mut override_url)) = (
@@ -2612,6 +2629,7 @@ impl VmHostRelay {
             },
             VmRunPacket {
                 catalog,
+                auth_kind: Some(auth_kind),
                 relay_port,
                 relay_token,
                 relay_deadline_unix_millis: deadline,

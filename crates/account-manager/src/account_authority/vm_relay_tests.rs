@@ -1313,6 +1313,7 @@ fn codex_oauth_host_relay_forwards_backend_api_strips_spoofed_account_id_and_rej
     )
     .unwrap();
     assert!(relay.is_live());
+    assert_eq!(packet.auth_kind, Some(AuthKind::OAuth));
     let encoded_packet = serde_json::to_string(&packet).unwrap();
     assert!(!encoded_packet.contains(&valid_jwt));
     assert!(!encoded_packet.contains("FAKE-codex-refresh"));

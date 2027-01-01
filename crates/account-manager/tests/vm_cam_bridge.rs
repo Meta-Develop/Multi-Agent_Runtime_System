@@ -733,6 +733,7 @@ fn open_host_session_honors_auto_and_pinned_selection_policies_and_fails_closed_
     });
     let legacy_packet: VmRunPacket = serde_json::from_value(legacy_json).unwrap();
     assert!(legacy_packet.exclusive);
+    assert_eq!(legacy_packet.auth_kind, None);
 
     let additive_json = json!({
         "catalog": legacy_packet.catalog,
@@ -782,12 +783,14 @@ fn vm_run_packet_v2_roundtrip_legacy_compat_and_duplicate_provider_refusal() {
         schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
         relays: vec![
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: claude_catalog.clone(),
                 relay_port: 41001,
                 relay_token: "a".repeat(64),
                 relay_deadline_unix_millis: 9_999_999_999_999,
             },
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: vibe_catalog.clone(),
                 relay_port: 41002,
                 relay_token: "b".repeat(64),
@@ -810,6 +813,7 @@ fn vm_run_packet_v2_roundtrip_legacy_compat_and_duplicate_provider_refusal() {
 
     // 2. Legacy single-relay VmRunPacket decodes cleanly to VmRunPacketV2.
     let legacy = VmRunPacket {
+        auth_kind: None,
         catalog: claude_catalog.clone(),
         relay_port: 41003,
         relay_token: "c".repeat(64),
@@ -830,12 +834,14 @@ fn vm_run_packet_v2_roundtrip_legacy_compat_and_duplicate_provider_refusal() {
         schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
         relays: vec![
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: claude_catalog.clone(),
                 relay_port: 41001,
                 relay_token: "a".repeat(64),
                 relay_deadline_unix_millis: 9_999_999_999_999,
             },
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: claude_catalog.clone(),
                 relay_port: 41002,
                 relay_token: "b".repeat(64),
@@ -854,12 +860,14 @@ fn vm_run_packet_v2_roundtrip_legacy_compat_and_duplicate_provider_refusal() {
         schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
         relays: vec![
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: claude_catalog.clone(),
                 relay_port: 41001,
                 relay_token: "a".repeat(64),
                 relay_deadline_unix_millis: 9_999_999_999_999,
             },
             VmRelayAttachment {
+                auth_kind: None,
                 catalog: vibe_catalog,
                 relay_port: 41001,
                 relay_token: "b".repeat(64),
@@ -2062,6 +2070,7 @@ fn codex_api_key_host_relay_forwards_responses_and_models_and_strips_chatgpt_acc
     )
     .unwrap();
 
+    assert_eq!(packet.auth_kind, Some(AuthKind::ApiKey));
     let client_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

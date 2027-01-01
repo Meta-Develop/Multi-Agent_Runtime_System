@@ -493,41 +493,70 @@ fn build_codex_host_relay_dummy_jwt() -> Result<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn codex_host_relay_auth_json(relay_token: &str) -> Result<Vec<u8>> {
+use coding_agent_manager_lib::model::AuthKind;
+
+#[cfg(any(target_os = "linux", test))]
+fn codex_host_relay_auth_json(relay_token: &str, auth_kind: Option<AuthKind>) -> Result<Vec<u8>> {
     if relay_token.len() < MIN_CREDENTIAL_BYTES
         || relay_token.len() > MAX_CREDENTIAL_BYTES
         || relay_token.bytes().any(|byte| byte.is_ascii_control())
     {
         bail!("Lima host Codex relay token is outside safe bounds");
     }
-    let id_token = build_codex_host_relay_dummy_jwt()?;
-    serde_json::to_vec(&serde_json::json!({
-        "auth_mode": "chatgpt",
-        "tokens": {
-            "id_token": id_token,
-            "access_token": relay_token,
-            "refresh_token": "mars-host-relay",
-        },
-        "last_refresh": "2027-01-01T00:00:00Z",
-    }))
-    .context("encode synthetic host-relayed Codex auth.json")
+    let auth = match auth_kind {
+        Some(AuthKind::ApiKey) => serde_json::json!({
+            "auth_mode": "apikey",
+            "OPENAI_API_KEY": relay_token,
+        }),
+        Some(AuthKind::OAuth) | None => serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": build_codex_host_relay_dummy_jwt()?,
+                "access_token": relay_token,
+                "refresh_token": "mars-host-relay",
+            },
+            "last_refresh": "2027-01-01T00:00:00Z",
+        }),
+        Some(AuthKind::Unknown) => bail!("unsupported Lima host Codex relay auth kind"),
+    };
+    serde_json::to_vec(&auth).context("encode synthetic host-relayed Codex auth.json")
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn codex_host_relay_config_toml(relay_address: std::net::SocketAddr) -> String {
-    format!(
-        "chatgpt_base_url = \"http://{relay_address}/backend-api\"\nopenai_base_url = \"http://{relay_address}/backend-api/codex\"\n"
-    )
+fn codex_host_relay_openai_base_url(
+    relay_address: std::net::SocketAddr,
+    auth_kind: Option<AuthKind>,
+) -> String {
+    let path = if auth_kind == Some(AuthKind::ApiKey) {
+        "/v1"
+    } else {
+        "/backend-api/codex"
+    };
+    format!("http://{relay_address}{path}")
 }
 
-#[cfg(test)]
-fn codex_host_relay_stage_files(
+#[cfg(any(target_os = "linux", test))]
+fn codex_host_relay_config_toml(
     relay_address: std::net::SocketAddr,
-    relay_token: &str,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let auth_json = codex_host_relay_auth_json(relay_token)?;
-    let config_toml = codex_host_relay_config_toml(relay_address).into_bytes();
-    Ok((auth_json, config_toml))
+    auth_kind: Option<AuthKind>,
+) -> String {
+    let openai = codex_host_relay_openai_base_url(relay_address, auth_kind);
+    format!("chatgpt_base_url = \"http://{relay_address}/backend-api\"\nopenai_base_url = \"{openai}\"\n")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn append_codex_host_relay_argv(
+    argv: &mut Vec<OsString>,
+    address: std::net::SocketAddr,
+    auth_kind: Option<AuthKind>,
+) {
+    let openai = codex_host_relay_openai_base_url(address, auth_kind);
+    argv.push(OsString::from("-c"));
+    argv.push(OsString::from(format!(
+        "chatgpt_base_url=\"http://{address}/backend-api\""
+    )));
+    argv.push(OsString::from("-c"));
+    argv.push(OsString::from(format!("openai_base_url=\"{openai}\"")));
 }
 
 #[cfg(target_os = "linux")]
@@ -539,7 +568,7 @@ fn with_codex_host_relay_files(
     let relay = auth
         .host_relay()
         .context("host-relayed Codex staging requires an active Lima host relay")?;
-    let config_bytes = codex_host_relay_config_toml(relay.address).into_bytes();
+    let config_bytes = codex_host_relay_config_toml(relay.address, relay.auth_kind).into_bytes();
     let prepared = with_codex_runtime_auth_file(process_spec, auth.bytes.clone(), staged_codex_home);
     Ok(match staged_codex_home {
         Some(_) => prepared.with_staged_codex_home_file("config.toml", config_bytes),
@@ -8699,7 +8728,7 @@ impl ValidatedCodexAuth {
             .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
         let token = std::str::from_utf8(relay.token.expose())
             .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
-        let bytes = codex_host_relay_auth_json(token)
+        let bytes = codex_host_relay_auth_json(token, relay.auth_kind)
             .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
         Ok(Self {
             managed_authority: None,
@@ -9105,20 +9134,7 @@ impl CredentialRedactor {
             if let Some(relay) = auth.host_relay() {
                 let token = std::str::from_utf8(relay.token.expose())
                     .context("Lima host Codex relay token is not valid UTF-8")?;
-                add_credential_pattern(&mut patterns, token.as_bytes())?;
-                if let Ok(quoted) = serde_json::to_string(token) {
-                    if let Some(escaped) = quoted
-                        .strip_prefix('"')
-                        .and_then(|value| value.strip_suffix('"'))
-                    {
-                        add_credential_pattern(&mut patterns, escaped.as_bytes())?;
-                        let nested = serde_json::to_string(escaped)?;
-                        add_credential_pattern(
-                            &mut patterns,
-                            &nested.as_bytes()[1..nested.len() - 1],
-                        )?;
-                    }
-                }
+                add_codex_host_relay_redaction_patterns(token, &mut patterns)?;
             } else {
                 add_codex_auth_json_redaction_patterns(auth, &mut patterns)?;
             }
@@ -9165,6 +9181,22 @@ impl CredentialRedactor {
     fn redact_string(&self, value: &str) -> String {
         String::from_utf8_lossy(&self.redact_bytes(value.as_bytes())).into_owned()
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn add_codex_host_relay_redaction_patterns(token: &str, patterns: &mut Vec<Vec<u8>>) -> Result<()> {
+    add_credential_pattern(patterns, token.as_bytes())?;
+    if let Ok(quoted) = serde_json::to_string(token) {
+        if let Some(escaped) = quoted
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+        {
+            add_credential_pattern(patterns, escaped.as_bytes())?;
+            let nested = serde_json::to_string(escaped)?;
+            add_credential_pattern(patterns, &nested.as_bytes()[1..nested.len() - 1])?;
+        }
+    }
+    Ok(())
 }
 
 fn add_codex_auth_json_redaction_patterns(
@@ -9727,16 +9759,7 @@ fn codex_hardened_argv_with_service_tier(
     {
         // `codex exec` passes `--ignore-user-config`, so mirror the staged
         // `CODEX_HOME/config.toml` base URLs on argv for exec launches too.
-        argv.push(OsString::from("-c"));
-        argv.push(OsString::from(format!(
-            "chatgpt_base_url={}",
-            toml_basic_string(&format!("http://{}/backend-api", relay.address))
-        )));
-        argv.push(OsString::from("-c"));
-        argv.push(OsString::from(format!(
-            "openai_base_url={}",
-            toml_basic_string(&format!("http://{}/backend-api/codex", relay.address))
-        )));
+        append_codex_host_relay_argv(&mut argv, relay.address, relay.auth_kind);
     }
     argv
 }
@@ -11637,14 +11660,60 @@ mod output_summary_tests {
 
     #[test]
     fn codex_host_relay_staging_writes_synthetic_auth_and_config_without_secrets() -> Result<()> {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         let relay_token = "a1b2c3d4".repeat(8);
         let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41003);
-        let (auth_bytes, config_bytes) = codex_host_relay_stage_files(address, &relay_token)?;
+        let mut redactor = CredentialRedactor::default();
+        add_codex_host_relay_redaction_patterns(&relay_token, &mut redactor.patterns)?;
+        for (kind, path) in [
+            (None, "/backend-api/codex"),
+            (Some(AuthKind::OAuth), "/backend-api/codex"),
+            (Some(AuthKind::ApiKey), "/v1"),
+        ] {
+            let auth_bytes = codex_host_relay_auth_json(&relay_token, kind)?;
+            let auth: serde_json::Value = serde_json::from_slice(&auth_bytes)?;
+            let redacted = redactor.redact_string(std::str::from_utf8(&auth_bytes)?);
+            assert!(!redacted.contains(&relay_token));
+            assert!(redacted.contains("[REDACTED]"));
+            for invalid in [
+                "short".to_owned(),
+                format!("{relay_token}\n"),
+                "a".repeat(MAX_CREDENTIAL_BYTES + 1),
+            ] {
+                assert!(codex_host_relay_auth_json(&invalid, kind).is_err());
+            }
 
-        let auth: serde_json::Value = serde_json::from_slice(&auth_bytes)?;
+            let config = codex_host_relay_config_toml(address, kind);
+            assert_eq!(config, format!("chatgpt_base_url = \"http://{address}/backend-api\"\nopenai_base_url = \"http://{address}{path}\"\n"));
+            let mut argv = Vec::new();
+            append_codex_host_relay_argv(&mut argv, address, kind);
+            assert_eq!(argv.len(), 4);
+            for (pair, line) in argv.chunks_exact(2).zip(config.lines()) {
+                assert_eq!(pair[0], "-c");
+                assert_eq!(pair[1], OsString::from(line.replace(" = ", "=")));
+            }
+
+            if kind == Some(AuthKind::ApiKey) {
+                assert_eq!(
+                    auth,
+                    serde_json::json!({
+                        "auth_mode": "apikey",
+                        "OPENAI_API_KEY": relay_token,
+                    })
+                );
+            } else {
+                assert!(auth.get("OPENAI_API_KEY").is_none());
+                assert_codex_host_relay_oauth(&auth, &relay_token)?;
+            }
+        }
+        assert!(codex_host_relay_auth_json(&relay_token, Some(AuthKind::Unknown)).is_err());
+        Ok(())
+    }
+
+    fn assert_codex_host_relay_oauth(auth: &serde_json::Value, relay_token: &str) -> Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
         assert_eq!(auth["auth_mode"], "chatgpt");
         assert_eq!(auth["last_refresh"], "2027-01-01T00:00:00Z");
         assert_eq!(auth["tokens"]["access_token"], relay_token);
@@ -11673,22 +11742,6 @@ mod output_summary_tests {
             "pro"
         );
 
-        let config = std::str::from_utf8(&config_bytes)?;
-        assert_eq!(
-            config,
-            "chatgpt_base_url = \"http://127.0.0.1:41003/backend-api\"\nopenai_base_url = \"http://127.0.0.1:41003/backend-api/codex\"\n"
-        );
-
-        // Short or control-containing relay tokens fail closed.
-        assert!(codex_host_relay_stage_files(address, "short").is_err());
-        assert!(codex_host_relay_stage_files(address, &format!("{relay_token}\n")).is_err());
-
-        // Ephemeral relay token redaction works cleanly via CredentialRedactor.
-        let redactor =
-            CredentialRedactor::default().with_vibe_oidc_tokens(std::slice::from_ref(&relay_token))?;
-        let redacted = redactor.redact_string(&format!("Bearer {relay_token}"));
-        assert!(!redacted.contains(&relay_token));
-        assert!(redacted.contains("[REDACTED]"));
         Ok(())
     }
 }
