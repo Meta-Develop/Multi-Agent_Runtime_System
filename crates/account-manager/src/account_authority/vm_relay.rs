@@ -764,6 +764,7 @@ fn claude_custody(
                             _ => None,
                         });
                 if let Some(candidate) = refresh_candidate {
+                    session.verify_active()?;
                     if refresh_oauth_token_and_persist_blocking(
                         &home,
                         &candidate.refresh_token,

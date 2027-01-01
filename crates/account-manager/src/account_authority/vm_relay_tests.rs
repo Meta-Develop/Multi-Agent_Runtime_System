@@ -966,3 +966,155 @@ fn claude_relay_refresh_failure_fails_closed_without_corrupting_relay_oauth() {
     let _ = shutdown_tx.send(());
     server_thread.join().unwrap();
 }
+
+#[test]
+fn claude_relay_revoked_or_superseded_session_never_refreshes_or_mutates_relay_oauth() {
+    use axum::body::Body;
+    use axum::http::{Response, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let home = private_home(data.path());
+    let relay_path = home.join(".relay-oauth.json");
+    let original = serde_json::json!({
+        "claudeAiOauth": {
+            "accessToken": "FAKE-expired-access",
+            "refreshToken": "FAKE-valid-refresh-must-not-rotate",
+            "expiresAt": now_unix_millis().unwrap().saturating_sub(10_000)
+        },
+        "organizationUuid": "40339d8a-9a18-4646-9800-099ed77c5555"
+    });
+    write_private(&relay_path, &original);
+    let original_bytes = fs::read(&relay_path).unwrap();
+
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let request_count_server = Arc::clone(&request_count);
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new().route(
+                "/v1/oauth/token",
+                post(move || {
+                    let count = Arc::clone(&request_count_server);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "access_token": "FAKE-should-never-be-minted",
+                                    "refresh_token": "FAKE-should-never-rotate",
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let server_port = port_rx.recv().unwrap();
+    let token_url = format!("http://127.0.0.1:{server_port}/v1/oauth/token");
+
+    // Case 1: Explicitly revoked session must fail closed before any OAuth refresh.
+    let (revoked_session, revoked_binding) =
+        open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let revoked_catalog = catalog(&registry, &revoked_binding);
+    revoked_session.revoke();
+
+    assert_eq!(
+        preflight_relay_with_oauth_token_url(
+            &revoked_session,
+            &registry,
+            &revoked_catalog,
+            &token_url,
+        ),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    );
+    assert!(matches!(
+        VmHostRelay::start_for_provider_with_loopback_endpoints(
+            &revoked_session,
+            &registry,
+            revoked_catalog,
+            server_port,
+            Some(&token_url),
+        ),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read(&relay_path).unwrap(),
+        original_bytes,
+        "revoked session must leave .relay-oauth.json untouched"
+    );
+
+    // Case 2: Selection-superseded session must also fail closed before any OAuth refresh.
+    let (superseded_session, superseded_binding) =
+        open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let superseded_catalog = catalog(&registry, &superseded_binding);
+    registry
+        .begin_add(
+            CLAUDE_CODE,
+            "other-account",
+            "Other account",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add(CLAUDE_CODE, "other-account").unwrap();
+    registry
+        .select_complete_revision(CLAUDE_CODE, "other-account", None)
+        .unwrap();
+
+    assert_eq!(
+        preflight_relay_with_oauth_token_url(
+            &superseded_session,
+            &registry,
+            &superseded_catalog,
+            &token_url,
+        ),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    );
+    assert!(matches!(
+        VmHostRelay::start_for_provider_with_loopback_endpoints(
+            &superseded_session,
+            &registry,
+            superseded_catalog,
+            server_port,
+            Some(&token_url),
+        ),
+        Err(VmRelayError::Cam(VmCamError::AuthorityUnavailable))
+    ));
+    assert_eq!(request_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read(&relay_path).unwrap(),
+        original_bytes,
+        "selection-superseded session must leave .relay-oauth.json untouched"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
