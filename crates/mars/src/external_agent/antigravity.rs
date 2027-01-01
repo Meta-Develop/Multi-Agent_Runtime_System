@@ -292,7 +292,6 @@ fn build_host_relay_session(relay_token: &str) -> Result<AntigravityOAuthSession
         "token": {
             "access_token": relay_token,
             "token_type": "Bearer",
-            "refresh_token": "mars-host-relay",
             "expiry": "2099-01-01T00:00:00Z",
         },
     }))
@@ -1194,7 +1193,7 @@ mod tests {
         assert_eq!(token_json["id_token_email"], "relay@local.invalid");
         assert_eq!(token_json["token"]["access_token"], relay_token);
         assert_eq!(token_json["token"]["token_type"], "Bearer");
-        assert_eq!(token_json["token"]["refresh_token"], "mars-host-relay");
+        assert!(token_json["token"].get("refresh_token").is_none());
         assert_eq!(token_json["token"]["expiry"], "2099-01-01T00:00:00Z");
         assert!(fs::read(cli.join(SESSION_FILE))?.is_empty());
         for name in [TOKEN_FILE, SESSION_FILE] {
