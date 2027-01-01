@@ -3530,7 +3530,7 @@ impl ProcessRunError {
         self
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn pre_release_io_setup_for_test(evidence: ProcessFailureEvidence) -> Self {
         Self::IoSetup {
             label: "fixture target".to_string(),

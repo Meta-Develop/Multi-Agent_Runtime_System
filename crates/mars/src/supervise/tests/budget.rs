@@ -2745,6 +2745,51 @@ fn budget_integration_reservation_is_released_when_codex_process_never_starts() 
 }
 
 #[test]
+fn verified_pre_release_io_setup_settles_not_started() -> Result<()> {
+    use crate::external_agent::preflight_quiescence_regression::pre_release_io_setup_refusal;
+
+    let _capability = install_budget_fixture_models();
+    let mut plan = injected_plan(injected_assignment(false), 0);
+    inject_priced_process_roles(&mut plan, FRONTIER_PROFILE_MODEL, 1.0);
+    let budget = injected_run_budget(None, Some(100), None, Some(1.0), 50, 50);
+    let mut ledger = RunBudgetLedger::new(budget.limits)?;
+    operator_pricing::synthetic_ledger(&plan, &mut ledger);
+    let temp = tempfile::tempdir()?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        temp.path(),
+        temp.path().join("prompt"),
+        temp.path().join("usage"),
+        temp.path().join("report"),
+        Duration::from_secs(1),
+    );
+    command.model = Some(FRONTIER_PROFILE_MODEL.into());
+    let DispatchBudgetAdmission::Admitted(mut reservation) = reserve_dispatch_budget(
+        &plan,
+        &budget,
+        &ledger,
+        (AgentRole::ChildOrchestrator, SupervisorRuntime::Codex),
+        &command,
+    )?
+    else {
+        bail!("expected dispatch admission");
+    };
+    reservation.mark_invoked_for_runtime(SupervisorRuntime::Codex)?;
+    let run = pre_release_io_setup_refusal(&command, false);
+    let settlement = reservation.settle_bound_runtime(&run, &command)?;
+    assert_eq!(settlement.reliability, DispatchUsageReliability::NotStarted);
+    assert!(settlement.observed_usage.is_none());
+    assert!(settlement.cost_usd.is_none());
+    let report = ledger.report()?;
+    assert_eq!(report.active_reservations, 0);
+    assert_eq!(report.reserved.tokens, 0);
+    assert_eq!(report.consumed.tokens, 0);
+    assert_eq!(report.consumed.cost_usd, Some(0.0));
+    assert!(report.new_dispatch_allowed);
+    Ok(())
+}
+
+#[test]
 fn budget_integration_uncertain_start_is_conservatively_reconciled_not_released() {
     let _capability = install_budget_fixture_models();
     let assignment = injected_assignment(false);

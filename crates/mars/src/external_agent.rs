@@ -18339,7 +18339,11 @@ fn retain_pre_release_refusal_evidence(
         });
         report.side_effects = Some(evidence.side_effects);
         report.timed_out = matches!(error, ProcessRunError::SetupTimeout { .. });
-    } else if let Some(evidence) = error.pre_release_rollback_evidence() {
+    } else if let Some(evidence) = (!definitely_before_start)
+        .then(|| error.pre_release_rollback_evidence())
+        .flatten()
+    {
+        // A retained process tree tells budget settlement that dispatch may have started.
         report.process_tree = Some(if evidence.rollback_verified() {
             evidence.process_tree
         } else {
@@ -19085,7 +19089,7 @@ fn evaluate_environment_requirement(
 include!("external_agent/part2.rs");
 
 #[cfg(test)]
-mod preflight_quiescence_regression {
+pub(crate) mod preflight_quiescence_regression {
     use super::*;
 
     fn explicit_custom_policy_refusal(command: &ExternalAgentCommand) -> ExternalAgentRun {
@@ -19266,6 +19270,54 @@ mod preflight_quiescence_regression {
             assert_eq!(report.stdout.target_launch_attempted, !quiescent);
             assert_eq!(report.scratch_quiescence_verified(), quiescent);
         }
+    }
+
+    pub(crate) fn pre_release_io_setup_refusal(
+        command: &ExternalAgentCommand,
+        cleanup_failed: bool,
+    ) -> ExternalAgentRun {
+        let profile = SideEffectConfinementProfileKind::ExternalCodex;
+        let error = ProcessRunError::pre_release_io_setup_for_test(
+            crate::process_runner::ProcessFailureEvidence {
+                stdout: Default::default(),
+                stderr: Default::default(),
+                process_tree: ProcessTreeEvidence::VerifiedEmpty(
+                    ContainmentBackend::SystemdUserService,
+                ),
+                side_effects: SideEffectConfinementEvidence::Verified(profile),
+                process_error: cleanup_failed.then(|| "rollback failed".into()),
+                stdin_error: None,
+            },
+        );
+        let mut report = refused_external_run_before_launch(command, error.to_string());
+        report.stdout.target_launch_attempted = true;
+        retain_pre_release_refusal_evidence(&mut report, &error, profile);
+        report
+    }
+
+    #[test]
+    fn pre_release_io_setup_only_retains_uncertain_rollback() {
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            ".",
+            "prompt",
+            "log",
+            "output",
+            Duration::from_secs(1),
+        );
+        let verified = pre_release_io_setup_refusal(&command, false);
+        assert_eq!(verified.process_tree, None);
+        assert_eq!(verified.side_effects, None);
+        assert!(!verified.stdout.target_launch_attempted);
+        assert!(verified.scratch_quiescence_verified());
+
+        let uncertain = pre_release_io_setup_refusal(&command, true);
+        assert!(matches!(
+            uncertain.process_tree,
+            Some(ProcessTreeEvidence::Unverified(_))
+        ));
+        assert!(uncertain.stdout.target_launch_attempted);
+        assert!(!uncertain.scratch_quiescence_verified());
     }
 
     #[test]
