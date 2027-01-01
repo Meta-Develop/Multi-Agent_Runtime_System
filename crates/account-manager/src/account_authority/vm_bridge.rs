@@ -237,11 +237,11 @@ pub fn execution_support_for(
     _auth_kind: Option<AuthKind>,
 ) -> VmCamExecutionSupport {
     match provider_id {
-        "claude-code" | "vibe-cli" | "codex-cli" | "antigravity-cli" => {
+        "claude-code" | "vibe-cli" | "codex-cli" | "antigravity-cli" | "grok-cli"
+        | "deepseek-cli" | "github-copilot" | "opencode-cli" => {
             VmCamExecutionSupport::HostBrokerRequired
         }
-        "gemini-cli" | "grok-cli" | "cursor" | "github-copilot" | "deepseek-cli"
-        | "opencode-cli" => VmCamExecutionSupport::GuestLoginRequired,
+        "gemini-cli" | "cursor" => VmCamExecutionSupport::GuestLoginRequired,
         _ => VmCamExecutionSupport::UnsupportedProvider,
     }
 }
@@ -256,17 +256,7 @@ pub fn guest_login_guidance(provider_id: &str) -> Option<&'static str> {
         "gemini-cli" => {
             Some("Run `mars account add gemini --label <name>` inside the Linux guest.")
         }
-        "grok-cli" => Some("Run `mars account add grok --label <name>` inside the Linux guest."),
         "cursor" => Some("Run `mars account add cursor --label <name>` inside the Linux guest."),
-        "github-copilot" => {
-            Some("Run `mars account add copilot --label <name>` inside the Linux guest.")
-        }
-        "deepseek-cli" => {
-            Some("Run `mars account add deepseek --label <name>` inside the Linux guest.")
-        }
-        "opencode-cli" => {
-            Some("Run `mars account add opencode --label <name>` inside the Linux guest.")
-        }
         _ => None,
     }
 }

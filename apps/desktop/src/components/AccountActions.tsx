@@ -19,7 +19,6 @@ export default function AccountActions({
   canReauthenticate = false,
   isIncomplete,
   canDelete,
-  forgetsMetadataOnly,
   disabled,
   onRequest,
   onReauthenticate,
@@ -29,7 +28,6 @@ export default function AccountActions({
   canReauthenticate?: boolean
   isIncomplete?: boolean
   canDelete: boolean
-  forgetsMetadataOnly: boolean
   disabled: boolean
   onRequest: (kind: PendingKind) => void
   onReauthenticate?: () => void
@@ -83,10 +81,10 @@ export default function AccountActions({
           type="button"
           disabled={disabled}
           className={dangerButton}
-          aria-label={forgetsMetadataOnly ? `Forget ${name}` : `Delete ${name}`}
+          aria-label={`Remove ${name}`}
           onClick={() => onRequest('delete')}
         >
-          {forgetsMetadataOnly ? 'Forget' : 'Remove'}
+          Remove
         </button>
       )}
     </div>

@@ -37,7 +37,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use fs2::FileExt;
 use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
@@ -72,7 +73,11 @@ const RESERVED_SCOPES: &[&str] = &["xai::api_key", "https://accounts.x.ai/sign-i
 
 type LoginRunner = fn(&Path) -> io::Result<i32>;
 
-#[derive(Debug, Default)]
+/// Injectable Grok models transport: `(origin_url, bearer_token, timeout) -> response body`.
+pub type ModelsProbe =
+    Arc<dyn Fn(&str, &str, Duration) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
+
+#[derive(Default)]
 pub struct GrokCliAdapter {
     /// Injected home directory. `None` means the real user home, which is
     /// what production uses; tests pass a `tempfile::TempDir` path so no
@@ -89,9 +94,21 @@ pub struct GrokCliAdapter {
     /// Test seam for interactive login. Production always inherits stdio and
     /// starts the fixed `grok login` command itself.
     login_runner: Option<LoginRunner>,
+    /// Injectable transport for models catalog auto-fetch in tests.
+    models_probe: Option<ModelsProbe>,
     /// Hermetic login-service tests: honour cancel via async watch only.
     #[doc(hidden)]
     test_oauth_watch_cancel_driver: bool,
+}
+
+impl std::fmt::Debug for GrokCliAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GrokCliAdapter")
+            .field("home", &self.home)
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GrokCliAdapter {
@@ -127,6 +144,13 @@ impl GrokCliAdapter {
         self
     }
 
+    /// Inject the models catalog transport for tests.
+    #[doc(hidden)]
+    pub fn with_models_probe(mut self, probe: ModelsProbe) -> Self {
+        self.models_probe = Some(probe);
+        self
+    }
+
     /// Async OAuth fixture for login-service cancellation tests.
     #[doc(hidden)]
     pub fn with_test_oauth_watch_cancel_driver(mut self) -> Self {
@@ -143,6 +167,7 @@ impl GrokCliAdapter {
             working_directory: self.working_directory.clone(),
             program: self.program.clone(),
             login_runner: self.login_runner,
+            models_probe: self.models_probe.clone(),
             test_oauth_watch_cancel_driver: self.test_oauth_watch_cancel_driver,
         }
     }
@@ -1381,8 +1406,6 @@ impl ProviderAdapter for GrokCliAdapter {
         match fs::symlink_metadata(&home) {
             Ok(_) => {
                 let _operation = HomeOperationGuard::acquire(&home)?;
-                // Delete means forget metadata. The vendor home and auth file
-                // remain byte-for-byte in place, including for pending rows.
                 gate_managed_home(&home, false)
             }
             Err(error)
@@ -1396,6 +1419,14 @@ impl ProviderAdapter for GrokCliAdapter {
                 error.kind()
             ))),
         }
+    }
+
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        let data_dir = self.resolved_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        let _operation = HomeOperationGuard::acquire(&home)?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
     }
 
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
@@ -1426,13 +1457,41 @@ impl ProviderAdapter for GrokCliAdapter {
         #[cfg(unix)]
         {
             // Derive this slot from the adapter's data directory, never ambient GROK_HOME.
-            // No auth file is opened and no vendor process is started by observation.
-            let path = self.managed_home(account)?.join("models_cache.json");
+            let home = self.managed_home(account)?;
+            let path = home.join("models_cache.json");
+            let can_auto_fetch = self.can_probe_models();
+            let try_refresh = || -> Option<crate::account_authority::ModelsObservation> {
+                if !can_auto_fetch {
+                    return None;
+                }
+                if !self.refresh_grok_model_cache(&home) {
+                    return None;
+                }
+                let bytes = read_grok_model_cache(&path).ok()??;
+                parse_grok_model_cache(&bytes).ok()?
+            };
             match read_grok_model_cache(&path) {
-                Ok(None) => Ok(CategoryObservation::unknown()),
+                Ok(None) => match try_refresh() {
+                    Some(models) => Ok(CategoryObservation::observed(models)),
+                    None => Ok(CategoryObservation::unknown()),
+                },
                 Ok(Some(bytes)) => match parse_grok_model_cache(&bytes) {
-                    Ok(Some(models)) => Ok(CategoryObservation::observed(models)),
-                    Ok(None) => Ok(CategoryObservation::unknown()),
+                    Ok(Some(models)) => {
+                        let is_stale = models
+                            .provenance
+                            .as_ref()
+                            .is_some_and(|provenance| provenance.stale);
+                        if is_stale {
+                            if let Some(fresh) = try_refresh() {
+                                return Ok(CategoryObservation::observed(fresh));
+                            }
+                        }
+                        Ok(CategoryObservation::observed(models))
+                    }
+                    Ok(None) => match try_refresh() {
+                        Some(models) => Ok(CategoryObservation::observed(models)),
+                        None => Ok(CategoryObservation::unknown()),
+                    },
                     Err(()) => Ok(CategoryObservation::failed(ObservationError {
                         kind: ObservationErrorKind::ConfigRead,
                         message: "managed Grok model cache has invalid catalog metadata".into(),
@@ -1457,6 +1516,18 @@ impl ProviderAdapter for GrokCliAdapter {
 const MAX_GROK_MODEL_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(any(unix, test))]
 const MAX_GROK_CACHED_MODELS: usize = 512;
+#[cfg(any(unix, test))]
+const GROK_OIDC_MODELS_URL: &str = "https://cli-chat-proxy.grok.com/v1/models";
+#[cfg(any(unix, test))]
+const GROK_API_KEY_MODELS_URL: &str = "https://api.x.ai/v1/models";
+#[cfg(any(unix, test))]
+const GROK_MODEL_CACHE_MAX_AGE: time::Duration = time::Duration::days(7);
+#[cfg(any(unix, test))]
+const GROK_MODEL_CACHE_MAX_FUTURE_SKEW: time::Duration = time::Duration::minutes(5);
+#[cfg(unix)]
+const GROK_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const MAX_GROK_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 // Native cache schema observed in 1.0.41. Unknown fields (including identity)
 // are ignored: the cache's identity semantics and binary/source parity are not
@@ -1497,6 +1568,14 @@ struct GrokCachedEffort {
 fn parse_grok_model_cache(
     bytes: &[u8],
 ) -> std::result::Result<Option<crate::account_authority::ModelsObservation>, ()> {
+    parse_grok_model_cache_at(bytes, time::OffsetDateTime::now_utc())
+}
+
+#[cfg(any(unix, test))]
+fn parse_grok_model_cache_at(
+    bytes: &[u8],
+    now: time::OffsetDateTime,
+) -> std::result::Result<Option<crate::account_authority::ModelsObservation>, ()> {
     use crate::account_authority::{
         validate_observed_models, ModelAccessOutcome, ModelCatalogProvenance,
         ModelCatalogSourceKind, ModelsObservation, ObservedModel,
@@ -1505,21 +1584,27 @@ fn parse_grok_model_cache(
         return Err(());
     }
     let cache: GrokModelCache = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if cache.auth_method.as_deref() != Some("session")
-        || cache.origin.as_deref() != Some("https://cli-chat-proxy.grok.com/v1/models")
-    {
+    let valid_source = (cache.auth_method.as_deref() == Some("session")
+        && cache.origin.as_deref() == Some(GROK_OIDC_MODELS_URL))
+        || (cache.auth_method.as_deref() == Some("api_key")
+            && cache.origin.as_deref() == Some(GROK_API_KEY_MODELS_URL));
+    if !valid_source {
         return Ok(None);
     }
     if cache.models.len() > MAX_GROK_CACHED_MODELS {
         return Err(());
     }
-    // Retain the timestamp without claiming native freshness. The pinned source
-    // also checks its own version/auth/origin before applying a 300-second TTL;
-    // parity with the installed cache writer has not been established.
-    if let Some(timestamp) = cache.fetched_at.as_deref() {
-        time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+    let stale = match cache.fetched_at.as_deref() {
+        Some(timestamp) => {
+            let dt = time::OffsetDateTime::parse(
+                timestamp,
+                &time::format_description::well_known::Rfc3339,
+            )
             .map_err(|_| ())?;
-    }
+            dt - now > GROK_MODEL_CACHE_MAX_FUTURE_SKEW || now - dt > GROK_MODEL_CACHE_MAX_AGE
+        }
+        None => true,
+    };
     let mut models = Vec::new();
     for (model_id, entry) in cache.models {
         if model_id.is_empty()
@@ -1599,13 +1684,270 @@ fn parse_grok_model_cache(
             source_kind: ModelCatalogSourceKind::ManagedHomeCache,
             fetched_at: cache.fetched_at,
             client_version: None,
-            stale: true,
+            stale,
             principal_binding: None,
             access_basis: None,
         }),
     };
     validate_observed_models(&observed).map_err(|_| ())?;
     Ok(Some(observed))
+}
+
+#[cfg(unix)]
+fn is_valid_grok_bearer_token(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && !bytes.first().is_some_and(u8::is_ascii_whitespace)
+        && !bytes.last().is_some_and(u8::is_ascii_whitespace)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+}
+
+#[cfg(unix)]
+fn read_grok_models_credential(
+    home: &Path,
+) -> Option<(&'static str, &'static str, Zeroizing<String>)> {
+    use crate::account_authority::claude_credential::open_credential_file;
+
+    let auth_path = home.join("auth.json");
+    if let Ok(mut file) = open_credential_file(&auth_path) {
+        let mut bytes = Zeroizing::new(Vec::new());
+        if (&mut file)
+            .take(MAX_GROK_CREDENTIAL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && (bytes.len() as u64) <= MAX_GROK_CREDENTIAL_BYTES
+        {
+            if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
+                let mut scopes: Vec<&String> = map.keys().collect();
+                scopes.sort();
+                for scope in &scopes {
+                    if RESERVED_SCOPES.contains(&scope.as_str()) {
+                        continue;
+                    }
+                    let Some(entry) = map.get(*scope).and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(raw) = entry
+                        .get("key")
+                        .or_else(|| entry.get("access_token"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let trimmed = raw.trim();
+                    if is_valid_grok_bearer_token(trimmed) {
+                        return Some((
+                            "session",
+                            GROK_OIDC_MODELS_URL,
+                            Zeroizing::new(trimmed.to_string()),
+                        ));
+                    }
+                }
+                if let Some(api_entry) = map.get("xai::api_key") {
+                    let raw = match api_entry {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Object(obj) => obj
+                            .get("key")
+                            .or_else(|| obj.get("api_key"))
+                            .and_then(Value::as_str),
+                        _ => None,
+                    };
+                    if let Some(raw) = raw {
+                        let trimmed = raw.trim();
+                        if is_valid_grok_bearer_token(trimmed) {
+                            return Some((
+                                "api_key",
+                                GROK_API_KEY_MODELS_URL,
+                                Zeroizing::new(trimmed.to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["api-key", "api_key", ".api-key"] {
+        let candidate = home.join(name);
+        if let Ok(mut file) = open_credential_file(&candidate) {
+            let mut bytes = Zeroizing::new(Vec::new());
+            if (&mut file)
+                .take(MAX_GROK_CREDENTIAL_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && (bytes.len() as u64) <= MAX_GROK_CREDENTIAL_BYTES
+            {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let trimmed = text.trim();
+                    if is_valid_grok_bearer_token(trimmed) {
+                        return Some((
+                            "api_key",
+                            GROK_API_KEY_MODELS_URL,
+                            Zeroizing::new(trimmed.to_string()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn build_grok_model_cache_json(
+    response_bytes: &[u8],
+    auth_method: &str,
+    origin: &str,
+    now: time::OffsetDateTime,
+) -> Option<Vec<u8>> {
+    if response_bytes.is_empty() || response_bytes.len() as u64 > MAX_GROK_MODEL_CACHE_BYTES {
+        return None;
+    }
+    let fetched_at = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()?;
+    let root: Value = serde_json::from_slice(response_bytes).ok()?;
+    let mut models_map = Map::new();
+    let default_efforts = || {
+        serde_json::json!([
+            {"id": "low", "value": "low", "default": false},
+            {"id": "medium", "value": "medium", "default": false},
+            {"id": "high", "value": "high", "default": true}
+        ])
+    };
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 256
+            && id
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+    };
+
+    if let Some(data) = root.get("data").and_then(Value::as_array) {
+        for item in data {
+            if models_map.len() >= MAX_GROK_CACHED_MODELS {
+                break;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if !valid_id(id) || models_map.contains_key(id) {
+                continue;
+            }
+            models_map.insert(
+                id.to_string(),
+                serde_json::json!({
+                    "info": {
+                        "model": id,
+                        "hidden": false,
+                        "reasoning_effort": "high",
+                        "reasoning_efforts": default_efforts(),
+                    }
+                }),
+            );
+        }
+    } else if let Some(existing_models) = root.get("models").and_then(Value::as_object) {
+        for (id, entry) in existing_models {
+            if models_map.len() >= MAX_GROK_CACHED_MODELS {
+                break;
+            }
+            if !valid_id(id) {
+                continue;
+            }
+            let Some(info) = entry.get("info").and_then(Value::as_object) else {
+                continue;
+            };
+            if info.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let mut next_info = info.clone();
+            next_info
+                .entry("hidden".to_string())
+                .or_insert(Value::Bool(false));
+            if next_info.get("reasoning_efforts").is_none() {
+                next_info.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String("high".to_string()),
+                );
+                next_info.insert("reasoning_efforts".to_string(), default_efforts());
+            }
+            models_map.insert(id.clone(), serde_json::json!({ "info": next_info }));
+        }
+    }
+
+    if models_map.is_empty() {
+        return None;
+    }
+    let cache = serde_json::json!({
+        "fetched_at": fetched_at,
+        "auth_method": auth_method,
+        "origin": origin,
+        "models": models_map,
+    });
+    let bytes = serde_json::to_vec(&cache).ok()?;
+    if bytes.len() as u64 > MAX_GROK_MODEL_CACHE_BYTES {
+        return None;
+    }
+    let parsed = parse_grok_model_cache_at(&bytes, now).ok()??;
+    if parsed.provenance.as_ref().is_none_or(|p| p.stale) {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(unix)]
+impl GrokCliAdapter {
+    fn can_probe_models(&self) -> bool {
+        self.models_probe.is_some()
+            || super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            )
+    }
+
+    fn refresh_grok_model_cache(&self, home: &Path) -> bool {
+        if !self.can_probe_models() {
+            return false;
+        }
+        if validate_directory(home, "managed Grok home").is_err() {
+            return false;
+        }
+        let Some((auth_method, origin, token)) = read_grok_models_credential(home) else {
+            return false;
+        };
+        let body = match &self.models_probe {
+            Some(probe) => probe(origin, token.as_str(), GROK_MODELS_PROBE_TIMEOUT),
+            None => super::catalog_refresh::http_openai_models_probe(
+                origin,
+                token.as_str(),
+                &[],
+                GROK_MODELS_PROBE_TIMEOUT,
+            ),
+        };
+        let Ok(body) = body else {
+            return false;
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let Some(cache_bytes) = build_grok_model_cache_json(&body, auth_method, origin, now) else {
+            return false;
+        };
+        let cache_path = home.join("models_cache.json");
+        match fs::symlink_metadata(&cache_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        fsx::write_atomic(&cache_path, &cache_bytes).is_ok()
+    }
 }
 
 #[cfg(unix)]
@@ -1912,6 +2254,99 @@ mod grok_model_metadata_tests {
             .set_len(MAX_GROK_MODEL_CACHE_BYTES + 1)
             .unwrap();
         assert!(read_grok_model_cache(&path).is_err());
+    }
+
+    #[test]
+    fn grok_cache_freshness_api_key_origin_and_auto_fetch() {
+        use time::{
+            format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime,
+        };
+
+        let reference =
+            OffsetDateTime::parse("2026-10-01T12:00:00Z", &Rfc3339).expect("reference time");
+        let fresh_ts = (reference - TimeDuration::hours(1))
+            .format(&Rfc3339)
+            .unwrap();
+        let old_ts = (reference - TimeDuration::days(8))
+            .format(&Rfc3339)
+            .unwrap();
+        let future_ts = (reference + TimeDuration::minutes(10))
+            .format(&Rfc3339)
+            .unwrap();
+
+        for (label, fetched_at, expected_stale) in [
+            ("fresh", Some(fresh_ts.as_str()), false),
+            ("expired", Some(old_ts.as_str()), true),
+            ("future-skew", Some(future_ts.as_str()), true),
+            ("missing", None, true),
+        ] {
+            let mut val = cache();
+            if let Some(ts) = fetched_at {
+                val["fetched_at"] = Value::String(ts.to_string());
+            } else {
+                val.as_object_mut().unwrap().remove("fetched_at");
+            }
+            let obs = parse_grok_model_cache_at(&serde_json::to_vec(&val).unwrap(), reference)
+                .unwrap()
+                .unwrap();
+            assert_eq!(obs.provenance.unwrap().stale, expected_stale, "{label}");
+        }
+
+        // Accepts api_key + https://api.x.ai/v1/models as well.
+        let mut api_val = cache();
+        api_val["fetched_at"] = Value::String(fresh_ts);
+        api_val["auth_method"] = Value::String("api_key".into());
+        api_val["origin"] = Value::String("https://api.x.ai/v1/models".into());
+        let api_obs = parse_grok_model_cache_at(&serde_json::to_vec(&api_val).unwrap(), reference)
+            .unwrap()
+            .unwrap();
+        assert!(!api_obs.provenance.unwrap().stale);
+
+        // Auto-fetch via models_probe writes 0600 models_cache.json and returns fresh Observed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let data = root.join("data");
+            let account = account();
+            let managed = managed_account_dir(&data, PROVIDER_ID, &account.id);
+            fs::create_dir_all(&managed).unwrap();
+            fs::set_permissions(&managed, fs::Permissions::from_mode(0o700)).unwrap();
+            let auth_path = managed.join("auth.json");
+            fs::write(
+                &auth_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "https://accounts.x.ai::client-1": {
+                        "key": "FAKE-grok-session-bearer",
+                        "oidc_issuer": "https://accounts.x.ai",
+                        "oidc_client_id": "client-1",
+                        "refresh_token": "FAKE-refresh"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let adapter = GrokCliAdapter::with_home(root.join("ambient"))
+                .with_data_dir(&data)
+                .with_models_probe(Arc::new(|origin, token, _| {
+                    assert_eq!(origin, GROK_OIDC_MODELS_URL);
+                    assert_eq!(token, "FAKE-grok-session-bearer");
+                    Ok(br#"{"data":[{"id":"grok-4"},{"id":"grok-code-fast-1"}]}"#.to_vec())
+                }));
+            let obs = adapter.observe_models_for_account(&account).unwrap();
+            assert_eq!(obs.outcome, ObservationOutcome::Observed);
+            let content = obs.content.unwrap();
+            assert_eq!(content.models.len(), 2);
+            assert!(!content.provenance.unwrap().stale);
+            let cache_path = managed.join("models_cache.json");
+            assert_eq!(
+                fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }
 

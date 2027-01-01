@@ -2300,6 +2300,21 @@ impl ProviderAdapter for CodexCliAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(());
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_write(
+                "application data directory is unavailable; cannot clean up managed account",
+            ));
+        };
+        super::remove_managed_account_dir_safe(&data_dir, self.id(), &account.id)
+    }
+
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
         let (_, plan) = self.quota_and_plan_for_account_bounded(account, None)?;
         Ok(plan)
@@ -5763,5 +5778,51 @@ mod tests {
             .account_incarnation
             .as_deref()
             .is_some_and(|inc| inc.starts_with("legacy:")));
+    }
+
+    #[test]
+    fn delete_managed_account_removes_managed_codex_dir_without_touching_ambient() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ambient = dir.path().join("ambient-codex");
+        let data = dir.path().join("cam-data");
+        fs::create_dir_all(&ambient).expect("mkdir ambient");
+        let ambient_auth = ambient.join("auth.json");
+        fs::write(&ambient_auth, br#"{"OPENAI_API_KEY":"FAKE-ambient"}"#).expect("write ambient");
+
+        let registry = super::super::StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin add");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+
+        let managed = managed_account_dir(&data, "codex-cli", "work");
+        fs::create_dir_all(&managed).expect("mkdir managed");
+        fs::write(
+            managed.join("auth.json"),
+            br#"{"tokens":{"access_token":"FAKE-managed"}}"#,
+        )
+        .expect("write managed");
+
+        let adapter = CodexCliAdapter::with_home(&ambient).with_data_dir(&data);
+        super::super::delete_managed_account(&registry, &adapter, "work", None)
+            .expect("delete managed codex account");
+
+        assert!(registry.account("codex-cli", "work").is_err());
+        assert!(
+            !managed.exists(),
+            "managed Codex account directory must be removed"
+        );
+        assert_eq!(
+            fs::read(&ambient_auth).expect("ambient auth intact"),
+            br#"{"OPENAI_API_KEY":"FAKE-ambient"}"#
+        );
     }
 }

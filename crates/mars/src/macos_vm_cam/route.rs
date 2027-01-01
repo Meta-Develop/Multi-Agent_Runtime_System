@@ -9,8 +9,16 @@ use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
 #[cfg(target_os = "macos")]
-const HOST_BROKERABLE_PROVIDERS: [&str; 4] =
-    ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"];
+const HOST_BROKERABLE_PROVIDERS: [&str; 8] = [
+    "claude-code",
+    "vibe-cli",
+    "codex-cli",
+    "antigravity-cli",
+    "grok-cli",
+    "deepseek-cli",
+    "github-copilot",
+    "opencode-cli",
+];
 
 #[cfg(target_os = "macos")]
 pub(crate) struct BridgeAttachment {
@@ -633,7 +641,14 @@ mod guest {
             ensure!(
                 matches!(
                     provider_id.as_str(),
-                    "claude-code" | "vibe-cli" | "codex-cli" | "antigravity-cli"
+                    "claude-code"
+                        | "vibe-cli"
+                        | "codex-cli"
+                        | "antigravity-cli"
+                        | "grok-cli"
+                        | "deepseek-cli"
+                        | "github-copilot"
+                        | "opencode-cli"
                 ),
                 "Lima host CAM run has no supported broker binding for {provider_id}"
             );
@@ -856,14 +871,7 @@ mod tests {
     #[test]
     fn lima_cam_doctor_classifies_all_guest_login_providers_and_refuses_broker_claims() -> Result<()>
     {
-        for provider in [
-            "gemini-cli",
-            "grok-cli",
-            "cursor",
-            "github-copilot",
-            "deepseek-cli",
-            "opencode-cli",
-        ] {
+        for provider in ["gemini-cli", "cursor"] {
             let mut packet = DoctorPacket {
                 readiness: VmCamReadiness {
                     authority_id: "fixture-authority".into(),
@@ -905,7 +913,16 @@ mod tests {
             });
             assert!(observe(&packet, true).is_err(), "{provider}");
         }
-        for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+        for brokered in [
+            "claude-code",
+            "vibe-cli",
+            "codex-cli",
+            "antigravity-cli",
+            "grok-cli",
+            "deepseek-cli",
+            "github-copilot",
+            "opencode-cli",
+        ] {
             assert_eq!(
                 super::super::execution_support(brokered),
                 super::super::VmCamExecutionSupport::HostBrokerRequired,
@@ -1151,7 +1168,16 @@ mod tests {
 
     #[test]
     fn plan_bridge_action_covers_all_supported_providers_and_distinguishes_guest_auth() {
-        for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+        for brokered in [
+            "claude-code",
+            "vibe-cli",
+            "codex-cli",
+            "antigravity-cli",
+            "grok-cli",
+            "deepseek-cli",
+            "github-copilot",
+            "opencode-cli",
+        ] {
             assert_eq!(
                 plan_bridge_action("doctor", brokered).unwrap(),
                 BridgeAction::Doctor,
@@ -1170,14 +1196,7 @@ mod tests {
                 );
             }
         }
-        for provider in [
-            "gemini-cli",
-            "grok-cli",
-            "cursor",
-            "github-copilot",
-            "deepseek-cli",
-            "opencode-cli",
-        ] {
+        for provider in ["gemini-cli", "cursor"] {
             assert_eq!(
                 plan_bridge_action("doctor", provider).unwrap(),
                 BridgeAction::Doctor,
@@ -1217,7 +1236,7 @@ mod tests {
         let missing = StoredAccountRegistry::new(temp.path().join("absent/stored-accounts.json"));
         // Offline / unknown network profiles refuse before touching metadata.
         for profile in ["none", "unknown"] {
-            for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+            for brokered in HOST_BROKERABLE_PROVIDERS {
                 assert!(
                     prepare_doctor_packet_from_registry(&missing, brokered, profile).is_err(),
                     "{brokered}/{profile}"
@@ -1227,34 +1246,14 @@ mod tests {
         assert!(!temp.path().join("absent").exists());
 
         let registry = StoredAccountRegistry::new(paths::stored_accounts_path(temp.path()));
-        // Register and select all 6 guest-login providers.
+        // Register and select retired guest-login providers.
         for (provider, auth_kind, material) in [
             (
                 "gemini-cli",
                 AuthKind::ApiKey,
                 StoredAccountMaterial::CredentialStore,
             ),
-            (
-                "grok-cli",
-                AuthKind::OAuth,
-                StoredAccountMaterial::VendorHome,
-            ),
             ("cursor", AuthKind::OAuth, StoredAccountMaterial::VendorHome),
-            (
-                "github-copilot",
-                AuthKind::OAuth,
-                StoredAccountMaterial::CredentialStore,
-            ),
-            (
-                "deepseek-cli",
-                AuthKind::ApiKey,
-                StoredAccountMaterial::CredentialStore,
-            ),
-            (
-                "opencode-cli",
-                AuthKind::ApiKey,
-                StoredAccountMaterial::CredentialStore,
-            ),
         ] {
             registry.begin_add(provider, "private-acct", "Work", auth_kind, material)?;
             registry.complete_add(provider, "private-acct")?;
@@ -1296,6 +1295,34 @@ mod tests {
                 "private-agy",
                 "Antigravity",
                 AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "grok-cli",
+                "private-grok",
+                "Grok",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "deepseek-cli",
+                "private-deepseek",
+                "DeepSeek",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "github-copilot",
+                "private-copilot",
+                "Copilot",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "opencode-cli",
+                "private-opencode",
+                "OpenCode",
+                AuthKind::ApiKey,
                 StoredAccountMaterial::VendorHome,
             ),
         ] {

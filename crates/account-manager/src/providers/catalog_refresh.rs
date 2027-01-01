@@ -16,6 +16,437 @@ use crate::account_authority::{
 };
 
 pub(crate) const CATALOG_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MODEL_CATALOG_CACHE_FILE: &str = "model_catalog_cache.json";
+pub(crate) const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MODEL_CATALOG_MODELS: usize = 512;
+pub(crate) const MODEL_CATALOG_MAX_AGE: time::Duration = time::Duration::days(7);
+pub(crate) const MODEL_CATALOG_MAX_FUTURE_SKEW: time::Duration = time::Duration::minutes(5);
+const DEFAULT_CATALOG_EFFORTS: &[&str] = &["low", "medium", "high"];
+const DEFAULT_CATALOG_EFFORT: &str = "high";
+
+/// Returns `true` only when live network auto-fetch of a provider's model
+/// catalog is permitted: never under `cfg!(test)`, never when an isolated
+/// `home` is injected, and only when `data_dir` is unset or equals the real
+/// system application data directory (`paths::project_dirs()`).
+pub(crate) fn allows_live_model_catalog_fetch(
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> bool {
+    if cfg!(test) || home.is_some() {
+        return false;
+    }
+    match data_dir {
+        None => true,
+        Some(dir) => crate::paths::project_dirs().is_some_and(|dirs| dir == dirs.data_dir()),
+    }
+}
+
+pub(crate) fn validate_catalog_model_slug(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'/' | b':')
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn is_known_catalog_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+/// Bounded `O_NOFOLLOW` read of an owner-only (`0600`) regular
+/// `model_catalog_cache.json` file. Returns `Ok(None)` when absent.
+pub(crate) fn read_bounded_model_catalog_cache(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if link_meta.nlink() != 1
+            || link_meta.uid() != unsafe { libc::geteuid() }
+            || link_meta.permissions().mode() & 0o077 != 0
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    if usize::try_from(link_meta.len()).map_or(true, |len| len > MAX_MODEL_CATALOG_BYTES) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != link_meta.dev()
+            || fd_meta.ino() != link_meta.ino()
+            || fd_meta.uid() != unsafe { libc::geteuid() }
+            || fd_meta.permissions().mode() & 0o077 != 0
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MODEL_CATALOG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(bytes))
+}
+
+/// Parse a managed `model_catalog_cache.json` payload against `now` (7-day max
+/// age, 5-minute max future skew). Missing `fetched_at` yields `stale: true`.
+pub(crate) fn parse_model_catalog_cache_at(
+    bytes: &[u8],
+    now: time::OffsetDateTime,
+) -> Option<ModelsObservation> {
+    use crate::account_authority::{
+        validate_observed_models, ModelAccessOutcome, ModelCatalogProvenance,
+        ModelCatalogSourceKind, ObservedModel,
+    };
+    use std::collections::HashSet;
+    use time::format_description::well_known::Rfc3339;
+
+    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = root.as_object()?;
+    let fetched_at = match obj.get("fetched_at") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(ts)) => {
+            time::OffsetDateTime::parse(ts, &Rfc3339).ok()?;
+            Some(ts.clone())
+        }
+        Some(_) => return None,
+    };
+    let stale = match fetched_at.as_deref() {
+        Some(ts) => {
+            let dt = time::OffsetDateTime::parse(ts, &Rfc3339).ok()?;
+            dt - now > MODEL_CATALOG_MAX_FUTURE_SKEW || now - dt > MODEL_CATALOG_MAX_AGE
+        }
+        None => true,
+    };
+    let raw_models = obj.get("models")?.as_array()?;
+    if raw_models.is_empty() || raw_models.len() > MAX_MODEL_CATALOG_MODELS {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut models = Vec::with_capacity(raw_models.len());
+    for entry in raw_models {
+        let (raw_id, supported_efforts, default_effort) = match entry {
+            serde_json::Value::String(id) => (
+                id.as_str(),
+                DEFAULT_CATALOG_EFFORTS
+                    .iter()
+                    .map(|e| (*e).to_string())
+                    .collect::<Vec<_>>(),
+                Some(DEFAULT_CATALOG_EFFORT.to_string()),
+            ),
+            serde_json::Value::Object(map) => {
+                let id = map.get("id")?.as_str()?;
+                let mut efforts = Vec::new();
+                if let Some(arr) = map.get("supported_efforts").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let norm = s.trim().to_ascii_lowercase();
+                            if is_known_catalog_effort(&norm) && !efforts.contains(&norm) {
+                                efforts.push(norm);
+                            }
+                        }
+                    }
+                }
+                if efforts.is_empty() {
+                    efforts = DEFAULT_CATALOG_EFFORTS
+                        .iter()
+                        .map(|e| (*e).to_string())
+                        .collect();
+                }
+                let default_effort = map
+                    .get("default_effort")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|e| efforts.iter().any(|candidate| candidate == e))
+                    .or_else(|| {
+                        efforts
+                            .iter()
+                            .find(|e| e.as_str() == DEFAULT_CATALOG_EFFORT)
+                            .cloned()
+                            .or_else(|| efforts.first().cloned())
+                    });
+                (id, efforts, default_effort)
+            }
+            _ => return None,
+        };
+        let valid_id = validate_catalog_model_slug(raw_id)?.to_string();
+        if !seen.insert(valid_id.clone()) {
+            return None;
+        }
+        models.push(ObservedModel {
+            model_id: valid_id,
+            supported_efforts: Some(supported_efforts),
+            default_effort,
+            access: ModelAccessOutcome::UnknownAccess,
+        });
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let observed = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at,
+            client_version: None,
+            stale,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observed).ok()?;
+    Some(observed)
+}
+
+/// Parse an OpenAI-compatible `GET .../models` response (`{ "data": [{ "id": "..." }] }`)
+/// into a validated, fresh [`ModelsObservation`].
+pub(crate) fn parse_openai_models_response_at(
+    bytes: &[u8],
+    now: time::OffsetDateTime,
+) -> Option<ModelsObservation> {
+    use crate::account_authority::{
+        validate_observed_models, ModelAccessOutcome, ModelCatalogProvenance,
+        ModelCatalogSourceKind, ObservedModel,
+    };
+    use std::collections::HashSet;
+    use time::format_description::well_known::Rfc3339;
+
+    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let data = root.as_object()?.get("data")?.as_array()?;
+    if data.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut models = Vec::with_capacity(data.len().min(MAX_MODEL_CATALOG_MODELS));
+    for item in data {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_id) = obj.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(valid_id) = validate_catalog_model_slug(raw_id) else {
+            continue;
+        };
+        let id = valid_id.to_string();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        models.push(ObservedModel {
+            model_id: id,
+            supported_efforts: Some(
+                DEFAULT_CATALOG_EFFORTS
+                    .iter()
+                    .map(|e| (*e).to_string())
+                    .collect(),
+            ),
+            default_effort: Some(DEFAULT_CATALOG_EFFORT.to_string()),
+            access: ModelAccessOutcome::UnknownAccess,
+        });
+        if models.len() >= MAX_MODEL_CATALOG_MODELS {
+            break;
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let fetched_at = now.format(&Rfc3339).ok()?;
+    let observed = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at: Some(fetched_at),
+            client_version: None,
+            stale: false,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observed).ok()?;
+    Some(observed)
+}
+
+/// Atomically persist `observed` as a `0600` `model_catalog_cache.json` inside `home`.
+pub(crate) fn write_model_catalog_cache_atomic(
+    home: &Path,
+    provider_id: &str,
+    observed: &ModelsObservation,
+) -> crate::error::Result<()> {
+    let path = home.join(MODEL_CATALOG_CACHE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(crate::error::Error::ConfigWrite {
+                provider: provider_id.to_string(),
+                reason: "model_catalog_cache.json is not a regular non-symlink file".to_string(),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(crate::error::Error::ConfigWrite {
+                provider: provider_id.to_string(),
+                reason: format!(
+                    "model_catalog_cache.json cannot be inspected ({})",
+                    error.kind()
+                ),
+            });
+        }
+    }
+    let fetched_at = observed
+        .provenance
+        .as_ref()
+        .and_then(|p| p.fetched_at.clone());
+    let models: Vec<serde_json::Value> = observed
+        .models
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.model_id,
+                "supported_efforts": model.supported_efforts,
+                "default_effort": model.default_effort,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "fetched_at": fetched_at,
+        "models": models,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|_| crate::error::Error::ConfigWrite {
+        provider: provider_id.to_string(),
+        reason: "model_catalog_cache.json serialization failed".to_string(),
+    })?;
+    if bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return Err(crate::error::Error::ConfigWrite {
+            provider: provider_id.to_string(),
+            reason: "model_catalog_cache.json exceeds size limit".to_string(),
+        });
+    }
+    crate::fsx::write_atomic(&path, &bytes)
+}
+
+/// Bounded HTTPS (or loopback HTTP) `GET` for OpenAI-compatible `/models` endpoints.
+pub(crate) fn http_openai_models_probe(
+    url: &str,
+    bearer_token: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    use zeroize::Zeroizing;
+
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid models URL".to_string())?;
+    let is_loopback = crate::relay::endpoint_host_is_loopback(&parsed);
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+        return Err("models URL must use HTTPS".to_string());
+    }
+    let url = url.to_string();
+    let auth_header = Zeroizing::new(format!("Bearer {bearer_token}"));
+    let owned_headers: Vec<(String, String)> = extra_headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("provider-models-probe".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "could not start models-probe runtime".to_string())
+                .and_then(|runtime| {
+                    runtime.block_on(async move {
+                        tokio::time::timeout(timeout, async move {
+                            let mut auth_val = reqwest::header::HeaderValue::from_str(&auth_header)
+                                .map_err(|_| "invalid authorization header".to_string())?;
+                            auth_val.set_sensitive(true);
+                            let mut builder = reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .retry(reqwest::retry::never());
+                            if is_loopback {
+                                builder = builder.no_proxy();
+                            }
+                            let client = builder
+                                .build()
+                                .map_err(|_| "could not build HTTPS client".to_string())?;
+                            let mut req = client
+                                .get(&url)
+                                .header(reqwest::header::AUTHORIZATION, auth_val)
+                                .header(reqwest::header::ACCEPT, "application/json");
+                            for (name, value) in &owned_headers {
+                                req = req.header(name.as_str(), value.as_str());
+                            }
+                            let mut response = req
+                                .send()
+                                .await
+                                .map_err(|_| "models catalog request failed".to_string())?;
+                            if response.status() != reqwest::StatusCode::OK {
+                                return Err(format!(
+                                    "models catalog request returned HTTP {}",
+                                    response.status().as_u16()
+                                ));
+                            }
+                            let mut body = Vec::new();
+                            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                                "models catalog response could not be read".to_string()
+                            })? {
+                                if body.len().saturating_add(chunk.len()) > MAX_MODEL_CATALOG_BYTES
+                                {
+                                    return Err(
+                                        "models catalog response exceeded size limit".to_string()
+                                    );
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Ok(body)
+                        })
+                        .await
+                        .map_err(|_| "models catalog request timed out".to_string())?
+                    })
+                });
+            let _ = sender.send(result);
+        })
+        .map_err(|_| "could not start models probe".to_string())?;
+    receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .map_err(|_| "models catalog request timed out".to_string())?
+}
 
 const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
 #[cfg(not(all(test, unix)))]

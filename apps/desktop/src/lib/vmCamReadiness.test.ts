@@ -41,12 +41,7 @@ const binding = {
 
 describe('host broker selection', () => {
   it('is offered only for a fully verified host account and Lima route', () => {
-    for (const providerId of [
-      'claude-code',
-      'vibe-cli',
-      'codex-cli',
-      'antigravity-cli',
-    ] as const) {
+    for (const providerId of HOST_BROKERED_PROVIDERS) {
       expect(hostBrokerSelection(readiness({ providerId }))).toEqual({
         provider_id: providerId,
         binding_sha256: digest,
@@ -56,9 +51,9 @@ describe('host broker selection', () => {
       readiness({ state: 'host-signed-in' }),
       readiness({ state: 'catalog-unobserved' }),
       readiness({ brokerRouteReady: false }),
-      readiness({ providerId: 'grok-cli' }),
-      readiness({ providerId: 'deepseek-cli' }),
-      readiness({ providerId: 'github-copilot' }),
+      readiness({ providerId: 'gemini-cli' }),
+      readiness({ providerId: 'cursor' }),
+      readiness({ providerId: 'future-runtime' }),
       readiness({ bindingSha256: null }),
       readiness({ bindingSha256: 'A'.repeat(64) }),
       null,
@@ -67,12 +62,7 @@ describe('host broker selection', () => {
   })
 
   it('validates the exact wire shape', () => {
-    for (const provider_id of [
-      'claude-code',
-      'vibe-cli',
-      'codex-cli',
-      'antigravity-cli',
-    ] as const) {
+    for (const provider_id of HOST_BROKERED_PROVIDERS) {
       expect(
         validHostBrokerSelection({
           provider_id,
@@ -81,9 +71,9 @@ describe('host broker selection', () => {
       ).toBe(true)
     }
     for (const bad of [
-      { provider_id: 'grok-cli', binding_sha256: digest },
-      { provider_id: 'deepseek-cli', binding_sha256: digest },
-      { provider_id: 'github-copilot', binding_sha256: digest },
+      { provider_id: 'gemini-cli', binding_sha256: digest },
+      { provider_id: 'cursor', binding_sha256: digest },
+      { provider_id: 'future-runtime', binding_sha256: digest },
       { provider_id: 'claude-code', binding_sha256: 'short' },
       { provider_id: 'claude-code', binding_sha256: digest, extra: 1 },
       'claude-code',
@@ -124,7 +114,7 @@ describe('pending brokered starts', () => {
         command: 'start',
         request_id: 'req-1',
         task: 'Fix parser',
-        host_broker: { provider_id: 'grok-cli', binding_sha256: digest },
+        host_broker: { provider_id: 'gemini-cli', binding_sha256: digest },
         binding,
       }),
     )
@@ -139,20 +129,17 @@ describe('provider VM execution contracts', () => {
       'vibe-cli',
       'codex-cli',
       'antigravity-cli',
+      'grok-cli',
+      'deepseek-cli',
+      'github-copilot',
+      'opencode-cli',
     ])
     for (const provider of HOST_BROKERED_PROVIDERS) {
       expect(vmExecutionRequirement(provider)).toContain(
         'brokered from this host account',
       )
     }
-    expect(GUEST_LOGIN_PROVIDERS).toEqual([
-      'gemini-cli',
-      'grok-cli',
-      'cursor',
-      'github-copilot',
-      'deepseek-cli',
-      'opencode-cli',
-    ])
+    expect(GUEST_LOGIN_PROVIDERS).toEqual(['gemini-cli', 'cursor'])
     for (const provider of GUEST_LOGIN_PROVIDERS) {
       expect(vmExecutionRequirement(provider)).toContain(
         'separately authenticated, CAM-managed guest account is required',

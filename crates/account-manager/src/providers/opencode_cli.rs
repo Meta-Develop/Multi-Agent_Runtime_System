@@ -18,14 +18,19 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, ActivationMechanism,
     LaunchSpec, ManagedAccountPlan, ProviderAdapter, StoredAccountRegistry,
 };
-use crate::account_authority::{AuthObservation, CategoryObservation};
+use crate::account_authority::{
+    AuthObservation, CategoryObservation, ModelsObservation, ObservationError, ObservationErrorKind,
+};
 use crate::error::{Error, Result};
 use crate::fsx;
 use crate::model::{
@@ -38,10 +43,16 @@ use crate::storage::{CredentialStore, Secret};
 pub const PROVIDER_ID: &str = "opencode-cli";
 pub const API_KEY_ENV: &str = "OPENCODE_API_KEY";
 const API_KEY_FILE: &str = "api-key";
+const MODELS_URL: &str = "https://opencode.ai/zen/v1/models";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const XDG_SUBDIRS: [&str; 4] = ["data", "config", "state", "cache"];
 
 const MIN_API_KEY_BYTES: usize = 16;
 const MAX_API_KEY_BYTES: usize = 4096;
+
+/// Injectable models catalog transport: `(api_key, timeout) -> response body`.
+pub type ModelsProbe =
+    Arc<dyn Fn(&str, Duration) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
 
 #[derive(Default)]
 pub struct OpencodeCliAdapter {
@@ -54,6 +65,7 @@ pub struct OpencodeCliAdapter {
     program: Option<PathBuf>,
     /// Hermetic API key standing in for `OPENCODE_API_KEY`.
     api_key: Option<Vec<u8>>,
+    models_probe: Option<ModelsProbe>,
 }
 
 impl std::fmt::Debug for OpencodeCliAdapter {
@@ -100,6 +112,47 @@ impl OpencodeCliAdapter {
     pub fn with_test_api_key(mut self, api_key: &str) -> Self {
         self.api_key = Some(api_key.as_bytes().to_vec());
         self
+    }
+
+    /// Inject the models catalog transport. Without one, a hermetic adapter
+    /// never touches the network.
+    #[doc(hidden)]
+    pub fn with_models_probe(mut self, probe: ModelsProbe) -> Self {
+        self.models_probe = Some(probe);
+        self
+    }
+
+    fn can_probe_models(&self) -> bool {
+        self.models_probe.is_some()
+            || super::catalog_refresh::allows_live_model_catalog_fetch(
+                self.home.as_deref(),
+                self.data_dir.as_deref(),
+            )
+    }
+
+    fn fetch_and_cache_models(&self, data_dir: &Path, home: &Path) -> Option<ModelsObservation> {
+        if !self.can_probe_models() {
+            return None;
+        }
+        let key_bytes = read_private_api_key(data_dir, home).ok()??;
+        let key_str = std::str::from_utf8(&key_bytes).ok()?;
+        let body = match &self.models_probe {
+            Some(probe) => probe(key_str, PROBE_TIMEOUT),
+            None => super::catalog_refresh::http_openai_models_probe(
+                MODELS_URL,
+                key_str,
+                &[],
+                PROBE_TIMEOUT,
+            ),
+        }
+        .ok()?;
+        let observed = super::catalog_refresh::parse_openai_models_response_at(
+            &body,
+            OffsetDateTime::now_utc(),
+        )?;
+        super::catalog_refresh::write_model_catalog_cache_atomic(home, PROVIDER_ID, &observed)
+            .ok()?;
+        Some(observed)
     }
 
     fn resolved_home(&self) -> Option<PathBuf> {
@@ -696,6 +749,12 @@ impl ProviderAdapter for OpencodeCliAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_metadata(account)?;
+        let data_dir = self.require_data_dir()?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
+    }
+
     fn delete_account(&self, account_id: &str) -> Result<()> {
         if !account_id_is_safe(account_id) {
             return Err(config_write(
@@ -742,6 +801,70 @@ impl ProviderAdapter for OpencodeCliAdapter {
 
     fn quota(&self) -> Result<Vec<QuotaSnapshot>> {
         Ok(Vec::new())
+    }
+
+    fn observe_models_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<CategoryObservation<ModelsObservation>> {
+        validate_metadata(account)?;
+        if account.state != StoredAccountState::Complete {
+            return Err(config_read(
+                "model metadata requires a complete managed OpenCode account",
+            ));
+        }
+        let data_dir = self.require_data_dir()?;
+        let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
+        match fs::symlink_metadata(&home) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CategoryObservation::unknown());
+            }
+            _ => {}
+        }
+        if let Err(error) = validate_managed_home_ancestors(&data_dir, &home) {
+            return Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(&error),
+            ));
+        }
+        let cache_path = home.join(super::catalog_refresh::MODEL_CATALOG_CACHE_FILE);
+        match super::catalog_refresh::read_bounded_model_catalog_cache(&cache_path) {
+            Ok(None) => match self.fetch_and_cache_models(&data_dir, &home) {
+                Some(models) => Ok(CategoryObservation::observed(models)),
+                None => Ok(CategoryObservation::unknown()),
+            },
+            Ok(Some(bytes)) => {
+                match super::catalog_refresh::parse_model_catalog_cache_at(
+                    &bytes,
+                    OffsetDateTime::now_utc(),
+                ) {
+                    Some(models) => {
+                        let is_stale = models.provenance.as_ref().is_some_and(|p| p.stale);
+                        if is_stale {
+                            if let Some(fresh) = self.fetch_and_cache_models(&data_dir, &home) {
+                                return Ok(CategoryObservation::observed(fresh));
+                            }
+                        }
+                        Ok(CategoryObservation::observed(models))
+                    }
+                    None => {
+                        if let Some(fresh) = self.fetch_and_cache_models(&data_dir, &home) {
+                            return Ok(CategoryObservation::observed(fresh));
+                        }
+                        Ok(CategoryObservation::failed(ObservationError {
+                            kind: ObservationErrorKind::ConfigRead,
+                            message:
+                                "managed OpenCode model_catalog_cache.json has invalid catalog metadata"
+                                    .to_string(),
+                        }))
+                    }
+                }
+            }
+            Err(_) => Ok(CategoryObservation::failed(ObservationError {
+                kind: ObservationErrorKind::ConfigRead,
+                message: "managed OpenCode model_catalog_cache.json failed bounded no-follow read"
+                    .to_string(),
+            })),
+        }
     }
 
     fn observe_auth_for_account(

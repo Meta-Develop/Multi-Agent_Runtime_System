@@ -81,12 +81,12 @@ describe('Accounts page', () => {
 
       await user.click(
         await screen.findByRole('button', {
-          name: kind === 'switch' ? 'Switch to Work' : 'Delete Work',
+          name: kind === 'switch' ? 'Switch to Work' : 'Remove Work',
         }),
       )
       expect(
         screen.getByRole('button', {
-          name: kind === 'switch' ? 'Cancel switch' : 'Cancel deletion',
+          name: kind === 'switch' ? 'Cancel switch' : 'Cancel removal',
         }),
       ).toBeVisible()
       expect(screen.getByRole('combobox', { name: 'Provider' })).toBeDisabled()
@@ -111,7 +111,7 @@ describe('Accounts page', () => {
       expect(
         screen.queryByRole('button', { name: /Confirm|Cancel/ }),
       ).not.toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Delete Work' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Remove Work' })).toBeEnabled()
       expect(
         vi
           .mocked(invoke)
@@ -184,13 +184,13 @@ describe('Accounts page', () => {
             direction === 'Back' ? 'Codex CLI' : secondProvider.displayName
           const origin = direction === 'Back' ? secondProvider.id : 'codex-cli'
           const originActionLabel =
-            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
+            kind === 'switch' ? 'Switch to Work' : 'Remove Work'
           const originCancelLabel =
-            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
+            kind === 'switch' ? 'Cancel switch' : 'Cancel removal'
           const destinationActionLabel =
-            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
+            kind === 'switch' ? 'Switch to Work' : 'Remove Work'
           const destinationCancelLabel =
-            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
+            kind === 'switch' ? 'Cancel switch' : 'Cancel removal'
 
           await user.click(
             screen.getByRole('button', { name: originActionLabel }),
@@ -390,9 +390,9 @@ describe('Accounts page', () => {
     expect(callsOf('add_account')).toHaveLength(0)
 
     await user.click(screen.getByRole('button', { name: 'Done' }))
-    await user.click(screen.getByRole('button', { name: 'Delete Work' }))
+    await user.click(screen.getByRole('button', { name: 'Remove Work' }))
     const deleteCopy = screen.getByText(
-      /Forget this application's stored copy of Work\?/,
+      /Remove this application's stored copy of Work\?/,
     )
     expect(deleteCopy).toHaveTextContent(/Claude Code is not signed out/i)
     expect(deleteCopy).toHaveTextContent(/own files are left untouched/i)
@@ -497,21 +497,21 @@ describe('Accounts page', () => {
       screen.queryByRole('button', { name: 'Switch to Codex CLI' }),
     ).not.toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: 'Delete Codex CLI' }),
+      screen.queryByRole('button', { name: 'Remove Codex CLI' }),
     ).not.toBeInTheDocument()
 
     expect(
       screen.getByRole('button', { name: 'Switch to Work' }),
     ).toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: 'Delete Work' }),
+      screen.getByRole('button', { name: 'Remove Work' }),
     ).toBeInTheDocument()
 
     expect(
       screen.queryByRole('button', { name: 'Switch to unfinished' }),
     ).not.toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: 'Delete unfinished' }),
+      screen.getByRole('button', { name: 'Remove unfinished' }),
     ).toBeInTheDocument()
 
     const incompleteRow = screen.getByRole('row', { name: /unfinished/i })
@@ -810,7 +810,7 @@ describe('Accounts page', () => {
     expect(
       screen.getByRole('button', { name: 'Switch to Work' }),
     ).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Delete Work' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Remove Work' })).toBeDisabled()
     expect(
       screen.getByRole('button', { name: 'Cancel sign-in' }),
     ).toBeInTheDocument()
@@ -991,7 +991,7 @@ describe('Accounts page', () => {
       screen.queryByRole('button', { name: /^Launch /i }),
     ).not.toBeInTheDocument()
 
-    // Row actions are minimal: Retry sign-in / Re-auth / Forget.
+    // Row actions are minimal: Retry sign-in / Re-auth / Remove.
     expect(
       within(incompleteRow).getByRole('button', {
         name: 'Retry sign-in for Unfinished',
@@ -1008,7 +1008,7 @@ describe('Accounts page', () => {
       }),
     ).not.toBeInTheDocument()
     expect(
-      within(selectedRow).getByRole('button', { name: 'Forget Selected' }),
+      within(selectedRow).getByRole('button', { name: 'Remove Selected' }),
     ).toBeInTheDocument()
 
     // Account details observation remains available inside its disclosure.
@@ -1276,7 +1276,7 @@ describe('Accounts page', () => {
     })
   })
 
-  it('warns that forgetting Grok Build metadata retains the vendor home and credential', async () => {
+  it('uses unified Remove copy for Grok Build without touching external files', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
@@ -1299,20 +1299,19 @@ describe('Accounts page', () => {
     expect(
       await screen.findByRole('button', { name: 'Add Grok Build account' }),
     ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Forget Work' }))
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /credential deliberately remain on disk/i,
+    await user.click(screen.getByRole('button', { name: 'Remove Work' }))
+    const copy = screen.getByText(
+      /Remove this application's stored copy of Work\?/,
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out Grok Build or destroy its credential/i,
-    )
+    expect(copy).toHaveTextContent(/Grok Build is not signed out/i)
+    expect(copy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
-      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+      screen.getByRole('button', { name: 'Confirm removal of Work' }),
     )
     expect(remove).toHaveBeenCalledWith('grok-cli', 'work')
   })
 
-  it('warns that forgetting DeepSeek metadata retains the isolated file and uses Forget copy', async () => {
+  it('uses unified Remove copy for DeepSeek accounts', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
@@ -1350,22 +1349,21 @@ describe('Accounts page', () => {
       await screen.findByRole('button', { name: 'Add DeepSeek CLI account' }),
     ).toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: 'Delete Work' }),
+      screen.queryByRole('button', { name: 'Forget Work' }),
     ).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Forget Work' }))
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /credential deliberately remain on disk/i,
+    await user.click(screen.getByRole('button', { name: 'Remove Work' }))
+    const copy = screen.getByText(
+      /Remove this application's stored copy of Work\?/,
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out DeepSeek CLI or destroy its credential/i,
-    )
+    expect(copy).toHaveTextContent(/DeepSeek CLI is not signed out/i)
+    expect(copy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
-      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+      screen.getByRole('button', { name: 'Confirm removal of Work' }),
     )
     expect(remove).toHaveBeenCalledWith('deepseek-cli', 'work')
     expect(
       await screen.findByText(
-        /Forgot Work from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+        /Removed this application's stored copy of Work\./i,
       ),
     ).toBeVisible()
   })
@@ -1472,7 +1470,7 @@ describe('Accounts page', () => {
     )
   })
 
-  it('warns that forgetting OpenCode metadata retains the isolated file and uses Forget copy', async () => {
+  it('uses unified Remove copy for OpenCode accounts', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
@@ -1510,22 +1508,21 @@ describe('Accounts page', () => {
       await screen.findByRole('button', { name: 'Add OpenCode account' }),
     ).toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: 'Delete Work' }),
+      screen.queryByRole('button', { name: 'Forget Work' }),
     ).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Forget Work' }))
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /credential deliberately remain on disk/i,
+    await user.click(screen.getByRole('button', { name: 'Remove Work' }))
+    const copy = screen.getByText(
+      /Remove this application's stored copy of Work\?/,
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out OpenCode or destroy its credential/i,
-    )
+    expect(copy).toHaveTextContent(/OpenCode is not signed out/i)
+    expect(copy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
-      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+      screen.getByRole('button', { name: 'Confirm removal of Work' }),
     )
     expect(remove).toHaveBeenCalledWith('opencode-cli', 'work')
     expect(
       await screen.findByText(
-        /Forgot Work from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+        /Removed this application's stored copy of Work\./i,
       ),
     ).toBeVisible()
   })
@@ -1675,7 +1672,7 @@ describe('Accounts page', () => {
       within(storedRow).getByRole('button', { name: 'Re-authenticate Work' }),
     ).toBeInTheDocument()
     expect(
-      within(storedRow).getByRole('button', { name: 'Forget Work' }),
+      within(storedRow).getByRole('button', { name: 'Remove Work' }),
     ).toBeInTheDocument()
     expect(
       within(storedRow).queryByRole('button', {
@@ -1684,7 +1681,7 @@ describe('Accounts page', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('warns that forgetting Antigravity OAuth metadata retains the isolated home', async () => {
+  it('uses unified Remove copy for Antigravity OAuth accounts', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
@@ -1707,15 +1704,14 @@ describe('Accounts page', () => {
     })
     renderApp()
 
-    await user.click(await screen.findByRole('button', { name: 'Forget Work' }))
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /credential deliberately remain on disk/i,
+    await user.click(await screen.findByRole('button', { name: 'Remove Work' }))
+    const copy = screen.getByText(
+      /Remove this application's stored copy of Work\?/,
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out Antigravity CLI or destroy its credential/i,
-    )
+    expect(copy).toHaveTextContent(/Antigravity CLI is not signed out/i)
+    expect(copy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
-      screen.getByRole('button', { name: 'Confirm forgetting Work' }),
+      screen.getByRole('button', { name: 'Confirm removal of Work' }),
     )
     expect(remove).toHaveBeenCalledWith('antigravity-cli', 'work')
   })
@@ -2346,7 +2342,7 @@ describe('Accounts page', () => {
     expect(callsOf('login_start')).toHaveLength(0)
   })
 
-  it('uses Forget (retains vendor home) for GitHub Copilot OAuth rows and Delete for API-key rows', async () => {
+  it('uses unified Remove copy for both GitHub Copilot OAuth and API-key rows', async () => {
     const user = userEvent.setup()
     const remove = vi.fn(async () => undefined)
     stubInvoke({
@@ -2379,53 +2375,52 @@ describe('Accounts page', () => {
     const tokenRow = screen.getByRole('row', { name: /Copilot Token/ })
 
     expect(
-      within(oauthRow).getByRole('button', { name: 'Forget Copilot OAuth' }),
+      within(oauthRow).getByRole('button', { name: 'Remove Copilot OAuth' }),
     ).toBeInTheDocument()
     expect(
-      within(oauthRow).queryByRole('button', { name: 'Delete Copilot OAuth' }),
+      within(oauthRow).queryByRole('button', { name: 'Forget Copilot OAuth' }),
     ).not.toBeInTheDocument()
     expect(
-      within(tokenRow).getByRole('button', { name: 'Delete Copilot Token' }),
+      within(tokenRow).getByRole('button', { name: 'Remove Copilot Token' }),
     ).toBeInTheDocument()
     expect(
       within(tokenRow).queryByRole('button', { name: 'Forget Copilot Token' }),
     ).not.toBeInTheDocument()
 
     await user.click(
-      within(oauthRow).getByRole('button', { name: 'Forget Copilot OAuth' }),
+      within(oauthRow).getByRole('button', { name: 'Remove Copilot OAuth' }),
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /credential deliberately remain on disk/i,
+    const oauthCopy = screen.getByText(
+      /Remove this application's stored copy of Copilot OAuth\?/,
     )
-    expect(screen.getByText(/vendor-written isolated home/i)).toHaveTextContent(
-      /does not sign out GitHub Copilot or destroy its credential/i,
-    )
+    expect(oauthCopy).toHaveTextContent(/GitHub Copilot is not signed out/i)
+    expect(oauthCopy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
-      screen.getByRole('button', { name: 'Confirm forgetting Copilot OAuth' }),
+      screen.getByRole('button', { name: 'Confirm removal of Copilot OAuth' }),
     )
     expect(remove).toHaveBeenCalledWith('github-copilot', 'copilot-oauth')
     expect(screen.getByRole('status')).toHaveTextContent(
-      /Forgot Copilot OAuth from this application's metadata\. Its vendor-written home and credential remain on disk\./i,
+      /Removed this application's stored copy of Copilot OAuth\./i,
     )
 
-    const deleteTokenButton = await screen.findByRole('button', {
-      name: 'Delete Copilot Token',
+    const removeTokenButton = await screen.findByRole('button', {
+      name: 'Remove Copilot Token',
     })
-    expect(deleteTokenButton).toBeEnabled()
-    await user.click(deleteTokenButton)
+    expect(removeTokenButton).toBeEnabled()
+    await user.click(removeTokenButton)
     const deleteCopy = screen.getByText(
-      /Forget this application's stored copy of Copilot Token\?/,
+      /Remove this application's stored copy of Copilot Token\?/,
     )
     expect(deleteCopy).toHaveTextContent(/GitHub Copilot is not signed out/i)
-    expect(deleteCopy).not.toHaveTextContent(/vendor-written isolated home/i)
+    expect(deleteCopy).toHaveTextContent(/own files are left untouched/i)
     await user.click(
       screen.getByRole('button', {
-        name: 'Confirm deletion of Copilot Token',
+        name: 'Confirm removal of Copilot Token',
       }),
     )
     expect(remove).toHaveBeenCalledWith('github-copilot', 'copilot-token')
     expect(screen.getByRole('status')).toHaveTextContent(
-      /Deleted this application's stored copy of Copilot Token\./i,
+      /Removed this application's stored copy of Copilot Token\./i,
     )
   })
 
@@ -2699,9 +2694,9 @@ describe('Accounts page', () => {
     })
 
     renderApp('/accounts?provider=codex-cli')
-    await user.click(await screen.findByRole('button', { name: 'Delete Work' }))
+    await user.click(await screen.findByRole('button', { name: 'Remove Work' }))
     await user.click(
-      screen.getByRole('button', { name: 'Confirm deletion of Work' }),
+      screen.getByRole('button', { name: 'Confirm removal of Work' }),
     )
 
     expect(remove).toHaveBeenCalledWith('codex-cli', 'work', 'inc-original-1')

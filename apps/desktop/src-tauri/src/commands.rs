@@ -625,7 +625,9 @@ fn directories_refer_to_same_inode(left: &Path, right: &Path) -> io::Result<bool
 }
 
 /// Forget a stored account. Core-managed deletion clears selection first,
-/// deletes credential-store material when present, and retains vendor homes.
+/// deletes credential-store material when present, and removes the managed
+/// account directory under `{data_dir}/accounts/{provider}/{id}` while leaving
+/// ambient user homes untouched.
 ///
 /// `expected_incarnation` carries the authority incarnation shown in the UI
 /// confirmation so stale confirmations cannot delete a replacement account.
@@ -2691,7 +2693,9 @@ mod tests {
         .err()
         .expect("vendor-home-only registry must fail closed without touching CredentialStore");
         assert!(
-            vendor_err.to_string().contains("no complete managed account")
+            vendor_err
+                .to_string()
+                .contains("no complete managed account")
                 || vendor_err.to_string().contains("vendor home"),
             "unexpected error: {vendor_err}"
         );

@@ -292,6 +292,10 @@ fn clean_delete_removes_managed_account_and_directory() {
     let fixture = Fixture::new();
     let registry = fixture.registry();
     let adapter = fixture.adapter().with_test_api_key(FAKE_KEY);
+    let ambient_cfg = fixture.home.join(".config/opencode");
+    fs::create_dir_all(&ambient_cfg).expect("mkdir ambient opencode");
+    fs::write(ambient_cfg.join("opencode.json"), b"{\"theme\":\"system\"}")
+        .expect("ambient opencode.json");
 
     add_managed_account(&registry, &adapter, "work", "Work", None).expect("add account");
     let home = managed_account_dir(&fixture.data_dir, PROVIDER_ID, "work");
@@ -299,16 +303,19 @@ fn clean_delete_removes_managed_account_and_directory() {
 
     delete_managed_account(&registry, &adapter, "work", None).expect("managed delete");
     assert!(registry.load().expect("load registry").is_empty());
-
-    adapter
-        .delete_account("work")
-        .expect("delete managed vendor home");
-    assert!(!home.exists(), "managed directory must be removed");
+    assert!(
+        !home.exists(),
+        "managed directory must be removed by delete_managed_account"
+    );
+    assert_eq!(
+        fs::read(ambient_cfg.join("opencode.json")).expect("ambient untouched"),
+        b"{\"theme\":\"system\"}"
+    );
 
     let missing_err = adapter.delete_account("work");
     assert!(
         missing_err.is_err(),
-        "second delete must return UnknownAccount"
+        "delete_account after managed delete must return UnknownAccount"
     );
 
     // Verify invalid metadata state is refused.
@@ -323,4 +330,68 @@ fn clean_delete_removes_managed_account_and_directory() {
         account_incarnation: "0123456789abcdef0123456789abcdef".to_string(),
     };
     assert!(launch_spec_for(&adapter, &pending).is_err());
+}
+
+#[test]
+fn observe_models_fetches_and_caches_opencode_catalog_and_respects_offline_hermetic_mode() {
+    use coding_agent_manager_lib::account_authority::{ModelAccessOutcome, ObservationOutcome};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new();
+    let registry = fixture.registry();
+    let adapter = fixture.adapter().with_test_api_key(FAKE_KEY);
+    add_managed_account(&registry, &adapter, "work", "Work", None).expect("add account");
+    let account = registry.complete(PROVIDER_ID, "work").expect("complete");
+    let home = managed_account_dir(&fixture.data_dir, PROVIDER_ID, "work");
+
+    // Hermetic adapter without probe stays strictly offline.
+    let offline = adapter
+        .observe_models_for_account(&account)
+        .expect("offline observe");
+    assert_eq!(offline.outcome, ObservationOutcome::Unknown);
+
+    // With injected models_probe, fetches `/v1/models`, writes 0600 cache, and returns non-stale Observed.
+    let probe_adapter = fixture.adapter().with_models_probe(Arc::new(|key, _| {
+        assert_eq!(key, FAKE_KEY);
+        Ok(br#"{"data":[{"id":"big-pickle"},{"id":"grok-code"}]}"#.to_vec())
+    }));
+    let observed = probe_adapter
+        .observe_models_for_account(&account)
+        .expect("probed observe");
+    assert_eq!(observed.outcome, ObservationOutcome::Observed);
+    let content = observed.content.expect("models content");
+    assert_eq!(content.models.len(), 2);
+    assert_eq!(content.models[0].model_id, "big-pickle");
+    assert_eq!(content.models[1].model_id, "grok-code");
+    assert_eq!(content.models[0].access, ModelAccessOutcome::UnknownAccess);
+    assert!(!content.provenance.expect("provenance").stale);
+
+    let cache_path = home.join("model_catalog_cache.json");
+    assert!(cache_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cache_path)
+                .expect("cache meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Subsequent observation reads the fresh 0600 cache offline without calling the probe.
+    let cached = adapter
+        .observe_models_for_account(&account)
+        .expect("cached observe");
+    assert_eq!(cached.outcome, ObservationOutcome::Observed);
+    assert!(
+        !cached
+            .content
+            .expect("cached content")
+            .provenance
+            .expect("provenance")
+            .stale
+    );
 }

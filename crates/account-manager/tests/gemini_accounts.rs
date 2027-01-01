@@ -435,7 +435,7 @@ fn descriptor_advertises_oauth_default_and_api_key_import() {
 }
 
 #[test]
-fn oauth_add_writes_isolated_home_and_delete_retains_it() {
+fn oauth_add_writes_isolated_home_and_delete_removes_it() {
     let fixture = Fixture::new();
     let registry = fixture.registry();
     let before = tree_bytes(&fixture.config);
@@ -479,11 +479,11 @@ fn oauth_add_writes_isolated_home_and_delete_retains_it() {
         serde_json::to_string(&accounts).expect("json")
     );
     assert!(!surfaces.contains("FAKE-"));
-    delete_managed_account(&registry, &adapter, "work", None).expect("forget");
+    delete_managed_account(&registry, &adapter, "work", None).expect("remove");
     assert!(registry.account(PROVIDER_ID, "work").is_err());
     assert!(
-        managed.join(".gemini/oauth_creds.json").is_file(),
-        "OAuth delete must retain the isolated home"
+        !managed.exists(),
+        "OAuth delete must remove the app-owned managed home"
     );
     assert_eq!(before, tree_bytes(&fixture.config));
 }

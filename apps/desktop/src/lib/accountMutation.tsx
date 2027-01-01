@@ -1099,10 +1099,7 @@ function progressMessage(
   if (kind === 'switch') {
     return `Switching ${provider.displayName} to ${accountName}…`
   }
-  if (retainsVendorHome(provider, authKind)) {
-    return `Forgetting ${accountName} from this application's metadata. The vendor-written home and credential will remain on disk.`
-  }
-  return `Deleting this application's stored copy of ${accountName}…`
+  return `Removing this application's stored copy of ${accountName}…`
 }
 
 function successMessage(
@@ -1124,10 +1121,7 @@ function successMessage(
   if (kind === 'switch') {
     return `Switched ${provider.displayName} to ${accountName}.`
   }
-  if (retainsVendorHome(provider, authKind)) {
-    return `Forgot ${accountName} from this application's metadata. Its vendor-written home and credential remain on disk.`
-  }
-  return `Deleted this application's stored copy of ${accountName}.`
+  return `Removed this application's stored copy of ${accountName}.`
 }
 
 function failureLead(
@@ -1146,10 +1140,7 @@ function failureLead(
   if (kind === 'switch') {
     return `Could not switch ${provider.displayName} to ${accountName}:`
   }
-  if (retainsVendorHome(provider, authKind)) {
-    return `Could not forget ${accountName} from this application's metadata:`
-  }
-  return `Could not delete ${accountName}:`
+  return `Could not remove ${accountName}:`
 }
 
 /** Providers whose API key is written to an isolated 0600 local file without OS Keychain. */
@@ -1182,20 +1173,6 @@ function importsParentApiKey(
   return (
     authKind === 'api-key' &&
     (provider.id === 'vibe-cli' || provider.id === 'github-copilot')
-  )
-}
-
-function retainsVendorHome(
-  provider: ProviderDescriptor,
-  authKind?: AuthKind,
-): boolean {
-  return (
-    provider.id === 'grok-cli' ||
-    provider.id === 'antigravity-cli' ||
-    provider.id === 'deepseek-cli' ||
-    provider.id === 'opencode-cli' ||
-    (provider.id === 'vibe-cli' && authKind === 'oauth') ||
-    (provider.id === 'github-copilot' && authKind === 'oauth')
   )
 }
 

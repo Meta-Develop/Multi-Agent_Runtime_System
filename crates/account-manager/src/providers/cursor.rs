@@ -871,6 +871,12 @@ impl ProviderAdapter for CursorAdapter {
         }
     }
 
+    fn cleanup_managed_account_dir(&self, account: &StoredAccountMetadata) -> Result<()> {
+        validate_managed_metadata(account)?;
+        let data_dir = self.resolved_data_dir()?;
+        super::remove_managed_account_dir_safe(&data_dir, PROVIDER_ID, &account.id)
+    }
+
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
         // Cursor's local quota signal is [unknown]; the attribution database
         // must not be treated as quota (`docs/research/cursor.md` section 6).
@@ -1301,5 +1307,53 @@ mod tests {
             Some(std::ffi::OsStr::new("1"))
         );
         assert_eq!(env[std::ffi::OsStr::new("CURSOR_API_KEY")], None);
+    }
+
+    #[test]
+    fn delete_managed_account_removes_managed_cursor_dir_without_touching_ambient() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ambient = dir.path().join("ambient-home");
+        let data = dir.path().join("cam-data");
+        let ambient_auth = ambient.join(".config/cursor/auth.json");
+        write_file(&ambient_auth, b"{\"accessToken\":\"FAKE-ambient\"}");
+
+        let managed = managed_account_dir(&data, PROVIDER_ID, "work");
+        ensure_private_managed_cursor_home(&data, &managed).expect("private cursor home");
+        let managed_auth = file_store_auth_json(&managed);
+        write_file(&managed_auth, b"{\"accessToken\":\"FAKE-managed\"}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&managed_auth, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 managed auth");
+        }
+
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data));
+        registry
+            .begin_add(
+                PROVIDER_ID,
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin add");
+        registry
+            .complete_add(PROVIDER_ID, "work")
+            .expect("complete");
+
+        let adapter = CursorAdapter::with_home(&ambient).with_data_dir(&data);
+        super::super::delete_managed_account(&registry, &adapter, "work", None)
+            .expect("delete managed cursor account");
+
+        assert!(registry.account(PROVIDER_ID, "work").is_err());
+        assert!(
+            !managed.exists(),
+            "managed Cursor account directory must be removed"
+        );
+        assert_eq!(
+            fs::read(&ambient_auth).expect("ambient auth intact"),
+            b"{\"accessToken\":\"FAKE-ambient\"}"
+        );
     }
 }

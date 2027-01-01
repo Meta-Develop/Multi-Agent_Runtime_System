@@ -211,7 +211,7 @@ fn offline_profile_refuses_before_registry_access() {
 fn assessment_classifies_providers_without_touching_host_state() {
     let data = tempfile::tempdir().unwrap();
     let registry = StoredAccountRegistry::new(data.path().join("missing/stored-accounts.json"));
-    for provider in ["gemini-cli", "grok-cli", "cursor", "github-copilot"] {
+    for provider in ["gemini-cli", "cursor"] {
         let assessment = assess_host_broker(&registry, provider, "egress");
         assert_eq!(
             assessment.state,
@@ -239,7 +239,17 @@ fn assessment_classifies_providers_without_touching_host_state() {
             VmExecutionState::Unsupported
         );
     }
-    for provider in [CLAUDE_CODE, VIBE_CLI, CODEX_CLI, ANTIGRAVITY_CLI] {
+    let all_brokered = [
+        CLAUDE_CODE,
+        VIBE_CLI,
+        CODEX_CLI,
+        ANTIGRAVITY_CLI,
+        GROK_CLI,
+        DEEPSEEK_CLI,
+        GITHUB_COPILOT,
+        OPENCODE_CLI,
+    ];
+    for provider in all_brokered {
         assert_eq!(
             execution_support(provider),
             VmCamExecutionSupport::HostBrokerRequired,
@@ -249,7 +259,7 @@ fn assessment_classifies_providers_without_touching_host_state() {
     assert!(!data.path().join("missing").exists());
 
     // Host-brokerable providers require a selected host sign-in.
-    for provider in [CLAUDE_CODE, VIBE_CLI, CODEX_CLI, ANTIGRAVITY_CLI] {
+    for provider in all_brokered {
         let assessment = assess_host_broker(&registry, provider, "egress");
         assert_eq!(
             assessment.execution_support,
@@ -279,11 +289,7 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
             AuthKind::OAuth,
             StoredAccountMaterial::VendorHome,
         ),
-        (
-            "github-copilot",
-            AuthKind::OAuth,
-            StoredAccountMaterial::CredentialStore,
-        ),
+        ("cursor", AuthKind::OAuth, StoredAccountMaterial::VendorHome),
     ] {
         registry
             .begin_add(provider, ACCOUNT, "Test account", auth_kind, material)
@@ -330,6 +336,22 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
         (
             ANTIGRAVITY_CLI,
             AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        ),
+        (GROK_CLI, AuthKind::OAuth, StoredAccountMaterial::VendorHome),
+        (
+            DEEPSEEK_CLI,
+            AuthKind::ApiKey,
+            StoredAccountMaterial::VendorHome,
+        ),
+        (
+            GITHUB_COPILOT,
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        ),
+        (
+            OPENCODE_CLI,
+            AuthKind::ApiKey,
             StoredAccountMaterial::VendorHome,
         ),
     ] {
@@ -1731,5 +1753,1155 @@ fn antigravity_refresh_command_strips_relay_override_env_vars() {
             Some(&None),
             "{removed} must be removed from host-side Antigravity token refresh"
         );
+    }
+}
+
+fn setup_provider_home(
+    data: &Path,
+    provider: &str,
+    auth_kind: AuthKind,
+) -> (StoredAccountRegistry, std::path::PathBuf) {
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data));
+    registry
+        .begin_add(
+            provider,
+            ACCOUNT,
+            "Test account",
+            auth_kind,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add(provider, ACCOUNT).unwrap();
+    registry
+        .select_complete_revision(provider, ACCOUNT, None)
+        .unwrap();
+    let home = providers::managed_account_dir(data, provider, ACCOUNT);
+    fs::create_dir_all(&home).unwrap();
+    for dir in [
+        data.join("accounts"),
+        data.join("accounts").join(provider),
+        home.clone(),
+    ] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (registry, home)
+}
+
+#[test]
+fn grok_oidc_and_api_key_host_relay_custody_forwards_enforces_expiry_and_revokes() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+    use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
+
+    let data = tempfile::tempdir().unwrap();
+    let (registry, home) = setup_provider_home(data.path(), GROK_CLI, AuthKind::OAuth);
+    let (session, binding) = open_host_session(&registry, GROK_CLI, "egress").unwrap();
+    let cat = catalog(&registry, &binding);
+    let auth_path = home.join("auth.json");
+    let now = OffsetDateTime::now_utc();
+
+    // 1. Expired OIDC token within GRANT_MARGIN_MILLIS fails closed.
+    let expired_ts = (now + TimeDuration::seconds(10)).format(&Rfc3339).unwrap();
+    write_private_overwrite(
+        &auth_path,
+        &serde_json::json!({
+            "https://accounts.x.ai::client-1": {
+                "key": "FAKE-grok-expiring-token",
+                "expires_at": expired_ts
+            }
+        }),
+    );
+    assert_eq!(
+        preflight_relay(&session, &registry, &cat),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+
+    // 2. Valid OIDC session token routes to cli-chat-proxy.grok.com and forwards /v1/chat/completions.
+    let future_ts = (now + TimeDuration::seconds(1800))
+        .format(&Rfc3339)
+        .unwrap();
+    let valid_oidc = serde_json::json!({
+        "https://accounts.x.ai::client-1": {
+            "key": "FAKE-grok-oidc-session-token",
+            "expires_at": future_ts
+        }
+    });
+    write_private_overwrite(&auth_path, &valid_oidc);
+    let custody = account_custody(&session, &registry, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(custody.upstream_base_url, GROK_OIDC_API_BASE_URL);
+    assert_eq!(custody.allowed_paths, GROK_ALLOWED_PATHS);
+    assert!(custody.allowed_path_prefixes.is_empty());
+
+    type CapturedAuthRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_requests: CapturedAuthRequests = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone_1 = Arc::clone(&seen_requests);
+    let seen_clone_2 = Arc::clone(&seen_requests);
+    let seen_clone_3 = Arc::clone(&seen_requests);
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let record = |path: &'static str, slot: CapturedAuthRequests| {
+                move |headers: HeaderMap| {
+                    let slot = Arc::clone(&slot);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        slot.lock().unwrap().push((path.to_owned(), auth));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"id":"chatcmpl-grok","choices":[]}"#))
+                            .unwrap()
+                    }
+                }
+            };
+            let app = Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(record("/v1/chat/completions", seen_clone_1)),
+                )
+                .route("/v1/responses", post(record("/v1/responses", seen_clone_2)))
+                .route(
+                    "/v1/models",
+                    axum::routing::get(record("/v1/models", seen_clone_3)),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let upstream_port = port_rx.recv().unwrap();
+
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &session,
+        &registry,
+        cat.clone(),
+        upstream_port,
+    )
+    .unwrap();
+    assert!(!serde_json::to_string(&packet)
+        .unwrap()
+        .contains("FAKE-grok-oidc-session-token"));
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", packet.relay_port);
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture", "messages": []}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/responses"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture", "input": "hi"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .bearer_auth(&packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Unlisted or missing model must fail closed with 403 on all inference paths.
+        for path in ["/v1/chat/completions", "/v1/responses"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(&packet.relay_token)
+                    .json(&serde_json::json!({"model": "unlisted-model", "messages": []}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "unlisted model must be rejected on {path}"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(&packet.relay_token)
+                    .json(&serde_json::json!({"messages": []}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "missing model must be rejected on {path}"
+            );
+        }
+        // Arbitrary /v1/other is 404; wrong method on /v1/models or inference paths is 405.
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/other"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/v1/models"))
+                .bearer_auth(&packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    });
+    drop(client_rt);
+    let captured = seen_requests.lock().unwrap().clone();
+    assert_eq!(
+        captured,
+        vec![
+            (
+                "/v1/chat/completions".to_owned(),
+                Some("Bearer FAKE-grok-oidc-session-token".to_owned())
+            ),
+            (
+                "/v1/responses".to_owned(),
+                Some("Bearer FAKE-grok-oidc-session-token".to_owned())
+            ),
+            (
+                "/v1/models".to_owned(),
+                Some("Bearer FAKE-grok-oidc-session-token".to_owned())
+            ),
+        ]
+    );
+
+    // Atomic replacement revokes admission.
+    let replacement = home.join("auth.replacement.json");
+    write_private(&replacement, &valid_oidc);
+    fs::rename(replacement, &auth_path).unwrap();
+    assert_eq!(
+        readiness_status(&packet),
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    );
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+
+    // 3. `xai::api_key` entry routes to https://api.x.ai/.
+    let (session2, binding2) = open_host_session(&registry, GROK_CLI, "egress").unwrap();
+    write_private_overwrite(
+        &auth_path,
+        &serde_json::json!({
+            "xai::api_key": { "key": "FAKE-xai-api-key-1234567890" }
+        }),
+    );
+    let api_custody =
+        account_custody(&session2, &registry, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(api_custody.upstream_base_url, GROK_API_KEY_BASE_URL);
+    assert_eq!(api_custody.allowed_paths, GROK_ALLOWED_PATHS);
+    assert!(api_custody.allowed_path_prefixes.is_empty());
+    assert!(preflight_relay(&session2, &registry, &catalog(&registry, &binding2)).is_ok());
+
+    // 4. Standalone `api-key` file also routes to https://api.x.ai/.
+    fs::remove_file(&auth_path).unwrap();
+    let key_file = home.join("api-key");
+    fs::write(&key_file, b"FAKE-xai-file-key-1234567890").unwrap();
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let file_custody =
+        account_custody(&session2, &registry, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(file_custody.upstream_base_url, GROK_API_KEY_BASE_URL);
+    assert_eq!(file_custody.allowed_paths, GROK_ALLOWED_PATHS);
+    assert!(file_custody.allowed_path_prefixes.is_empty());
+}
+
+#[test]
+fn deepseek_and_opencode_host_relay_custody_forwards_and_preserves_base_path() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    // DeepSeek custody forwards exact paths only and enforces scope.models.
+    let ds_data = tempfile::tempdir().unwrap();
+    let (ds_reg, ds_home) = setup_provider_home(ds_data.path(), DEEPSEEK_CLI, AuthKind::ApiKey);
+    let ds_key_path = ds_home.join("api-key");
+    fs::write(&ds_key_path, b"sk-FAKE-deepseek-key-0123456789").unwrap();
+    fs::set_permissions(&ds_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (ds_session, ds_binding) = open_host_session(&ds_reg, DEEPSEEK_CLI, "egress").unwrap();
+    let ds_cat = catalog(&ds_reg, &ds_binding);
+    let ds_custody = account_custody(&ds_session, &ds_reg, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(ds_custody.upstream_base_url, DEEPSEEK_API_BASE_URL);
+    assert_eq!(ds_custody.allowed_paths, DEEPSEEK_ALLOWED_PATHS);
+    assert!(ds_custody.allowed_path_prefixes.is_empty());
+
+    let seen_paths: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let record = |path: &'static str, slot: Arc<Mutex<Vec<(String, String)>>>| {
+                move |headers: HeaderMap| {
+                    let slot = Arc::clone(&slot);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        slot.lock().unwrap().push((path.to_owned(), auth));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"ok":true}"#))
+                            .unwrap()
+                    }
+                }
+            };
+            let app = Router::new()
+                .route(
+                    "/chat/completions",
+                    post(record("/chat/completions", Arc::clone(&seen_clone))),
+                )
+                .route("/models", get(record("/models", Arc::clone(&seen_clone))))
+                .route(
+                    "/v1/chat/completions",
+                    post(record("/v1/chat/completions", Arc::clone(&seen_clone))),
+                )
+                .route(
+                    "/v1/models",
+                    get(record("/v1/models", Arc::clone(&seen_clone))),
+                )
+                .route(
+                    "/zen/v1/chat/completions",
+                    post(record("/zen/v1/chat/completions", Arc::clone(&seen_clone))),
+                )
+                .route(
+                    "/zen/v1/responses",
+                    post(record("/zen/v1/responses", Arc::clone(&seen_clone))),
+                )
+                .route(
+                    "/zen/v1/messages",
+                    post(record("/zen/v1/messages", Arc::clone(&seen_clone))),
+                )
+                .route(
+                    "/zen/v1/models",
+                    get(record("/zen/v1/models", Arc::clone(&seen_clone))),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let upstream_port = port_rx.recv().unwrap();
+
+    let (ds_relay, ds_packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &ds_session,
+        &ds_reg,
+        ds_cat,
+        upstream_port,
+    )
+    .unwrap();
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", ds_packet.relay_port);
+        assert_eq!(
+            client
+                .post(format!("{base}/chat/completions"))
+                .bearer_auth(&ds_packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture", "messages": []}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/models"))
+                .bearer_auth(&ds_packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&ds_packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture", "messages": []}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .bearer_auth(&ds_packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Model outside catalog is refused with 403 on all DeepSeek inference paths.
+        for path in ["/chat/completions", "/v1/chat/completions"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(&ds_packet.relay_token)
+                    .json(&serde_json::json!({"model": "unlisted-model", "messages": []}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        // Arbitrary /v1/other is 404 and DELETE /v1/models is 405.
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/other"))
+                .bearer_auth(&ds_packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/v1/models"))
+                .bearer_auth(&ds_packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    });
+    drop(ds_relay);
+
+    // OpenCode custody targets `https://opencode.ai/zen/` and `/zen/` prefix is preserved on
+    // both `handle_fixed_request` (`/v1/chat/completions`) and passthrough (`/v1/responses`,
+    // `/v1/messages`, `/v1/models`), with model-allowlist enforced on all POST inference paths.
+    let oc_data = tempfile::tempdir().unwrap();
+    let (oc_reg, oc_home) = setup_provider_home(oc_data.path(), OPENCODE_CLI, AuthKind::ApiKey);
+    let oc_key_path = oc_home.join("api-key");
+    fs::write(&oc_key_path, b"oc-FAKE-opencode-key-0123456789").unwrap();
+    fs::set_permissions(&oc_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (oc_session, oc_binding) = open_host_session(&oc_reg, OPENCODE_CLI, "egress").unwrap();
+    let oc_cat = catalog(&oc_reg, &oc_binding);
+    let oc_custody = account_custody(&oc_session, &oc_reg, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(oc_custody.upstream_base_url, OPENCODE_API_BASE_URL);
+    assert_eq!(oc_custody.allowed_paths, OPENCODE_ALLOWED_PATHS);
+    assert!(oc_custody.allowed_path_prefixes.is_empty());
+    assert!(preflight_relay(&oc_session, &oc_reg, &oc_cat).is_ok());
+
+    let (oc_relay, oc_packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &oc_session,
+        &oc_reg,
+        oc_cat,
+        upstream_port,
+    )
+    .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", oc_packet.relay_port);
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(&oc_packet.relay_token)
+                    .json(&serde_json::json!({"model": "claude-fixture", "messages": []}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK,
+                "OpenCode admitted model must succeed on {path}"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(&oc_packet.relay_token)
+                    .json(&serde_json::json!({"model": "unlisted-model", "messages": []}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "OpenCode unlisted model must return 403 on {path}"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .bearer_auth(&oc_packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/other"))
+                .bearer_auth(&oc_packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/v1/models"))
+                .bearer_auth(&oc_packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    });
+    drop(oc_relay);
+    drop(client_rt);
+
+    let captured = seen_paths.lock().unwrap().clone();
+    assert!(captured.contains(&(
+        "/chat/completions".into(),
+        "Bearer sk-FAKE-deepseek-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/models".into(),
+        "Bearer sk-FAKE-deepseek-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/v1/chat/completions".into(),
+        "Bearer sk-FAKE-deepseek-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/v1/models".into(),
+        "Bearer sk-FAKE-deepseek-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/zen/v1/chat/completions".into(),
+        "Bearer oc-FAKE-opencode-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/zen/v1/responses".into(),
+        "Bearer oc-FAKE-opencode-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/zen/v1/messages".into(),
+        "Bearer oc-FAKE-opencode-key-0123456789".into()
+    )));
+    assert!(captured.contains(&(
+        "/zen/v1/models".into(),
+        "Bearer oc-FAKE-opencode-key-0123456789".into()
+    )));
+
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn github_copilot_host_relay_exchanges_session_token_strips_spoofed_headers_and_refuses_bad_exchange(
+) {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let (registry, home) = setup_provider_home(data.path(), GITHUB_COPILOT, AuthKind::OAuth);
+    let token_path = home.join("oauth-token");
+    fs::write(&token_path, b"gho_FAKE_github_oauth_token_123456").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (session, binding) = open_host_session(&registry, GITHUB_COPILOT, "egress").unwrap();
+    let cat = catalog(&registry, &binding);
+
+    // Offline assessment (`preflight_relay`, `assess_session`, `assess_host_broker`) validates
+    // private token custody strictly on disk without making any network call.
+    let offline_custody =
+        account_custody(&session, &registry, CustodyMode::OfflineAssessment).unwrap();
+    assert_eq!(offline_custody.allowed_paths, GITHUB_COPILOT_ALLOWED_PATHS);
+    assert!(offline_custody.allowed_path_prefixes.is_empty());
+    let offline_deadline = preflight_relay(&session, &registry, &cat).unwrap();
+    assert!(offline_deadline > now_unix_millis().unwrap());
+    let session_assessment = assess_session(&session, &registry);
+    assert_eq!(
+        session_assessment.execution_support,
+        VmCamExecutionSupport::HostBrokerRequired
+    );
+    assert_eq!(
+        session_assessment.state,
+        VmHostBrokerState::CatalogUnobserved,
+        "offline assess_session must pass custody without network exchange or live catalog fetch"
+    );
+    assert!(!home.join("model_catalog_cache.json").exists());
+
+    // Non-loopback override is rejected fail-closed in LiveRelay mode.
+    assert_eq!(
+        preflight_relay_with_oauth_token_url(
+            &session,
+            &registry,
+            &cat,
+            "https://evil.invalid/copilot_internal/v2/token"
+        ),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+
+    // Start loopback mock server covering exchange + Copilot API + error/expiry cases.
+    type CapturedHeaderRequests = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+    let seen_exchange: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_api: CapturedHeaderRequests = Arc::new(Mutex::new(Vec::new()));
+    let seen_exchange_clone = Arc::clone(&seen_exchange);
+    let seen_api_clone = Arc::clone(&seen_api);
+
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+
+            let record_api = |path: &'static str, slot: CapturedHeaderRequests| {
+                move |headers: HeaderMap| {
+                    let slot = Arc::clone(&slot);
+                    async move {
+                        let captured: Vec<(String, String)> = headers
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.to_str()
+                                    .ok()
+                                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                            })
+                            .collect();
+                        slot.lock().unwrap().push((path.to_owned(), captured));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"id":"copilot-1","choices":[]}"#))
+                            .unwrap()
+                    }
+                }
+            };
+
+            let app = Router::new()
+                .route(
+                    "/copilot_internal/v2/token",
+                    get(move |headers: HeaderMap| {
+                        let slot = Arc::clone(&seen_exchange_clone);
+                        async move {
+                            let mut guard = slot.lock().unwrap();
+                            for (k, v) in &headers {
+                                if let Ok(val) = v.to_str() {
+                                    guard.push((k.as_str().to_owned(), val.to_owned()));
+                                }
+                            }
+                            let exp_secs = now_unix_millis().unwrap() / 1000 + 1800;
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "token": "tid=FAKE_copilot_session_token",
+                                        "expires_at": exp_secs,
+                                        "endpoints": {
+                                            "api": format!("http://127.0.0.1:{port}")
+                                        }
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()
+                        }
+                    }),
+                )
+                .route(
+                    "/copilot_internal/v2/expired",
+                    get(|| async move {
+                        let exp_secs = now_unix_millis().unwrap() / 1000 + 5;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "token": "tid=FAKE_expiring_token",
+                                    "expires_at": exp_secs,
+                                    "endpoints": { "api": "https://api.githubcopilot.com" }
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/copilot_internal/v2/bad_origin",
+                    get(|| async move {
+                        let exp_secs = now_unix_millis().unwrap() / 1000 + 1800;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "token": "tid=FAKE_token",
+                                    "expires_at": exp_secs,
+                                    "endpoints": { "api": "https://evil.example.com" }
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/copilot_internal/v2/fail",
+                    get(|| async { (StatusCode::UNAUTHORIZED, "unauthorized") }),
+                )
+                .route(
+                    "/chat/completions",
+                    post(record_api("/chat/completions", Arc::clone(&seen_api_clone))),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(record_api(
+                        "/v1/chat/completions",
+                        Arc::clone(&seen_api_clone),
+                    )),
+                )
+                .route(
+                    "/responses",
+                    post(record_api("/responses", Arc::clone(&seen_api_clone))),
+                )
+                .route(
+                    "/v1/responses",
+                    post(record_api("/v1/responses", Arc::clone(&seen_api_clone))),
+                )
+                .route(
+                    "/models",
+                    get(|| async {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"data":[{"id":"gpt-4o"}]}"#))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/v1/models",
+                    get(|| async {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"data":[{"id":"gpt-4o"}]}"#))
+                            .unwrap()
+                    }),
+                );
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let mock_port = port_rx.recv().unwrap();
+
+    // Error, expiring, and untrusted-origin exchange responses all fail closed on live start.
+    for bad_path in ["expired", "bad_origin", "fail"] {
+        let url = format!("http://127.0.0.1:{mock_port}/copilot_internal/v2/{bad_path}");
+        assert_eq!(
+            preflight_relay_with_oauth_token_url(&session, &registry, &cat, &url),
+            Err(VmRelayError::HostCredentialUnavailable),
+            "expected failure for {bad_path}"
+        );
+        assert!(matches!(
+            VmHostRelay::start_for_provider_with_loopback_endpoints(
+                &session,
+                &registry,
+                cat.clone(),
+                mock_port,
+                Some(&url),
+            ),
+            Err(VmRelayError::HostCredentialUnavailable)
+        ));
+    }
+
+    // Valid exchange starts relay using exchanged session token, injects Copilot headers,
+    // strips spoofed guest Copilot headers, and enforces exact paths + scope.models.
+    let exchange_url = format!("http://127.0.0.1:{mock_port}/copilot_internal/v2/token");
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_endpoints(
+        &session,
+        &registry,
+        cat.clone(),
+        mock_port,
+        Some(&exchange_url),
+    )
+    .unwrap();
+    let encoded = serde_json::to_string(&packet).unwrap();
+    assert!(!encoded.contains("gho_FAKE_github_oauth_token_123456"));
+    assert!(!encoded.contains("tid=FAKE_copilot_session_token"));
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", packet.relay_port);
+        for path in [
+            "/chat/completions",
+            "/v1/chat/completions",
+            "/responses",
+            "/v1/responses",
+        ] {
+            let resp = client
+                .post(format!("{base}{path}"))
+                .bearer_auth(&packet.relay_token)
+                .header("Copilot-Integration-Id", "spoofed-client")
+                .header("Editor-Version", "spoofed/0.0")
+                .header("Openai-Intent", "spoofed-intent")
+                .json(&serde_json::json!({"model": "claude-fixture", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "Copilot admitted on {path}");
+            let denied = client
+                .post(format!("{base}{path}"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({"model": "unlisted-model", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "Copilot unlisted model must be 403 on {path}"
+            );
+        }
+        for models_path in ["/models", "/v1/models"] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{models_path}"))
+                    .bearer_auth(&packet.relay_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/other"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({"model": "claude-fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/v1/models"))
+                .bearer_auth(&packet.relay_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    });
+    drop(client_rt);
+
+    let exchange_headers = seen_exchange.lock().unwrap().clone();
+    assert!(exchange_headers
+        .iter()
+        .any(|(k, v)| k == "authorization" && v == "token gho_FAKE_github_oauth_token_123456"));
+    assert!(exchange_headers
+        .iter()
+        .any(|(k, v)| k == "user-agent" && v == COPILOT_EXCHANGE_USER_AGENT));
+
+    let api_calls = seen_api.lock().unwrap().clone();
+    let seen_api_paths: Vec<&str> = api_calls.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        seen_api_paths,
+        vec![
+            "/chat/completions",
+            "/v1/chat/completions",
+            "/responses",
+            "/v1/responses",
+        ]
+    );
+    for (path, api_headers) in &api_calls {
+        assert!(
+            api_headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer tid=FAKE_copilot_session_token"),
+            "{path} missing exchanged Copilot session token"
+        );
+        assert!(
+            !api_headers
+                .iter()
+                .any(|(_, v)| v.contains("gho_FAKE_github_oauth_token")),
+            "raw GitHub token must never be forwarded to Copilot API ({path})"
+        );
+        assert_eq!(
+            api_headers
+                .iter()
+                .filter(|(k, _)| k == "copilot-integration-id")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["vscode-chat"]
+        );
+        assert_eq!(
+            api_headers
+                .iter()
+                .filter(|(k, _)| k == "editor-version")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["vscode/1.99.0"]
+        );
+        assert_eq!(
+            api_headers
+                .iter()
+                .filter(|(k, _)| k == "openai-intent")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conversation-panel"]
+        );
+    }
+
+    // Also exercise `fetch_copilot_models_with_exchange` against the same loopback mock server.
+    let models_body = crate::providers::github_copilot::fetch_copilot_models_with_exchange(
+        &Secret::new(b"gho_FAKE_github_oauth_token_123456".to_vec()),
+        Some(&exchange_url),
+        Duration::from_secs(5),
+    )
+    .expect("copilot models fetch via exchange");
+    assert!(std::str::from_utf8(&models_body)
+        .unwrap()
+        .contains("gpt-4o"));
+
+    // Replacing oauth-token revokes live relay admission.
+    let replacement = home.join("oauth-token.replacement");
+    fs::write(&replacement, b"gho_FAKE_github_oauth_token_123456").unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(replacement, &token_path).unwrap();
+    assert_eq!(
+        readiness_status(&packet),
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    );
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn validate_copilot_api_endpoint_rejects_non_default_https_ports() {
+    assert_eq!(
+        validate_copilot_api_endpoint("https://api.githubcopilot.com", false).as_deref(),
+        Some("https://api.githubcopilot.com/")
+    );
+    assert_eq!(
+        validate_copilot_api_endpoint("https://api.enterprise.githubcopilot.com/", false)
+            .as_deref(),
+        Some("https://api.enterprise.githubcopilot.com/")
+    );
+    // Explicit non-default HTTPS ports must be rejected fail-closed.
+    for bad in [
+        "https://api.githubcopilot.com:8443",
+        "https://api.githubcopilot.com:8443/",
+        "https://api.enterprise.githubcopilot.com:8443",
+        "https://evil.example.com",
+        "http://api.githubcopilot.com",
+        "http://127.0.0.1:8080",
+    ] {
+        assert_eq!(
+            validate_copilot_api_endpoint(bad, false),
+            None,
+            "must reject {bad}"
+        );
+    }
+    assert_eq!(
+        validate_copilot_api_endpoint("http://127.0.0.1:8080", true).as_deref(),
+        Some("http://127.0.0.1:8080/")
+    );
+}
+
+#[test]
+fn assess_session_with_no_catalog_cache_stays_offline_and_fast_for_auto_fetch_providers() {
+    use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
+
+    let future_ts = (OffsetDateTime::now_utc() + TimeDuration::hours(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let grok_auth = serde_json::to_vec(&serde_json::json!({
+        "https://accounts.x.ai::client-1": {
+            "key": "FAKE-grok-offline-assess-token",
+            "expires_at": future_ts
+        }
+    }))
+    .unwrap();
+
+    let cases: [(&str, AuthKind, &str, &[u8], &str); 4] = [
+        (
+            GITHUB_COPILOT,
+            AuthKind::OAuth,
+            "oauth-token",
+            b"gho_FAKE_github_oauth_token_offline_1234",
+            "model_catalog_cache.json",
+        ),
+        (
+            DEEPSEEK_CLI,
+            AuthKind::ApiKey,
+            "api-key",
+            b"sk-FAKE-deepseek-key-0123456789",
+            "model_catalog_cache.json",
+        ),
+        (
+            OPENCODE_CLI,
+            AuthKind::ApiKey,
+            "api-key",
+            b"oc-FAKE-opencode-key-0123456789",
+            "model_catalog_cache.json",
+        ),
+        (
+            GROK_CLI,
+            AuthKind::OAuth,
+            "auth.json",
+            &grok_auth,
+            "models_cache.json",
+        ),
+    ];
+
+    for (provider, auth_kind, cred_file, cred_bytes, cache_file) in cases {
+        let data = tempfile::tempdir().unwrap();
+        let data_root = data.path().canonicalize().unwrap();
+        let (registry, home) = setup_provider_home(&data_root, provider, auth_kind);
+        let cred_path = home.join(cred_file);
+        fs::write(&cred_path, cred_bytes).unwrap();
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let account = registry.complete(provider, ACCOUNT).unwrap();
+        let context = authority_context_for_registry(&registry, provider);
+        let adapter = context.adapters.get(provider).unwrap();
+        let obs_started = Instant::now();
+        let obs = adapter.observe_models_for_account(&account).unwrap();
+        let obs_elapsed = obs_started.elapsed();
+        assert_eq!(
+            obs.outcome,
+            crate::account_authority::ObservationOutcome::Unknown,
+            "{provider} without cache must observe Unknown offline"
+        );
+        assert!(
+            obs_elapsed < Duration::from_millis(100),
+            "{provider} observe_models_for_account took {:?}, expected <100ms strictly offline",
+            obs_elapsed
+        );
+
+        let (session, _) = open_host_session(&registry, provider, "egress").unwrap();
+        let started = Instant::now();
+        let assessment = assess_session(&session, &registry);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            assessment.state,
+            VmHostBrokerState::CatalogUnobserved,
+            "{provider} without cache must report CatalogUnobserved (got {:?}: {})",
+            assessment.state,
+            assessment.reason
+        );
+        // Allow brief contention on the process-global StoredAccountRegistry
+        // mutex during parallel `cargo test --lib` runs, while remaining far
+        // below any live HTTPS probe timeout (5s-10s).
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{provider} assess_session took {:?}, expected strictly offline execution",
+            elapsed
+        );
+        assert!(
+            !home.join(cache_file).exists(),
+            "{provider} offline assess_session must not write {cache_file}"
+        );
+        session.revoke();
     }
 }
