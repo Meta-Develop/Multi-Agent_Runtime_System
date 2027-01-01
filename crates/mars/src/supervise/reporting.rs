@@ -2880,6 +2880,10 @@ pub(super) fn external_process_completed(
         && (runtime != SupervisorRuntime::Cursor
             || cursor_managed_usage(run).is_some_and(|(_, complete)| complete))
         && (runtime != SupervisorRuntime::Antigravity || run.antigravity_completed_for_cwd())
+        && (!matches!(
+            runtime,
+            SupervisorRuntime::GithubCopilot | SupervisorRuntime::OpenCode
+        ) || !run.stdout.raw_capture_truncated())
         && run
             .authenticated_app_server_evidence()
             .is_none_or(|evidence| {

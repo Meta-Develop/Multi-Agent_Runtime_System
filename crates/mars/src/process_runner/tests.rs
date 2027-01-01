@@ -9465,4 +9465,14 @@ fn grok_continuation_accepts_verified_host_relayed_private_home_and_rejects_mism
     let mut inherited_env = spec.clone();
     inherited_env.environment = EnvironmentMode::InheritAndSet(base_env);
     assert!(validate_process_spec_bounds(&inherited_env).is_err());
+
+    let mut split_runtime_home_only = spec.clone();
+    split_runtime_home_only.private_runtime_home = true;
+    split_runtime_home_only.private_runtime_grok_home = false;
+    assert!(validate_process_spec_bounds(&split_runtime_home_only).is_err());
+
+    let mut split_grok_home_only = spec.clone();
+    split_grok_home_only.private_runtime_home = false;
+    split_grok_home_only.private_runtime_grok_home = true;
+    assert!(validate_process_spec_bounds(&split_grok_home_only).is_err());
 }

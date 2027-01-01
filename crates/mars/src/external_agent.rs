@@ -6901,6 +6901,54 @@ impl ExternalAgentCommand {
                     .managed_parent_control_transport_with_post_turn_audit(capabilities)
                     .map_err(anyhow::Error::msg);
             }
+            AdapterId::GithubCopilot => {
+                if self.invocation != ExternalAgentInvocation::GithubCopilot {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed GitHub Copilot parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed GitHub Copilot parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .github_copilot_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed GitHub Copilot parent requires the immutable read-only --available-tools view grep glob contract",
+                    )?;
+                (capabilities, true)
+            }
+            AdapterId::OpenCode => {
+                if self.invocation != ExternalAgentInvocation::OpenCode {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed OpenCode parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed OpenCode parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .opencode_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed OpenCode parent requires the immutable read-only run --pure --agent plan contract",
+                    )?;
+                (capabilities, true)
+            }
             _ => bail!("managed parent lacks a verified account-bound native-off adapter contract"),
         };
         adapter

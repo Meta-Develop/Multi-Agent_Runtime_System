@@ -506,7 +506,12 @@ fn managed_parent_continuation_admitted(
         && !assignment.worker_assignments.is_empty()
         && matches!(
             runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::ClaudeCode | SupervisorRuntime::Vibe
+            SupervisorRuntime::Codex
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::GithubCopilot
+                | SupervisorRuntime::OpenCode
         )
         && !evidence_only
 }

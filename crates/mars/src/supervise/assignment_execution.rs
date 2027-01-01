@@ -780,18 +780,20 @@ fn bind_selected_runtime_launch(
     if launch_runtime == SupervisorRuntime::GithubCopilot
         && !github_copilot_read_only
         && !github_copilot_writable_worker
+        && !managed_control_parent
     {
         bail!(
-            "{}: GitHub Copilot is restricted to execution-phase non-delegating terminal Workers or read-only Researcher/Auditor/GateClassifier assignments",
+            "{}: GitHub Copilot is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns",
             crate::external_agent::WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED
         );
     }
     if launch_runtime == SupervisorRuntime::OpenCode
         && !opencode_read_only
         && !opencode_writable_worker
+        && !managed_control_parent
     {
         bail!(
-            "{}: OpenCode is restricted to execution-phase non-delegating terminal Workers or read-only Researcher/Auditor/GateClassifier assignments",
+            "{}: OpenCode is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns",
             crate::external_agent::WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED
         );
     }
@@ -906,6 +908,8 @@ fn bind_selected_runtime_launch(
                 SupervisorRuntime::ClaudeCode
                     | SupervisorRuntime::Vibe
                     | SupervisorRuntime::Antigravity
+                    | SupervisorRuntime::GithubCopilot
+                    | SupervisorRuntime::OpenCode
             ))
         && !loaded_route
     {
@@ -5627,6 +5631,8 @@ fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode
     )
 }
 
@@ -7312,6 +7318,10 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 run.verify_vibe_read_only_evidence(&prepared.command)?;
             } else if prepared.launch_runtime == SupervisorRuntime::Antigravity {
                 run.verify_antigravity_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::GithubCopilot {
+                run.verify_github_copilot_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::OpenCode {
+                run.verify_opencode_read_only_evidence(&prepared.command)?;
             }
             let bytes = run
                 .output_last_message()
@@ -24676,6 +24686,201 @@ done
                 &ChildAttemptPurpose::Ordinary,
             )
             .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bind_selected_runtime_launch_admits_github_copilot_and_opencode_managed_parent_and_rejects_unmanaged(
+    ) -> Result<()> {
+        let (_temporary, repo) = super::super::tests::injected_repository();
+        std::fs::write(repo.join("prompt.md"), "Coordinate nested worker.")?;
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+        let catalog = RuntimeModelCatalog::OperatorDeclared;
+
+        let managed_child_orch: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "managed-child-orch",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": [{
+                "id": "nested-w1",
+                "phase": "execution",
+                "role": "worker",
+                "assigned_paths": ["README.md"],
+                "role_category": "non_delegating_terminal_worker",
+                "worker_assignments": []
+            }]
+        }))?;
+        let planning_child_orch: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "planning-child-orch",
+            "phase": "planning",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": [{
+                "id": "nested-w1",
+                "phase": "execution",
+                "role": "worker",
+                "assigned_paths": ["README.md"],
+                "role_category": "non_delegating_terminal_worker",
+                "worker_assignments": []
+            }]
+        }))?;
+        let empty_workers_child_orch: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "empty-workers-child-orch",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": []
+        }))?;
+
+        let cases = [
+            (
+                SupervisorRuntime::GithubCopilot,
+                "/usr/local/bin/copilot",
+                "gpt-5.4",
+                crate::runtime_adapter::github_copilot::immutable_argument_template(),
+            ),
+            (
+                SupervisorRuntime::OpenCode,
+                "/usr/local/bin/opencode",
+                "opencode/gpt-5.4",
+                crate::runtime_adapter::opencode::immutable_argument_template(),
+            ),
+        ];
+
+        for (runtime, bin, model, expected_read_only_template) in cases {
+            let mut plan = worker_plan(model);
+            plan.role_models.insert(
+                AgentRole::ChildOrchestrator,
+                RoleModelSelection {
+                    model: Some(model.to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+                },
+            );
+            let make_command = |task_id: &str| {
+                ExternalAgentCommand::codex(
+                    Path::new(bin),
+                    &repo,
+                    repo.join("prompt.md"),
+                    repo.join("events.jsonl"),
+                    repo.join("report.json"),
+                    Duration::from_secs(30),
+                )
+                .with_workspace_access(WorkspaceAccess::ReadWrite)
+                .with_agent_lifecycle(
+                    &repo,
+                    "child_orchestrator",
+                    options.run_id.as_str(),
+                    task_id,
+                )
+            };
+
+            let bound = super::bind_selected_runtime_launch(
+                make_command("managed-child-orch"),
+                &managed_child_orch,
+                &plan,
+                &options,
+                runtime,
+                &catalog,
+                false,
+                None,
+                &ChildAttemptPurpose::ManagedParentInitial,
+            )?;
+            assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+            assert_eq!(
+                bound
+                    .command
+                    .runtime_adapter
+                    .as_ref()
+                    .expect("adapter descriptor")
+                    .argument_template,
+                expected_read_only_template
+            );
+            assert_eq!(
+                bound.command.managed_parent_control_transport(runtime)?,
+                crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+            );
+            let continuation_cmd = bound.command.clone().with_captured_envelope_continuation();
+            assert_eq!(
+                continuation_cmd.managed_parent_control_transport(runtime)?,
+                crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+            );
+            assert!(super::launch_runtime_binds_assignment_messaging(runtime));
+
+            let envelope =
+                b"{\"worker_requests\":[{\"request_id\":\"req-1\",\"worker_id\":\"nested-w1\"}]}"
+                    .to_vec();
+            let valid_run = crate::external_agent::ExternalAgentRun::from_synthetic_capture(
+                bound.command.cwd.clone(),
+                envelope.clone(),
+                envelope.clone(),
+            );
+            let mut truncated_run = valid_run.clone();
+            truncated_run.stdout.truncated = true;
+            if runtime == SupervisorRuntime::GithubCopilot {
+                valid_run.verify_github_copilot_read_only_evidence(&bound.command)?;
+                assert!(truncated_run
+                    .verify_github_copilot_read_only_evidence(&bound.command)
+                    .is_err());
+            } else {
+                valid_run.verify_opencode_read_only_evidence(&bound.command)?;
+                assert!(truncated_run
+                    .verify_opencode_read_only_evidence(&bound.command)
+                    .is_err());
+            }
+
+            // Unmanaged ChildOrchestrator turns (planning phase, empty worker_assignments,
+            // or non-managed Ordinary purpose) must still be rejected.
+            assert!(
+                super::bind_selected_runtime_launch(
+                    make_command("planning-child-orch"),
+                    &planning_child_orch,
+                    &plan,
+                    &options,
+                    runtime,
+                    &catalog,
+                    false,
+                    None,
+                    &ChildAttemptPurpose::ManagedParentInitial,
+                )
+                .is_err(),
+                "{runtime:?} must reject planning-phase ChildOrchestrator"
+            );
+            assert!(
+                super::bind_selected_runtime_launch(
+                    make_command("empty-workers-child-orch"),
+                    &empty_workers_child_orch,
+                    &plan,
+                    &options,
+                    runtime,
+                    &catalog,
+                    false,
+                    None,
+                    &ChildAttemptPurpose::ManagedParentInitial,
+                )
+                .is_err(),
+                "{runtime:?} must reject ChildOrchestrator with empty worker_assignments"
+            );
+            assert!(
+                super::bind_selected_runtime_launch(
+                    make_command("managed-child-orch"),
+                    &managed_child_orch,
+                    &plan,
+                    &options,
+                    runtime,
+                    &catalog,
+                    false,
+                    None,
+                    &ChildAttemptPurpose::Ordinary,
+                )
+                .is_err(),
+                "{runtime:?} must reject non-managed Ordinary ChildOrchestrator"
+            );
         }
         Ok(())
     }

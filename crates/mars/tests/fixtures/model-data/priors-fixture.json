@@ -10889,7 +10889,7 @@
       "model": "claude-sonnet-4.6",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-github-copilot-claude-sonnet-4-6-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (claude-sonnet-4.6) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (claude-sonnet-4.6) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
@@ -10988,7 +10988,7 @@
       "model": "gpt-5.4",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-github-copilot-gpt-5-4-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gpt-5.4) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
@@ -11087,7 +11087,7 @@
       "model": "gemini-2.5-pro",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-github-copilot-gemini-2-5-pro-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gemini-2.5-pro) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gemini-2.5-pro) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
@@ -11186,7 +11186,7 @@
       "model": "opencode/claude-sonnet-4-6",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-opencode-claude-sonnet-4-6-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/claude-sonnet-4-6) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/claude-sonnet-4-6) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
@@ -11285,7 +11285,7 @@
       "model": "opencode/gpt-5.4",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-opencode-gpt-5-4-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/gpt-5.4) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
@@ -11384,7 +11384,7 @@
       "model": "deepseek-chat",
       "observed_on": "2026-12-22",
       "source_id": "dated-pricing-proxy-opencode-deepseek-chat-prior-2026-12-22",
-      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (deepseek-chat) across writable terminal Worker and read-only Researcher roles",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (deepseek-chat) across writable terminal Worker, read-only Researcher/Auditor/GateClassifier, and managed ChildOrchestrator/Supervisor roles",
       "limitations": [
         "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",

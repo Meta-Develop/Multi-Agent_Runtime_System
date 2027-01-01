@@ -2917,6 +2917,9 @@ impl ProcessSpec {
         if self.private_runtime_home && self.private_runtime_grok_home {
             return true;
         }
+        if self.private_runtime_home || self.private_runtime_grok_home {
+            return false;
+        }
         #[cfg(unix)]
         {
             let EnvironmentMode::ClearAndSet(env) = &self.environment else {
