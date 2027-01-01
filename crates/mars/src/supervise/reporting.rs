@@ -1,4 +1,5 @@
 use super::*;
+use crate::external_agent::ExternalAgentInvocation;
 use crate::worktree::base_snapshot::PrimaryBaseSnapshotRecord;
 
 #[cfg(all(test, unix))]
@@ -3771,12 +3772,31 @@ fn capacity_rejection_was_recovered(record: &CommandRunRecord) -> bool {
         && record.environment_failures[0].category == EnvironmentFailureCategory::NetworkUnavailable
 }
 
+fn external_executable_placeholder(invocation: ExternalAgentInvocation) -> &'static str {
+    use ExternalAgentInvocation::*;
+
+    match invocation {
+        CodexSupervisor | CodexConsultant => "<codex-executable>",
+        ClaudeCode | ClaudeConsultant => "<claude-code-executable>",
+        Antigravity => "<antigravity-executable>",
+        GithubCopilot => "<github-copilot-executable>",
+        OpenCode => "<opencode-executable>",
+        FireworksNexus => "<fireworks-nexus-executable>",
+        Vibe => "<vibe-executable>",
+        Grok => "<grok-executable>",
+        DeepSeek => "<deepseek-executable>",
+        Cursor => "<cursor-executable>",
+        GeminiCli => "<gemini-cli-executable>",
+    }
+}
+
 fn serializable_external_command(
     rendered: &[String],
     command: &ExternalAgentCommand,
 ) -> Vec<String> {
+    let executable_placeholder = external_executable_placeholder(command.invocation);
     let path_replacements = [
-        (&command.program, "<codex-executable>"),
+        (&command.program, executable_placeholder),
         (&command.cwd, "<child-worktree>"),
         (&command.output_last_message, "<incoming-report>"),
         (&command.json_log, "<parent-capture>"),
@@ -3793,13 +3813,71 @@ fn serializable_external_command(
     .collect::<BTreeMap<_, _>>();
     rendered
         .iter()
-        .map(|argument| {
-            path_replacements
-                .get(argument)
-                .cloned()
-                .unwrap_or_else(|| argument.clone())
+        .enumerate()
+        .map(|(index, argument)| {
+            if index == 0 {
+                executable_placeholder.to_string()
+            } else {
+                path_replacements
+                    .get(argument)
+                    .cloned()
+                    .unwrap_or_else(|| argument.clone())
+            }
         })
         .collect()
+}
+
+#[test]
+fn serializable_external_command_labels_each_runtime() {
+    use ExternalAgentInvocation::*;
+
+    let mut command = ExternalAgentCommand::codex(
+        "runtime",
+        ".",
+        "prompt.txt",
+        "capture.jsonl",
+        "report.json",
+        std::time::Duration::from_secs(30),
+    );
+    let rendered = [command.program.display().to_string()];
+    for (invocation, expected) in [
+        (CodexSupervisor, "<codex-executable>"),
+        (CodexConsultant, "<codex-executable>"),
+        (ClaudeCode, "<claude-code-executable>"),
+        (ClaudeConsultant, "<claude-code-executable>"),
+        (Antigravity, "<antigravity-executable>"),
+        (GithubCopilot, "<github-copilot-executable>"),
+        (OpenCode, "<opencode-executable>"),
+        (FireworksNexus, "<fireworks-nexus-executable>"),
+        (Vibe, "<vibe-executable>"),
+        (Grok, "<grok-executable>"),
+        (DeepSeek, "<deepseek-executable>"),
+        (Cursor, "<cursor-executable>"),
+        (GeminiCli, "<gemini-cli-executable>"),
+    ] {
+        command.invocation = invocation;
+        assert_eq!(
+            serializable_external_command(&rendered, &command),
+            [expected],
+            "{invocation:?}"
+        );
+    }
+
+    command.invocation = Cursor;
+    command.program = PathBuf::from("/usr/local/bin/cursor-agent");
+    let resolved_rendered = [
+        "/opt/cursor/node".to_string(),
+        "/opt/cursor/index.js".to_string(),
+        command.cwd.display().to_string(),
+    ];
+    assert_eq!(
+        serializable_external_command(&resolved_rendered, &command),
+        [
+            "<cursor-executable>",
+            "/opt/cursor/index.js",
+            "<child-worktree>",
+        ]
+    );
 }
 
 #[cfg(test)]

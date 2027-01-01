@@ -435,30 +435,89 @@ fn append_phase_heartbeat(
         | OrchestrationEventKind::Escalate => {}
         OrchestrationEventKind::Journal | OrchestrationEventKind::Claim => return,
     }
+    let phase = heartbeat_kind_name(kind);
     let status = payload
         .get("status")
         .and_then(Value::as_str)
-        .map(str::to_string)
         .or_else(|| {
             payload
                 .get("success")
                 .and_then(Value::as_bool)
-                .map(|success| {
-                    if success {
-                        "ok".to_string()
-                    } else {
-                        "failed".to_string()
-                    }
-                })
+                .map(|success| if success { "ok" } else { "failed" })
         })
-        .unwrap_or_else(|| heartbeat_kind_status(kind).to_string());
+        .unwrap_or_else(|| heartbeat_kind_status(kind));
     crate::run_ops::append_run_heartbeat_best_effort(
         writer,
-        heartbeat_kind_name(kind),
+        phase,
         Some(node.to_string()),
         status,
         None,
     );
+    #[cfg(not(test))]
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            format_stderr_phase_heartbeat(phase, node, status)
+        );
+    }
+}
+
+fn sanitize_heartbeat_token(raw: &str) -> &str {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        raw
+    } else {
+        "<redacted>"
+    }
+}
+
+fn format_stderr_phase_heartbeat(phase: &str, node: &str, status: &str) -> String {
+    let phase = sanitize_heartbeat_token(phase);
+    let node = sanitize_heartbeat_token(node);
+    let status = sanitize_heartbeat_token(status);
+    format!("mars: heartbeat phase={phase} assignment={node} status={status}")
+}
+
+#[test]
+fn stderr_phase_heartbeat_is_single_line() {
+    for (phase, node, status) in [
+        ("spawn", "worker-1", "started"),
+        ("status", "assignment-001.attempt-1", "in_progress"),
+        ("accept", "worker-1", "accepted"),
+        ("reject", "worker-1", "rejected"),
+    ] {
+        assert_eq!(
+            format_stderr_phase_heartbeat(phase, node, status),
+            format!("mars: heartbeat phase={phase} assignment={node} status={status}")
+        );
+    }
+    let limit = "a".repeat(64);
+    assert_eq!(sanitize_heartbeat_token(&limit), limit);
+    for invalid in [
+        "sta\rtus",
+        "worker\n1",
+        "in\r\nprogress",
+        "\x1b[31mred",
+        "nul\0byte",
+        "\x07",
+        "\t",
+        "Bearer sk-secret",
+        "a=b",
+        "é",
+        "",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            format_stderr_phase_heartbeat(invalid, invalid, invalid),
+            "mars: heartbeat phase=<redacted> assignment=<redacted> status=<redacted>"
+        );
+    }
 }
 
 fn heartbeat_kind_name(kind: OrchestrationEventKind) -> &'static str {
