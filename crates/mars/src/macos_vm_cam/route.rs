@@ -556,6 +556,7 @@ mod guest {
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) struct GuestRelay {
+        pub(crate) auth_kind: Option<coding_agent_manager_lib::model::AuthKind>,
         pub(crate) catalog: VmCamCatalog,
         pub(crate) address: SocketAddr,
         pub(crate) token: Secret,
@@ -656,6 +657,7 @@ mod guest {
             );
             let address = resolve_route(attachment.relay_port)?;
             let relay = GuestRelay {
+                auth_kind: attachment.auth_kind,
                 catalog: attachment.catalog,
                 address,
                 token: Secret::new(attachment.relay_token.into_bytes()),
@@ -1046,24 +1048,30 @@ mod tests {
             schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
             relays: vec![
                 VmRelayAttachment {
+                    auth_kind: None,
                     catalog: claude_cat.clone(),
                     relay_port: 41001,
                     relay_token: "a".repeat(64),
                     relay_deadline_unix_millis: u64::MAX,
                 },
                 VmRelayAttachment {
+                    auth_kind: None,
                     catalog: vibe_cat.clone(),
                     relay_port: 41002,
                     relay_token: "b".repeat(64),
                     relay_deadline_unix_millis: u64::MAX,
                 },
-                VmRelayAttachment {
+                VmRunPacket {
+                    exclusive: false,
+                    auth_kind: Some(coding_agent_manager_lib::model::AuthKind::ApiKey),
                     catalog: codex_cat.clone(),
                     relay_port: 41003,
                     relay_token: "c".repeat(64),
                     relay_deadline_unix_millis: u64::MAX,
-                },
+                }
+                .into_attachment(),
                 VmRelayAttachment {
+                    auth_kind: None,
                     catalog: antigravity_cat.clone(),
                     relay_port: 41004,
                     relay_token: "e".repeat(64),
@@ -1095,6 +1103,10 @@ mod tests {
                 41002
             );
             assert_eq!(
+                guest::active_relay_for("codex-cli").unwrap().auth_kind,
+                Some(coding_agent_manager_lib::model::AuthKind::ApiKey)
+            );
+            assert_eq!(
                 guest::active_relay_for("codex-cli").unwrap().address.port(),
                 41003
             );
@@ -1122,6 +1134,7 @@ mod tests {
         let guest_login_v2 = VmRunPacketV2 {
             schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
             relays: vec![VmRelayAttachment {
+                auth_kind: None,
                 catalog: gemini_cat,
                 relay_port: 41005,
                 relay_token: "f".repeat(64),
@@ -1144,6 +1157,7 @@ mod tests {
 
         // Legacy VmRunPacket also decodes and binds cleanly.
         let legacy = VmRunPacket {
+            auth_kind: None,
             catalog: claude_cat,
             relay_port: 41006,
             relay_token: "d".repeat(64),

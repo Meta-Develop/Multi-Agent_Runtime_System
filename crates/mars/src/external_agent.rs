@@ -19768,6 +19768,7 @@ pub(crate) mod preflight_quiescence_regression {
         });
 
         let relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: catalog.clone(),
             address,
             token: Secret::new(b"vibe-relay-token".to_vec()),
@@ -19818,6 +19819,7 @@ pub(crate) mod preflight_quiescence_regression {
         // Expired relay fails closed even when binding matches.
         spec.managed_home_run_account_binding = Some(frozen);
         let expired_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog,
             address,
             token: Secret::new(b"vibe-relay-token".to_vec()),
@@ -19913,6 +19915,7 @@ pub(crate) mod preflight_quiescence_regression {
         )?;
         let (codex_addr, codex_server) = spawn_ready_server(2)?;
         let codex_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: codex_catalog.clone(),
             address: codex_addr,
             token: Secret::new("c".repeat(64).into_bytes()),
@@ -19977,6 +19980,7 @@ pub(crate) mod preflight_quiescence_regression {
         );
         codex_spec.codex_run_account_binding = Some(CodexRunAccountBinding::Selected(frozen_codex));
         let expired_codex_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: codex_catalog,
             address: codex_addr,
             token: Secret::new("c".repeat(64).into_bytes()),
@@ -19997,6 +20001,7 @@ pub(crate) mod preflight_quiescence_regression {
         )?;
         let (agy_addr, agy_server) = spawn_ready_server(1)?;
         let agy_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: agy_catalog.clone(),
             address: agy_addr,
             token: Secret::new("a".repeat(64).into_bytes()),
@@ -20044,6 +20049,7 @@ pub(crate) mod preflight_quiescence_regression {
         );
         agy_spec.managed_home_run_account_binding = Some(frozen_agy);
         let expired_agy_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: agy_catalog,
             address: agy_addr,
             token: Secret::new("a".repeat(64).into_bytes()),
@@ -20150,6 +20156,7 @@ pub(crate) mod preflight_quiescence_regression {
         )?;
         let (grok_addr, grok_server) = spawn_ready_server(1)?;
         let grok_relay = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: grok_catalog.clone(),
             address: grok_addr,
             token: Secret::new("g".repeat(64).into_bytes()),
@@ -20184,6 +20191,7 @@ pub(crate) mod preflight_quiescence_regression {
         );
         grok_spec.grok_run_account_binding = Some(frozen_grok);
         let expired_grok = crate::macos_vm_cam::GuestRelay {
+            auth_kind: None,
             catalog: grok_catalog,
             address: grok_addr,
             token: Secret::new("g".repeat(64).into_bytes()),
@@ -20219,6 +20227,7 @@ pub(crate) mod preflight_quiescence_regression {
                 make_catalog(provider_id, &format!("host-{provider_id}"), model_id)?;
             let (addr, server) = spawn_ready_server(1)?;
             let relay = crate::macos_vm_cam::GuestRelay {
+                auth_kind: None,
                 catalog: catalog.clone(),
                 address: addr,
                 token: Secret::new("r".repeat(64).into_bytes()),
@@ -20265,6 +20274,7 @@ pub(crate) mod preflight_quiescence_regression {
             // Expired relay fails closed.
             spec.managed_home_run_account_binding = Some(frozen);
             let expired = crate::macos_vm_cam::GuestRelay {
+                auth_kind: None,
                 catalog,
                 address: addr,
                 token: Secret::new("r".repeat(64).into_bytes()),
