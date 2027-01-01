@@ -1987,10 +1987,8 @@ fn bind_worker_journal_append_operation(
         Some(SideEffectConfinementProfile::ExternalCodex(codex_profile))
             if deepseek || antigravity || github_copilot || opencode =>
         {
-            // DeepSeek and Antigravity receive the effective prompt on stdin, while
-            // GitHub Copilot and OpenCode receive it via their bound final argv
-            // element. All four expose only the held appender image read-only
-            // without a Codex inner rule.
+            // All four receive the effective prompt on stdin. Expose only
+            // the held appender image read-only without a Codex inner rule.
             SideEffectConfinementProfile::ExternalCodex(
                 codex_profile
                     .clone()
@@ -12960,10 +12958,19 @@ fn run_external_agent_runtime_inner(
                     return report;
                 }
             };
-            if spec.invocation == ExternalAgentInvocation::Antigravity && argv != original_argv {
+            if matches!(
+                spec.invocation,
+                ExternalAgentInvocation::Antigravity
+                    | ExternalAgentInvocation::GithubCopilot
+                    | ExternalAgentInvocation::OpenCode
+            ) && argv != original_argv
+            {
                 record_external_error(
                     &mut report,
-                    "Antigravity output staging changed the immutable native argv".to_owned(),
+                    format!(
+                        "{:?} output staging changed the immutable native argv",
+                        spec.invocation
+                    ),
                 );
                 return report;
             }
@@ -12999,26 +13006,6 @@ fn run_external_agent_runtime_inner(
             }
         };
         if binding.is_some() {
-            if matches!(
-                spec.invocation,
-                ExternalAgentInvocation::GithubCopilot | ExternalAgentInvocation::OpenCode
-            ) {
-                match String::from_utf8(prompt.clone()) {
-                    Ok(effective_prompt) => {
-                        if let Some(last) = argv.last_mut() {
-                            *last = OsString::from(effective_prompt);
-                        }
-                    }
-                    Err(_) => {
-                        report.duration_ms = duration_millis(started.elapsed());
-                        record_external_error(
-                            &mut report,
-                            "effective worker journal prompt is not valid UTF-8".to_string(),
-                        );
-                        return report;
-                    }
-                }
-            }
             bound_argv_digest = match argv_digest(&argv) {
                 Ok(digest) => Some(digest),
                 Err(error) => {

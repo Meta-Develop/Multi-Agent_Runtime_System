@@ -1,6 +1,7 @@
 //! Pure launch contract and environment helpers for GitHub Copilot CLI (`copilot`).
 //!
 //! Protocol pin: GitHub Copilot CLI **1.0.129**.
+//! - Both access modes read the prompt from piped stdin.
 //! - Non-interactive read-only Researcher/Auditor mode restricts available tools to
 //!   read-only inspection (`--no-auto-update --disable-builtin-mcps --disallow-temp-dir
 //!   --no-ask-user --available-tools view grep glob`).
@@ -42,8 +43,6 @@ pub fn immutable_argument_template() -> Vec<String> {
         "glob",
         "--model",
         "{model}",
-        "-p",
-        "{prompt_text}",
     ]
     .into_iter()
     .map(str::to_string)
@@ -63,8 +62,6 @@ pub fn writable_argument_template() -> Vec<String> {
         "--allow-all-tools",
         "--model",
         "{model}",
-        "-p",
-        "{prompt_text}",
     ]
     .into_iter()
     .map(str::to_string)
@@ -268,8 +265,6 @@ mod tests {
                 "glob",
                 "--model",
                 "{model}",
-                "-p",
-                "{prompt_text}",
             ]
         );
         assert!(!ro.contains(&"--allow-all".to_string()));
@@ -288,8 +283,6 @@ mod tests {
                 "--allow-all-tools",
                 "--model",
                 "{model}",
-                "-p",
-                "{prompt_text}",
             ]
         );
         assert!(!rw.contains(&"--allow-all".to_string()));
