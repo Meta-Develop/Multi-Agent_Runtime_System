@@ -502,6 +502,8 @@ def validate_topology(snapshot, native_id):
 
 
 LIMA_CAM_RUN_KEYS = frozenset({"catalog", "relay_port", "relay_token", "relay_deadline_unix_millis"})
+LIMA_CAM_RUN_OPTIONAL_KEYS = frozenset({"auth_kind", "exclusive"})
+LIMA_CAM_RUN_AUTH_KINDS = frozenset({"oauth", "api-key"})
 HOST_BROKER_ONLY = ("host_broker_required", "Host-brokered runs cannot resume or re-audit inside the VM "
                     "without a fresh host relay; start a new run from MARS Desktop.")
 
@@ -510,7 +512,11 @@ def validate_lima_cam_run(value, now_millis=None):
     """Shape-check the Desktop relay packet. The guest mars run verifies the
     catalog digest and relay admission; this adapter never persists it."""
     now_millis = int(time.time() * 1000) if now_millis is None else now_millis
-    require(isinstance(value, dict) and set(value) == LIMA_CAM_RUN_KEYS
+    require(isinstance(value, dict) and LIMA_CAM_RUN_KEYS.issubset(value)
+            and set(value).issubset(LIMA_CAM_RUN_KEYS | LIMA_CAM_RUN_OPTIONAL_KEYS)
+            and ("auth_kind" not in value or (isinstance(value["auth_kind"], str)
+                                              and value["auth_kind"] in LIMA_CAM_RUN_AUTH_KINDS))
+            and ("exclusive" not in value or type(value["exclusive"]) is bool)
             and isinstance(value["catalog"], dict)
             and type(value["relay_port"]) is int and 0 < value["relay_port"] < 65536
             and isinstance(value["relay_token"], str)

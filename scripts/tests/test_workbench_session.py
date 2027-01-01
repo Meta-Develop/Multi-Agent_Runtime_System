@@ -1326,11 +1326,28 @@ class HostBrokerPacketTests(unittest.TestCase):
         value.update(overrides)
         return value
 
+    def test_packet_preserves_optional_relay_fields(self):
+        for fields in ({"auth_kind": "oauth"}, {"auth_kind": "api-key"},
+                       {"exclusive": True}, {"exclusive": False},
+                       {"auth_kind": "oauth", "exclusive": True},
+                       {"auth_kind": "oauth", "exclusive": False},
+                       {"auth_kind": "api-key", "exclusive": True},
+                       {"auth_kind": "api-key", "exclusive": False}):
+            with self.subTest(fields=fields):
+                packet = self.packet(**fields)
+                self.assertEqual(SESSION.validate_lima_cam_run(packet.copy(), now_millis=1_000), packet)
+
     def test_packet_shape_is_exact_and_unexpired(self):
         self.assertEqual(SESSION.validate_lima_cam_run(self.packet(), now_millis=1_000), self.packet())
-        for bad in (self.packet(relay_port=0), self.packet(relay_port=65536), self.packet(relay_port=True),
+        missing_token = self.packet(auth_kind="oauth", exclusive=True)
+        del missing_token["relay_token"]
+        for bad in (missing_token, self.packet(relay_port=0), self.packet(relay_port=65536), self.packet(relay_port=True),
                     self.packet(relay_token="0" * 63), self.packet(relay_token="G" * 64),
                     self.packet(relay_deadline_unix_millis=1_000), self.packet(catalog=[]),
+                    self.packet(auth_kind="unknown"), self.packet(auth_kind="invalid"),
+                    self.packet(auth_kind=None), self.packet(auth_kind=123), self.packet(auth_kind=[]),
+                    self.packet(exclusive="true"), self.packet(exclusive=1), self.packet(exclusive=None),
+                    self.packet(auth_kind="oauth", exclusive=True, extra=True),
                     self.packet(extra=1), "not-an-object"):
             with self.subTest(bad=bad), self.assertRaises(SESSION.Refusal) as error:
                 SESSION.validate_lima_cam_run(bad, now_millis=1_000)
