@@ -8930,6 +8930,41 @@ fn empty_priors_loaded_policy_allows_cold_start_judgment_when_measured_quality_n
 }
 
 #[test]
+fn unpriored_live_shape_is_bounded_only_with_dated_priors() -> anyhow::Result<()> {
+    let mut input = current_codex_input(AuthorityRole::AcceptanceGate);
+    input.catalogs[0].models.truncate(1);
+    let model = &mut input.catalogs[0].models[0];
+    model.model = "live-unpriored-model".into();
+    let advertised = model.capabilities.clone();
+    let mut bounded = advertised.clone();
+    TaskShapeCeiling::bounded_terminal().constrain(&mut bounded);
+    assert!(!input.priors.models.is_empty());
+    let decision = select(&input)?;
+    assert_eq!(
+        decision.normalized_input.catalogs[0].models[0].capabilities,
+        bounded
+    );
+    assert!(decision.choice.is_none());
+    for code in [
+        IneligibilityCode::TaskShapeNotAdvertised,
+        IneligibilityCode::LongContextProhibited,
+    ] {
+        assert!(decision.candidate_set.iter().any(|row| row
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == code)));
+    }
+    input.priors = production_built_in_prior_dataset()?;
+    let cold = select(&input)?;
+    assert_eq!(
+        cold.normalized_input.catalogs[0].models[0].capabilities,
+        advertised
+    );
+    assert_eq!(select(&cold.normalized_input)?, cold);
+    Ok(())
+}
+
+#[test]
 fn populated_priors_or_required_measured_quality_still_rejects_unpriored_judgment_candidate(
 ) -> anyhow::Result<()> {
     // (a) Populated priors.models still rejects an unpriored candidate with MissingDatedPrior.

@@ -86,6 +86,36 @@ pub fn effective_task_shape_ceiling(
     })
 }
 
+impl PriorDataset {
+    /// With no dated baseline, retain the live advertisement as the upper
+    /// bound. Authority and measured-quality gates are evaluated separately.
+    pub(crate) fn constrain_unpriored_model(
+        &self,
+        runtime: &str,
+        model: &str,
+        capabilities: &mut CandidateCapabilities,
+    ) -> Result<(), SelectionError> {
+        if self.models.is_empty() {
+            let bundled = built_in_prior_dataset()?;
+            #[cfg(not(test))]
+            let baseline_empty = bundled.models.is_empty();
+            // Unrelated fixture rows must not mask the shipped cold start.
+            #[cfg(test)]
+            let baseline_empty = production_built_in_prior_dataset()?.models.is_empty();
+            if baseline_empty
+                && !bundled
+                    .models
+                    .iter()
+                    .any(|prior| prior.runtime == runtime && prior.model == model)
+            {
+                return Ok(());
+            }
+        }
+        effective_task_shape_ceiling(runtime, model, None)?.constrain(capabilities);
+        Ok(())
+    }
+}
+
 fn validate_task_shape_ceiling(ceiling: &TaskShapeCeiling) -> Result<(), SelectionError> {
     if ceiling.boundedness.contains(&Boundedness::Unknown)
         || ceiling.maximum_risk == RiskLevel::Unknown
@@ -248,12 +278,20 @@ pub fn select_with_loaded_routing_policy(
                 .models
                 .iter()
                 .find(|prior| prior.runtime == catalog.runtime && prior.model == model.model);
-            effective_task_shape_ceiling(
-                &catalog.runtime,
-                &model.model,
-                declared.and_then(|prior| prior.task_shape_ceiling.as_ref()),
-            )?
-            .constrain(&mut model.capabilities);
+            if let Some(prior) = declared {
+                effective_task_shape_ceiling(
+                    &catalog.runtime,
+                    &model.model,
+                    prior.task_shape_ceiling.as_ref(),
+                )?
+                .constrain(&mut model.capabilities);
+            } else {
+                normalized.priors.constrain_unpriored_model(
+                    &catalog.runtime,
+                    &model.model,
+                    &mut model.capabilities,
+                )?;
+            }
         }
     }
     let mut normalized_switch_cost_evidence = switch_cost_evidence.to_vec();
