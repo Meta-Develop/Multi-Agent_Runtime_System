@@ -1626,6 +1626,91 @@ fn antigravity_oauth_host_relay_forwards_v1internal_and_userinfo_rejects_expired
 }
 
 #[test]
+fn claude_legacy_claude_json_only_home_detects_keychain_oauth_from_disk_without_spawn() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let home = private_home(data.path());
+    // Write only `.claude.json` containing `oauthAccount` (no `.credentials.json` or `.relay-oauth.json`).
+    write_private(
+        &home.join(".claude.json"),
+        &serde_json::json!({
+            "oauthAccount": {
+                "emailAddress": "legacy@example.invalid"
+            }
+        }),
+    );
+
+    let good = catalog(&registry, &binding);
+    let result = preflight_relay(&session, &registry, &good);
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        result,
+        Err(VmRelayError::HostKeychainBackedOAuth),
+        "macOS .claude.json-only legacy home must return HostKeychainBackedOAuth purely from disk"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(result, Err(VmRelayError::HostCredentialUnavailable));
+
+    // A `.claude.json` without `oauthAccount` must return HostCredentialUnavailable even on macOS.
+    fs::remove_file(home.join(".claude.json")).unwrap();
+    write_private(
+        &home.join(".claude.json"),
+        &serde_json::json!({ "projects": {} }),
+    );
+    assert_eq!(
+        preflight_relay(&session, &registry, &good),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+}
+
+#[test]
+fn claude_and_vibe_api_key_custody_accepts_hyphenated_api_key_file_without_credential_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (provider, account_id, key_text) in [
+        (CLAUDE_CODE, "claude-api", "sk-ant-FAKE-hyphen-key-0001"),
+        (VIBE_CLI, "vibe-api", "FAKE-mistral-hyphen-key-0001"),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let data_path = data.path();
+        fs::set_permissions(data_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data_path));
+        registry
+            .begin_add(
+                provider,
+                account_id,
+                account_id,
+                AuthKind::ApiKey,
+                StoredAccountMaterial::VendorHome,
+            )
+            .unwrap();
+        registry.complete_add(provider, account_id).unwrap();
+        registry.select_complete(provider, account_id).unwrap();
+
+        let home = providers::managed_account_dir(data_path, provider, account_id);
+        fs::create_dir_all(&home).unwrap();
+        for dir in [
+            data_path.join("accounts"),
+            data_path.join("accounts").join(provider),
+            home.clone(),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let key_path = home.join("api-key");
+        fs::write(&key_path, key_text.as_bytes()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (session, binding) = open_host_session(&registry, provider, "egress").unwrap();
+        let cat = catalog(&registry, &binding);
+        let deadline = preflight_relay(&session, &registry, &cat).unwrap_or_else(|err| {
+            panic!("{provider} VendorHome `api-key` preflight failed: {err}")
+        });
+        assert!(deadline > now_unix_millis().unwrap());
+    }
+}
+
+#[test]
 fn antigravity_refresh_command_strips_relay_override_env_vars() {
     let home = tempfile::tempdir().unwrap();
     let command = antigravity_refresh_command(Path::new("/usr/bin/agy"), home.path());

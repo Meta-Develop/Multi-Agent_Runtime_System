@@ -51,7 +51,9 @@ mod claude_switch;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -65,7 +67,7 @@ use super::{
     LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome,
     ProviderAdapter,
 };
-use crate::account_authority::StoredAccountRegistry;
+use crate::account_authority::{AuthObservation, CategoryObservation, StoredAccountRegistry};
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -74,6 +76,7 @@ use crate::model::{
     QuotaSnapshot, QuotaSource, StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
 use crate::paths;
+use crate::storage::{CredentialStore, Secret, SecretRef};
 use claude_switch::{ACCOUNT_KEY, OAUTH_KEY};
 
 #[cfg(test)]
@@ -120,16 +123,19 @@ struct ClaudeCliAuthStatus {
     plan_label: Option<String>,
 }
 
+const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+const API_KEY_FILE: &str = "api-key";
+const MAX_API_KEY_BYTES: usize = 4096;
 const MAX_CLAUDE_USAGE_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_CONTROL_USAGE_BYTES: usize = 512 * 1024;
 const MAX_CLAUDE_CREDENTIALS_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_AUTH_STATUS_BYTES: usize = 64 * 1024;
 const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "macos"))]
 const CLAUDE_CONTROL_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
-#[cfg(target_os = "macos")]
-const CLAUDE_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_CONTROL_USAGE_REQUEST_ID: &str = "cam-usage";
+#[cfg(not(target_os = "macos"))]
 const CLAUDE_CONTROL_USAGE_REQUEST: &[u8] =
     br#"{"type":"control_request","request_id":"cam-usage","request":{"subtype":"get_usage"}}"#;
 
@@ -154,9 +160,11 @@ pub struct ClaudeCodeAdapter {
     /// real HTTPS probe, except when `home` is injected (then no probe runs).
     quota_runner: Option<QuotaRunner>,
     /// Override for `claude auth status` when `.credentials.json` is absent.
-    /// `None` spawns `claude auth status` only in non-hermetic (`home.is_none()`)
-    /// macOS builds.
+    /// Used only in hermetic tests; `None` never spawns `claude auth status`
+    /// (avoiding macOS Keychain prompts).
     auth_status_runner: Option<AuthStatusRunner>,
+    /// Hermetic stand-in for `ANTHROPIC_API_KEY`.
+    api_key: Option<Vec<u8>>,
     #[cfg(test)]
     fault: SwitchFault,
     #[cfg(test)]
@@ -206,6 +214,13 @@ impl ClaudeCodeAdapter {
         self
     }
 
+    /// Hermetic stand-in for `ANTHROPIC_API_KEY`.
+    #[doc(hidden)]
+    pub fn with_test_api_key(mut self, api_key: &str) -> Self {
+        self.api_key = Some(api_key.as_bytes().to_vec());
+        self
+    }
+
     /// Clone adapter configuration for a background login task.
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
@@ -215,6 +230,7 @@ impl ClaudeCodeAdapter {
             login_runner: self.login_runner,
             quota_runner: self.quota_runner,
             auth_status_runner: self.auth_status_runner,
+            api_key: self.api_key.clone(),
             #[cfg(test)]
             fault: self.fault,
             #[cfg(test)]
@@ -298,24 +314,33 @@ impl ClaudeCodeAdapter {
         Ok(())
     }
 
+    fn import_api_key(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let bytes: Option<Zeroizing<Vec<u8>>> = if let Some(injected) = &self.api_key {
+            Some(Zeroizing::new(injected.clone()))
+        } else if self.home.is_none() {
+            std::env::var_os(API_KEY_ENV)
+                .filter(|value| !value.is_empty())
+                .and_then(|value| value.into_string().ok())
+                .map(|value| Zeroizing::new(value.into_bytes()))
+        } else {
+            None
+        };
+        let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+            return Err(
+                self.config_write(format!("{API_KEY_ENV} is not set for this native process"))
+            );
+        };
+        validate_claude_api_key_bytes(&bytes, self.id())?;
+        Ok(bytes)
+    }
+
     fn probe_cli_auth_status(&self, managed_dir: Option<&Path>) -> Option<ClaudeCliAuthStatus> {
         if let Some(runner) = self.auth_status_runner {
             let bytes = runner(managed_dir).ok()?;
             return parse_cli_auth_status(&bytes);
         }
-        if self.home.is_some() {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let bytes = run_claude_auth_status_command(managed_dir)?;
-            parse_cli_auth_status(&bytes)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = managed_dir;
-            None
-        }
+        let _ = managed_dir;
+        None
     }
 
     pub(crate) fn has_oauth_material(&self, home: &Path) -> bool {
@@ -336,10 +361,15 @@ impl ClaudeCodeAdapter {
                 && read_bounded_regular_credential_bytes(&relay_path)
                     .is_some_and(|bytes| has_usable_claude_oauth_credentials(&bytes));
         }
-        matches!(
-            claude_switch::read_optional_regular_object(&paths.identity, self.id()),
-            Ok(Some(_))
-        ) && self.probe_cli_auth_status(Some(home)).is_some()
+        let Ok(Some(identity)) =
+            claude_switch::read_optional_regular_object(&paths.identity, self.id())
+        else {
+            return false;
+        };
+        if self.auth_status_runner.is_some() {
+            return self.probe_cli_auth_status(Some(home)).is_some();
+        }
+        identity_has_oauth_account(&identity)
     }
 
     fn load_stored_pair(&self, dir: &Path) -> Result<Option<claude_switch::StoredPair>> {
@@ -751,77 +781,289 @@ fn parse_cli_auth_status(bytes: &[u8]) -> Option<ClaudeCliAuthStatus> {
     })
 }
 
+fn identity_has_oauth_account(identity: &Map<String, Value>) -> bool {
+    identity
+        .get(ACCOUNT_KEY)
+        .and_then(Value::as_object)
+        .is_some()
+}
+
+fn validate_claude_api_key_bytes(bytes: &[u8], provider: &str) -> Result<()> {
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_API_KEY_BYTES
+        && bytes.iter().all(|byte| byte.is_ascii_graphic());
+    if valid {
+        Ok(())
+    } else {
+        Err(claude_switch::config_write(
+            provider,
+            "the Anthropic API key is not a valid ASCII-graphic token",
+        ))
+    }
+}
+
+fn validate_claude_private_dir(path: &Path, label: &str, provider: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        claude_switch::config_write(
+            provider,
+            format!("{label} cannot be inspected ({})", error.kind()),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(claude_switch::config_write(
+            provider,
+            format!("{label} is not a non-symlink directory"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(claude_switch::config_write(
+                provider,
+                format!("{label} is not owner-only"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_claude_private_managed_home(data_dir: &Path, home: &Path, provider: &str) -> Result<()> {
+    let accounts = data_dir.join("accounts");
+    let provider_dir = accounts.join(provider);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider_dir.as_path(), "Claude Code provider directory"),
+        (home, "managed Claude Code home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_claude_private_dir(directory, label, provider)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                fsx::create_dir_all_private(directory)?;
+                validate_claude_private_dir(directory, label, provider)?;
+            }
+            Err(error) => {
+                return Err(claude_switch::config_write(
+                    provider,
+                    format!("{label} cannot be inspected ({})", error.kind()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_claude_existing_api_key_slot(home: &Path, provider: &str) -> Result<()> {
+    let key_path = home.join(API_KEY_FILE);
+    match fs::symlink_metadata(&key_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(claude_switch::config_write(
+                    provider,
+                    "managed Claude Code API key is not a regular non-symlink file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(claude_switch::config_write(
+                        provider,
+                        "managed Claude Code API key is not owner-only",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(claude_switch::config_write(
+            provider,
+            format!(
+                "managed Claude Code API key cannot be inspected ({})",
+                error.kind()
+            ),
+        )),
+    }
+}
+
+fn write_claude_private_api_key(
+    data_dir: &Path,
+    home: &Path,
+    key: &[u8],
+    provider: &str,
+) -> Result<()> {
+    validate_claude_api_key_bytes(key, provider)?;
+    ensure_claude_private_managed_home(data_dir, home, provider)?;
+    validate_claude_existing_api_key_slot(home, provider)?;
+    fsx::write_atomic(&home.join(API_KEY_FILE), key)
+}
+
+fn read_claude_private_api_key(
+    data_dir: &Path,
+    home: &Path,
+    provider: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+
+    let accounts = data_dir.join("accounts");
+    let provider_dir = accounts.join(provider);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider_dir.as_path(), "Claude Code provider directory"),
+        (home, "managed Claude Code home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_claude_private_dir(directory, label, provider)
+                .map_err(|err| claude_switch::config_read(provider, write_reason(err)))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(claude_switch::config_read(
+                    provider,
+                    format!("{label} cannot be inspected ({})", error.kind()),
+                ));
+            }
+        }
+    }
+    let path = home.join(API_KEY_FILE);
+    let link_meta = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(claude_switch::config_read(
+                provider,
+                format!(
+                    "managed Claude Code API key cannot be inspected ({})",
+                    error.kind()
+                ),
+            ));
+        }
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(claude_switch::config_read(
+            provider,
+            "managed Claude Code API key is not a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if link_meta.permissions().mode() & 0o077 != 0 {
+            return Err(claude_switch::config_read(
+                provider,
+                "managed Claude Code API key is not owner-only",
+            ));
+        }
+    }
+    if usize::try_from(link_meta.len()).map_or(true, |len| len == 0 || len > MAX_API_KEY_BYTES) {
+        return Err(claude_switch::config_read(
+            provider,
+            "managed Claude Code API key does not meet size bounds",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(|error| {
+        claude_switch::config_read(
+            provider,
+            format!(
+                "managed Claude Code API key cannot be opened ({})",
+                error.kind()
+            ),
+        )
+    })?;
+    let fd_meta = file.metadata().map_err(|error| {
+        claude_switch::config_read(
+            provider,
+            format!(
+                "managed Claude Code API key cannot be verified ({})",
+                error.kind()
+            ),
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err(claude_switch::config_read(
+            provider,
+            "managed Claude Code API key is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(claude_switch::config_read(
+                provider,
+                "managed Claude Code API key changed while opening",
+            ));
+        }
+        if fd_meta.permissions().mode() & 0o077 != 0 {
+            return Err(claude_switch::config_read(
+                provider,
+                "managed Claude Code API key is not owner-only",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let file_identity = file
+            .try_clone()
+            .and_then(same_file::Handle::from_file)
+            .map_err(|error| {
+                claude_switch::config_read(
+                    provider,
+                    format!(
+                        "managed Claude Code API key identity cannot be verified ({})",
+                        error.kind()
+                    ),
+                )
+            })?;
+        let path_identity = same_file::Handle::from_path(&path).map_err(|error| {
+            claude_switch::config_read(
+                provider,
+                format!(
+                    "managed Claude Code API key identity cannot be rechecked ({})",
+                    error.kind()
+                ),
+            )
+        })?;
+        if file_identity != path_identity {
+            return Err(claude_switch::config_read(
+                provider,
+                "managed Claude Code API key changed while opening",
+            ));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_API_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            claude_switch::config_read(
+                provider,
+                format!(
+                    "managed Claude Code API key cannot be read ({})",
+                    error.kind()
+                ),
+            )
+        })?;
+    validate_claude_api_key_bytes(&bytes, provider).map_err(|_| {
+        claude_switch::config_read(
+            provider,
+            "managed Claude Code API key is not a valid ASCII-graphic token",
+        )
+    })?;
+    Ok(Some(bytes))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn reap_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(target_os = "macos")]
-fn run_claude_auth_status_command(managed_dir: Option<&Path>) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::sync::mpsc;
-
-    let deadline = Instant::now() + CLAUDE_AUTH_STATUS_TIMEOUT;
-    let mut command = Command::new("claude");
-    command
-        .args(["auth", "status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-    if let Some(dir) = managed_dir {
-        command
-            .env("CLAUDE_CONFIG_DIR", dir)
-            .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", dir)
-            .current_dir(dir);
-    } else {
-        command
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
-    }
-    let mut child = command.spawn().ok()?;
-    let Some(mut stdout) = child.stdout.take() else {
-        reap_child(&mut child);
-        return None;
-    };
-    let (sender, receiver) = mpsc::channel();
-    let reader = std::thread::Builder::new()
-        .name("claude-auth-status-reader".into())
-        .spawn(move || {
-            let mut buffer = Vec::new();
-            let read = stdout
-                .by_ref()
-                .take(MAX_CLAUDE_AUTH_STATUS_BYTES as u64 + 1)
-                .read_to_end(&mut buffer);
-            let _ = sender.send(read.ok().map(|_| buffer));
-        });
-    if reader.is_err() {
-        reap_child(&mut child);
-        return None;
-    }
-    let output = match receiver.recv_timeout(CLAUDE_AUTH_STATUS_TIMEOUT) {
-        Ok(Some(output)) if output.len() <= MAX_CLAUDE_AUTH_STATUS_BYTES => output,
-        _ => {
-            reap_child(&mut child);
-            return None;
-        }
-    };
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success().then_some(output),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                reap_child(&mut child);
-                return None;
-            }
-        }
-    }
 }
 
 /// Build an `Account` from a parsed `.credentials.json` object.
@@ -892,6 +1134,7 @@ struct RegisteredSlotBinding {
     state: StoredAccountState,
     is_selected: bool,
     auth_kind: AuthKind,
+    material: StoredAccountMaterial,
     label: String,
 }
 
@@ -906,6 +1149,7 @@ fn registered_binding_for(
             state: row.state,
             is_selected: row.state == StoredAccountState::Complete && row.is_selected,
             auth_kind: row.auth_kind,
+            material: row.material,
             label: row.label.clone(),
         })
 }
@@ -937,6 +1181,10 @@ enum ManagedSlot {
         legacy_token: String,
         registered: Option<RegisteredSlotBinding>,
     },
+    CompleteApiKey {
+        account_id: String,
+        registered: RegisteredSlotBinding,
+    },
     CompleteCliStatus {
         account_id: String,
         cli_status: ClaudeCliAuthStatus,
@@ -954,6 +1202,7 @@ impl ManagedSlot {
     fn account_id(&self) -> &str {
         match self {
             Self::Complete { account_id, .. }
+            | Self::CompleteApiKey { account_id, .. }
             | Self::CompleteCliStatus { account_id, .. }
             | Self::Incomplete { account_id, .. } => account_id,
         }
@@ -964,6 +1213,7 @@ impl ManagedSlot {
             Self::Complete { registered, .. }
             | Self::CompleteCliStatus { registered, .. }
             | Self::Incomplete { registered, .. } => registered.as_ref(),
+            Self::CompleteApiKey { registered, .. } => Some(registered),
         }
     }
 }
@@ -1252,6 +1502,33 @@ impl ClaudeCodeAdapter {
                         }
                         seen_disk_ids.insert(account_id.to_string());
                         let dir = managed_account_dir(&data_dir, self.id(), account_id);
+                        if let Some(binding) = registered_binding_for(
+                            &registry.provider_accounts_snapshot(self.id())?,
+                            account_id,
+                        ) {
+                            if binding.auth_kind == AuthKind::ApiKey
+                                && binding.material == StoredAccountMaterial::VendorHome
+                            {
+                                if binding.state == StoredAccountState::Complete
+                                    && matches!(
+                                        read_claude_private_api_key(&data_dir, &dir, self.id()),
+                                        Ok(Some(_))
+                                    )
+                                {
+                                    slots.push(ManagedSlot::CompleteApiKey {
+                                        account_id: account_id.to_string(),
+                                        registered: binding,
+                                    });
+                                } else {
+                                    slots.push(ManagedSlot::Incomplete {
+                                        account_id: account_id.to_string(),
+                                        legacy_token: String::new(),
+                                        registered: Some(binding),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         let Some((observed, registered)) =
                             self.observe_consistent_managed_slot(&dir, &registry, account_id)?
                         else {
@@ -1416,6 +1693,24 @@ impl ClaudeCodeAdapter {
                             account.account_incarnation = Some(legacy_token);
                         }
                         accounts.push(account);
+                    }
+                    ManagedSlot::CompleteApiKey {
+                        account_id,
+                        registered,
+                    } => {
+                        accounts.push(Account {
+                            id: account_id,
+                            provider_id: self.id().to_string(),
+                            label: registered.label,
+                            masked_identity: None,
+                            auth_kind: AuthKind::ApiKey,
+                            is_active: false,
+                            is_selected_for_launch: registered.is_selected,
+                            is_stored: true,
+                            is_incomplete: false,
+                            expires_at: None,
+                            account_incarnation: Some(registered.incarnation),
+                        });
                     }
                     ManagedSlot::CompleteCliStatus {
                         account_id,
@@ -1966,23 +2261,33 @@ impl ClaudeCodeAdapter {
             None => None,
         };
         let Some(token) = token else {
-            // Fallback for Keychain-backed Claude Code accounts (e.g. macOS)
-            // where `.credentials.json` is absent: query `claude` via the
-            // zero-token `get_usage` stream-json control request. Never spawn
-            // real `claude` in hermetic or stubbed-runner contexts.
-            if self.home.is_some() || self.quota_runner.is_some() {
+            // On macOS, never spawn `claude` as a Keychain-backed usage
+            // fallback: reading the "Claude Code-credentials" keychain entry
+            // pops a macOS Keychain authorization dialog.
+            #[cfg(target_os = "macos")]
+            {
                 return None;
             }
-            let control_timeout = match remaining {
-                Some(left) => left.min(CLAUDE_CONTROL_USAGE_TIMEOUT),
-                None => CLAUDE_CONTROL_USAGE_TIMEOUT,
-            };
-            let (mut snapshots, extra_usage_enabled, subscription_plan) =
-                run_claude_control_usage_command(config_dir, account_id, now, control_timeout)?;
-            for snapshot in &mut snapshots {
-                snapshot.account_incarnation = incarnation.map(str::to_owned);
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Fallback for Keychain-backed Claude Code accounts where
+                // `.credentials.json` is absent: query `claude` via the
+                // zero-token `get_usage` stream-json control request. Never
+                // spawn real `claude` in hermetic or stubbed-runner contexts.
+                if self.home.is_some() || self.quota_runner.is_some() {
+                    return None;
+                }
+                let control_timeout = match remaining {
+                    Some(left) => left.min(CLAUDE_CONTROL_USAGE_TIMEOUT),
+                    None => CLAUDE_CONTROL_USAGE_TIMEOUT,
+                };
+                let (mut snapshots, extra_usage_enabled, subscription_plan) =
+                    run_claude_control_usage_command(config_dir, account_id, now, control_timeout)?;
+                for snapshot in &mut snapshots {
+                    snapshot.account_incarnation = incarnation.map(str::to_owned);
+                }
+                return Some((snapshots, extra_usage_enabled, subscription_plan));
             }
-            return Some((snapshots, extra_usage_enabled, subscription_plan));
         };
         let timeout = match remaining {
             Some(left) => left.min(CLAUDE_USAGE_TIMEOUT),
@@ -2099,15 +2404,39 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                     .remove_env("ANTHROPIC_AUTH_TOKEN")
                     .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
             }
+            (AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => {
+                let data_dir = self.resolved_data_dir().ok_or_else(|| {
+                    self.config_read("managed Claude Code data directory is unavailable")
+                })?;
+                if !data_dir.is_absolute() {
+                    return Err(
+                        self.config_read("managed Claude Code data directory must be absolute")
+                    );
+                }
+                let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+                if read_claude_private_api_key(&data_dir, &dir, self.id())?.is_none() {
+                    return Err(self.config_write("managed Claude Code API key is missing"));
+                }
+                Ok(LaunchSpec::new("claude")
+                    .current_dir(cwd)
+                    .credential_environment_inputs([
+                        API_KEY_ENV,
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ])
+                    .set_private_file_secret_env(API_KEY_ENV, dir.join(API_KEY_FILE))
+                    .remove_env("ANTHROPIC_AUTH_TOKEN")
+                    .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
+            }
             (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
                 Ok(LaunchSpec::new("claude")
                     .current_dir(cwd)
                     .credential_environment_inputs([
-                        "ANTHROPIC_API_KEY",
+                        API_KEY_ENV,
                         "ANTHROPIC_AUTH_TOKEN",
                         "CLAUDE_CODE_OAUTH_TOKEN",
                     ])
-                    .set_secret_env("ANTHROPIC_API_KEY")
+                    .set_secret_env(API_KEY_ENV)
                     .remove_env("ANTHROPIC_AUTH_TOKEN")
                     .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
             }
@@ -2590,16 +2919,44 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 auth_kind: AuthKind::OAuth,
                 material: StoredAccountMaterial::VendorHome,
             }),
-            // API-key provisioning is not implemented on ClaudeCodeAdapter yet;
-            // keep plan honest (`None`) so add_managed_account_for never persists
-            // pending metadata against an unimplemented provisioner (NFR-8).
-            AuthKind::ApiKey | AuthKind::Unknown => None,
+            AuthKind::ApiKey => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::ApiKey,
+                material: StoredAccountMaterial::VendorHome,
+            }),
+            AuthKind::Unknown => None,
+        }
+    }
+
+    fn provision_stored_account(&self, account: &StoredAccountMetadata) -> Result<Option<Secret>> {
+        if account.provider_id != self.id() {
+            return Err(Error::UnknownProvider(account.provider_id.clone()));
+        }
+        if !account_id_is_safe(&account.id) || account.id == ON_DISK_ACCOUNT_ID {
+            return Err(self.config_write("account id is not a safe managed path component"));
+        }
+        if account.state != StoredAccountState::Pending || account.is_selected {
+            return Err(self.config_write(
+                "only an unselected pending Claude Code account can be provisioned",
+            ));
+        }
+        match (account.auth_kind, account.material) {
+            (AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => {
+                let data_dir = self.required_data_dir()?;
+                let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+                let key = self.import_api_key()?;
+                write_claude_private_api_key(&data_dir, &dir, &key, self.id())?;
+                Ok(None)
+            }
+            _ => Err(Error::NotImplemented("provision_stored_account")),
         }
     }
 
     fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
         if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
             return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        if account.material == StoredAccountMaterial::CredentialStore {
+            return Ok(());
         }
         let Some(data_dir) = self.resolved_data_dir() else {
             return Err(self.config_write(
@@ -2615,10 +2972,62 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                         dir.display()
                     )));
                 }
+                if account.auth_kind == AuthKind::ApiKey {
+                    validate_claude_existing_api_key_slot(&dir, self.id())?;
+                }
                 Ok(())
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(self.config_write(format!("{} ({})", dir.display(), error.kind()))),
+        }
+    }
+
+    fn observe_auth_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+        credential_store: Option<&dyn CredentialStore>,
+    ) -> Result<CategoryObservation<AuthObservation>> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Ok(CategoryObservation::failed(
+                super::observe::observation_error_from_core(
+                    &self.config_read("account metadata is invalid for auth observation"),
+                ),
+            ));
+        }
+        if account.auth_kind != AuthKind::ApiKey {
+            return Ok(super::observe::auth_category_unavailable());
+        }
+        match account.material {
+            StoredAccountMaterial::VendorHome => {
+                let Some(data_dir) = self.resolved_data_dir() else {
+                    return Ok(CategoryObservation::unknown());
+                };
+                let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+                match read_claude_private_api_key(&data_dir, &dir, self.id()) {
+                    Ok(Some(_)) => Ok(CategoryObservation::observed(AuthObservation {
+                        auth_kind: AuthKind::ApiKey,
+                        masked_identity: None,
+                        expires_at: None,
+                    })),
+                    Ok(None) => Ok(CategoryObservation::unknown()),
+                    Err(error) => Ok(CategoryObservation::failed(
+                        super::observe::observation_error_from_core(&error),
+                    )),
+                }
+            }
+            StoredAccountMaterial::CredentialStore => {
+                let Some(store) = credential_store else {
+                    return Ok(CategoryObservation::unknown());
+                };
+                match store.get(&SecretRef::for_account(self.id(), &account.id))? {
+                    Some(_) => Ok(CategoryObservation::observed(AuthObservation {
+                        auth_kind: AuthKind::ApiKey,
+                        masked_identity: None,
+                        expires_at: None,
+                    })),
+                    None => Ok(CategoryObservation::unknown()),
+                }
+            }
         }
     }
 
@@ -2997,8 +3406,9 @@ pub fn parse_claude_control_usage_response(
 }
 
 /// Query live usage via `claude`'s zero-token `get_usage` control request over
-/// stream-json without reading macOS Keychain directly. Always kills and reaps
-/// the child process as soon as a matching response arrives or on timeout/EOF.
+/// stream-json on non-macOS hosts. Always kills and reaps the child process as
+/// soon as a matching response arrives or on timeout/EOF.
+#[cfg(not(target_os = "macos"))]
 fn run_claude_control_usage_command(
     config_dir: &Path,
     account_id: &str,
@@ -6648,5 +7058,198 @@ mod tests {
             .expect("require_managed_identity passes with fallback accountUuid");
 
         server_task.abort();
+    }
+
+    #[test]
+    fn legacy_claude_json_only_home_inspects_disk_without_spawning_claude_or_keychain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&data).expect("mkdir data");
+
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let account = registry
+            .begin_add(
+                "claude-code",
+                "legacy-mac",
+                "Legacy Mac",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        registry
+            .complete_add("claude-code", "legacy-mac")
+            .expect("complete");
+
+        let slot_dir = managed_account_dir(&data, "claude-code", "legacy-mac");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"user@example.invalid"}}"#,
+        )
+        .expect("write .claude.json");
+
+        // Adapter with NO auth_status_runner and NO injected home (production path)
+        // must inspect disk only, never spawn `claude auth status` or `claude --print`.
+        let prod_like = ClaudeCodeAdapter::default().with_data_dir(&data);
+        assert!(
+            prod_like.probe_cli_auth_status(Some(&slot_dir)).is_none(),
+            "probe_cli_auth_status must return None without an injected test runner"
+        );
+        assert!(
+            prod_like.has_oauth_material(&slot_dir),
+            ".claude.json with oauthAccount object must be recognized purely on disk"
+        );
+
+        // `.claude.json` without `oauthAccount` object is NOT OAuth material.
+        let non_oauth_dir = dir.path().join("no-oauth");
+        fs::create_dir_all(&non_oauth_dir).expect("mkdir non_oauth");
+        fs::write(non_oauth_dir.join(".claude.json"), br#"{"projects":{}}"#)
+            .expect("write non-oauth .claude.json");
+        assert!(!prod_like.has_oauth_material(&non_oauth_dir));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_dir = dir.path().join("sym-slot");
+            fs::create_dir_all(&sym_dir).expect("mkdir sym");
+            symlink(slot_dir.join(".claude.json"), sym_dir.join(".claude.json"))
+                .expect("symlink .claude.json");
+            assert!(
+                !prod_like.has_oauth_material(&sym_dir),
+                "symlinked .claude.json must be rejected"
+            );
+        }
+
+        // `list_accounts` lists the legacy `.claude.json`-only account cleanly without spawning `claude`.
+        let hermetic = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let listed = hermetic.list_accounts().expect("list accounts");
+        let row = listed
+            .iter()
+            .find(|item| item.id == "legacy-mac")
+            .expect("legacy .claude.json-only account must remain listed");
+        assert!(row.is_stored);
+        assert_eq!(
+            row.account_incarnation.as_deref(),
+            Some(account.account_incarnation.as_str())
+        );
+
+        // On macOS, `quota_for_account` on a `.claude.json`-only home returns empty
+        // immediately without spawning `claude --print --input-format stream-json`.
+        #[cfg(target_os = "macos")]
+        {
+            let completed = registry
+                .complete("claude-code", "legacy-mac")
+                .expect("complete metadata");
+            assert!(prod_like
+                .quota_for_account(&completed)
+                .expect("macOS quota must fail closed without spawning claude")
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn claude_api_key_account_uses_vendor_home_private_file_without_credential_store() {
+        use crate::account_authority::ObservationOutcome;
+        use crate::providers::{
+            add_managed_account_for, delete_managed_account, launch_spec_for, select_launch_account,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&home).expect("mkdir home");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&data).expect("mkdir data");
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("chmod data");
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&data).expect("mkdir data");
+
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let adapter = ClaudeCodeAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_test_api_key("sk-ant-FAKE-unit-test-key-0001");
+
+        let plan = adapter
+            .managed_account_plan_for(AuthKind::ApiKey)
+            .expect("claude-code manages ApiKey accounts");
+        assert_eq!(plan.auth_kind, AuthKind::ApiKey);
+        assert_eq!(plan.material, StoredAccountMaterial::VendorHome);
+
+        // Add succeeds with credential_store = None (never touches OS Keychain).
+        add_managed_account_for(
+            &registry,
+            &adapter,
+            "api-work",
+            "API Work",
+            None,
+            Some(AuthKind::ApiKey),
+        )
+        .expect("add claude api-key without CredentialStore");
+
+        let key_path = managed_account_dir(&data, "claude-code", "api-work").join("api-key");
+        assert_eq!(
+            fs::read(&key_path).expect("read api-key"),
+            b"sk-ant-FAKE-unit-test-key-0001"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(key_path.parent().expect("parent"))
+                    .expect("dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&key_path)
+                    .expect("file meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        let listed = adapter.list_accounts().expect("list accounts");
+        let row = listed
+            .iter()
+            .find(|item| item.id == "api-work")
+            .expect("api-key row listed");
+        assert!(row.is_stored);
+        assert!(!row.is_incomplete);
+        assert_eq!(row.auth_kind, AuthKind::ApiKey);
+
+        select_launch_account(&registry, &adapter, "api-work").expect("select api-work");
+        let metadata = registry
+            .complete("claude-code", "api-work")
+            .expect("complete metadata");
+        assert_eq!(metadata.material, StoredAccountMaterial::VendorHome);
+
+        let spec = launch_spec_for(&adapter, &metadata).expect("launch spec");
+        assert!(
+            !spec.requires_credential(),
+            "VendorHome API-key launch must not require CredentialStore"
+        );
+        assert!(spec.plain_environment().is_empty());
+
+        let auth = adapter
+            .observe_auth_for_account(&metadata, None)
+            .expect("observe auth without store");
+        assert_eq!(auth.outcome, ObservationOutcome::Observed);
+        assert_eq!(
+            auth.content.expect("auth content").auth_kind,
+            AuthKind::ApiKey
+        );
+
+        delete_managed_account(&registry, &adapter, "api-work", None)
+            .expect("delete without CredentialStore");
+        assert!(registry.account("claude-code", "api-work").is_err());
     }
 }

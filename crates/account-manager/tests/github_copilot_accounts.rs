@@ -251,25 +251,68 @@ fn detect_ignores_gh_and_an_empty_copilot_directory() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn token_accounts_use_only_the_credential_store_and_no_vendor_file() {
+fn token_accounts_store_in_vendor_home_without_credential_store_and_legacy_store_still_works() {
     let fixture = Fixture::new();
     let store = FakeStore::default();
 
-    fixture.add_token(FAKE_TOKEN_WORK, &store, "work");
-    fixture.add_token(FAKE_TOKEN_PERSONAL, &store, "personal");
+    // Provisioning succeeds with ZERO CredentialStore (store = None) and writes 0600 `api-key`.
+    let work_adapter = fixture.adapter().with_test_token(FAKE_TOKEN_WORK);
+    add_managed_account_for(
+        &fixture.registry,
+        &work_adapter,
+        "work",
+        "work",
+        None,
+        Some(AuthKind::ApiKey),
+    )
+    .expect("add work token without store");
+    let personal_adapter = fixture.adapter().with_test_token(FAKE_TOKEN_PERSONAL);
+    add_managed_account_for(
+        &fixture.registry,
+        &personal_adapter,
+        "personal",
+        "personal",
+        None,
+        Some(AuthKind::ApiKey),
+    )
+    .expect("add personal token without store");
 
+    assert_eq!(store.value("work"), None);
+    assert_eq!(store.value("personal"), None);
+    let work_path = fixture
+        .data_dir
+        .join("accounts/github-copilot/work/api-key");
+    let personal_path = fixture
+        .data_dir
+        .join("accounts/github-copilot/personal/api-key");
     assert_eq!(
-        store.value("work").as_deref(),
-        Some(FAKE_TOKEN_WORK.as_bytes())
+        fs::read(&work_path).expect("work api-key"),
+        FAKE_TOKEN_WORK.as_bytes()
     );
     assert_eq!(
-        store.value("personal").as_deref(),
-        Some(FAKE_TOKEN_PERSONAL.as_bytes())
+        fs::read(&personal_path).expect("personal api-key"),
+        FAKE_TOKEN_PERSONAL.as_bytes()
     );
-    assert!(
-        !fixture.data_dir.join("accounts").exists(),
-        "a token account must not create a managed vendor home"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(work_path.parent().expect("parent"))
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&work_path)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
     assert!(
         !fixture.user_home.join(".copilot").exists(),
         "enrollment must not write Copilot's own state"
@@ -292,14 +335,33 @@ fn token_accounts_use_only_the_credential_store_and_no_vendor_file() {
     let metadata = fs::read_to_string(stored_accounts_path(&fixture.data_dir)).expect("metadata");
     assert!(!metadata.contains("FAKE-") && !metadata.contains("github-copilot/work"));
 
-    delete_managed_account(&fixture.registry, &adapter, "work", Some(&store)).expect("delete");
-    assert_eq!(store.value("work"), None);
-    assert_eq!(
-        store.value("personal").as_deref(),
-        Some(FAKE_TOKEN_PERSONAL.as_bytes()),
-        "deleting one account must not touch its sibling's secret"
-    );
+    delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
     assert!(fixture.registry.account(PROVIDER_ID, "work").is_err());
+    assert_eq!(
+        fs::read(&personal_path).expect("sibling key retained"),
+        FAKE_TOKEN_PERSONAL.as_bytes()
+    );
+
+    // Legacy CredentialStore-backed API-key accounts remain launchable and deletable.
+    fixture
+        .registry
+        .add_with_secret(
+            PROVIDER_ID,
+            "legacy-key",
+            "Legacy Key",
+            AuthKind::ApiKey,
+            &Secret::new(FAKE_TOKEN_WORK.as_bytes().to_vec()),
+            &store,
+        )
+        .expect("seed legacy CredentialStore account");
+    let legacy = fixture.account("legacy-key");
+    assert_eq!(legacy.material, StoredAccountMaterial::CredentialStore);
+    assert!(launch_spec_for(&adapter, &legacy)
+        .expect("legacy launch spec")
+        .requires_credential());
+    delete_managed_account(&fixture.registry, &adapter, "legacy-key", Some(&store))
+        .expect("delete legacy CredentialStore account");
+    assert_eq!(store.value("legacy-key"), None);
 }
 
 #[test]
@@ -347,7 +409,7 @@ fn oauth_device_flow_accounts_store_the_token_in_vendor_home_and_coexist_with_to
     assert_eq!(fixture.account("key").auth_kind, AuthKind::ApiKey);
     assert_eq!(
         fixture.account("key").material,
-        StoredAccountMaterial::CredentialStore
+        StoredAccountMaterial::VendorHome
     );
 
     let adapter = fixture.adapter();
@@ -502,14 +564,11 @@ fn unsafe_ids_and_mismatched_metadata_are_never_managed() {
     escaped.id = "../etc".to_string();
     let mut wrong_provider = good.clone();
     wrong_provider.provider_id = "vibe-cli".to_string();
-    let mut wrong_material = good.clone();
-    wrong_material.material = StoredAccountMaterial::VendorHome;
     let mut unknown_kind = good.clone();
     unknown_kind.auth_kind = AuthKind::Unknown;
     for (label, account) in [
         ("escaped id", &escaped),
         ("wrong provider", &wrong_provider),
-        ("vendor-home material", &wrong_material),
         ("unknown auth kind", &unknown_kind),
     ] {
         assert!(
@@ -547,7 +606,19 @@ fn launch_spec_injects_the_stored_token_and_removes_ambient_github_tokens() {
     fixture.add_oauth(FAKE_TOKEN_OAUTH, "oidc");
     let adapter = fixture.adapter();
 
-    for (id, expects_store) in [("work", true), ("oidc", false)] {
+    fixture
+        .registry
+        .add_with_secret(
+            PROVIDER_ID,
+            "legacy-key",
+            "Legacy Key",
+            AuthKind::ApiKey,
+            &Secret::new(FAKE_TOKEN_PERSONAL.as_bytes().to_vec()),
+            &store,
+        )
+        .expect("seed legacy credential-store token");
+
+    for (id, expects_store) in [("work", false), ("oidc", false), ("legacy-key", true)] {
         select_launch_account(&fixture.registry, &adapter, id).expect("select");
         let selected = fixture
             .registry
@@ -967,11 +1038,37 @@ fn observation_reports_live_quota_from_vendor_home_without_credential_store_and_
         ObservationOutcome::Observed
     );
 
-    // CredentialStore API key observes with store, and returns Unknown without store.
+    // VendorHome API key observes auth and quota with credential_store = None!
     let key_account = quota.fixture.account("key-work");
     let payload = adapter
-        .observe_account(&key_account, &categories, Some(&quota.store))
-        .expect("observe api-key with store");
+        .observe_account(&key_account, &categories, None)
+        .expect("observe vendor-home api-key without store");
+    assert_eq!(
+        payload.quota.expect("quota category").outcome,
+        ObservationOutcome::Observed
+    );
+    assert_eq!(
+        payload.auth.expect("auth category").outcome,
+        ObservationOutcome::Observed
+    );
+
+    // Legacy CredentialStore API key observes with store, and returns Unknown without store.
+    quota
+        .fixture
+        .registry
+        .add_with_secret(
+            PROVIDER_ID,
+            "legacy-key-work",
+            "Legacy Key Work",
+            AuthKind::ApiKey,
+            &Secret::new(FAKE_TOKEN_WORK.as_bytes().to_vec()),
+            &quota.store,
+        )
+        .expect("seed legacy credential-store key");
+    let legacy_key_account = quota.fixture.account("legacy-key-work");
+    let payload = adapter
+        .observe_account(&legacy_key_account, &categories, Some(&quota.store))
+        .expect("observe legacy api-key with store");
     assert_eq!(
         payload.quota.expect("quota category").outcome,
         ObservationOutcome::Observed
@@ -983,8 +1080,8 @@ fn observation_reports_live_quota_from_vendor_home_without_credential_store_and_
 
     let before = quota.call_count();
     let payload = adapter
-        .observe_account(&key_account, &categories, None)
-        .expect("observe api-key without a store");
+        .observe_account(&legacy_key_account, &categories, None)
+        .expect("observe legacy api-key without a store");
     assert_eq!(
         payload.quota.expect("quota category").outcome,
         ObservationOutcome::Unknown
@@ -1069,16 +1166,20 @@ fn only_complete_accounts_with_a_credential_and_time_left_probe() {
         .expect("pending is no signal");
     assert_eq!(result, none());
 
-    // A missing credential is no signal.
+    // A missing credential on a legacy CredentialStore account is no signal.
+    let legacy_account = StoredAccountMetadata {
+        material: StoredAccountMaterial::CredentialStore,
+        ..account.clone()
+    };
     let missing = FakeStore::default();
     let result = adapter
-        .quota_and_plan_for_account_with_store_and_deadline(&account, Some(&missing), None)
+        .quota_and_plan_for_account_with_store_and_deadline(&legacy_account, Some(&missing), None)
         .expect("missing credential is no signal");
     assert_eq!(result, none());
 
-    // No store at all is no signal.
+    // No store at all on a legacy CredentialStore account is no signal.
     let result = adapter
-        .quota_and_plan_for_account_with_store_and_deadline(&account, None, None)
+        .quota_and_plan_for_account_with_store_and_deadline(&legacy_account, None, None)
         .expect("no store is no signal");
     assert_eq!(result, none());
 
@@ -1165,14 +1266,14 @@ fn no_token_material_reaches_snapshots_accounts_debug_or_errors() {
     ];
     let mut escaped = account.clone();
     escaped.id = "../etc".to_string();
-    let mut wrong_material = account;
-    wrong_material.material = StoredAccountMaterial::VendorHome;
+    let mut wrong_kind = account;
+    wrong_kind.auth_kind = AuthKind::Unknown;
     for error in [
         adapter
             .quota_and_plan_for_account_with_store_and_deadline(&escaped, Some(&quota.store), None)
             .expect_err("escape"),
         launch_spec_for(&adapter, &escaped).err().expect("escape"),
-        launch_spec_for(&adapter, &wrong_material)
+        launch_spec_for(&adapter, &wrong_kind)
             .err()
             .expect("mismatch"),
         Error::UnknownAccount("work".to_string()),

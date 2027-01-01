@@ -933,11 +933,17 @@ fn delete_managed_account_impl(
             let plan = adapter
                 .managed_account_plan_for(account.auth_kind)
                 .ok_or(Error::NotImplemented("delete_managed_account"))?;
-            let is_legacy_copilot_oauth = adapter.id() == "github-copilot"
-                && account.auth_kind == AuthKind::OAuth
-                && account.material == StoredAccountMaterial::CredentialStore;
+            let is_legacy_credential_store = account.material
+                == StoredAccountMaterial::CredentialStore
+                && plan.material == StoredAccountMaterial::VendorHome
+                && matches!(
+                    (adapter.id(), account.auth_kind),
+                    ("github-copilot", AuthKind::OAuth | AuthKind::ApiKey)
+                        | ("vibe-cli", AuthKind::ApiKey)
+                        | ("claude-code", AuthKind::ApiKey)
+                );
             if account.auth_kind != plan.auth_kind
-                || (account.material != plan.material && !is_legacy_copilot_oauth)
+                || (account.material != plan.material && !is_legacy_credential_store)
             {
                 return Err(metadata_write_error(
                     adapter.id(),

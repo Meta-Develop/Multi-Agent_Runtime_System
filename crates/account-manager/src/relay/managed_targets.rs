@@ -141,6 +141,38 @@ fn managed_relay_error(message: impl Into<String>) -> Error {
     ))
 }
 
+enum StoreSlot<'a, FS> {
+    Borrowed(&'a dyn CredentialStore),
+    Lazy {
+        loader: Option<FS>,
+        loaded: Option<Box<dyn CredentialStore>>,
+    },
+}
+
+impl<FS> StoreSlot<'_, FS>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
+    fn get(&mut self) -> Result<&dyn CredentialStore> {
+        match self {
+            Self::Borrowed(store) => Ok(*store),
+            Self::Lazy { loader, loaded } => {
+                if loaded.is_none() {
+                    let load = loader.take().ok_or_else(|| {
+                        Error::CredentialStoreUnavailable(
+                            "credential store loader was already consumed".to_owned(),
+                        )
+                    })?;
+                    *loaded = Some(load()?);
+                }
+                Ok(loaded.as_deref().expect("credential store populated above"))
+            }
+        }
+    }
+}
+
+type UnusedLoader = fn() -> Result<Box<dyn CredentialStore>>;
+
 /// Resolve one incarnation-bound, lease-backed [`RoutedRelayTarget`] per unique
 /// provider named by `rules` from the selected complete `CredentialStore`-backed
 /// API-key accounts in `registry`.
@@ -163,6 +195,7 @@ pub fn resolve_managed_account_relay_targets(
         .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
     let deadline = Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT;
+    let mut store = StoreSlot::<UnusedLoader>::Borrowed(credential_store);
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for rule in rules {
@@ -172,7 +205,7 @@ pub fn resolve_managed_account_relay_targets(
         let target = resolve_single_managed_provider(
             &rule.provider_id,
             registry,
-            credential_store,
+            &mut store,
             endpoints,
             deadline,
         )?;
@@ -205,6 +238,7 @@ pub fn resolve_all_managed_account_relay_targets(
         .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
     let deadline = Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT;
+    let mut store = StoreSlot::<UnusedLoader>::Borrowed(credential_store);
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for rule in rules {
@@ -214,7 +248,7 @@ pub fn resolve_all_managed_account_relay_targets(
         targets.extend(resolve_all_accounts_of_provider(
             &rule.provider_id,
             registry,
-            credential_store,
+            &mut store,
             endpoints,
             deadline,
         )?);
@@ -234,6 +268,44 @@ pub fn resolve_managed_account_relay_targets_with_policy(
     endpoints: &ManagedRelayEndpointPolicy,
     policies: &SelectionPolicyStore,
 ) -> Result<Vec<RoutedRelayTarget>> {
+    let mut store = StoreSlot::<UnusedLoader>::Borrowed(credential_store);
+    resolve_managed_account_relay_targets_with_policy_slot(
+        rules, registry, &mut store, endpoints, policies,
+    )
+}
+
+/// Like [`resolve_managed_account_relay_targets_with_policy`], but invokes
+/// `load_store` lazily at most once and ONLY when at least one matched
+/// complete API-key account actually requires `StoredAccountMaterial::CredentialStore`.
+pub fn resolve_managed_account_relay_targets_with_policy_lazy<FS>(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    load_store: FS,
+    endpoints: &ManagedRelayEndpointPolicy,
+    policies: &SelectionPolicyStore,
+) -> Result<Vec<RoutedRelayTarget>>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
+    let mut store = StoreSlot::Lazy {
+        loader: Some(load_store),
+        loaded: None,
+    };
+    resolve_managed_account_relay_targets_with_policy_slot(
+        rules, registry, &mut store, endpoints, policies,
+    )
+}
+
+fn resolve_managed_account_relay_targets_with_policy_slot<FS>(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    credential_store: &mut StoreSlot<'_, FS>,
+    endpoints: &ManagedRelayEndpointPolicy,
+    policies: &SelectionPolicyStore,
+) -> Result<Vec<RoutedRelayTarget>>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
     validate_rules(rules)
         .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
@@ -339,13 +411,16 @@ pub fn resolve_routed_targets_preferring_environment(
     Ok(targets)
 }
 
-fn resolve_all_accounts_of_provider(
+fn resolve_all_accounts_of_provider<FS>(
     provider_id: &str,
     registry: &StoredAccountRegistry,
-    credential_store: &dyn CredentialStore,
+    credential_store: &mut StoreSlot<'_, FS>,
     endpoints: &ManagedRelayEndpointPolicy,
     deadline: Instant,
-) -> Result<Vec<RoutedRelayTarget>> {
+) -> Result<Vec<RoutedRelayTarget>>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
     // Unsupported providers are refused up front, before any lease is taken.
     managed_api_key_profile(provider_id)?;
     let accounts = registry.list_complete_accounts(provider_id)?;
@@ -370,13 +445,16 @@ fn resolve_all_accounts_of_provider(
 }
 
 /// Lease and bind one exact complete account incarnation.
-fn resolve_one_account(
+fn resolve_one_account<FS>(
     account: &StoredAccountMetadata,
     registry: &StoredAccountRegistry,
-    credential_store: &dyn CredentialStore,
+    credential_store: &mut StoreSlot<'_, FS>,
     endpoints: &ManagedRelayEndpointPolicy,
     deadline: Instant,
-) -> Result<RoutedRelayTarget> {
+) -> Result<RoutedRelayTarget>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
     // Refuse before leasing so unsupported accounts never hold a lease.
     managed_api_key_profile(&account.provider_id)?;
     let (lease, account) = registry.acquire_account_use_snapshot(
@@ -388,25 +466,31 @@ fn resolve_one_account(
     bind_managed_account(account, lease, credential_store, endpoints)
 }
 
-fn resolve_single_managed_provider(
+fn resolve_single_managed_provider<FS>(
     provider_id: &str,
     registry: &StoredAccountRegistry,
-    credential_store: &dyn CredentialStore,
+    credential_store: &mut StoreSlot<'_, FS>,
     endpoints: &ManagedRelayEndpointPolicy,
     deadline: Instant,
-) -> Result<RoutedRelayTarget> {
+) -> Result<RoutedRelayTarget>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
     managed_api_key_profile(provider_id)?;
     let (lease, account) =
         registry.acquire_current_selected_use_snapshot_with_deadline(provider_id, deadline)?;
     bind_managed_account(account, lease, credential_store, endpoints)
 }
 
-fn bind_managed_account(
+fn bind_managed_account<FS>(
     account: StoredAccountMetadata,
     lease: SelectedUseLease,
-    credential_store: &dyn CredentialStore,
+    credential_store: &mut StoreSlot<'_, FS>,
     endpoints: &ManagedRelayEndpointPolicy,
-) -> Result<RoutedRelayTarget> {
+) -> Result<RoutedRelayTarget>
+where
+    FS: FnOnce() -> Result<Box<dyn CredentialStore>>,
+{
     let provider_id = account.provider_id.clone();
     let provider_id = provider_id.as_str();
     let profile = managed_api_key_profile(provider_id)?;
@@ -429,6 +513,7 @@ fn bind_managed_account(
     }
 
     let secret = credential_store
+        .get()?
         .get(&SecretRef::for_account(&account.provider_id, &account.id))?
         .ok_or_else(|| {
             Error::CredentialStoreUnavailable(format!(

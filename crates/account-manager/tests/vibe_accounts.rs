@@ -479,25 +479,68 @@ fn ambient_session_unsafe_ids_and_mismatched_metadata_are_never_managed() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn api_key_accounts_use_only_the_credential_store_and_no_vendor_file() {
+fn api_key_accounts_store_in_vendor_home_without_credential_store_and_legacy_store_still_works() {
     let fixture = Fixture::new();
     let store = FakeStore::default();
     let ambient_before = tree_bytes(&fixture.ambient_dir());
 
-    fixture.add_api_key(FAKE_KEY_WORK, &store, "work");
-    fixture.add_api_key(FAKE_KEY_PERSONAL, &store, "personal");
+    // Provisioning succeeds with ZERO CredentialStore (store = None) and writes 0600 `api-key`.
+    let work_adapter = fixture.adapter().with_test_api_key(FAKE_KEY_WORK);
+    add_managed_account_for(
+        &fixture.registry,
+        &work_adapter,
+        "work",
+        "work",
+        None,
+        Some(AuthKind::ApiKey),
+    )
+    .expect("add work API-key without store");
+    let personal_adapter = fixture.adapter().with_test_api_key(FAKE_KEY_PERSONAL);
+    add_managed_account_for(
+        &fixture.registry,
+        &personal_adapter,
+        "personal",
+        "personal",
+        None,
+        Some(AuthKind::ApiKey),
+    )
+    .expect("add personal API-key without store");
 
+    assert_eq!(store.value("work"), None);
+    assert_eq!(store.value("personal"), None);
+    let work_key_path = fixture.home("work").join("api-key");
+    let personal_key_path = fixture.home("personal").join("api-key");
     assert_eq!(
-        store.value("work").as_deref(),
-        Some(FAKE_KEY_WORK.as_bytes())
+        fs::read(&work_key_path).expect("work api-key"),
+        FAKE_KEY_WORK.as_bytes()
     );
     assert_eq!(
-        store.value("personal").as_deref(),
-        Some(FAKE_KEY_PERSONAL.as_bytes())
+        fs::read(&personal_key_path).expect("personal api-key"),
+        FAKE_KEY_PERSONAL.as_bytes()
     );
-    assert!(
-        !fixture.data_dir.join("accounts").exists(),
-        "an API-key account must not create a managed vendor home"
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(fixture.home("work"))
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&work_key_path)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(
+        fixture.account("work").material,
+        StoredAccountMaterial::VendorHome
     );
 
     let adapter = fixture.adapter();
@@ -524,22 +567,44 @@ fn api_key_accounts_use_only_the_credential_store_and_no_vendor_file() {
         .expect("selection lookup")
         .expect("selected account");
     let spec = launch_spec_for(&adapter, &selected).expect("launch spec");
-    assert!(spec.requires_credential());
+    assert!(
+        !spec.requires_credential(),
+        "VendorHome API-key launch must not require CredentialStore"
+    );
     assert!(
         spec.plain_environment().is_empty(),
-        "launch spec must carry no key text or vendor home"
+        "launch spec must carry no key text in plain_environment"
     );
     assert!(spec.environment_removals().is_empty());
     assert_eq!(tree_bytes(&fixture.ambient_dir()), ambient_before);
 
-    delete_managed_account(&fixture.registry, &adapter, "work", Some(&store)).expect("delete");
-    assert_eq!(store.value("work"), None);
-    assert_eq!(
-        store.value("personal").as_deref(),
-        Some(FAKE_KEY_PERSONAL.as_bytes()),
-        "deleting one account must not touch its sibling's secret"
-    );
+    // Deleting a VendorHome API-key account succeeds with credential_store = None.
+    delete_managed_account(&fixture.registry, &adapter, "work", None).expect("delete work");
     assert!(fixture.registry.account(PROVIDER_ID, "work").is_err());
+    assert_eq!(
+        fs::read(&personal_key_path).expect("sibling key retained"),
+        FAKE_KEY_PERSONAL.as_bytes()
+    );
+
+    // Legacy CredentialStore-backed API-key accounts remain launchable, observable, and deletable.
+    fixture
+        .registry
+        .add_with_secret(
+            PROVIDER_ID,
+            "legacy-key",
+            "Legacy Key",
+            AuthKind::ApiKey,
+            &Secret::new(FAKE_KEY_WORK.as_bytes().to_vec()),
+            &store,
+        )
+        .expect("seed legacy CredentialStore account");
+    let legacy = fixture.account("legacy-key");
+    assert_eq!(legacy.material, StoredAccountMaterial::CredentialStore);
+    let legacy_spec = launch_spec_for(&adapter, &legacy).expect("legacy launch spec");
+    assert!(legacy_spec.requires_credential());
+    delete_managed_account(&fixture.registry, &adapter, "legacy-key", Some(&store))
+        .expect("delete legacy CredentialStore account");
+    assert_eq!(store.value("legacy-key"), None);
 }
 
 #[test]
@@ -562,7 +627,10 @@ fn oauth_and_api_key_accounts_coexist_and_switch() {
 
     select_launch_account(&fixture.registry, &adapter, "key").expect("select key");
     let key_spec = launch_spec_for(&adapter, &fixture.account("key")).expect("key spec");
-    assert!(key_spec.requires_credential());
+    assert!(
+        !key_spec.requires_credential(),
+        "VendorHome API-key account launches from private file without CredentialStore"
+    );
 
     select_launch_account(&fixture.registry, &adapter, "oidc").expect("select oidc");
     assert_eq!(

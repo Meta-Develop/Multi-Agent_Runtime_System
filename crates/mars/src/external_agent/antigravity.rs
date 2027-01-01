@@ -695,9 +695,14 @@ pub(super) fn apply_environment(
         .context("private Antigravity tmp is not valid UTF-8")?;
     environment.insert("HOME".to_string(), home.to_string());
     environment.insert("TMPDIR".to_string(), tmp.to_string());
-    // Antigravity CLI treats an SSH session as headless and selects its
-    // file-backed OAuth store instead of the desktop keyring. No SSH
-    // connection or agent is involved.
+    // Force `agy` onto the isolated file-backed OAuth store instead of probing
+    // the desktop keyring (e.g., macOS Keychain under a private `HOME` that has
+    // no `Library/Keychains/login.keychain-db`). Keep `SSH_CONNECTION=1` for
+    // headless compatibility; no SSH connection or agent is involved.
+    environment.insert(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+        "1".to_string(),
+    );
     environment.insert("SSH_CONNECTION".to_string(), "1".to_string());
     #[cfg(any(target_os = "linux", all(test, unix)))]
     if let Some(host_relay) = &staging.host_relay {
@@ -707,10 +712,6 @@ pub(super) fn apply_environment(
         ) {
             relay.verify_ready()?;
         }
-        environment.insert(
-            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
-            "1".to_string(),
-        );
         environment.insert(
             "CLOUD_CODE_URL".to_string(),
             host_relay.cloud_code_url.clone(),
@@ -731,7 +732,12 @@ pub(super) fn seal_private_runtime_home(
     let EnvironmentMode::ClearAndSet(environment) = &spec.environment else {
         bail!("private Antigravity directories require a sanitized environment");
     };
-    for key in ["HOME", "TMPDIR", "SSH_CONNECTION"] {
+    for key in [
+        "HOME",
+        "TMPDIR",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "SSH_CONNECTION",
+    ] {
         if !environment.contains_key(key) {
             bail!("private Antigravity environment is missing {key}");
         }
@@ -806,6 +812,12 @@ mod tests {
         );
         assert_eq!(
             environment.get("SSH_CONNECTION").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            environment
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
             Some("1")
         );
 

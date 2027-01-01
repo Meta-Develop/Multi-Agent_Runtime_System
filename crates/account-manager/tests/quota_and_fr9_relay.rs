@@ -230,7 +230,11 @@ fn claude_code_launch_spec_validates_isolated_oauth_and_api_key_accounts() {
     let api_removals = api_spec.environment_removals();
     assert!(api_removals.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
     assert!(api_removals.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
-    assert!(adapter.managed_account_plan_for(AuthKind::ApiKey).is_none());
+    let api_plan = adapter
+        .managed_account_plan_for(AuthKind::ApiKey)
+        .expect("claude-code manages ApiKey accounts in VendorHome");
+    assert_eq!(api_plan.auth_kind, AuthKind::ApiKey);
+    assert_eq!(api_plan.material, StoredAccountMaterial::VendorHome);
 
     let incomplete = StoredAccountMetadata {
         state: StoredAccountState::Pending,

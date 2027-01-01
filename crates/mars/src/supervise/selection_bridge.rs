@@ -954,6 +954,11 @@ impl crate::runtime_adapter::antigravity::AntigravityCatalogCommandRunner
                     .filter(|value| !value.is_empty() && Path::new(value).is_absolute())
                 {
                     environment.insert("HOME".to_string(), override_home);
+                    environment.insert(
+                        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                        "1".to_string(),
+                    );
+                    environment.insert("SSH_CONNECTION".to_string(), "1".to_string());
                 }
             }
             (
