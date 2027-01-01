@@ -100,6 +100,8 @@ pub(crate) mod antigravity;
 mod deepseek_boundary_tests;
 mod deepseek_capture;
 mod deepseek_writable;
+pub(crate) mod github_copilot;
+pub(crate) mod opencode;
 pub(crate) mod vibe;
 
 pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
@@ -632,7 +634,11 @@ fn selected_merge_account_matches(
                     binding.selection_revision,
                 )
             }),
-        ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => command
+        ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity
+        | ExternalAgentInvocation::DeepSeek
+        | ExternalAgentInvocation::GithubCopilot
+        | ExternalAgentInvocation::OpenCode => command
             .managed_home_run_account_binding
             .as_ref()
             .is_some_and(|binding| {
@@ -676,7 +682,11 @@ impl ExternalAgentCommand {
                 .gemini_run_account_binding
                 .as_ref()
                 .map(|binding| binding.account_id.as_str()),
-            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+            ExternalAgentInvocation::Vibe
+            | ExternalAgentInvocation::Antigravity
+            | ExternalAgentInvocation::DeepSeek
+            | ExternalAgentInvocation::GithubCopilot
+            | ExternalAgentInvocation::OpenCode => self
                 .managed_home_run_account_binding
                 .as_ref()
                 .map(|binding| binding.account_id.as_str()),
@@ -719,6 +729,24 @@ fn selected_merge_live_account_matches(command: &ExternalAgentCommand) -> bool {
         ExternalAgentInvocation::Antigravity => {
             crate::account_authority::managed_home_run_account_binding(
                 crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
+        }
+        ExternalAgentInvocation::DeepSeek => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
+        }
+        ExternalAgentInvocation::GithubCopilot => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                &identity.run_id,
+            ) == command.managed_home_run_account_binding
+        }
+        ExternalAgentInvocation::OpenCode => {
+            crate::account_authority::managed_home_run_account_binding(
+                crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
                 &identity.run_id,
             ) == command.managed_home_run_account_binding
         }
@@ -1000,6 +1028,7 @@ impl BoundWorkerJournalAppend {
             argv: argv.clone(),
             argv_sha256: argv_digest(argv)?,
             profile: None,
+            sealed_host_relay_home: None,
         })
     }
 }
@@ -1018,6 +1047,7 @@ struct BoundGrokWorkerJournalLaunch {
     argv: Vec<OsString>,
     argv_sha256: String,
     profile: Option<ExternalGrokProfile>,
+    sealed_host_relay_home: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1030,11 +1060,52 @@ impl BoundGrokWorkerJournalLaunch {
         let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
             bail!("Grok journal launch lost its native profile");
         };
-        if self.profile.is_some() || !credentials.present_in(profile) {
+        if self.profile.is_some()
+            || self.sealed_host_relay_home.is_some()
+            || !credentials.present_in(profile)
+        {
             bail!("Grok journal launch did not bind the exact held credential profile");
         }
         self.profile = Some(grok.clone());
         Ok(())
+    }
+
+    fn seal_host_relay_profile(
+        &mut self,
+        profile: &SideEffectConfinementProfile,
+        relay: &crate::macos_vm_cam::GuestRelay,
+        staged_grok_home: &Path,
+    ) -> Result<()> {
+        relay.verify_ready()?;
+        let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
+            bail!("Grok journal launch lost its native profile");
+        };
+        if self.profile.is_some()
+            || self.sealed_host_relay_home.is_some()
+            || !grok
+                .visible_read_write_roots()
+                .iter()
+                .any(|root| root == staged_grok_home)
+        {
+            bail!("Grok journal launch did not bind the exact staged host-relay profile");
+        }
+        self.profile = Some(grok.clone());
+        self.sealed_host_relay_home = Some(staged_grok_home.to_path_buf());
+        Ok(())
+    }
+
+    fn host_relay_profile_present_in(&self, profile: &SideEffectConfinementProfile) -> bool {
+        let SideEffectConfinementProfile::ExternalGrok(grok) = profile else {
+            return false;
+        };
+        let Some(staged_home) = self.sealed_host_relay_home.as_ref() else {
+            return false;
+        };
+        self.profile.as_ref() == Some(grok)
+            && grok
+                .visible_read_write_roots()
+                .iter()
+                .any(|root| root == staged_home)
     }
 
     fn revalidate(
@@ -1710,8 +1781,17 @@ fn bind_worker_journal_append_operation(
     let deepseek = spec.invocation == ExternalAgentInvocation::DeepSeek;
     let claude = spec.invocation == ExternalAgentInvocation::ClaudeCode;
     let antigravity = spec.invocation == ExternalAgentInvocation::Antigravity;
+    let github_copilot = spec.invocation == ExternalAgentInvocation::GithubCopilot;
+    let opencode = spec.invocation == ExternalAgentInvocation::OpenCode;
     if runtime != ExternalExecutionRuntime::Verified
-        || (!codex && !grok && !vibe && !deepseek && !claude && !antigravity)
+        || (!codex
+            && !grok
+            && !vibe
+            && !deepseek
+            && !claude
+            && !antigravity
+            && !github_copilot
+            && !opencode)
         || spec.workspace_access != WorkspaceAccess::ReadWrite
         || spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
         || spec
@@ -1797,19 +1877,25 @@ fn bind_worker_journal_append_operation(
         }
         None
     } else {
-        // Native Vibe/DeepSeek/Antigravity argv has no Codex inner filesystem rule. Keep
-        // the exact selected argv and require its own writable confinement proof.
+        // Native Vibe/DeepSeek/Antigravity/GithubCopilot/OpenCode argv has no Codex
+        // inner filesystem rule. Keep the exact selected argv and require its own
+        // writable confinement proof.
         spec.verified_writable_capabilities(if deepseek {
             RuntimeId::DeepSeek
         } else if antigravity {
             RuntimeId::Antigravity
+        } else if github_copilot {
+            RuntimeId::GithubCopilot
+        } else if opencode {
+            RuntimeId::OpenCode
         } else {
             RuntimeId::Vibe
         })?;
         if !matches!(
             profile,
             Some(SideEffectConfinementProfile::ExternalCodex(profile))
-                if !antigravity || profile.workspace_access() == WorkspaceAccess::ReadWrite
+                if !(antigravity || github_copilot || opencode)
+                    || profile.workspace_access() == WorkspaceAccess::ReadWrite
         ) || &*argv != runtime_adapter_argv(spec)?.as_slice()
         {
             bail!("native worker journal appender requires the exact qualified argv/profile");
@@ -1899,10 +1985,12 @@ fn bind_worker_journal_append_operation(
             SideEffectConfinementProfile::ExternalCodex(codex_profile.clone())
         }
         Some(SideEffectConfinementProfile::ExternalCodex(codex_profile))
-            if deepseek || antigravity =>
+            if deepseek || antigravity || github_copilot || opencode =>
         {
-            // The adapter receives the effective prompt on stdin. Expose only the
-            // held appender image without changing its immutable native argv.
+            // DeepSeek and Antigravity receive the effective prompt on stdin, while
+            // GitHub Copilot and OpenCode receive it via their bound final argv
+            // element. All four expose only the held appender image read-only
+            // without a Codex inner rule.
             SideEffectConfinementProfile::ExternalCodex(
                 codex_profile
                     .clone()
@@ -2565,7 +2653,11 @@ impl ExternalAgentCommand {
                         )
                     })
             }
-            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::Antigravity => self
+            ExternalAgentInvocation::Vibe
+            | ExternalAgentInvocation::Antigravity
+            | ExternalAgentInvocation::DeepSeek
+            | ExternalAgentInvocation::GithubCopilot
+            | ExternalAgentInvocation::OpenCode => self
                 .managed_home_run_account_binding
                 .as_ref()
                 .map_or(Identity::Unspecified, |binding| {
@@ -2577,7 +2669,6 @@ impl ExternalAgentCommand {
                         binding.selection_revision,
                     )
                 }),
-            ExternalAgentInvocation::DeepSeek => Identity::Unspecified,
         }
     }
 
@@ -4301,6 +4392,30 @@ pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING: &str =
     "writable_antigravity_confinement_proof_missing";
 pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE: &str =
     "writable_antigravity_confinement_proof_stale";
+pub(crate) const WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED: &str =
+    "writable_github_copilot_terminal_worker_required";
+pub(crate) const WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_MISSING: &str =
+    "writable_github_copilot_selection_evidence_missing";
+pub(crate) const WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_STALE: &str =
+    "writable_github_copilot_selection_evidence_stale";
+pub(crate) const WRITABLE_GITHUB_COPILOT_ADAPTER_CONFIGURATION_UNVERIFIED: &str =
+    "writable_github_copilot_adapter_configuration_unverified";
+pub(crate) const WRITABLE_GITHUB_COPILOT_CONFINEMENT_PROOF_MISSING: &str =
+    "writable_github_copilot_confinement_proof_missing";
+pub(crate) const WRITABLE_GITHUB_COPILOT_CONFINEMENT_PROOF_STALE: &str =
+    "writable_github_copilot_confinement_proof_stale";
+pub(crate) const WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED: &str =
+    "writable_opencode_terminal_worker_required";
+pub(crate) const WRITABLE_OPENCODE_SELECTION_EVIDENCE_MISSING: &str =
+    "writable_opencode_selection_evidence_missing";
+pub(crate) const WRITABLE_OPENCODE_SELECTION_EVIDENCE_STALE: &str =
+    "writable_opencode_selection_evidence_stale";
+pub(crate) const WRITABLE_OPENCODE_ADAPTER_CONFIGURATION_UNVERIFIED: &str =
+    "writable_opencode_adapter_configuration_unverified";
+pub(crate) const WRITABLE_OPENCODE_CONFINEMENT_PROOF_MISSING: &str =
+    "writable_opencode_confinement_proof_missing";
+pub(crate) const WRITABLE_OPENCODE_CONFINEMENT_PROOF_STALE: &str =
+    "writable_opencode_confinement_proof_stale";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WritableRuntimeSelectionEvidence {
@@ -4624,6 +4739,8 @@ pub enum ExternalAgentInvocation {
     DeepSeek,
     Vibe,
     Antigravity,
+    GithubCopilot,
+    OpenCode,
 }
 
 impl ExternalAgentInvocation {
@@ -4637,6 +4754,8 @@ impl ExternalAgentInvocation {
                 | Self::DeepSeek
                 | Self::Vibe
                 | Self::Antigravity
+                | Self::GithubCopilot
+                | Self::OpenCode
         )
     }
 
@@ -4650,6 +4769,8 @@ impl ExternalAgentInvocation {
             Self::DeepSeek => Some(AdapterId::DeepSeek),
             Self::Vibe => Some(AdapterId::Vibe),
             Self::Antigravity => Some(AdapterId::Antigravity),
+            Self::GithubCopilot => Some(AdapterId::GithubCopilot),
+            Self::OpenCode => Some(AdapterId::OpenCode),
         }
     }
 }
@@ -5555,6 +5676,8 @@ impl ExternalAgentCommand {
             ExternalAgentInvocation::GeminiCli => RuntimeId::GeminiCli,
             ExternalAgentInvocation::Vibe => RuntimeId::Vibe,
             ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
+            ExternalAgentInvocation::GithubCopilot => RuntimeId::GithubCopilot,
+            ExternalAgentInvocation::OpenCode => RuntimeId::OpenCode,
             _ => bail!("selected merge invocation is not a supervisor runtime"),
         };
         if runtime.as_str() != candidate.runtime
@@ -5622,6 +5745,8 @@ impl ExternalAgentCommand {
                 RuntimeId::DeepSeek => ExternalAgentInvocation::DeepSeek,
                 RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
                 RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
+                RuntimeId::GithubCopilot => ExternalAgentInvocation::GithubCopilot,
+                RuntimeId::OpenCode => ExternalAgentInvocation::OpenCode,
                 RuntimeId::Codex | RuntimeId::Fake => {
                     return self;
                 }
@@ -5685,6 +5810,8 @@ impl ExternalAgentCommand {
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
                 | RuntimeId::Antigravity
+                | RuntimeId::GithubCopilot
+                | RuntimeId::OpenCode
         ) || !non_delegating_terminal_worker
         {
             let reason = if runtime == RuntimeId::ClaudeCode {
@@ -5695,6 +5822,10 @@ impl ExternalAgentCommand {
                 WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
             } else if runtime == RuntimeId::Antigravity {
                 WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
+            } else if runtime == RuntimeId::GithubCopilot {
+                WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED
+            } else if runtime == RuntimeId::OpenCode {
+                WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED
             } else {
                 WRITABLE_GROK_TERMINAL_WORKER_REQUIRED
             };
@@ -5709,6 +5840,8 @@ impl ExternalAgentCommand {
             RuntimeId::Cursor => ExternalAgentInvocation::Cursor,
             RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
             RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
+            RuntimeId::GithubCopilot => ExternalAgentInvocation::GithubCopilot,
+            RuntimeId::OpenCode => ExternalAgentInvocation::OpenCode,
             _ => unreachable!("filtered above"),
         };
         if self.invocation != expected_invocation {
@@ -5720,21 +5853,33 @@ impl ExternalAgentCommand {
                 WRITABLE_VIBE_SELECTION_EVIDENCE_STALE
             } else if runtime == RuntimeId::Antigravity {
                 WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE
+            } else if runtime == RuntimeId::GithubCopilot {
+                WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_STALE
+            } else if runtime == RuntimeId::OpenCode {
+                WRITABLE_OPENCODE_SELECTION_EVIDENCE_STALE
             } else {
                 WRITABLE_GROK_SELECTION_EVIDENCE_STALE
             };
             bail!("{reason}: selected native runtime does not match the executable invocation");
         }
-        if matches!(runtime, RuntimeId::Vibe | RuntimeId::Antigravity) {
-            let reason = if runtime == RuntimeId::Vibe {
-                WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
-            } else {
-                WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
-            };
-            let label = if runtime == RuntimeId::Vibe {
-                "Vibe"
-            } else {
-                "Antigravity"
+        if matches!(
+            runtime,
+            RuntimeId::Vibe
+                | RuntimeId::Antigravity
+                | RuntimeId::GithubCopilot
+                | RuntimeId::OpenCode
+        ) {
+            let (reason, label) = match runtime {
+                RuntimeId::Vibe => (WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED, "Vibe"),
+                RuntimeId::Antigravity => {
+                    (WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED, "Antigravity")
+                }
+                RuntimeId::GithubCopilot => (
+                    WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED,
+                    "GitHub Copilot",
+                ),
+                RuntimeId::OpenCode => (WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED, "OpenCode"),
+                _ => unreachable!("filtered above"),
             };
             // Writable Vibe and Antigravity are admitted only for the writable
             // execution-phase terminal Worker: the exact Worker lifecycle role
@@ -6102,6 +6247,74 @@ impl ExternalAgentCommand {
                     WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED.to_string()
                 });
         }
+        if runtime == RuntimeId::GithubCopilot {
+            if self.invocation != ExternalAgentInvocation::GithubCopilot
+                || self.workspace_access != WorkspaceAccess::ReadWrite
+                || self.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
+            {
+                bail!("writable GitHub Copilot requires an admitted managed-child worktree launch");
+            }
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .with_context(|| WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_MISSING.to_string())?;
+            if !selected.matches_command(self, RuntimeId::GithubCopilot)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
+                bail!("{WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_STALE}: writable GitHub Copilot selection evidence is missing or stale");
+            }
+            let config = self.runtime_adapter.as_ref().with_context(|| {
+                format!("{WRITABLE_GITHUB_COPILOT_ADAPTER_CONFIGURATION_UNVERIFIED}: writable GitHub Copilot requires the immutable adapter configuration")
+            })?;
+            if config.binary_path() != self.program {
+                bail!("{WRITABLE_GITHUB_COPILOT_ADAPTER_CONFIGURATION_UNVERIFIED}: GitHub Copilot executable differs from its adapter");
+            }
+            let context = LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            };
+            return config
+                .github_copilot_writable_launch_contract(&context)
+                .with_context(|| {
+                    WRITABLE_GITHUB_COPILOT_ADAPTER_CONFIGURATION_UNVERIFIED.to_string()
+                });
+        }
+        if runtime == RuntimeId::OpenCode {
+            if self.invocation != ExternalAgentInvocation::OpenCode
+                || self.workspace_access != WorkspaceAccess::ReadWrite
+                || self.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
+            {
+                bail!("writable OpenCode requires an admitted managed-child worktree launch");
+            }
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .with_context(|| WRITABLE_OPENCODE_SELECTION_EVIDENCE_MISSING.to_string())?;
+            if !selected.matches_command(self, RuntimeId::OpenCode)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
+                bail!("{WRITABLE_OPENCODE_SELECTION_EVIDENCE_STALE}: writable OpenCode selection evidence is missing or stale");
+            }
+            let config = self.runtime_adapter.as_ref().with_context(|| {
+                format!("{WRITABLE_OPENCODE_ADAPTER_CONFIGURATION_UNVERIFIED}: writable OpenCode requires the immutable adapter configuration")
+            })?;
+            if config.binary_path() != self.program {
+                bail!("{WRITABLE_OPENCODE_ADAPTER_CONFIGURATION_UNVERIFIED}: OpenCode executable differs from its adapter");
+            }
+            let context = LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            };
+            return config
+                .opencode_writable_launch_contract(&context)
+                .with_context(|| WRITABLE_OPENCODE_ADAPTER_CONFIGURATION_UNVERIFIED.to_string());
+        }
         let capabilities = match runtime {
             RuntimeId::Grok => self.current_grok_writable_contract()?.capabilities(),
             RuntimeId::ClaudeCode => self.current_claude_writable_contract()?.capabilities(),
@@ -6184,12 +6397,16 @@ impl ExternalAgentCommand {
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
                 | RuntimeId::Antigravity
+                | RuntimeId::GithubCopilot
+                | RuntimeId::OpenCode
         ) {
             return Ok(capabilities);
         }
         let gemini = runtime == RuntimeId::GeminiCli;
         let vibe = runtime == RuntimeId::Vibe;
         let antigravity = runtime == RuntimeId::Antigravity;
+        let github_copilot = runtime == RuntimeId::GithubCopilot;
+        let opencode = runtime == RuntimeId::OpenCode;
         let selected = self.writable_runtime_selection.as_ref().with_context(|| {
             if runtime == RuntimeId::ClaudeCode {
                 format!("{WRITABLE_CLAUDE_SELECTION_EVIDENCE_MISSING}: writable Claude selection evidence disappeared before confinement verification")
@@ -6199,6 +6416,10 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_VIBE_SELECTION_EVIDENCE_MISSING}: writable Vibe selection evidence disappeared before confinement verification")
             } else if antigravity {
                 format!("{WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING}: writable Antigravity selection evidence disappeared before confinement verification")
+            } else if github_copilot {
+                format!("{WRITABLE_GITHUB_COPILOT_SELECTION_EVIDENCE_MISSING}: writable GitHub Copilot selection evidence disappeared before confinement verification")
+            } else if opencode {
+                format!("{WRITABLE_OPENCODE_SELECTION_EVIDENCE_MISSING}: writable OpenCode selection evidence disappeared before confinement verification")
             } else {
                 format!("{WRITABLE_GROK_SELECTION_EVIDENCE_MISSING}: writable Grok selection evidence disappeared before confinement verification")
             }
@@ -6212,6 +6433,10 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_VIBE_CONFINEMENT_PROOF_MISSING}: writable Vibe has no MARS-owned managed-worktree confinement proof")
             } else if antigravity {
                 format!("{WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING}: writable Antigravity has no MARS-owned managed-worktree confinement proof")
+            } else if github_copilot {
+                format!("{WRITABLE_GITHUB_COPILOT_CONFINEMENT_PROOF_MISSING}: writable GitHub Copilot has no MARS-owned managed-worktree confinement proof")
+            } else if opencode {
+                format!("{WRITABLE_OPENCODE_CONFINEMENT_PROOF_MISSING}: writable OpenCode has no MARS-owned managed-worktree confinement proof")
             } else {
                 format!("{WRITABLE_GROK_CONFINEMENT_PROOF_MISSING}: writable Grok has no MARS-owned managed-worktree confinement proof")
             }
@@ -6240,6 +6465,10 @@ impl ExternalAgentCommand {
                 WRITABLE_VIBE_CONFINEMENT_PROOF_STALE
             } else if antigravity {
                 WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE
+            } else if github_copilot {
+                WRITABLE_GITHUB_COPILOT_CONFINEMENT_PROOF_STALE
+            } else if opencode {
+                WRITABLE_OPENCODE_CONFINEMENT_PROOF_STALE
             } else {
                 WRITABLE_GROK_CONFINEMENT_PROOF_STALE
             };
@@ -6439,6 +6668,15 @@ impl ExternalAgentCommand {
                 }
                 ExternalAgentInvocation::Antigravity => {
                     Some(crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID)
+                }
+                ExternalAgentInvocation::DeepSeek => {
+                    Some(crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID)
+                }
+                ExternalAgentInvocation::GithubCopilot => {
+                    Some(crate::account_authority::GITHUB_COPILOT_PROVIDER_ID)
+                }
+                ExternalAgentInvocation::OpenCode => {
+                    Some(crate::account_authority::OPENCODE_CLI_PROVIDER_ID)
                 }
                 _ => None,
             };
@@ -6662,6 +6900,54 @@ impl ExternalAgentCommand {
                 return adapter
                     .managed_parent_control_transport_with_post_turn_audit(capabilities)
                     .map_err(anyhow::Error::msg);
+            }
+            AdapterId::GithubCopilot => {
+                if self.invocation != ExternalAgentInvocation::GithubCopilot {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed GitHub Copilot parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed GitHub Copilot parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .github_copilot_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed GitHub Copilot parent requires the immutable read-only --available-tools view grep glob contract",
+                    )?;
+                (capabilities, true)
+            }
+            AdapterId::OpenCode => {
+                if self.invocation != ExternalAgentInvocation::OpenCode {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed OpenCode parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed OpenCode parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .opencode_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed OpenCode parent requires the immutable read-only run --pure --agent plan contract",
+                    )?;
+                (capabilities, true)
             }
             _ => bail!("managed parent lacks a verified account-bound native-off adapter contract"),
         };
@@ -7957,6 +8243,69 @@ impl ExternalAgentRun {
         spec: &ExternalAgentCommand,
     ) -> Result<()> {
         self.antigravity_research_paths(spec).map(|_| ())
+    }
+
+    pub(crate) fn verify_github_copilot_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::GithubCopilot
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!(
+                "GitHub Copilot read-only custody requires complete successful read-only capture"
+            );
+        }
+        let adapter = spec.runtime_adapter.as_ref().context(
+            "GitHub Copilot read-only custody requires a GitHub Copilot adapter binding",
+        )?;
+        adapter.github_copilot_read_only_launch_contract(&LaunchContext {
+            prompt: &spec.prompt,
+            model: spec.model.as_deref(),
+            effort: spec.reasoning_effort.as_deref(),
+            cwd: &spec.cwd,
+            output: &spec.output_last_message,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_opencode_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::OpenCode
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("OpenCode read-only custody requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("OpenCode read-only custody requires an OpenCode adapter binding")?;
+        adapter.opencode_read_only_launch_contract(&LaunchContext {
+            prompt: &spec.prompt,
+            model: spec.model.as_deref(),
+            effort: spec.reasoning_effort.as_deref(),
+            cwd: &spec.cwd,
+            output: &spec.output_last_message,
+        })?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -9928,7 +10277,9 @@ fn assignment_process_launch_kind_allowed_for_invocation(
                     | ExternalAgentInvocation::ClaudeCode
                     | ExternalAgentInvocation::GeminiCli
                     | ExternalAgentInvocation::DeepSeek
-                    | ExternalAgentInvocation::Antigravity => true,
+                    | ExternalAgentInvocation::Antigravity
+                    | ExternalAgentInvocation::GithubCopilot
+                    | ExternalAgentInvocation::OpenCode => true,
                     ExternalAgentInvocation::CodexConsultant
                     | ExternalAgentInvocation::ClaudeConsultant => false,
                     ExternalAgentInvocation::Vibe => unreachable!("filtered above"),
@@ -10230,6 +10581,18 @@ fn assign_managed_launch_home_from(
         ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
             crate::macos_vm_cam::active_relay_for(crate::account_authority::CODEX_CLI_PROVIDER_ID)
         }
+        ExternalAgentInvocation::Grok => {
+            crate::macos_vm_cam::active_relay_for(crate::account_authority::GROK_CLI_PROVIDER_ID)
+        }
+        ExternalAgentInvocation::DeepSeek => crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+        ),
+        ExternalAgentInvocation::GithubCopilot => crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+        ),
+        ExternalAgentInvocation::OpenCode => crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+        ),
         _ => None,
     };
     #[cfg(target_os = "linux")]
@@ -10263,6 +10626,31 @@ fn validate_host_relayed_managed_home_binding(
             || frozen.selection_revision != binding.selection_revision
         {
             bail!("Lima {label} launch authority disagrees with the host catalog binding");
+        }
+    }
+    relay.verify_ready()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_host_relayed_grok_binding(
+    frozen: Option<&crate::account_authority::FrozenGrokSelectedBinding>,
+    relay: &crate::macos_vm_cam::GuestRelay,
+) -> Result<()> {
+    let catalog = &relay.catalog;
+    let binding = &catalog.binding;
+    if binding.provider_id != crate::account_authority::GROK_CLI_PROVIDER_ID {
+        bail!("Lima Grok launch authority disagrees with the host catalog binding");
+    }
+    if let Some(frozen) = frozen {
+        if frozen.authority_socket.is_some()
+            || frozen.authority_id.as_deref() != Some(catalog.authority_id.as_str())
+            || frozen.provider_id != binding.provider_id
+            || frozen.account_id != binding.account_id
+            || frozen.account_incarnation != binding.account_incarnation
+            || frozen.selection_revision != binding.selection_revision
+        {
+            bail!("Lima Grok launch authority disagrees with the host catalog binding");
         }
     }
     relay.verify_ready()?;
@@ -10326,6 +10714,37 @@ fn assign_managed_launch_home_from_with_relay(
                 )?;
                 return Ok(None);
             }
+            ExternalAgentInvocation::DeepSeek => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+                    "DeepSeek",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            ExternalAgentInvocation::GithubCopilot => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                    "GitHub Copilot",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            ExternalAgentInvocation::OpenCode => {
+                validate_host_relayed_managed_home_binding(
+                    crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+                    "OpenCode",
+                    spec.managed_home_run_account_binding.as_ref(),
+                    relay,
+                )?;
+                return Ok(None);
+            }
+            ExternalAgentInvocation::Grok => {
+                validate_host_relayed_grok_binding(spec.grok_run_account_binding.as_ref(), relay)?;
+                return Ok(None);
+            }
             ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant => {
                 validate_host_relayed_codex_binding(
                     spec.codex_run_account_binding.as_ref(),
@@ -10340,6 +10759,41 @@ fn assign_managed_launch_home_from_with_relay(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+thread_local! {
+    static ASSIGNED_DEEPSEEK_ACCOUNT_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[must_use = "the assignment ends when the guard is dropped"]
+struct AssignedDeepSeekAccountHome {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for AssignedDeepSeekAccountHome {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ASSIGNED_DEEPSEEK_ACCOUNT_HOME.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assign_deepseek_managed_account_home(home: &Path) -> Result<AssignedDeepSeekAccountHome> {
+    if !home.is_absolute() {
+        bail!("managed DeepSeek account home must be an absolute path");
+    }
+    let previous =
+        ASSIGNED_DEEPSEEK_ACCOUNT_HOME.with(|slot| slot.borrow_mut().replace(home.to_path_buf()));
+    Ok(AssignedDeepSeekAccountHome { previous })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assigned_deepseek_account_home() -> Option<PathBuf> {
+    ASSIGNED_DEEPSEEK_ACCOUNT_HOME.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assign_managed_launch_home_from_inner(
     spec: &ExternalAgentCommand,
     data_dir: Option<&Path>,
@@ -10349,6 +10803,11 @@ fn assign_managed_launch_home_from_inner(
         ExternalAgentInvocation::Antigravity => {
             crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID
         }
+        ExternalAgentInvocation::DeepSeek => crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+        ExternalAgentInvocation::GithubCopilot => {
+            crate::account_authority::GITHUB_COPILOT_PROVIDER_ID
+        }
+        ExternalAgentInvocation::OpenCode => crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
         _ => return Ok(None),
     };
     let Some(frozen) = spec.managed_home_run_account_binding.as_ref() else {
@@ -10360,18 +10819,30 @@ fn assign_managed_launch_home_from_inner(
     let home = crate::account_authority::managed_home::verify_frozen_managed_home(
         data_dir, provider, frozen,
     )?;
-    if spec.invocation == ExternalAgentInvocation::Antigravity {
-        return Ok(Some(Box::new(antigravity::assign_managed_account_home(
-            &home,
-        )?)));
-    }
-    #[cfg(unix)]
-    {
-        Ok(Some(Box::new(vibe::assign_managed_account_home(&home)?)))
-    }
-    #[cfg(not(unix))]
-    {
-        bail!("Vibe managed-account staging requires a Unix host")
+    match spec.invocation {
+        ExternalAgentInvocation::Antigravity => Ok(Some(Box::new(
+            antigravity::assign_managed_account_home(&home)?,
+        ))),
+        ExternalAgentInvocation::DeepSeek => {
+            Ok(Some(Box::new(assign_deepseek_managed_account_home(&home)?)))
+        }
+        ExternalAgentInvocation::GithubCopilot => Ok(Some(Box::new(
+            github_copilot::assign_managed_account_home(&home)?,
+        ))),
+        ExternalAgentInvocation::OpenCode => Ok(Some(Box::new(
+            opencode::assign_managed_account_home(&home)?,
+        ))),
+        ExternalAgentInvocation::Vibe => {
+            #[cfg(unix)]
+            {
+                Ok(Some(Box::new(vibe::assign_managed_account_home(&home)?)))
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("Vibe managed-account staging requires a Unix host")
+            }
+        }
+        _ => Ok(None),
     }
 }
 
@@ -10520,6 +10991,8 @@ fn run_external_agent_runtime_inner(
                 AdapterId::Vibe => Some(RuntimeId::Vibe),
                 AdapterId::DeepSeek => Some(RuntimeId::DeepSeek),
                 AdapterId::Antigravity => Some(RuntimeId::Antigravity),
+                AdapterId::GithubCopilot => Some(RuntimeId::GithubCopilot),
+                AdapterId::OpenCode => Some(RuntimeId::OpenCode),
                 _ => None,
             };
             let capabilities =
@@ -11312,8 +11785,15 @@ fn run_external_agent_runtime_inner(
     };
 
     #[cfg(target_os = "linux")]
+    let grok_host_relay = if spec.invocation == ExternalAgentInvocation::Grok {
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::GROK_CLI_PROVIDER_ID)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
     let grok_session = if runtime == ExternalExecutionRuntime::Verified
         && spec.invocation == ExternalAgentInvocation::Grok
+        && grok_host_relay.is_none()
     {
         match prepare_verified_grok_account_session(
             spec,
@@ -11672,13 +12152,92 @@ fn run_external_agent_runtime_inner(
         (None, profile) => profile,
     };
     #[cfg(target_os = "linux")]
+    let (side_effect_profile, grok_host_relay_launch) =
+        if let Some(relay) = grok_host_relay.as_ref() {
+            let staged_grok_home = match output_staging.stage_grok_relay_home() {
+                Ok(path) => path.to_path_buf(),
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::SandboxUnavailable,
+                        Some(external_sandbox_requirement(spec.invocation)),
+                        format!("Grok host-relay private GROK_HOME staging refused: {error:#}"),
+                    );
+                    return report;
+                }
+            };
+            let token = match std::str::from_utf8(relay.token.expose()) {
+                Ok(token)
+                    if (16..=4096).contains(&token.len())
+                        && !token.bytes().any(|byte| byte.is_ascii_control()) =>
+                {
+                    token.to_string()
+                }
+                Ok(_) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        "Lima host Grok relay token is outside safe bounds".to_string(),
+                    );
+                    return report;
+                }
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        format!("Lima host Grok relay token is not valid UTF-8: {error}"),
+                    );
+                    return report;
+                }
+            };
+            let Some(home_str) = staged_grok_home.to_str().map(str::to_owned) else {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    "staged Grok relay GROK_HOME is not valid UTF-8".to_string(),
+                );
+                return report;
+            };
+            let side_effect_profile = match side_effect_profile {
+                Some(SideEffectConfinementProfile::ExternalGrok(profile)) => {
+                    Some(SideEffectConfinementProfile::ExternalGrok(
+                        profile.with_visible_read_write_root(staged_grok_home.clone()),
+                    ))
+                }
+                other => other,
+            };
+            (
+                side_effect_profile,
+                Some((
+                    staged_grok_home,
+                    home_str,
+                    token,
+                    format!("http://{}", relay.address),
+                )),
+            )
+        } else {
+            (side_effect_profile, None)
+        };
+    #[cfg(target_os = "linux")]
     if let Some(binding) = grok_worker_journal.as_mut() {
         let sealed = match (
             side_effect_profile.as_ref(),
             bound_grok_credentials.as_ref(),
+            grok_host_relay.as_ref(),
+            grok_host_relay_launch.as_ref(),
         ) {
-            (Some(profile), Some(credentials)) => {
+            (Some(profile), Some(credentials), None, None) => {
                 binding.seal_credential_profile(profile, credentials)
+            }
+            (Some(profile), None, Some(relay), Some((staged_grok_home, _, _, _))) => {
+                binding.seal_host_relay_profile(profile, relay, staged_grok_home)
             }
             _ => Err(anyhow::anyhow!(
                 "Grok journal launch lacks held credential/profile custody"
@@ -11769,27 +12328,9 @@ fn run_external_agent_runtime_inner(
             }
         }
     }
-    if spec.invocation == ExternalAgentInvocation::DeepSeek {
-        match crate::runtime_adapter::deepseek::privacy_environment(|key| std::env::var(key).ok()) {
-            Ok(pairs) => {
-                for (key, value) in pairs {
-                    external_environment.insert(key.to_string(), value);
-                }
-            }
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::MissingCredential,
-                    None,
-                    format!("DeepSeek launch privacy environment refused: {error:#}"),
-                );
-                return report;
-            }
-        }
-    }
-    // A frozen managed Vibe / Antigravity account stages its session from exactly
-    // its isolated home; a stale or unresolved binding refuses, never the ambient home.
+    // A frozen managed account stages its session from exactly its isolated
+    // home (or validates the active Linux host relay); a stale or unresolved
+    // binding refuses, never the ambient home.
     let managed_home_assignment = match assign_managed_launch_home(spec) {
         Ok(assignment) => assignment,
         Err(error) => {
@@ -11803,6 +12344,116 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     };
+    #[cfg(target_os = "linux")]
+    let mut side_effect_profile = side_effect_profile;
+    #[cfg(target_os = "linux")]
+    if let Some((_, home_str, token, base_url)) = grok_host_relay_launch {
+        external_environment.remove("GROK_AUTH_PATH");
+        external_environment.remove("MARS_GROK_AUTH_PATH");
+        external_environment.insert("HOME".to_string(), home_str.clone());
+        external_environment.insert("GROK_HOME".to_string(), home_str);
+        external_environment.insert("GROK_XAI_API_BASE_URL".to_string(), base_url.clone());
+        external_environment.insert("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), base_url.clone());
+        external_environment.insert("GROK_MODELS_BASE_URL".to_string(), base_url);
+        external_environment.insert("XAI_API_KEY".to_string(), token);
+    }
+    if spec.invocation == ExternalAgentInvocation::DeepSeek {
+        #[cfg(target_os = "linux")]
+        let deepseek_host_relayed =
+            match crate::runtime_adapter::deepseek::apply_host_relay_environment(
+                &mut external_environment,
+            ) {
+                Ok(true) => {
+                    let staged_dsh_home = match output_staging.stage_deepseek_relay_home() {
+                        Ok(path) => path.to_path_buf(),
+                        Err(error) => {
+                            report.duration_ms = duration_millis(started.elapsed());
+                            record_environment_failure(
+                                &mut report,
+                                EnvironmentFailureCategory::SandboxUnavailable,
+                                Some(external_sandbox_requirement(spec.invocation)),
+                                format!(
+                                    "DeepSeek host-relay private DSH_HOME staging refused: {error:#}"
+                                ),
+                            );
+                            return report;
+                        }
+                    };
+                    let Some(home_str) = staged_dsh_home.to_str() else {
+                        report.duration_ms = duration_millis(started.elapsed());
+                        record_environment_failure(
+                            &mut report,
+                            EnvironmentFailureCategory::SandboxUnavailable,
+                            Some(external_sandbox_requirement(spec.invocation)),
+                            "staged DeepSeek relay DSH_HOME is not valid UTF-8".to_string(),
+                        );
+                        return report;
+                    };
+                    external_environment.insert("DSH_HOME".to_string(), home_str.to_string());
+                    if let Some(SideEffectConfinementProfile::ExternalCodex(profile)) =
+                        side_effect_profile.take()
+                    {
+                        side_effect_profile = Some(SideEffectConfinementProfile::ExternalCodex(
+                            profile.with_visible_read_write_root(staged_dsh_home),
+                        ));
+                    }
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        format!("DeepSeek host-relay launch environment refused: {error:#}"),
+                    );
+                    return report;
+                }
+            };
+        #[cfg(not(target_os = "linux"))]
+        let deepseek_host_relayed = false;
+        if !deepseek_host_relayed {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let assigned_home = assigned_deepseek_account_home();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let assigned_home: Option<PathBuf> = None;
+            let resolved_pairs = if let Some(home) = assigned_home {
+                match crate::runtime_adapter::deepseek::read_managed_home_api_key(&home) {
+                    Ok(Some(key)) => {
+                        crate::runtime_adapter::deepseek::privacy_environment(|key_name| {
+                            (key_name == "DEEPSEEK_API_KEY").then(|| key.clone())
+                        })
+                    }
+                    Ok(None) => Err(anyhow::anyhow!(
+                        "managed DeepSeek account home {} is missing its owner-only api-key file",
+                        home.display()
+                    )),
+                    Err(error) => Err(error),
+                }
+            } else {
+                let ambient_lookup = |key: &str| std::env::var(key).ok();
+                crate::runtime_adapter::deepseek::privacy_environment(ambient_lookup)
+            };
+            match resolved_pairs {
+                Ok(pairs) => {
+                    for (key, value) in pairs {
+                        external_environment.insert(key.to_string(), value);
+                    }
+                }
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        None,
+                        format!("DeepSeek launch privacy environment refused: {error:#}"),
+                    );
+                    return report;
+                }
+            }
+        }
+    }
     if spec.invocation == ExternalAgentInvocation::Vibe {
         let staged_vibe = match output_staging.stage_vibe_launch(spec) {
             Ok(staged) => staged,
@@ -11853,6 +12504,62 @@ fn run_external_agent_runtime_inner(
                 EnvironmentFailureCategory::MissingCredential,
                 None,
                 format!("Antigravity launch environment refused: {error:#}"),
+            );
+            return report;
+        }
+    }
+    if spec.invocation == ExternalAgentInvocation::GithubCopilot {
+        let staged_copilot = match output_staging.stage_github_copilot_launch() {
+            Ok(staged) => staged,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    format!("GitHub Copilot private launch staging refused: {error:#}"),
+                );
+                return report;
+            }
+        };
+        if let Err(error) =
+            github_copilot::apply_environment(staged_copilot, &mut external_environment)
+        {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::MissingCredential,
+                None,
+                format!("GitHub Copilot launch environment refused: {error:#}"),
+            );
+            return report;
+        }
+    }
+    if spec.invocation == ExternalAgentInvocation::OpenCode {
+        let staged_opencode = match output_staging.stage_opencode_launch() {
+            Ok(staged) => staged,
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_environment_failure(
+                    &mut report,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    format!("OpenCode private launch staging refused: {error:#}"),
+                );
+                return report;
+            }
+        };
+        if let Err(error) = opencode::apply_environment(
+            staged_opencode,
+            spec.workspace_access == WorkspaceAccess::ReadOnly,
+            &mut external_environment,
+        ) {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::MissingCredential,
+                None,
+                format!("OpenCode launch environment refused: {error:#}"),
             );
             return report;
         }
@@ -11994,6 +12701,20 @@ fn run_external_agent_runtime_inner(
     })
     .and_then(|redactor| {
         if let Some(staged) = output_staging.antigravity.as_ref() {
+            redactor.with_vibe_oidc_tokens(staged.redaction_tokens())
+        } else {
+            Ok(redactor)
+        }
+    })
+    .and_then(|redactor| {
+        if let Some(staged) = output_staging.github_copilot.as_ref() {
+            redactor.with_vibe_oidc_tokens(staged.redaction_tokens())
+        } else {
+            Ok(redactor)
+        }
+    })
+    .and_then(|redactor| {
+        if let Some(staged) = output_staging.opencode.as_ref() {
             redactor.with_vibe_oidc_tokens(staged.redaction_tokens())
         } else {
             Ok(redactor)
@@ -12223,6 +12944,8 @@ fn run_external_agent_runtime_inner(
                 | ExternalAgentInvocation::DeepSeek
                 | ExternalAgentInvocation::ClaudeCode
                 | ExternalAgentInvocation::Antigravity
+                | ExternalAgentInvocation::GithubCopilot
+                | ExternalAgentInvocation::OpenCode
         ) {
             // Output staging changes the pathname output argument. Authenticate
             // the original selected command, then deliver the held effective
@@ -12276,6 +12999,26 @@ fn run_external_agent_runtime_inner(
             }
         };
         if binding.is_some() {
+            if matches!(
+                spec.invocation,
+                ExternalAgentInvocation::GithubCopilot | ExternalAgentInvocation::OpenCode
+            ) {
+                match String::from_utf8(prompt.clone()) {
+                    Ok(effective_prompt) => {
+                        if let Some(last) = argv.last_mut() {
+                            *last = OsString::from(effective_prompt);
+                        }
+                    }
+                    Err(_) => {
+                        report.duration_ms = duration_millis(started.elapsed());
+                        record_external_error(
+                            &mut report,
+                            "effective worker journal prompt is not valid UTF-8".to_string(),
+                        );
+                        return report;
+                    }
+                }
+            }
             bound_argv_digest = match argv_digest(&argv) {
                 Ok(digest) => Some(digest),
                 Err(error) => {
@@ -12854,6 +13597,34 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    if runtime == ExternalExecutionRuntime::Verified
+        && target_spec.invocation == ExternalAgentInvocation::GithubCopilot
+    {
+        if let Err(error) = github_copilot::seal_private_runtime_home(&mut process_spec) {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::SandboxUnavailable,
+                Some(external_sandbox_requirement(target_spec.invocation)),
+                format!("failed to seal private GitHub Copilot runtime directories: {error:#}"),
+            );
+            return report;
+        }
+    }
+    if runtime == ExternalExecutionRuntime::Verified
+        && target_spec.invocation == ExternalAgentInvocation::OpenCode
+    {
+        if let Err(error) = opencode::seal_private_runtime_home(&mut process_spec) {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::SandboxUnavailable,
+                Some(external_sandbox_requirement(target_spec.invocation)),
+                format!("failed to seal private OpenCode runtime directories: {error:#}"),
+            );
+            return report;
+        }
+    }
     if matches!(runtime, ExternalExecutionRuntime::Verified)
         && matches!(
             target_spec.invocation,
@@ -12970,10 +13741,15 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         }
-        if !bound_grok_credentials
-            .as_ref()
-            .is_some_and(|credentials| credentials.present_in(&process_spec.side_effects))
-        {
+        let credential_custody_valid = if let Some(relay) = grok_host_relay.as_ref() {
+            binding.host_relay_profile_present_in(&process_spec.side_effects)
+                && relay.verify_ready().is_ok()
+        } else {
+            bound_grok_credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.present_in(&process_spec.side_effects))
+        };
+        if !credential_custody_valid {
             report.duration_ms = duration_millis(started.elapsed());
             record_external_error(
                 &mut report,
@@ -13188,6 +13964,10 @@ fn run_external_agent_runtime_inner(
     if !output_staging.shell_directories.is_empty()
         || output_staging.vibe.is_some()
         || output_staging.antigravity.is_some()
+        || output_staging.github_copilot.is_some()
+        || output_staging.opencode.is_some()
+        || output_staging.grok_relay_home.is_some()
+        || output_staging.deepseek_relay_home.is_some()
     {
         output_staging.preserve_unquiescent = true;
     }
@@ -13944,7 +14724,11 @@ fn run_external_agent_runtime_inner(
         capture_worker_journal_artifacts(&protected_controls, report.scratch_quiescence_verified());
     if matches!(
         spec.invocation,
-        ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+        ExternalAgentInvocation::Vibe
+            | ExternalAgentInvocation::DeepSeek
+            | ExternalAgentInvocation::GithubCopilot
+            | ExternalAgentInvocation::OpenCode
+            | ExternalAgentInvocation::Grok
     ) {
         vibe::withhold_credential_journals(&mut worker_journal_artifacts, &credential_redactor);
     }
@@ -15941,6 +16725,14 @@ fn runtime_adapter_captured_output_with_claude_evidence(
         return Ok(RuntimeAdapterCapturedOutput::Captured(result.clone()));
     }
 
+    if matches!(
+        spec.invocation,
+        ExternalAgentInvocation::GithubCopilot | ExternalAgentInvocation::OpenCode
+    ) && !target_completed_successfully
+    {
+        return Ok(RuntimeAdapterCapturedOutput::Unavailable);
+    }
+
     let Some(config) = &spec.runtime_adapter else {
         return Ok(RuntimeAdapterCapturedOutput::ExistingStagedOutput);
     };
@@ -16211,6 +17003,10 @@ fn record_completed_target(
         && (context.spec.invocation != ExternalAgentInvocation::Vibe
             || !output.stdout.is_truncated())
         && (context.spec.invocation != ExternalAgentInvocation::Antigravity
+            || !output.stdout.is_truncated())
+        && (context.spec.invocation != ExternalAgentInvocation::GithubCopilot
+            || !output.stdout.is_truncated())
+        && (context.spec.invocation != ExternalAgentInvocation::OpenCode
             || !output.stdout.is_truncated());
     let mut claude_native_evidence =
         (context.spec.invocation == ExternalAgentInvocation::ClaudeCode).then(|| {
@@ -16294,6 +17090,21 @@ fn record_completed_target(
             Some("Vibe stdout capture is truncated".into()),
         );
     }
+    if context.spec.invocation == ExternalAgentInvocation::GithubCopilot
+        && output.stdout.is_truncated()
+    {
+        report.error = append_external_error(
+            report.error.take(),
+            Some("GitHub Copilot stdout capture is truncated".into()),
+        );
+    }
+    if context.spec.invocation == ExternalAgentInvocation::OpenCode && output.stdout.is_truncated()
+    {
+        report.error = append_external_error(
+            report.error.take(),
+            Some("OpenCode stdout capture is truncated".into()),
+        );
+    }
     if let Some(evidence) = context.grok_acp_parent_evidence {
         report.grok_acp_parent_evidence = Some(evidence.clone());
     } else if context.spec.invocation == ExternalAgentInvocation::Grok {
@@ -16375,7 +17186,10 @@ fn record_completed_target(
             // parent's intermediate report staging free of launch credentials too.
             let captured = if matches!(
                 context.spec.invocation,
-                ExternalAgentInvocation::DeepSeek | ExternalAgentInvocation::Vibe
+                ExternalAgentInvocation::DeepSeek
+                    | ExternalAgentInvocation::Vibe
+                    | ExternalAgentInvocation::GithubCopilot
+                    | ExternalAgentInvocation::OpenCode
             ) {
                 // Keep the parent's intermediate report staging free of launch
                 // credentials too.
@@ -16748,6 +17562,14 @@ struct ExternalOutputStaging {
     vibe: Option<vibe::VibeStaging>,
     /// Parent-held private Antigravity home/tmp with the staged OAuth session.
     antigravity: Option<antigravity::AntigravityStaging>,
+    /// Parent-held private GitHub Copilot home/cache/tmp.
+    github_copilot: Option<github_copilot::GithubCopilotStaging>,
+    /// Parent-held private OpenCode XDG home/data/config/state/cache/tmp.
+    opencode: Option<opencode::OpenCodeStaging>,
+    /// Ephemeral `0700` `GROK_HOME` for zero-credential Linux host-relay Grok launches.
+    grok_relay_home: Option<SecureOutputRoot>,
+    /// Ephemeral `0700` `DSH_HOME` for zero-credential Linux host-relay DeepSeek launches.
+    deepseek_relay_home: Option<SecureOutputRoot>,
     machine_global_retention: Option<ExternalMachineGlobalRetentionBinding>,
     bound_store: Option<MachineGlobalStore>,
     bound_root_reservation: Option<ReservedDirectory>,
@@ -16820,6 +17642,10 @@ impl ExternalOutputStaging {
                 shell_directories: Vec::new(),
                 vibe: None,
                 antigravity: None,
+                github_copilot: None,
+                opencode: None,
+                grok_relay_home: None,
+                deepseek_relay_home: None,
                 machine_global_retention: Some(binding),
                 bound_store: Some(store),
                 bound_root_reservation: Some(root_reservation),
@@ -16898,6 +17724,10 @@ impl ExternalOutputStaging {
                 shell_directories: Vec::new(),
                 vibe: None,
                 antigravity: None,
+                github_copilot: None,
+                opencode: None,
+                grok_relay_home: None,
+                deepseek_relay_home: None,
                 machine_global_retention: None,
                 bound_store: None,
                 bound_root_reservation: None,
@@ -16947,6 +17777,10 @@ impl ExternalOutputStaging {
             || !self.shell_directories.is_empty()
             || self.vibe.is_some()
             || self.antigravity.is_some()
+            || self.github_copilot.is_some()
+            || self.opencode.is_some()
+            || self.grok_relay_home.is_some()
+            || self.deepseek_relay_home.is_some()
         {
             bail!("cannot roll back output staging after preparation or launch");
         }
@@ -17030,6 +17864,50 @@ impl ExternalOutputStaging {
         Ok(self.antigravity.insert(staging))
     }
 
+    /// Stages the per-attempt private GitHub Copilot home, cache, and tmp.
+    fn stage_github_copilot_launch(&mut self) -> Result<&github_copilot::GithubCopilotStaging> {
+        if self.github_copilot.is_some() {
+            bail!("private output staging already holds a GitHub Copilot launch");
+        }
+        let staging = github_copilot::stage(&mut self.root)?;
+        Ok(self.github_copilot.insert(staging))
+    }
+
+    /// Stages the per-attempt private OpenCode XDG directories.
+    fn stage_opencode_launch(&mut self) -> Result<&opencode::OpenCodeStaging> {
+        if self.opencode.is_some() {
+            bail!("private output staging already holds an OpenCode launch");
+        }
+        let staging = opencode::stage(&mut self.root)?;
+        Ok(self.opencode.insert(staging))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stage_grok_relay_home(&mut self) -> Result<&Path> {
+        if self.grok_relay_home.is_some() {
+            bail!("private output staging already holds a Grok host-relay home");
+        }
+        self.root.verify_path_identity()?;
+        let home = self
+            .root
+            .create_child(OsStr::new("grok-relay-home"))
+            .context("failed to stage the private Grok host-relay home")?;
+        Ok(self.grok_relay_home.insert(home).path())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stage_deepseek_relay_home(&mut self) -> Result<&Path> {
+        if self.deepseek_relay_home.is_some() {
+            bail!("private output staging already holds a DeepSeek host-relay home");
+        }
+        self.root.verify_path_identity()?;
+        let home = self
+            .root
+            .create_child(OsStr::new("deepseek-relay-home"))
+            .context("failed to stage the private DeepSeek host-relay home")?;
+        Ok(self.deepseek_relay_home.insert(home).path())
+    }
+
     /// Materializes shell state beneath the artifact root already projected into both the
     /// outer unit and Codex's inner filesystem profile. The unit RuntimeDirectory contains
     /// control files and possibly auth; it is deliberately not an inner writable root.
@@ -17102,7 +17980,14 @@ impl ExternalOutputStaging {
     }
 
     fn record_target_quiescence(&mut self, verified: bool) {
-        if !self.shell_directories.is_empty() || self.vibe.is_some() || self.antigravity.is_some() {
+        if !self.shell_directories.is_empty()
+            || self.vibe.is_some()
+            || self.antigravity.is_some()
+            || self.github_copilot.is_some()
+            || self.opencode.is_some()
+            || self.grok_relay_home.is_some()
+            || self.deepseek_relay_home.is_some()
+        {
             self.preserve_unquiescent = !verified;
         }
     }
@@ -17160,6 +18045,10 @@ impl ExternalOutputStaging {
                 // All held Vibe paths travel with the quarantined staging root.
                 self.vibe.take();
                 self.antigravity.take();
+                self.github_copilot.take();
+                self.opencode.take();
+                self.grok_relay_home.take();
+                self.deepseek_relay_home.take();
                 self.bound_root_reservation.take();
                 self.bound_store.take();
                 self.cleanup_completed = true;
@@ -17191,6 +18080,18 @@ impl ExternalOutputStaging {
         }
         if let Some(antigravity) = self.antigravity.take() {
             antigravity.cleanup()?;
+        }
+        if let Some(github_copilot) = self.github_copilot.take() {
+            github_copilot.cleanup()?;
+        }
+        if let Some(opencode) = self.opencode.take() {
+            opencode.cleanup()?;
+        }
+        if let Some(grok_home) = self.grok_relay_home.take() {
+            remove_staged_codex_home(grok_home)?;
+        }
+        if let Some(deepseek_home) = self.deepseek_relay_home.take() {
+            remove_staged_codex_home(deepseek_home)?;
         }
         self.root.verify_path_identity()?;
         fs::remove_dir(&self.root_path).with_context(|| {
@@ -17999,6 +18900,7 @@ fn evaluate_environment_requirement(
                 *configuration,
                 codex_auth,
                 grok_credentials,
+                environment,
                 side_effect_profile,
             );
             if present {
@@ -18989,6 +19891,356 @@ mod preflight_quiescence_regression {
             Some(&expired_codex_relay)
         )
         .is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assign_managed_launch_home_validates_host_relayed_remaining_four_providers() -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogProvenance,
+            ModelCatalogSourceKind, ModelsObservation, ObservedModel, SelectedAccountBinding,
+        };
+        use coding_agent_manager_lib::storage::Secret;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let make_catalog =
+            |provider_id: &str,
+             account_id: &str,
+             model_id: &str|
+             -> Result<(SelectedAccountBinding, crate::macos_vm_cam::VmCamCatalog)> {
+                let binding = SelectedAccountBinding {
+                    provider_id: provider_id.to_string(),
+                    account_id: account_id.to_string(),
+                    account_incarnation: format!("inc-{provider_id}-1"),
+                    selection_revision: 11,
+                };
+                let catalog = crate::macos_vm_cam::VmCamCatalog::from_observation(
+                    &format!("host-authority-{provider_id}"),
+                    &binding,
+                    &AccountObserveResult {
+                        binding: binding.clone(),
+                        observed_at: "2027-01-01T00:00:00Z".to_string(),
+                        auth: None,
+                        models: Some(CategoryObservation::observed(ModelsObservation {
+                            models: vec![ObservedModel {
+                                model_id: model_id.to_string(),
+                                supported_efforts: Some(vec!["high".to_string()]),
+                                default_effort: Some("high".to_string()),
+                                access: ModelAccessOutcome::Available,
+                            }],
+                            provenance: Some(ModelCatalogProvenance {
+                                source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
+                                fetched_at: Some("2027-01-01T00:00:00Z".to_string()),
+                                client_version: Some("fixture".to_string()),
+                                stale: false,
+                                principal_binding: Some(binding.clone()),
+                                access_basis: None,
+                            }),
+                        })),
+                        quota: None,
+                    },
+                )?;
+                Ok((binding, catalog))
+            };
+
+        let spawn_ready_server =
+            |count: usize| -> Result<(std::net::SocketAddr, std::thread::JoinHandle<()>)> {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let address = listener.local_addr()?;
+                let handle = std::thread::spawn(move || {
+                    for _ in 0..count {
+                        if let Ok((mut stream, _)) = listener.accept() {
+                            let mut req = Vec::new();
+                            let mut buf = [0u8; 256];
+                            while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 1024 {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                });
+                Ok((address, handle))
+            };
+
+        let scratch = tempfile::tempdir()?;
+
+        // 1. grok-cli
+        let (grok_binding, grok_catalog) = make_catalog(
+            crate::account_authority::GROK_CLI_PROVIDER_ID,
+            "host-grok",
+            "grok-4.7-build-fast",
+        )?;
+        let (grok_addr, grok_server) = spawn_ready_server(1)?;
+        let grok_relay = crate::macos_vm_cam::GuestRelay {
+            catalog: grok_catalog.clone(),
+            address: grok_addr,
+            token: Secret::new("g".repeat(64).into_bytes()),
+            deadline_unix_millis: u64::MAX,
+        };
+        let frozen_grok =
+            crate::account_authority::FrozenGrokSelectedBinding::from_selected_binding(
+                Some(grok_catalog.authority_id.clone()),
+                &grok_binding,
+            );
+        let mut grok_spec = ExternalAgentCommand::codex(
+            "/usr/local/bin/grok",
+            scratch.path(),
+            scratch.path().join("prompt.md"),
+            scratch.path().join("events.jsonl"),
+            scratch.path().join("last-message.raw"),
+            Duration::from_secs(10),
+        );
+        grok_spec.invocation = ExternalAgentInvocation::Grok;
+        grok_spec.grok_run_account_binding = Some(frozen_grok.clone());
+        assert!(
+            assign_managed_launch_home_from_with_relay(&grok_spec, None, Some(&grok_relay))?
+                .is_none()
+        );
+        let _ = grok_server.join();
+        let mut wrong_grok = frozen_grok.clone();
+        wrong_grok.account_id = "other-grok".to_string();
+        grok_spec.grok_run_account_binding = Some(wrong_grok);
+        assert!(
+            assign_managed_launch_home_from_with_relay(&grok_spec, None, Some(&grok_relay))
+                .is_err()
+        );
+        grok_spec.grok_run_account_binding = Some(frozen_grok);
+        let expired_grok = crate::macos_vm_cam::GuestRelay {
+            catalog: grok_catalog,
+            address: grok_addr,
+            token: Secret::new("g".repeat(64).into_bytes()),
+            deadline_unix_millis: 1,
+        };
+        assert!(
+            assign_managed_launch_home_from_with_relay(&grok_spec, None, Some(&expired_grok))
+                .is_err()
+        );
+
+        // 2. deepseek-cli, github-copilot, opencode-cli
+        for (provider_id, invocation, bin_name, model_id) in [
+            (
+                crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+                ExternalAgentInvocation::DeepSeek,
+                "/usr/local/bin/dsh",
+                "deepseek-chat",
+            ),
+            (
+                crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                ExternalAgentInvocation::GithubCopilot,
+                "/usr/local/bin/copilot",
+                "claude-sonnet-4.6",
+            ),
+            (
+                crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+                ExternalAgentInvocation::OpenCode,
+                "/usr/local/bin/opencode",
+                "opencode/claude-sonnet-4-6",
+            ),
+        ] {
+            let (binding, catalog) =
+                make_catalog(provider_id, &format!("host-{provider_id}"), model_id)?;
+            let (addr, server) = spawn_ready_server(1)?;
+            let relay = crate::macos_vm_cam::GuestRelay {
+                catalog: catalog.clone(),
+                address: addr,
+                token: Secret::new("r".repeat(64).into_bytes()),
+                deadline_unix_millis: u64::MAX,
+            };
+            let frozen =
+                crate::account_authority::FrozenManagedHomeSelectedBinding::from_selected_binding(
+                    Some(catalog.authority_id.clone()),
+                    &binding,
+                    None,
+                );
+            let mut spec = ExternalAgentCommand::codex(
+                bin_name,
+                scratch.path(),
+                scratch.path().join("prompt.md"),
+                scratch.path().join("events.jsonl"),
+                scratch.path().join("last-message.raw"),
+                Duration::from_secs(10),
+            );
+            spec.invocation = invocation;
+            spec.managed_home_run_account_binding = Some(frozen.clone());
+            assert!(
+                assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay))?.is_none(),
+                "{provider_id} ready relay should succeed"
+            );
+            let _ = server.join();
+
+            // Wrong provider relay fails closed.
+            assert!(
+                assign_managed_launch_home_from_with_relay(&spec, None, Some(&expired_grok))
+                    .is_err(),
+                "{provider_id} cross-provider relay must fail closed"
+            );
+
+            // Wrong account fails closed.
+            let mut wrong_account = frozen.clone();
+            wrong_account.account_id = "other-account".to_string();
+            spec.managed_home_run_account_binding = Some(wrong_account);
+            assert!(
+                assign_managed_launch_home_from_with_relay(&spec, None, Some(&relay)).is_err(),
+                "{provider_id} wrong account must fail closed"
+            );
+
+            // Expired relay fails closed.
+            spec.managed_home_run_account_binding = Some(frozen);
+            let expired = crate::macos_vm_cam::GuestRelay {
+                catalog,
+                address: addr,
+                token: Secret::new("r".repeat(64).into_bytes()),
+                deadline_unix_millis: 1,
+            };
+            assert!(
+                assign_managed_launch_home_from_with_relay(&spec, None, Some(&expired)).is_err(),
+                "{provider_id} expired relay must fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_relay_staging_and_redaction_cover_grok_deepseek_copilot_and_opencode() -> Result<()> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::os::unix::fs::PermissionsExt;
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 5, 2)), 48000);
+        let grok_token = "grok-relay-secret-bearer-token-0123456789";
+        let deepseek_token = "deepseek-relay-secret-bearer-token-0123456789";
+        let copilot_token = "copilot-relay-secret-bearer-token-0123456789";
+        let opencode_token = "opencode-relay-secret-bearer-token-0123456789";
+
+        // 1. Grok relay env & redaction
+        let grok_env = BTreeMap::from([
+            (
+                "GROK_HOME".to_string(),
+                "/run/user/1000/grok-relay".to_string(),
+            ),
+            (
+                "GROK_XAI_API_BASE_URL".to_string(),
+                format!("http://{addr}"),
+            ),
+            (
+                "GROK_CLI_CHAT_PROXY_BASE_URL".to_string(),
+                format!("http://{addr}"),
+            ),
+            ("GROK_MODELS_BASE_URL".to_string(), format!("http://{addr}")),
+            ("XAI_API_KEY".to_string(), grok_token.to_string()),
+        ]);
+        let grok_redactor = CredentialRedactor::from_runtime(&grok_env, None, None)?;
+        assert_eq!(
+            grok_redactor.redact_string(&format!("leaked {grok_token} here")),
+            "leaked [REDACTED] here"
+        );
+
+        // 2. DeepSeek relay env & redaction
+        let mut deepseek_env = BTreeMap::new();
+        crate::runtime_adapter::deepseek::apply_host_relay_token_environment(
+            &mut deepseek_env,
+            addr,
+            deepseek_token,
+        )?;
+        assert_eq!(
+            deepseek_env.get("DEEPSEEK_BASE_URL").map(String::as_str),
+            Some("http://192.168.5.2:48000/v1")
+        );
+        assert_eq!(
+            deepseek_env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://192.168.5.2:48000/v1")
+        );
+        let deepseek_redactor = CredentialRedactor::from_runtime(&deepseek_env, None, None)?;
+        assert_eq!(
+            deepseek_redactor.redact_string(&format!("leaked {deepseek_token} here")),
+            "leaked [REDACTED] here"
+        );
+
+        // 3. GitHub Copilot zero-credential staging & redaction
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        let canonical = fs::canonicalize(temp.path())?;
+        let mut root = SecureOutputRoot::open_private(&canonical)?;
+        let copilot_staging = github_copilot::stage_host_relay(&mut root, addr, copilot_token)?;
+        let mut copilot_env = BTreeMap::from([
+            (
+                "COPILOT_GITHUB_TOKEN".to_string(),
+                "gho_ambient".to_string(),
+            ),
+            ("GH_TOKEN".to_string(), "ghp_ambient".to_string()),
+            ("GITHUB_TOKEN".to_string(), "ghs_ambient".to_string()),
+        ]);
+        github_copilot::apply_environment(&copilot_staging, &mut copilot_env)?;
+        assert!(!copilot_env.contains_key("COPILOT_GITHUB_TOKEN"));
+        assert!(!copilot_env.contains_key("GH_TOKEN"));
+        assert!(!copilot_env.contains_key("GITHUB_TOKEN"));
+        assert_eq!(
+            copilot_env.get("COPILOT_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            copilot_env
+                .get("COPILOT_PROVIDER_BASE_URL")
+                .map(String::as_str),
+            Some("http://192.168.5.2:48000")
+        );
+        let copilot_redactor = CredentialRedactor::from_runtime(&copilot_env, None, None)?
+            .with_vibe_oidc_tokens(copilot_staging.redaction_tokens())?;
+        assert_eq!(
+            copilot_redactor.redact_string(&format!("leaked {copilot_token} here")),
+            "leaked [REDACTED] here"
+        );
+        copilot_staging.cleanup()?;
+
+        // 4. OpenCode zero-credential staging & redaction (including OPENCODE_CONFIG_CONTENT)
+        let opencode_staging = opencode::stage_host_relay(&mut root, addr, opencode_token)?;
+        let mut opencode_env = BTreeMap::from([(
+            "OPENCODE_API_KEY".to_string(),
+            "oc_ambient_leak_012345".to_string(),
+        )]);
+        opencode::apply_environment(&opencode_staging, true, &mut opencode_env)?;
+        assert!(!opencode_env.contains_key("OPENCODE_API_KEY"));
+        let config_json: serde_json::Value = serde_json::from_str(
+            opencode_env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .context("missing OPENCODE_CONFIG_CONTENT")?,
+        )?;
+        assert_eq!(
+            config_json["provider"]["opencode"]["options"]["baseURL"],
+            "http://192.168.5.2:48000/v1"
+        );
+        assert_eq!(
+            config_json["provider"]["opencode"]["options"]["apiKey"],
+            opencode_token
+        );
+        assert_eq!(
+            config_json["permission"],
+            serde_json::json!({"edit": "deny", "bash": "deny", "task": "deny"})
+        );
+        let mut opencode_rw_env = BTreeMap::new();
+        opencode::apply_environment(&opencode_staging, false, &mut opencode_rw_env)?;
+        let rw_config_json: serde_json::Value = serde_json::from_str(
+            opencode_rw_env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .context("missing writable OPENCODE_CONFIG_CONTENT")?,
+        )?;
+        assert_eq!(
+            rw_config_json["permission"],
+            serde_json::json!({"task": "deny"})
+        );
+        let opencode_redactor = CredentialRedactor::from_runtime(&opencode_env, None, None)?
+            .with_vibe_oidc_tokens(opencode_staging.redaction_tokens())?;
+        assert_eq!(
+            opencode_redactor.redact_string(&format!("leaked {opencode_token} here")),
+            "leaked [REDACTED] here"
+        );
+        opencode_staging.cleanup()?;
         Ok(())
     }
 }

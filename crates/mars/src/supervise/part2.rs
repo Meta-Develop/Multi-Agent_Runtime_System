@@ -693,9 +693,13 @@ impl DispatchBudgetReservation<'_> {
                 command.model.as_deref(),
             ),
             // Vibe's held export and Antigravity's stream-json attest token
-            // counters only; neither proves backend served-model provenance, so
-            // the served model stays unknown and requested model is never promoted.
-            SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity => None,
+            // counters only; neither proves backend served-model provenance, and
+            // GitHub Copilot / OpenCode headless output likewise does not attest
+            // served model identity, so requested model is never promoted.
+            SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode => None,
             _ => command.model.clone(),
         };
         let pricing = match launch_runtime {
@@ -703,9 +707,12 @@ impl DispatchBudgetReservation<'_> {
             // Neither native stream attests provider pricing. Reservation estimates do not
             // establish actual money spent.
             SupervisorRuntime::Grok | SupervisorRuntime::ClaudeCode => None,
-            // Vibe and Antigravity cost is always unknown from the stream:
-            // neither carries attributable provider pricing.
-            SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity => None,
+            // Vibe, Antigravity, GitHub Copilot, and OpenCode cost is always
+            // unknown from the stream: none carries attributable provider pricing.
+            SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode => None,
             _ => model.as_deref().and_then(|model| {
                 self.ledger
                     .operator_pricing
@@ -1070,7 +1077,9 @@ fn test_runtime_model_catalog(
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
         | SupervisorRuntime::Vibe
-        | SupervisorRuntime::Antigravity => Ok(RuntimeModelCatalog::OperatorDeclared),
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => Ok(RuntimeModelCatalog::OperatorDeclared),
     }
 }
 

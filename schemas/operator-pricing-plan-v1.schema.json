@@ -46,16 +46,19 @@
               },
               "runtime": {
                 "enum": [
-                  "fake",
                   "codex",
+                  "fake",
                   "grok",
                   "cursor",
                   "claude-code",
                   "gemini-cli",
                   "deepseek",
                   "vibe",
-                  "antigravity"
-                ]
+                  "antigravity",
+                  "github-copilot",
+                  "opencode"
+                ],
+                "type": "string"
               }
             },
             "required": [

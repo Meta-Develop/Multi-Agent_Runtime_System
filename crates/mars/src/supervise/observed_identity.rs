@@ -169,6 +169,14 @@ impl RuntimeIdentityObservation {
                     identity.model_basis = Some(IdentityBasis::Requested);
                 }
             }
+            SupervisorRuntime::GithubCopilot | SupervisorRuntime::OpenCode => {
+                if command.model.is_some() {
+                    identity.model_basis = Some(IdentityBasis::Requested);
+                }
+                if command.reasoning_effort.is_some() {
+                    identity.effort_basis = Some(IdentityBasis::Requested);
+                }
+            }
             SupervisorRuntime::Fake => {}
         }
         if identity.model.is_some() {

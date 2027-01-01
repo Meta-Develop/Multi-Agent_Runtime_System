@@ -30,6 +30,10 @@ pub enum AdapterId {
     Vibe,
     #[serde(rename = "antigravity")]
     Antigravity,
+    #[serde(rename = "github-copilot")]
+    GithubCopilot,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl AdapterId {
@@ -82,7 +86,7 @@ impl AdapterId {
         Ok(self.managed_parent_control_protocol())
     }
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Codex,
         Self::Fake,
         Self::Grok,
@@ -92,6 +96,8 @@ impl AdapterId {
         Self::DeepSeek,
         Self::Vibe,
         Self::Antigravity,
+        Self::GithubCopilot,
+        Self::OpenCode,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -105,6 +111,8 @@ impl AdapterId {
             Self::DeepSeek => "deepseek",
             Self::Vibe => "vibe",
             Self::Antigravity => "antigravity",
+            Self::GithubCopilot => "github-copilot",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -119,6 +127,8 @@ impl AdapterId {
             "deepseek" | "dsh" => Some(Self::DeepSeek),
             "vibe" => Some(Self::Vibe),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "github-copilot" | "copilot" => Some(Self::GithubCopilot),
+            "opencode" | "opencode-cli" => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -135,6 +145,8 @@ impl AdapterId {
             Self::DeepSeek => "dsh",
             Self::Vibe => "vibe",
             Self::Antigravity => "agy",
+            Self::GithubCopilot => "copilot",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -147,6 +159,8 @@ impl AdapterId {
             Self::DeepSeek => Some("MARS_DSH"),
             Self::Vibe => Some("MARS_VIBE"),
             Self::Antigravity => Some("MARS_ANTIGRAVITY"),
+            Self::GithubCopilot => Some("MARS_COPILOT"),
+            Self::OpenCode => Some("MARS_OPENCODE"),
             Self::Codex | Self::Fake => None,
         }
     }
@@ -166,6 +180,8 @@ impl AdapterId {
             RuntimeId::DeepSeek => Self::DeepSeek,
             RuntimeId::Vibe => Self::Vibe,
             RuntimeId::Antigravity => Self::Antigravity,
+            RuntimeId::GithubCopilot => Self::GithubCopilot,
+            RuntimeId::OpenCode => Self::OpenCode,
         }
     }
 
@@ -180,6 +196,8 @@ impl AdapterId {
             Self::DeepSeek => Some(RuntimeId::DeepSeek),
             Self::Vibe => Some(RuntimeId::Vibe),
             Self::Antigravity => Some(RuntimeId::Antigravity),
+            Self::GithubCopilot => Some(RuntimeId::GithubCopilot),
+            Self::OpenCode => Some(RuntimeId::OpenCode),
         }
     }
 
@@ -211,6 +229,8 @@ impl AdapterId {
             Self::DeepSeek => RuntimeCapabilities::DEEPSEEK,
             Self::Vibe => RuntimeCapabilities::VIBE,
             Self::Antigravity => RuntimeCapabilities::ANTIGRAVITY,
+            Self::GithubCopilot => RuntimeCapabilities::GITHUB_COPILOT,
+            Self::OpenCode => RuntimeCapabilities::OPENCODE,
         }
     }
 
@@ -228,6 +248,8 @@ impl AdapterId {
             Self::DeepSeek => Some(RuntimeCapabilities::DEEPSEEK_WRITABLE_QUALIFICATION),
             Self::Vibe => Some(RuntimeCapabilities::VIBE_MANAGED),
             Self::Antigravity => Some(RuntimeCapabilities::ANTIGRAVITY_MANAGED),
+            Self::GithubCopilot => Some(RuntimeCapabilities::GITHUB_COPILOT_MANAGED),
+            Self::OpenCode => Some(RuntimeCapabilities::OPENCODE_MANAGED),
             Self::Fake => None,
         }
     }
@@ -243,7 +265,9 @@ impl AdapterId {
             | Self::GeminiCli
             | Self::DeepSeek
             | Self::Vibe
-            | Self::Antigravity => AdapterTrustClass::ExplicitCustom,
+            | Self::Antigravity
+            | Self::GithubCopilot
+            | Self::OpenCode => AdapterTrustClass::ExplicitCustom,
         }
     }
 
@@ -279,6 +303,14 @@ impl AdapterId {
             Self::Vibe => Some(PrivateRuntimeStateHome {
                 env_var: "VIBE_HOME",
                 relative_path: ".vibe",
+            }),
+            Self::GithubCopilot => Some(PrivateRuntimeStateHome {
+                env_var: "COPILOT_HOME",
+                relative_path: ".copilot",
+            }),
+            Self::OpenCode => Some(PrivateRuntimeStateHome {
+                env_var: "XDG_DATA_HOME",
+                relative_path: ".local/share/opencode",
             }),
             // Antigravity CLI uses ~/.gemini/antigravity-cli under HOME; no
             // dedicated override env var is verified yet, so keep this None.
@@ -638,6 +670,44 @@ impl RuntimeCapabilities {
         side_effect_confinement: SideEffectConfinement::Verified,
         session_resume: SessionResume::Unsupported,
         ..Self::ANTIGRAVITY
+    };
+
+    /// Static GitHub Copilot (`copilot`) row. Side effects stay unverified until
+    /// a launch proves the immutable contract and outer confinement.
+    pub const GITHUB_COPILOT: Self = Self {
+        blocking_pre_action_callback: BlockingPreActionCallback::None,
+        writable_workspace: WorkspaceWritability::Partial,
+        side_effect_confinement: SideEffectConfinement::Unverified,
+        model_catalog: ModelCatalogSource::OperatorDeclared,
+        usage_reporting: UsageReporting::Aggregate,
+        session_resume: SessionResume::Unsupported,
+    };
+
+    /// Per-launch managed GitHub Copilot capabilities after the immutable
+    /// writable contract and outer confinement are proved.
+    pub(crate) const GITHUB_COPILOT_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        session_resume: SessionResume::Unsupported,
+        ..Self::GITHUB_COPILOT
+    };
+
+    /// Static OpenCode (`opencode`) row. Side effects stay unverified until a
+    /// launch proves the immutable contract and outer confinement.
+    pub const OPENCODE: Self = Self {
+        blocking_pre_action_callback: BlockingPreActionCallback::None,
+        writable_workspace: WorkspaceWritability::Partial,
+        side_effect_confinement: SideEffectConfinement::Unverified,
+        model_catalog: ModelCatalogSource::OperatorDeclared,
+        usage_reporting: UsageReporting::Aggregate,
+        session_resume: SessionResume::Unsupported,
+    };
+
+    /// Per-launch managed OpenCode capabilities after the immutable writable
+    /// contract and outer confinement are proved.
+    pub(crate) const OPENCODE_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        session_resume: SessionResume::Unsupported,
+        ..Self::OPENCODE
     };
 
     pub const fn matrix_cells(self) -> [(&'static str, MatrixStatus); 6] {
@@ -1194,6 +1264,52 @@ mod tests {
     }
 
     #[test]
+    fn github_copilot_and_opencode_identities_round_trip_and_stay_fail_closed() {
+        assert_eq!(
+            AdapterId::parse("github-copilot"),
+            Some(AdapterId::GithubCopilot)
+        );
+        assert_eq!(AdapterId::parse("copilot"), Some(AdapterId::GithubCopilot));
+        assert_eq!(AdapterId::GithubCopilot.as_str(), "github-copilot");
+        assert_eq!(AdapterId::GithubCopilot.default_binary(), "copilot");
+        assert_eq!(AdapterId::GithubCopilot.env_prefix(), Some("MARS_COPILOT"));
+        assert_eq!(
+            serde_json::to_string(&RuntimeId::GithubCopilot).unwrap(),
+            "\"github-copilot\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RuntimeId>("\"github-copilot\"").unwrap(),
+            RuntimeId::GithubCopilot
+        );
+        assert!(AdapterId::GithubCopilot
+            .writable_launch_refusal(WritableLaunchTarget::PrimaryWorktree)
+            .is_some());
+        assert!(AdapterId::GithubCopilot
+            .writable_launch_refusal(WritableLaunchTarget::ManagedChildWorktree)
+            .is_some());
+
+        assert_eq!(AdapterId::parse("opencode"), Some(AdapterId::OpenCode));
+        assert_eq!(AdapterId::parse("opencode-cli"), Some(AdapterId::OpenCode));
+        assert_eq!(AdapterId::OpenCode.as_str(), "opencode");
+        assert_eq!(AdapterId::OpenCode.default_binary(), "opencode");
+        assert_eq!(AdapterId::OpenCode.env_prefix(), Some("MARS_OPENCODE"));
+        assert_eq!(
+            serde_json::to_string(&RuntimeId::OpenCode).unwrap(),
+            "\"opencode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RuntimeId>("\"opencode\"").unwrap(),
+            RuntimeId::OpenCode
+        );
+        assert!(AdapterId::OpenCode
+            .writable_launch_refusal(WritableLaunchTarget::PrimaryWorktree)
+            .is_some());
+        assert!(AdapterId::OpenCode
+            .writable_launch_refusal(WritableLaunchTarget::ManagedChildWorktree)
+            .is_some());
+    }
+
+    #[test]
     fn allowlist_ignores_unknown_names_and_does_not_fail_startup() {
         assert_eq!(parse_adapter_allowlist(None), AdapterId::ALL);
         assert_eq!(
@@ -1213,6 +1329,12 @@ mod tests {
             (AdapterId::GeminiCli, "GEMINI_CLI_HOME", ".gemini"),
             (AdapterId::DeepSeek, "DSH_HOME", ".dsh"),
             (AdapterId::Vibe, "VIBE_HOME", ".vibe"),
+            (AdapterId::GithubCopilot, "COPILOT_HOME", ".copilot"),
+            (
+                AdapterId::OpenCode,
+                "XDG_DATA_HOME",
+                ".local/share/opencode",
+            ),
         ];
         for (adapter, env_var, relative_path) in homes {
             let home = adapter

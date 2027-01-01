@@ -13092,6 +13092,7 @@ fn grok_configuration_preflight_rejects_foreign_source_and_non_grok_profiles() -
         EnvironmentConfiguration::CodexAuthFile,
         None,
         Some(&bound),
+        &BTreeMap::new(),
         &grok_profile,
     ));
     let codex_auth = ValidatedCodexAuth {
@@ -13110,12 +13111,14 @@ fn grok_configuration_preflight_rejects_foreign_source_and_non_grok_profiles() -
         EnvironmentConfiguration::CodexAuthFile,
         Some(&codex_auth),
         None,
+        &BTreeMap::new(),
         &codex_profile,
     ));
     assert!(!configuration_present(
         EnvironmentConfiguration::GrokAuthFile,
         Some(&codex_auth),
         None,
+        &BTreeMap::new(),
         &codex_profile,
     ));
     Ok(())

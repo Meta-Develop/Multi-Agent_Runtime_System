@@ -15,12 +15,14 @@ pub mod cursor;
 pub(crate) mod cursor_managed_parent;
 pub mod deepseek;
 pub mod gemini;
+pub mod github_copilot;
 pub mod grok;
 pub(crate) mod grok_acp;
 pub mod hosted_callback;
 mod identity;
 pub(crate) use identity::effort_matches_request;
 pub use identity::{IdentityBasis, RuntimeIdentityObservation};
+pub mod opencode;
 pub(crate) mod vibe;
 
 /// Operator-supplied executable and vendor-closure pins for the managed Gemini bootstrap.
@@ -306,6 +308,12 @@ pub enum RuntimeId {
     #[serde(rename = "antigravity")]
     #[value(name = "antigravity", alias = "agy")]
     Antigravity,
+    #[serde(rename = "github-copilot")]
+    #[value(name = "github-copilot", alias = "copilot")]
+    GithubCopilot,
+    #[serde(rename = "opencode")]
+    #[value(name = "opencode", alias = "opencode-cli")]
+    OpenCode,
 }
 
 /// Common launch boundary implemented by every subprocess runtime adapter.
@@ -536,6 +544,8 @@ pub fn adapter_for(id: AdapterId) -> Box<dyn AgentRuntimeAdapter> {
         AdapterId::DeepSeek => Box::new(DeepSeekAdapter::from_environment()),
         AdapterId::Vibe => Box::new(VibeAdapter::from_environment()),
         AdapterId::Antigravity => Box::new(AntigravityAdapter::from_environment()),
+        AdapterId::GithubCopilot => Box::new(GithubCopilotAdapter::from_environment()),
+        AdapterId::OpenCode => Box::new(OpenCodeAdapter::from_environment()),
     }
 }
 
@@ -608,6 +618,52 @@ impl AgentRuntimeAdapter for AntigravityAdapter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCopilotAdapter {
+    config: RuntimeAdapterConfig,
+}
+
+impl GithubCopilotAdapter {
+    pub fn from_environment() -> Self {
+        Self {
+            config: RuntimeAdapterConfig::from_adapter_environment(AdapterId::GithubCopilot),
+        }
+    }
+}
+
+impl AgentRuntimeAdapter for GithubCopilotAdapter {
+    fn adapter_id(&self) -> AdapterId {
+        AdapterId::GithubCopilot
+    }
+
+    fn config(&self) -> &RuntimeAdapterConfig {
+        &self.config
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeAdapter {
+    config: RuntimeAdapterConfig,
+}
+
+impl OpenCodeAdapter {
+    pub fn from_environment() -> Self {
+        Self {
+            config: RuntimeAdapterConfig::from_adapter_environment(AdapterId::OpenCode),
+        }
+    }
+}
+
+impl AgentRuntimeAdapter for OpenCodeAdapter {
+    fn adapter_id(&self) -> AdapterId {
+        AdapterId::OpenCode
+    }
+
+    fn config(&self) -> &RuntimeAdapterConfig {
+        &self.config
+    }
+}
+
 impl RuntimeId {
     pub const fn as_str(self) -> &'static str {
         AdapterId::from_runtime(self).as_str()
@@ -643,13 +699,20 @@ impl RuntimeId {
                 | Self::Antigravity
                 | Self::ClaudeCode
                 | Self::Vibe
+                | Self::GithubCopilot
+                | Self::OpenCode
         )
     }
 
     pub const fn supports_researcher_source_inputs(self) -> bool {
         matches!(
             self,
-            Self::Codex | Self::ClaudeCode | Self::Vibe | Self::Antigravity
+            Self::Codex
+                | Self::ClaudeCode
+                | Self::Vibe
+                | Self::Antigravity
+                | Self::GithubCopilot
+                | Self::OpenCode
         )
     }
 }
@@ -894,6 +957,16 @@ impl RuntimeAdapterConfig {
                 OutputCaptureMode::Stdout,
                 true,
             ),
+            AdapterId::GithubCopilot => (
+                github_copilot::immutable_argument_template(),
+                OutputCaptureMode::Stdout,
+                false,
+            ),
+            AdapterId::OpenCode => (
+                opencode::immutable_argument_template(),
+                OutputCaptureMode::Stdout,
+                false,
+            ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
         let binary = adapter.default_binary();
@@ -951,6 +1024,8 @@ impl RuntimeAdapterConfig {
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
             AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
+            AdapterId::GithubCopilot => config.restore_immutable_github_copilot_descriptor(),
+            AdapterId::OpenCode => config.restore_immutable_opencode_descriptor(),
             _ => {}
         }
         Ok(config)
@@ -995,6 +1070,8 @@ impl RuntimeAdapterConfig {
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
             AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
+            AdapterId::GithubCopilot => config.restore_immutable_github_copilot_descriptor(),
+            AdapterId::OpenCode => config.restore_immutable_opencode_descriptor(),
             _ => {}
         }
         config
@@ -1068,6 +1145,158 @@ impl RuntimeAdapterConfig {
         self.feed_prompt_on_stdin = true;
     }
 
+    pub(crate) fn with_github_copilot_writable_template(mut self) -> Self {
+        self.argument_template = github_copilot::writable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
+    fn restore_immutable_github_copilot_descriptor(&mut self) {
+        self.argument_template = github_copilot::immutable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+    }
+
+    pub(crate) fn validate_immutable_github_copilot_read_only_descriptor(&self) -> Result<()> {
+        let mut expected = Self::defaults_for(AdapterId::GithubCopilot);
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "GitHub Copilot launch contract refused: only MARS_COPILOT_BIN may override the adapter; \
+                 argument template (--disable-builtin-mcps --disallow-temp-dir --no-ask-user --available-tools view grep glob), \
+                 environment passthrough, stdin prompt, cwd flag, and output capture must stay at the immutable read-only GitHub Copilot defaults"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_immutable_github_copilot_writable_descriptor(&self) -> Result<()> {
+        let mut expected =
+            Self::defaults_for(AdapterId::GithubCopilot).with_github_copilot_writable_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "GitHub Copilot writable launch contract refused: only MARS_COPILOT_BIN may override the adapter; \
+                 argument template (--disable-builtin-mcps --disallow-temp-dir --no-ask-user --excluded-tools task --allow-all-tools), \
+                 environment passthrough, stdin prompt, cwd flag, and output capture must stay at the immutable writable GitHub Copilot defaults"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn github_copilot_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_github_copilot_read_only_descriptor()?;
+        github_copilot::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "GitHub Copilot read-only launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            session_resume: SessionResume::Unsupported,
+            ..RuntimeCapabilities::GITHUB_COPILOT
+        })
+    }
+
+    pub(crate) fn github_copilot_writable_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_github_copilot_writable_descriptor()?;
+        github_copilot::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "GitHub Copilot writable launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities::GITHUB_COPILOT_MANAGED)
+    }
+
+    pub(crate) fn with_opencode_writable_template(mut self) -> Self {
+        self.argument_template = opencode::writable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
+    fn restore_immutable_opencode_descriptor(&mut self) {
+        self.argument_template = opencode::immutable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+    }
+
+    pub(crate) fn validate_immutable_opencode_read_only_descriptor(&self) -> Result<()> {
+        let mut expected = Self::defaults_for(AdapterId::OpenCode);
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "OpenCode launch contract refused: only MARS_OPENCODE_BIN may override the adapter; \
+                 argument template (run --pure --agent plan), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable read-only OpenCode defaults"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_immutable_opencode_writable_descriptor(&self) -> Result<()> {
+        let mut expected =
+            Self::defaults_for(AdapterId::OpenCode).with_opencode_writable_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "OpenCode writable launch contract refused: only MARS_OPENCODE_BIN may override the adapter; \
+                 argument template (run --pure --auto), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable writable OpenCode defaults"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn opencode_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_opencode_read_only_descriptor()?;
+        opencode::validate_model(context.model)?;
+        opencode::validate_effort(context.effort)?;
+        if !context.cwd.is_absolute() {
+            bail!("OpenCode read-only launch contract refused: workspace must be an absolute path");
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            session_resume: SessionResume::Unsupported,
+            ..RuntimeCapabilities::OPENCODE
+        })
+    }
+
+    pub(crate) fn opencode_writable_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_opencode_writable_descriptor()?;
+        opencode::validate_model(context.model)?;
+        opencode::validate_effort(context.effort)?;
+        if !context.cwd.is_absolute() {
+            bail!("OpenCode writable launch contract refused: workspace must be an absolute path");
+        }
+        Ok(RuntimeCapabilities::OPENCODE_MANAGED)
+    }
+
     /// Verify that an Antigravity launch config still matches the immutable
     /// read-only plan/sandbox contract (only the executable path may differ).
     pub(crate) fn validate_immutable_antigravity_read_only_descriptor(&self) -> Result<()> {
@@ -1131,6 +1360,8 @@ impl RuntimeAdapterConfig {
                 | AdapterId::DeepSeek
                 | AdapterId::Vibe
                 | AdapterId::Antigravity
+                | AdapterId::GithubCopilot
+                | AdapterId::OpenCode
         ) {
             return;
         }

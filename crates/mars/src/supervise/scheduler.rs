@@ -9782,7 +9782,10 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::Cursor => Some("cursor"),
         SupervisorRuntime::Vibe => Some("vibe-cli"),
         SupervisorRuntime::Antigravity => Some("antigravity-cli"),
-        SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
+        SupervisorRuntime::DeepSeek => Some("deepseek-cli"),
+        SupervisorRuntime::GithubCopilot => Some("github-copilot"),
+        SupervisorRuntime::OpenCode => Some("opencode-cli"),
+        SupervisorRuntime::Fake => None,
     }
 }
 
@@ -12887,6 +12890,10 @@ pub(crate) fn vm_cam_observation_from_catalog(
         crate::account_authority::VIBE_CLI_PROVIDER_ID => SupervisorRuntime::Vibe,
         crate::account_authority::CODEX_CLI_PROVIDER_ID => SupervisorRuntime::Codex,
         crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID => SupervisorRuntime::Antigravity,
+        crate::account_authority::GROK_CLI_PROVIDER_ID => SupervisorRuntime::Grok,
+        crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID => SupervisorRuntime::DeepSeek,
+        crate::account_authority::GITHUB_COPILOT_PROVIDER_ID => SupervisorRuntime::GithubCopilot,
+        crate::account_authority::OPENCODE_CLI_PROVIDER_ID => SupervisorRuntime::OpenCode,
         other => bail!("attached VM CAM intake requires a host-brokerable runtime, got `{other}`"),
     };
     Ok((
@@ -23822,10 +23829,22 @@ mod selection_policy_tests {
             let (antigravity_runtime, _) =
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("antigravity-cli")?)?;
             assert_eq!(antigravity_runtime, SupervisorRuntime::Antigravity);
+            let (grok_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("grok-cli")?)?;
+            assert_eq!(grok_runtime, SupervisorRuntime::Grok);
+            let (deepseek_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("deepseek-cli")?)?;
+            assert_eq!(deepseek_runtime, SupervisorRuntime::DeepSeek);
+            let (copilot_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("github-copilot")?)?;
+            assert_eq!(copilot_runtime, SupervisorRuntime::GithubCopilot);
+            let (opencode_runtime, _) =
+                vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("opencode-cli")?)?;
+            assert_eq!(opencode_runtime, SupervisorRuntime::OpenCode);
             assert!(
                 vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("gemini-cli")?).is_err()
             );
-            assert!(vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("grok-cli")?).is_err());
+            assert!(vm_cam_observation_from_catalog(&vm_cam_catalog_fixture("cursor")?).is_err());
             Ok(())
         }
 
@@ -27341,7 +27360,15 @@ mod selection_policy_tests {
             );
             assert_eq!(
                 cam_provider_id_for_supervisor_runtime(SupervisorRuntime::DeepSeek),
-                None
+                Some("deepseek-cli")
+            );
+            assert_eq!(
+                cam_provider_id_for_supervisor_runtime(SupervisorRuntime::GithubCopilot),
+                Some("github-copilot")
+            );
+            assert_eq!(
+                cam_provider_id_for_supervisor_runtime(SupervisorRuntime::OpenCode),
+                Some("opencode-cli")
             );
         }
 
@@ -34554,6 +34581,9 @@ mod run_worker_dispatch_gate_tests {
             SupervisorRuntime::Antigravity,
             SupervisorRuntime::Vibe,
             SupervisorRuntime::Grok,
+            SupervisorRuntime::DeepSeek,
+            SupervisorRuntime::GithubCopilot,
+            SupervisorRuntime::OpenCode,
         ] {
             assert!(
                 !excluded_from_automatic_normal_intake(active),

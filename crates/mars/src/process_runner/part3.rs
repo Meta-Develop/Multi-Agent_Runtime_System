@@ -926,7 +926,7 @@ impl SystemdUnit {
             if spec.grok_worker_continuation {
                 if spec.containment != ContainmentPolicy::Required
                     || spec.side_effects.kind() != SideEffectConfinementProfileKind::ExternalGrok
-                    || !spec.private_runtime_grok_home
+                    || !spec.has_verified_grok_private_home()
                     || !matches!(spec.stdin, StdinMode::Interactive)
                 {
                     return Err(io::Error::other("Grok continuation requires its verified outer containment and private home"));

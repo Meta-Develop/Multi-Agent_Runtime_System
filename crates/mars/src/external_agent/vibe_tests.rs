@@ -1748,6 +1748,53 @@ fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_v
         .managed_parent_control_transport(SupervisorRuntime::Antigravity)
         .is_ok());
 
+    let mut copilot_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/copilot",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(Some("gpt-5.4".to_string()), Some("high".to_string()))
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::GithubCopilot,
+        RuntimeAdapterConfig::defaults_for(AdapterId::GithubCopilot),
+    );
+    assert_eq!(
+        copilot_parent
+            .managed_parent_control_transport(SupervisorRuntime::GithubCopilot)
+            .expect("github-copilot managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
+    let mut opencode_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/opencode",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("opencode/gpt-5.4".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::OpenCode,
+        RuntimeAdapterConfig::defaults_for(AdapterId::OpenCode),
+    );
+    assert_eq!(
+        opencode_parent
+            .managed_parent_control_transport(SupervisorRuntime::OpenCode)
+            .expect("opencode managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
     // Captured-envelope managed parents must never receive loopback IPC env vars.
     let server = crate::messaging::transport::AssignmentMessagingServer::start(
         "run-1",
@@ -1760,6 +1807,18 @@ fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_v
     assert!(
         assignment_messaging_launch_environment_overlay(&vibe_parent)?.is_empty(),
         "Vibe captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+    copilot_parent = copilot_parent.with_assignment_messaging(messaging_launch.clone());
+    assert!(copilot_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&copilot_parent)?.is_empty(),
+        "GitHub Copilot captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+    opencode_parent = opencode_parent.with_assignment_messaging(messaging_launch.clone());
+    assert!(opencode_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&opencode_parent)?.is_empty(),
+        "OpenCode captured-envelope managed parent must not receive loopback IPC env vars"
     );
     let claude_parent = claude_parent.with_assignment_messaging(messaging_launch);
     assert!(claude_parent.is_captured_envelope_managed_parent());

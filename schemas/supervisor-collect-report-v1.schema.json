@@ -4970,8 +4970,11 @@
                         "gemini-cli",
                         "deepseek",
                         "vibe",
-                        "antigravity"
-                      ]
+                        "antigravity",
+                        "github-copilot",
+                        "opencode"
+                      ],
+                      "type": "string"
                     },
                     "selection_source": {
                       "enum": [
@@ -12441,8 +12444,11 @@
                               "gemini-cli",
                               "deepseek",
                               "vibe",
-                              "antigravity"
-                            ]
+                              "antigravity",
+                              "github-copilot",
+                              "opencode"
+                            ],
+                            "type": "string"
                           },
                           "selection_source": {
                             "enum": [
@@ -22471,16 +22477,19 @@
                                                             },
                                                             "runtime": {
                                                               "enum": [
-                                                                "fake",
                                                                 "codex",
+                                                                "fake",
                                                                 "grok",
                                                                 "cursor",
                                                                 "claude-code",
                                                                 "gemini-cli",
                                                                 "deepseek",
                                                                 "vibe",
-                                                                "antigravity"
-                                                              ]
+                                                                "antigravity",
+                                                                "github-copilot",
+                                                                "opencode"
+                                                              ],
+                                                              "type": "string"
                                                             }
                                                           },
                                                           "required": [
@@ -27883,16 +27892,19 @@
                                     },
                                     "runtime": {
                                       "enum": [
-                                        "fake",
                                         "codex",
+                                        "fake",
                                         "grok",
                                         "cursor",
                                         "claude-code",
                                         "gemini-cli",
                                         "deepseek",
                                         "vibe",
-                                        "antigravity"
-                                      ]
+                                        "antigravity",
+                                        "github-copilot",
+                                        "opencode"
+                                      ],
+                                      "type": "string"
                                     }
                                   },
                                   "required": [
@@ -28479,16 +28491,19 @@
                           },
                           "runtime": {
                             "enum": [
-                              "fake",
                               "codex",
+                              "fake",
                               "grok",
                               "cursor",
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
                               "vibe",
-                              "antigravity"
-                            ]
+                              "antigravity",
+                              "github-copilot",
+                              "opencode"
+                            ],
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -28814,7 +28829,9 @@
         "gemini-cli",
         "deepseek",
         "vibe",
-        "antigravity"
+        "antigravity",
+        "github-copilot",
+        "opencode"
       ],
       "type": "string"
     },

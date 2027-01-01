@@ -2390,7 +2390,6 @@ impl ExternalGrokProfile {
         &self.config.visible_read_only_files
     }
 
-    #[cfg(test)]
     #[cfg(unix)]
     pub(crate) fn visible_read_write_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_write_roots
@@ -2912,6 +2911,48 @@ impl ProcessSpec {
     pub const fn with_private_runtime_grok_home(mut self, enabled: bool) -> Self {
         self.private_runtime_grok_home = enabled;
         self
+    }
+
+    pub(crate) fn has_verified_grok_private_home(&self) -> bool {
+        if self.private_runtime_home && self.private_runtime_grok_home {
+            return true;
+        }
+        if self.private_runtime_home || self.private_runtime_grok_home {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let EnvironmentMode::ClearAndSet(env) = &self.environment else {
+                return false;
+            };
+            let has_relay_base_url = env
+                .get("GROK_XAI_API_BASE_URL")
+                .is_some_and(|url| !url.trim().is_empty());
+            if !has_relay_base_url {
+                return false;
+            }
+            let (Some(home), Some(grok_home)) = (env.get("HOME"), env.get("GROK_HOME")) else {
+                return false;
+            };
+            if home.is_empty() || home != grok_home {
+                return false;
+            }
+            let home_path = Path::new(home);
+            if !home_path.is_absolute() {
+                return false;
+            }
+            let SideEffectConfinementProfile::ExternalGrok(profile) = &self.side_effects else {
+                return false;
+            };
+            profile
+                .visible_read_write_roots()
+                .iter()
+                .any(|root| root == home_path)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub const fn with_private_runtime_cursor_home(mut self, enabled: bool) -> Self {
@@ -5048,8 +5089,7 @@ fn validate_process_spec_bounds(spec: &ProcessSpec) -> std::io::Result<()> {
     if spec.grok_worker_continuation
         && (spec.containment != ContainmentPolicy::Required
             || spec.side_effects.kind() != SideEffectConfinementProfileKind::ExternalGrok
-            || !spec.private_runtime_home
-            || !spec.private_runtime_grok_home
+            || !spec.has_verified_grok_private_home()
             || !matches!(spec.stdin, StdinMode::Interactive)
             || !matches!(spec.command, ProcessCommand::Direct { .. })
             || spec.pinned_direct.is_some())
