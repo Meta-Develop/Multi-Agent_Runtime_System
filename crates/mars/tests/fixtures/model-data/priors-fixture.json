@@ -10883,6 +10883,580 @@
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "github-copilot",
+      "model": "claude-sonnet-4.6",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-github-copilot-claude-sonnet-4-6-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (claude-sonnet-4.6) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 72,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 300000,
+        "output_microusd_per_mtok": 15000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "github-copilot",
+      "model": "gpt-5.4",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-github-copilot-gpt-5-4-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 75,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "github-copilot",
+      "model": "gemini-2.5-pro",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-github-copilot-gemini-2-5-pro-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for GitHub Copilot CLI (gemini-2.5-pro) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 68,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1250000,
+        "cached_input_microusd_per_mtok": 312500,
+        "output_microusd_per_mtok": 10000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "opencode",
+      "model": "opencode/claude-sonnet-4-6",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-opencode-claude-sonnet-4-6-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/claude-sonnet-4-6) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 72,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 300000,
+        "output_microusd_per_mtok": 15000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "opencode",
+      "model": "opencode/gpt-5.4",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-opencode-gpt-5-4-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (opencode/gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 75,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "opencode",
+      "model": "deepseek-chat",
+      "observed_on": "2026-12-22",
+      "source_id": "dated-pricing-proxy-opencode-deepseek-chat-prior-2026-12-22",
+      "prior_scope": "provisional operator class-fit prior for OpenCode CLI (deepseek-chat) across writable terminal Worker and read-only Researcher roles",
+      "limitations": [
+        "provisional operator proxy (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 55,
+      "api_pricing": {
+        "input_microusd_per_mtok": 280000,
+        "cached_input_microusd_per_mtok": 28000,
+        "output_microusd_per_mtok": 420000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
     }
   ],
   "public_benchmarks_evaluated_on": "2026-12-22",

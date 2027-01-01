@@ -3692,6 +3692,16 @@ impl SelectedReviewLens {
                     require_antigravity_local_review(run_id)?;
                 } else if candidate.runtime == runtime_name(SupervisorRuntime::Vibe) {
                     require_vibe_local_review(run_id)?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::GithubCopilot) {
+                    require_managed_home_local_review(
+                        run_id,
+                        crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                    )?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::OpenCode) {
+                    require_managed_home_local_review(
+                        run_id,
+                        crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+                    )?;
                 } else {
                     require_local_auth_review(run_id)?;
                 }
@@ -3714,56 +3724,81 @@ pub(super) fn frozen_review_account_binding(
     run: &str,
 ) -> Result<Option<coding_agent_manager_lib::account_authority::SelectedAccountBinding>> {
     use crate::account_authority as authority;
-    let binding =
-        match runtime {
-            SupervisorRuntime::Codex => match authority::codex_run_account_binding(run) {
-                Some(authority::CodexRunAccountBinding::Selected(binding)) => {
-                    Some(binding.to_selected_binding())
-                }
-                Some(authority::CodexRunAccountBinding::LocalAuth) => {
-                    require_local_auth_review(run)?;
+    let binding = match runtime {
+        SupervisorRuntime::Codex => match authority::codex_run_account_binding(run) {
+            Some(authority::CodexRunAccountBinding::Selected(binding)) => {
+                Some(binding.to_selected_binding())
+            }
+            Some(authority::CodexRunAccountBinding::LocalAuth) => {
+                require_local_auth_review(run)?;
+                return Ok(None);
+            }
+            _ => None,
+        },
+        SupervisorRuntime::Grok => {
+            authority::grok_run_account_binding(run).map(|binding| binding.to_selected_binding())
+        }
+        SupervisorRuntime::ClaudeCode => {
+            authority::claude_run_account_binding(run).map(|binding| binding.to_selected_binding())
+        }
+        SupervisorRuntime::GeminiCli => {
+            authority::gemini_run_account_binding(run).map(|binding| binding.to_selected_binding())
+        }
+        SupervisorRuntime::Cursor => {
+            authority::cursor_run_account_binding(run).map(|binding| binding.to_selected_binding())
+        }
+        // A managed Vibe / Antigravity run binding is the lens account: it is
+        // re-observed exactly and goes through the full lens binding check,
+        // and dispatch stages that same frozen managed home. Only a run with
+        // NO managed binding for the runtime takes the local-auth path.
+        SupervisorRuntime::Antigravity => {
+            match authority::frozen_run_selected_binding(
+                authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                run,
+            ) {
+                Some(binding) => Some(binding),
+                None => {
+                    require_antigravity_local_review(run)?;
                     return Ok(None);
                 }
-                _ => None,
-            },
-            SupervisorRuntime::Grok => authority::grok_run_account_binding(run)
-                .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::ClaudeCode => authority::claude_run_account_binding(run)
-                .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::GeminiCli => authority::gemini_run_account_binding(run)
-                .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
-                .map(|binding| binding.to_selected_binding()),
-            // A managed Vibe / Antigravity run binding is the lens account: it is
-            // re-observed exactly and goes through the full lens binding check,
-            // and dispatch stages that same frozen managed home. Only a run with
-            // NO managed binding for the runtime takes the local-auth path.
-            SupervisorRuntime::Antigravity => {
-                match authority::frozen_run_selected_binding(
-                    authority::ANTIGRAVITY_CLI_PROVIDER_ID,
-                    run,
-                ) {
-                    Some(binding) => Some(binding),
-                    None => {
-                        require_antigravity_local_review(run)?;
-                        return Ok(None);
-                    }
+            }
+        }
+        SupervisorRuntime::Vibe => {
+            match authority::frozen_run_selected_binding(authority::VIBE_CLI_PROVIDER_ID, run) {
+                Some(binding) => Some(binding),
+                None => {
+                    require_vibe_local_review(run)?;
+                    return Ok(None);
                 }
             }
-            SupervisorRuntime::Vibe => {
-                match authority::frozen_run_selected_binding(authority::VIBE_CLI_PROVIDER_ID, run) {
-                    Some(binding) => Some(binding),
-                    None => {
-                        require_vibe_local_review(run)?;
-                        return Ok(None);
-                    }
+        }
+        SupervisorRuntime::GithubCopilot => {
+            match authority::frozen_run_selected_binding(authority::GITHUB_COPILOT_PROVIDER_ID, run)
+            {
+                Some(binding) => Some(binding),
+                None => {
+                    require_managed_home_local_review(run, authority::GITHUB_COPILOT_PROVIDER_ID)?;
+                    return Ok(None);
                 }
             }
-            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
-        };
+        }
+        SupervisorRuntime::OpenCode => {
+            match authority::frozen_run_selected_binding(authority::OPENCODE_CLI_PROVIDER_ID, run) {
+                Some(binding) => Some(binding),
+                None => {
+                    require_managed_home_local_review(run, authority::OPENCODE_CLI_PROVIDER_ID)?;
+                    return Ok(None);
+                }
+            }
+        }
+        SupervisorRuntime::DeepSeek => {
+            authority::frozen_run_selected_binding(authority::DEEPSEEK_CLI_PROVIDER_ID, run)
+        }
+        SupervisorRuntime::Fake => None,
+    };
     binding
         .map(Some)
-        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity/Vibe binding")
+        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity/Vibe/GitHubCopilot/OpenCode binding")
 }
 
 #[cfg(target_os = "linux")]
@@ -3810,6 +3845,32 @@ fn require_vibe_local_review(run_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn require_managed_home_local_review(run_id: &str, provider_id: &str) -> Result<()> {
+    if crate::account_authority::configured_cam_authority_socket().is_some() {
+        bail!(
+            "local-auth review for `{provider_id}` requires CAM unconfigured when no managed binding is frozen"
+        );
+    }
+    require_no_managed_review_binding(provider_id, run_id)?;
+    let runtime = match provider_id {
+        crate::account_authority::GITHUB_COPILOT_PROVIDER_ID => SupervisorRuntime::GithubCopilot,
+        crate::account_authority::OPENCODE_CLI_PROVIDER_ID => SupervisorRuntime::OpenCode,
+        crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID => SupervisorRuntime::Antigravity,
+        crate::account_authority::VIBE_CLI_PROVIDER_ID => SupervisorRuntime::Vibe,
+        other => bail!("local-auth review is unsupported for managed provider `{other}`"),
+    };
+    let program =
+        super::runtime_executables::bound_catalog_program(runtime).with_context(|| {
+            format!(
+                "{} review lens requires a frozen executable binding",
+                runtime.as_str()
+            )
+        })?;
+    super::runtime_executables::validate_executable(&program)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "linux")]
 pub(super) fn select_authored_review_lens(
@@ -3840,8 +3901,20 @@ pub(super) fn select_authored_review_lens(
                 require_antigravity_local_review(run_id)?;
             } else if runtime == SupervisorRuntime::Vibe {
                 require_vibe_local_review(run_id)?;
+            } else if runtime == SupervisorRuntime::GithubCopilot {
+                require_managed_home_local_review(
+                    run_id,
+                    crate::account_authority::GITHUB_COPILOT_PROVIDER_ID,
+                )?;
+            } else if runtime == SupervisorRuntime::OpenCode {
+                require_managed_home_local_review(
+                    run_id,
+                    crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
+                )?;
             } else {
-                bail!("local-auth review is supported only for Codex, Antigravity, or Vibe");
+                bail!(
+                    "local-auth review is supported only for Codex, Antigravity, Vibe, GitHub Copilot, or OpenCode"
+                );
             }
             None
         }
@@ -6697,12 +6770,17 @@ fn constructed_selection_catalogs(
     priors: &selection::PriorDataset,
     account_observation: Option<&AccountObserveResult>,
 ) -> Result<Vec<RuntimeCatalog>> {
-    if runtime == SupervisorRuntime::DeepSeek {
+    if runtime == SupervisorRuntime::DeepSeek
+        && matches!(role, AgentRole::Supervisor | AgentRole::ChildOrchestrator)
+    {
         bail!("DeepSeek is a terminal-only secondary runtime and cannot supply supervisor or Manager authority");
     }
     #[cfg(target_os = "linux")]
     if let Some(observation) = account_observation {
         return catalogs_from_account_observation(observation, runtime, task, priors);
+    }
+    if runtime == SupervisorRuntime::DeepSeek {
+        bail!("DeepSeek is a terminal-only secondary runtime and cannot supply supervisor or Manager authority");
     }
     let primary = if runtime == SupervisorRuntime::Cursor {
         if let Some(observation) = &advertised.cursor {
@@ -7301,6 +7379,8 @@ fn supports_planning_worker_launch(runtime: SupervisorRuntime) -> bool {
             | SupervisorRuntime::Grok
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode
     )
 }
 
@@ -7313,6 +7393,8 @@ fn supports_unmanaged_child_orchestrator_launch(runtime: SupervisorRuntime) -> b
             | SupervisorRuntime::Grok
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode
     )
 }
 
@@ -8361,6 +8443,21 @@ pub(super) fn immutable_bound_account(runtime: SupervisorRuntime, run_id: &str) 
             }
             SupervisorRuntime::Antigravity => authority::managed_home_run_account_binding(
                 authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+                run_id,
+            )
+            .map(|binding| binding.account_id),
+            SupervisorRuntime::DeepSeek => authority::managed_home_run_account_binding(
+                authority::DEEPSEEK_CLI_PROVIDER_ID,
+                run_id,
+            )
+            .map(|binding| binding.account_id),
+            SupervisorRuntime::GithubCopilot => authority::managed_home_run_account_binding(
+                authority::GITHUB_COPILOT_PROVIDER_ID,
+                run_id,
+            )
+            .map(|binding| binding.account_id),
+            SupervisorRuntime::OpenCode => authority::managed_home_run_account_binding(
+                authority::OPENCODE_CLI_PROVIDER_ID,
                 run_id,
             )
             .map(|binding| binding.account_id),
@@ -11795,6 +11892,8 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
         "deepseek" | "dsh" => Ok(SupervisorRuntime::DeepSeek),
         "vibe" => Ok(SupervisorRuntime::Vibe),
         "antigravity" | "agy" => Ok(SupervisorRuntime::Antigravity),
+        "github-copilot" | "copilot" => Ok(SupervisorRuntime::GithubCopilot),
+        "opencode" | "opencode-cli" => Ok(SupervisorRuntime::OpenCode),
         _ => bail!("selector runtime '{runtime}' is not executable by the supervisor"),
     }
 }

@@ -338,6 +338,41 @@
       "eligible": true,
       "evidence": "scanned Mistral Vibe free-tier GLM 5.3 Flash bounded model",
       "as_of": "2026-12-22"
+    },
+    {
+      "model": "claude-sonnet-4.6",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "provisional operator class-fit prior for GitHub Copilot CLI (claude-sonnet-4.6) across writable terminal Worker and read-only Researcher/Auditor roles; outcome ledger remains authoritative for local calibration",
+      "as_of": "2026-12-22"
+    },
+    {
+      "model": "gpt-5.4",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "provisional operator class-fit prior for GitHub Copilot CLI (gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles; outcome ledger remains authoritative for local calibration",
+      "as_of": "2026-12-22"
+    },
+    {
+      "model": "gemini-2.5-pro",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "provisional operator class-fit prior for GitHub Copilot CLI (gemini-2.5-pro) across writable terminal Worker and read-only Researcher/Auditor roles; outcome ledger remains authoritative for local calibration",
+      "as_of": "2026-12-22"
+    },
+    {
+      "model": "opencode/claude-sonnet-4-6",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "provisional operator class-fit prior for OpenCode CLI (opencode/claude-sonnet-4-6) across writable terminal Worker and read-only Researcher/Auditor roles; outcome ledger remains authoritative for local calibration",
+      "as_of": "2026-12-22"
+    },
+    {
+      "model": "opencode/gpt-5.4",
+      "capability": "critical_judgment",
+      "eligible": true,
+      "evidence": "provisional operator class-fit prior for OpenCode CLI (opencode/gpt-5.4) across writable terminal Worker and read-only Researcher/Auditor roles; outcome ledger remains authoritative for local calibration",
+      "as_of": "2026-12-22"
     }
   ]
 }

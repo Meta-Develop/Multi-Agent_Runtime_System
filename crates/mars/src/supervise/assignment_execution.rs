@@ -228,7 +228,9 @@ pub(super) fn configured_runtime_program(
         SupervisorRuntime::Cursor
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Vibe
-        | SupervisorRuntime::Antigravity => Ok(
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => Ok(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?
                 .binary
                 .filter(|path| !path.as_os_str().is_empty())
@@ -236,9 +238,10 @@ pub(super) fn configured_runtime_program(
         ),
         SupervisorRuntime::Fake => Ok(PathBuf::from(launch_runtime.default_binary())),
         SupervisorRuntime::DeepSeek => {
-            crate::runtime_adapter::deepseek::resolve_configured_executable(
-                std::env::var_os("MARS_DSH_BIN").as_deref(),
-            )
+            let program = super::runtime_executables::bound_catalog_program(launch_runtime)
+                .map(|path| path.into_os_string())
+                .or_else(|| std::env::var_os("MARS_DSH_BIN"));
+            crate::runtime_adapter::deepseek::resolve_configured_executable(program.as_deref())
         }
     }
 }
@@ -259,7 +262,9 @@ fn bind_runtime_output_schema(
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
         | SupervisorRuntime::Vibe
-        | SupervisorRuntime::Antigravity => None,
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => None,
     };
     Ok(command)
 }
@@ -739,6 +744,30 @@ fn bind_selected_runtime_launch(
         && assignment.role == AgentRole::Worker
         && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
         && assignment.worker_assignments.is_empty();
+    let github_copilot_read_only = launch_runtime == SupervisorRuntime::GithubCopilot
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let github_copilot_writable_worker = launch_runtime == SupervisorRuntime::GithubCopilot
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.role == AgentRole::Worker
+        && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
+        && assignment.worker_assignments.is_empty();
+    let opencode_read_only = launch_runtime == SupervisorRuntime::OpenCode
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let opencode_writable_worker = launch_runtime == SupervisorRuntime::OpenCode
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.role == AgentRole::Worker
+        && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
+        && assignment.worker_assignments.is_empty();
     if launch_runtime == SupervisorRuntime::Antigravity
         && !antigravity_read_only
         && !antigravity_writable_worker
@@ -746,6 +775,24 @@ fn bind_selected_runtime_launch(
     {
         bail!(
             "Antigravity is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns"
+        );
+    }
+    if launch_runtime == SupervisorRuntime::GithubCopilot
+        && !github_copilot_read_only
+        && !github_copilot_writable_worker
+    {
+        bail!(
+            "{}: GitHub Copilot is restricted to execution-phase non-delegating terminal Workers or read-only Researcher/Auditor/GateClassifier assignments",
+            crate::external_agent::WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED
+        );
+    }
+    if launch_runtime == SupervisorRuntime::OpenCode
+        && !opencode_read_only
+        && !opencode_writable_worker
+    {
+        bail!(
+            "{}: OpenCode is restricted to execution-phase non-delegating terminal Workers or read-only Researcher/Auditor/GateClassifier assignments",
+            crate::external_agent::WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED
         );
     }
     let deepseek_read_only = launch_runtime == SupervisorRuntime::DeepSeek
@@ -849,6 +896,8 @@ fn bind_selected_runtime_launch(
         && !gemini_read_only
         && !deepseek_read_only
         && !antigravity_read_only
+        && !github_copilot_read_only
+        && !opencode_read_only
         && !claude_read_only
         && !vibe_read_only
         && !(managed_control_parent
@@ -894,6 +943,8 @@ fn bind_selected_runtime_launch(
     if gemini_read_only
         || deepseek_read_only
         || antigravity_read_only
+        || github_copilot_read_only
+        || opencode_read_only
         || claude_read_only
         || vibe_read_only
         || (managed_control_parent && launch_runtime != SupervisorRuntime::Fake)
@@ -912,6 +963,10 @@ fn bind_selected_runtime_launch(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
         if antigravity_writable_worker {
             adapter_config = adapter_config.with_antigravity_writable_template();
+        } else if github_copilot_writable_worker {
+            adapter_config = adapter_config.with_github_copilot_writable_template();
+        } else if opencode_writable_worker {
+            adapter_config = adapter_config.with_opencode_writable_template();
         } else if claude_read_only
             || (managed_control_parent && launch_runtime == SupervisorRuntime::ClaudeCode)
         {
@@ -1024,6 +1079,8 @@ fn bind_selected_native_execution_workspace(
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::DeepSeek
             | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode
     ) {
         return Ok(command);
     }
@@ -1044,6 +1101,10 @@ fn bind_selected_native_execution_workspace(
         crate::external_agent::WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::Antigravity {
         crate::external_agent::WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
+    } else if launch_runtime == SupervisorRuntime::GithubCopilot {
+        crate::external_agent::WRITABLE_GITHUB_COPILOT_TERMINAL_WORKER_REQUIRED
+    } else if launch_runtime == SupervisorRuntime::OpenCode {
+        crate::external_agent::WRITABLE_OPENCODE_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::DeepSeek {
         crate::runtime_adapter::deepseek::WRITABLE_ADMISSION_REFUSAL
     } else {
@@ -3853,6 +3914,8 @@ fn configure_child_attempt_command_boundary(
                 | SupervisorRuntime::Antigravity
                 | SupervisorRuntime::ClaudeCode
                 | SupervisorRuntime::Vibe
+                | SupervisorRuntime::GithubCopilot
+                | SupervisorRuntime::OpenCode
         ) && assignment.role == AgentRole::GateClassifier)
     {
         configure_read_only_auditor_command(command)?
@@ -6259,7 +6322,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::DeepSeek
-            | SupervisorRuntime::Antigravity,
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode,
         ) => {
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
@@ -10188,7 +10253,9 @@ fn dispatch_and_collect_parent_auditor(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Vibe => Ok(external_runner(&auditor_command, cancellation, None)),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => Ok(external_runner(&auditor_command, cancellation, None)),
         SupervisorRuntime::DeepSeek => {
             bail!("DeepSeek headless is admitted only as a read-only Researcher");
         }

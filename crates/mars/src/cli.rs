@@ -5443,6 +5443,10 @@ pub(crate) fn has_ambient_local_auth_for_runtime(runtime: supervise::SupervisorR
         SupervisorRuntime::DeepSeek => {
             std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
         }
+        SupervisorRuntime::GithubCopilot => {
+            crate::external_agent::github_copilot::has_usable_credential()
+        }
+        SupervisorRuntime::OpenCode => crate::external_agent::opencode::has_usable_credential(),
         _ => false,
     }
 }
@@ -5460,7 +5464,18 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
                 || has_ambient_local_auth_for_runtime(runtime)
         }
         SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
-        SupervisorRuntime::DeepSeek => has_ambient_local_auth_for_runtime(runtime),
+        SupervisorRuntime::DeepSeek => {
+            has_selected_cam_account(run_id, "deepseek-cli")
+                || has_ambient_local_auth_for_runtime(runtime)
+        }
+        SupervisorRuntime::GithubCopilot => {
+            has_selected_cam_account(run_id, "github-copilot")
+                || has_ambient_local_auth_for_runtime(runtime)
+        }
+        SupervisorRuntime::OpenCode => {
+            has_selected_cam_account(run_id, "opencode-cli")
+                || has_ambient_local_auth_for_runtime(runtime)
+        }
         // Secondary Codex cannot launch under an adapter primary because
         // `runtime_model_catalog_for_launch` requires an independently acquired
         // `RuntimeModelCatalog::Codex`; do not advertise Codex as a secondary
@@ -5513,7 +5528,9 @@ fn resolve_primary_runtime_executable(
             SupervisorRuntime::Cursor
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Antigravity
-            | SupervisorRuntime::Vibe => {
+            | SupervisorRuntime::Vibe
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode => {
                 if supplied.is_absolute() {
                     crate::external_agent::qualify_runtime_executable_for_selection(
                         runtime, supplied, repo,
@@ -5549,7 +5566,12 @@ fn resolve_primary_runtime_executable(
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Vibe => qualify_ambient_cam_runtime_executable(repo, runtime, None),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => {
+            qualify_ambient_cam_runtime_executable(repo, runtime, None)
+        }
         _ => resolve_secondary_runtime_executable(repo, runtime).ok_or_else(|| {
             anyhow::anyhow!(
                 "no qualified '{}' executable found in configured or standard search paths",
@@ -5741,11 +5763,13 @@ pub(crate) fn qualify_ambient_cam_runtime_executable(
         SupervisorRuntime::Cursor
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Vibe => {
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => {
             // Validate adapter environment overrides without letting
             // `RuntimeAdapterConfig::defaults_for`'s bare default binary name
-            // (`cursor-agent` / `gemini` / `agy` / `vibe`) impersonate an
-            // explicit override.
+            // (`cursor-agent` / `gemini` / `agy` / `vibe` / `copilot` / `opencode`)
+            // impersonate an explicit override.
             let _ = crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
             let explicit_override =
                 explicit_adapter_bin_override_from_lookup(runtime, |name| std::env::var_os(name));
@@ -5755,6 +5779,33 @@ pub(crate) fn qualify_ambient_cam_runtime_executable(
                 &search_dirs,
                 qualify,
             )
+        }
+        SupervisorRuntime::DeepSeek => {
+            let _ = crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+            let explicit_override =
+                explicit_adapter_bin_override_from_lookup(runtime, |name| std::env::var_os(name));
+            if let Some(explicit) = explicit_override {
+                let path = crate::runtime_adapter::deepseek::resolve_configured_executable(Some(
+                    explicit.as_os_str(),
+                ))?;
+                return qualify(&path);
+            }
+            if crate::macos_vm_cam::active_relay_for(
+                crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
+            )
+            .is_some()
+                || crate::account_authority::configured_cam_authority_socket().is_some()
+            {
+                resolve_explicit_or_ambient_adapter_program(
+                    None,
+                    runtime.default_binary(),
+                    &search_dirs,
+                    qualify,
+                )
+            } else {
+                let path = crate::runtime_adapter::deepseek::resolve_configured_executable(None)?;
+                qualify(&path)
+            }
         }
         _ => bail!(
             "ambient CAM qualification requested for non-CAM runtime '{}'",
@@ -5776,15 +5827,26 @@ fn resolve_secondary_runtime_executable(
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Antigravity
-        | SupervisorRuntime::Vibe => {
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => {
             qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
         }
         SupervisorRuntime::DeepSeek => {
-            crate::runtime_adapter::deepseek::resolve_configured_executable(
-                std::env::var_os("MARS_DSH_BIN").as_deref(),
+            if let Some(override_bin) = std::env::var_os("MARS_DSH_BIN").filter(|v| !v.is_empty()) {
+                crate::runtime_adapter::deepseek::resolve_configured_executable(Some(&override_bin))
+                    .ok()
+                    .and_then(|path| qualified_external_executable(&path))
+            } else if crate::macos_vm_cam::active_relay_for(
+                crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID,
             )
-            .ok()
-            .and_then(|path| qualified_external_executable(&path))
+            .is_some()
+                || crate::account_authority::configured_cam_authority_socket().is_some()
+            {
+                qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
+            } else {
+                None
+            }
         }
         SupervisorRuntime::Fake => None,
     }
@@ -5832,6 +5894,8 @@ fn discover_installed_secondary_runtimes(
         SupervisorRuntime::Vibe,
         SupervisorRuntime::ClaudeCode,
         SupervisorRuntime::DeepSeek,
+        SupervisorRuntime::GithubCopilot,
+        SupervisorRuntime::OpenCode,
         SupervisorRuntime::Codex,
         SupervisorRuntime::Grok,
     ];

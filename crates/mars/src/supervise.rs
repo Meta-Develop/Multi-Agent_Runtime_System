@@ -1784,7 +1784,9 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
         | SupervisorRuntime::Vibe
-        | SupervisorRuntime::Antigravity => Ok(None),
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode => Ok(None),
     }
 }
 
@@ -1886,7 +1888,9 @@ impl RuntimeModelCatalog {
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::DeepSeek
             | SupervisorRuntime::Vibe
-            | SupervisorRuntime::Antigravity => Ok(Self::OperatorDeclared),
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::GithubCopilot
+            | SupervisorRuntime::OpenCode => Ok(Self::OperatorDeclared),
         }
     }
 

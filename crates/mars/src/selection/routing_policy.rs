@@ -849,6 +849,9 @@ pub(crate) fn runtime_protocol_for_account_provider(provider_id: &str) -> Option
         "gemini-cli" => Some("gemini-cli"),
         "antigravity-cli" => Some("antigravity"),
         "vibe-cli" => Some("vibe"),
+        "deepseek-cli" => Some("deepseek"),
+        "github-copilot" => Some("github-copilot"),
+        "opencode-cli" => Some("opencode"),
         _ => None,
     }
 }
@@ -1502,6 +1505,9 @@ mod tests {
             ("gemini-cli", "gemini-cli"),
             ("antigravity-cli", "antigravity"),
             ("vibe-cli", "vibe"),
+            ("deepseek-cli", "deepseek"),
+            ("github-copilot", "github-copilot"),
+            ("opencode-cli", "opencode"),
         ] {
             assert_eq!(
                 runtime_protocol_for_account_provider(provider_id),
@@ -1580,6 +1586,9 @@ mod tests {
             ("gemini-cli", "gemini-cli", "gemini-4-neon-high"),
             ("antigravity-cli", "antigravity", "gemini-4-neon-high"),
             ("vibe-cli", "vibe", "devstral-2"),
+            ("deepseek-cli", "deepseek", "deepseek-chat"),
+            ("github-copilot", "github-copilot", "claude-sonnet-4.6"),
+            ("opencode-cli", "opencode", "opencode/claude-sonnet-4-6"),
         ] {
             let account_id = format!("{runtime}-primary");
             let observation = make_observation(provider_id, &account_id, model_id);

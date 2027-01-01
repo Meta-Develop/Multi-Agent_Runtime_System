@@ -979,6 +979,9 @@ fn automatic_normal_intake_excludes_cursor_and_gemini_cli_runtimes() {
         SupervisorRuntime::Antigravity,
         SupervisorRuntime::Vibe,
         SupervisorRuntime::Grok,
+        SupervisorRuntime::DeepSeek,
+        SupervisorRuntime::GithubCopilot,
+        SupervisorRuntime::OpenCode,
     ] {
         assert!(
             !excluded_from_automatic_normal_intake(runtime),

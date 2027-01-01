@@ -309,6 +309,8 @@ pub(super) fn validate_command(spec: &ExternalAgentCommand) -> Result<Vec<Resear
                 | ExternalAgentInvocation::ClaudeCode
                 | ExternalAgentInvocation::Vibe
                 | ExternalAgentInvocation::Antigravity
+                | ExternalAgentInvocation::GithubCopilot
+                | ExternalAgentInvocation::OpenCode
         )
         || spec
             .agent_lifecycle

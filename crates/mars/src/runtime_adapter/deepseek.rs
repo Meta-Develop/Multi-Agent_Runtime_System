@@ -239,6 +239,113 @@ pub fn privacy_environment(
     ])
 }
 
+/// Configure zero-credential Lima host-relay routing for DeepSeek Harness (`dsh`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn apply_host_relay_token_environment(
+    environment: &mut BTreeMap<String, String>,
+    address: std::net::SocketAddr,
+    token: &str,
+) -> Result<()> {
+    if !api_key_acceptable(token) {
+        bail!("Lima host DeepSeek relay token is outside safe bounds");
+    }
+    let base_url = format!("http://{address}/v1");
+    environment.insert("DSH_TELEMETRY_DISABLED".to_string(), "1".to_string());
+    environment.insert("DSH_TELEMETRY_MODE".to_string(), "DISABLED".to_string());
+    environment.insert("DEEPSEEK_BASE_URL".to_string(), base_url.clone());
+    environment.insert("OPENAI_BASE_URL".to_string(), base_url);
+    environment.insert("DEEPSEEK_API_KEY".to_string(), token.to_string());
+    Ok(())
+}
+
+/// Apply the active Linux Lima host relay for `deepseek-cli`, if present.
+#[cfg(target_os = "linux")]
+pub fn apply_host_relay_environment(environment: &mut BTreeMap<String, String>) -> Result<bool> {
+    let Some(relay) =
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::DEEPSEEK_CLI_PROVIDER_ID)
+    else {
+        return Ok(false);
+    };
+    relay.verify_ready()?;
+    let token = std::str::from_utf8(relay.token.expose())
+        .context("Lima host DeepSeek relay token is not valid UTF-8")?;
+    apply_host_relay_token_environment(environment, relay.address, token)?;
+    Ok(true)
+}
+
+/// Read an owner-only (`0600`) `api-key` file from a verified managed
+/// `deepseek-cli` `VendorHome` directory without following symlinks.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub fn read_managed_home_api_key(managed_home: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+
+    let path = managed_home.join("api-key");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to open DeepSeek api-key {}", path.display()));
+        }
+    };
+    let opened = file.metadata().with_context(|| {
+        format!(
+            "failed to inspect opened DeepSeek api-key {}",
+            path.display()
+        )
+    })?;
+    if !opened.is_file() {
+        bail!("DeepSeek api-key {} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if opened.uid() != unsafe { libc::geteuid() } {
+            bail!(
+                "DeepSeek api-key {} must be owned by the current user",
+                path.display()
+            );
+        }
+        if opened.permissions().mode() & 0o077 != 0 {
+            bail!(
+                "DeepSeek api-key {} must be owner-only (0600)",
+                path.display()
+            );
+        }
+    }
+    if usize::try_from(opened.len()).map_or(true, |len| len > MAX_API_KEY_BYTES) {
+        bail!(
+            "DeepSeek api-key {} exceeds {MAX_API_KEY_BYTES} bytes",
+            path.display()
+        );
+    }
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_API_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read DeepSeek api-key {}", path.display()))?;
+    if raw.len() > MAX_API_KEY_BYTES {
+        bail!(
+            "DeepSeek api-key {} exceeds {MAX_API_KEY_BYTES} bytes",
+            path.display()
+        );
+    }
+    let text = std::str::from_utf8(&raw)
+        .context("DeepSeek api-key file is not valid UTF-8")?
+        .trim();
+    if !api_key_acceptable(text) {
+        bail!("DeepSeek api-key is empty, too short, or contains control characters");
+    }
+    Ok(Some(text.to_string()))
+}
+
 /// Patch overlay. A dsh patch replaces each targeted row's whole config.
 /// Telemetry is disabled and the session-log upload contributor is turned off
 /// on every launch. `settings.yaml` does not disable that contributor.

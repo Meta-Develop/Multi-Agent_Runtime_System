@@ -43,6 +43,12 @@ pub(crate) const CURSOR_PROVIDER_ID: &str = "cursor";
 pub(crate) const VIBE_CLI_PROVIDER_ID: &str = "vibe-cli";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const ANTIGRAVITY_CLI_PROVIDER_ID: &str = "antigravity-cli";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const DEEPSEEK_CLI_PROVIDER_ID: &str = "deepseek-cli";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const OPENCODE_CLI_PROVIDER_ID: &str = "opencode-cli";
 
 #[cfg(target_os = "linux")]
 pub(crate) const CODEX_CLI_PROVIDER_ID: &str = "codex-cli";
@@ -196,10 +202,12 @@ pub(crate) fn cam_socket_for_run_selection(
         CURSOR_PROVIDER_ID => {
             cursor_run_account_binding(run_id).and_then(|frozen| frozen.authority_socket)
         }
-        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
-            managed_home_run_account_binding(provider_id, run_id)
-                .and_then(|frozen| frozen.authority_socket)
-        }
+        VIBE_CLI_PROVIDER_ID
+        | ANTIGRAVITY_CLI_PROVIDER_ID
+        | DEEPSEEK_CLI_PROVIDER_ID
+        | GITHUB_COPILOT_PROVIDER_ID
+        | OPENCODE_CLI_PROVIDER_ID => managed_home_run_account_binding(provider_id, run_id)
+            .and_then(|frozen| frozen.authority_socket),
         _ => None,
     };
     cam_socket_for_frozen_selection(socket.as_deref())
@@ -615,7 +623,11 @@ pub(crate) fn insert_observed_run_account_binding(
             let winner = insert_if_absent(&CURSOR_RUN_ACCOUNT_BINDINGS, run, frozen);
             Some((winner.to_selected_binding(), winner.authority_id))
         }
-        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+        VIBE_CLI_PROVIDER_ID
+        | ANTIGRAVITY_CLI_PROVIDER_ID
+        | DEEPSEEK_CLI_PROVIDER_ID
+        | GITHUB_COPILOT_PROVIDER_ID
+        | OPENCODE_CLI_PROVIDER_ID => {
             let managed_home = data_dir
                 .and_then(|data_dir| managed_home::resolve_managed_home(data_dir, binding).ok());
             let mut frozen = FrozenManagedHomeSelectedBinding::from_selected_binding(
@@ -654,7 +666,11 @@ pub(crate) fn frozen_run_authority_id(provider_id: &str, run_id: &str) -> Option
         CLAUDE_CODE_PROVIDER_ID => claude_run_account_binding(run_id)?.authority_id,
         GEMINI_CLI_PROVIDER_ID => gemini_run_account_binding(run_id)?.authority_id,
         CURSOR_PROVIDER_ID => cursor_run_account_binding(run_id)?.authority_id,
-        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+        VIBE_CLI_PROVIDER_ID
+        | ANTIGRAVITY_CLI_PROVIDER_ID
+        | DEEPSEEK_CLI_PROVIDER_ID
+        | GITHUB_COPILOT_PROVIDER_ID
+        | OPENCODE_CLI_PROVIDER_ID => {
             managed_home_run_account_binding(provider_id, run_id)?.authority_id
         }
         _ => None,
@@ -721,7 +737,11 @@ pub(crate) fn frozen_run_selected_binding(
                 frozen.selection_revision,
             )
         }),
-        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID => {
+        VIBE_CLI_PROVIDER_ID
+        | ANTIGRAVITY_CLI_PROVIDER_ID
+        | DEEPSEEK_CLI_PROVIDER_ID
+        | GITHUB_COPILOT_PROVIDER_ID
+        | OPENCODE_CLI_PROVIDER_ID => {
             managed_home_run_account_binding(provider_id, run_id).map(|frozen| {
                 binding(
                     frozen.provider_id,
@@ -740,7 +760,11 @@ pub(crate) fn frozen_run_selected_binding(
 pub(crate) fn is_managed_home_provider(provider_id: &str) -> bool {
     matches!(
         provider_id,
-        VIBE_CLI_PROVIDER_ID | ANTIGRAVITY_CLI_PROVIDER_ID
+        VIBE_CLI_PROVIDER_ID
+            | ANTIGRAVITY_CLI_PROVIDER_ID
+            | DEEPSEEK_CLI_PROVIDER_ID
+            | GITHUB_COPILOT_PROVIDER_ID
+            | OPENCODE_CLI_PROVIDER_ID
     )
 }
 
@@ -1278,6 +1302,9 @@ mod insert_only_recording_tests {
             CURSOR_PROVIDER_ID,
             VIBE_CLI_PROVIDER_ID,
             ANTIGRAVITY_CLI_PROVIDER_ID,
+            DEEPSEEK_CLI_PROVIDER_ID,
+            GITHUB_COPILOT_PROVIDER_ID,
+            OPENCODE_CLI_PROVIDER_ID,
         ] {
             let run = format!("insert-only-{provider}");
             let winners: Vec<_> = std::thread::scope(|scope| {

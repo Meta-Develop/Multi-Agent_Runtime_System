@@ -298,6 +298,10 @@ impl<'a> AssignmentAttemptAuthority<'a> {
             SupervisorRuntime::Antigravity => {
                 crate::external_agent::ExternalAgentInvocation::Antigravity
             }
+            SupervisorRuntime::GithubCopilot => {
+                crate::external_agent::ExternalAgentInvocation::GithubCopilot
+            }
+            SupervisorRuntime::OpenCode => crate::external_agent::ExternalAgentInvocation::OpenCode,
             SupervisorRuntime::Fake => bail!("assignment admission refuses a simulated runtime"),
         };
         if command.invocation != expected_invocation {

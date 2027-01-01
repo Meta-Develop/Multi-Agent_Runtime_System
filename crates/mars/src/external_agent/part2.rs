@@ -434,11 +434,15 @@ fn with_external_runtime_context(
         ExternalAgentInvocation::CodexSupervisor | ExternalAgentInvocation::CodexConsultant
     );
     let staged_codex_home = staged_codex_home.filter(|_| codex_invocation);
+    let grok_host_relayed = invocation == ExternalAgentInvocation::Grok
+        && environment.contains_key("GROK_XAI_API_BASE_URL");
     let prepared = process_spec
         .with_environment(EnvironmentMode::ClearAndSet(environment))
-        .with_private_runtime_home(true)
+        .with_private_runtime_home(!grok_host_relayed)
         .with_private_runtime_codex_home(codex_invocation && staged_codex_home.is_none())
-        .with_private_runtime_grok_home(invocation == ExternalAgentInvocation::Grok)
+        .with_private_runtime_grok_home(
+            invocation == ExternalAgentInvocation::Grok && !grok_host_relayed,
+        )
         .with_private_runtime_cursor_home(invocation == ExternalAgentInvocation::Cursor)
         .with_side_effect_confinement(side_effect_profile);
     let prepared = match staged_codex_home {
@@ -561,12 +565,30 @@ fn configuration_present(
     configuration: EnvironmentConfiguration,
     codex_auth: Option<&ValidatedCodexAuth>,
     grok_credentials: Option<&BoundGrokCredentials<'_>>,
+    environment: &BTreeMap<String, String>,
     side_effect_profile: &SideEffectConfinementProfile,
 ) -> bool {
     match configuration {
-        EnvironmentConfiguration::CodexAuthFile => codex_auth.is_some(),
+        EnvironmentConfiguration::CodexAuthFile => {
+            let _ = environment;
+            codex_auth.is_some()
+        }
         EnvironmentConfiguration::GrokAuthFile => {
-            grok_credentials.is_some_and(|credentials| credentials.present_in(side_effect_profile))
+            if grok_credentials.is_some_and(|credentials| credentials.present_in(side_effect_profile))
+            {
+                return true;
+            }
+            #[cfg(target_os = "linux")]
+            if crate::macos_vm_cam::active_relay_for(crate::account_authority::GROK_CLI_PROVIDER_ID)
+                .is_some_and(|relay| relay.verify_ready().is_ok())
+                && environment.contains_key("GROK_HOME")
+                && environment.contains_key("GROK_XAI_API_BASE_URL")
+                && environment.contains_key("XAI_API_KEY")
+            {
+                return true;
+            }
+            let _ = environment;
+            false
         }
     }
 }
@@ -601,7 +623,9 @@ const fn external_sandbox_requirement(
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
         | ExternalAgentInvocation::Vibe
-        | ExternalAgentInvocation::Antigravity => {
+        | ExternalAgentInvocation::Antigravity
+        | ExternalAgentInvocation::GithubCopilot
+        | ExternalAgentInvocation::OpenCode => {
             EnvironmentSandboxCapability::VerifiedExternalCodex
         }
     };
@@ -697,7 +721,17 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
             ) && !key.starts_with("GIT_CONFIG_KEY_")
                 && !key.starts_with("GIT_CONFIG_VALUE_")
         }
-        ExternalAgentInvocation::Grok => !matches!(key, "HOME" | "GROK_HOME"),
+        ExternalAgentInvocation::Grok => !matches!(
+            key,
+            "HOME"
+                | "GROK_HOME"
+                | "GROK_AUTH_PATH"
+                | "MARS_GROK_AUTH_PATH"
+                | "GROK_XAI_API_BASE_URL"
+                | "GROK_CLI_CHAT_PROXY_BASE_URL"
+                | "GROK_MODELS_BASE_URL"
+                | "XAI_API_KEY"
+        ),
         ExternalAgentInvocation::ClaudeCode => !matches!(
             key,
             "HOME"
@@ -719,6 +753,8 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
                 | "DSH_PERMISSION_MODE"
                 | "DSH_TELEMETRY_OTLP_URL"
                 | "DEEPSEEK_API_KEY"
+                | "DEEPSEEK_BASE_URL"
+                | "OPENAI_BASE_URL"
         ),
         ExternalAgentInvocation::Vibe => {
             // The private Vibe home, credential, and privacy pins are set only
@@ -739,6 +775,38 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
                     | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
                     | "CLOUD_CODE_URL"
                     | "USER_INFO_OVERRIDE_URL"
+            ) && !key.starts_with("XDG_")
+        }
+        ExternalAgentInvocation::GithubCopilot => {
+            // The private Copilot home, cache, offline/provider relay pins, and tokens are parent-owned.
+            !matches!(
+                key,
+                "HOME"
+                    | "TMPDIR"
+                    | "COPILOT_OFFLINE"
+                    | "COPILOT_AUTO_UPDATE"
+                    | "COPILOT_HOME"
+                    | "COPILOT_CACHE_HOME"
+                    | "COPILOT_PROVIDER_TYPE"
+                    | "COPILOT_PROVIDER_BASE_URL"
+                    | "COPILOT_PROVIDER_BEARER_TOKEN"
+                    | "COPILOT_GITHUB_TOKEN"
+                    | "GH_TOKEN"
+                    | "GITHUB_TOKEN"
+            )
+        }
+        ExternalAgentInvocation::OpenCode => {
+            // The private OpenCode XDG dirs, privacy pins, config overlay, and API key are parent-owned.
+            !matches!(
+                key,
+                "HOME"
+                    | "TMPDIR"
+                    | "OPENCODE_DISABLE_AUTOUPDATE"
+                    | "OPENCODE_DISABLE_DEFAULT_PLUGINS"
+                    | "OPENCODE_DISABLE_CLAUDE_CODE"
+                    | "OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS"
+                    | "OPENCODE_CONFIG_CONTENT"
+                    | "OPENCODE_API_KEY"
             ) && !key.starts_with("XDG_")
         }
         _ => true,
@@ -2294,7 +2362,12 @@ pub(crate) fn qualify_runtime_executable_for_selection(
                     );
                 }
             }
-            RuntimeId::Grok | RuntimeId::Antigravity | RuntimeId::Vibe => {}
+            RuntimeId::Grok
+            | RuntimeId::Antigravity
+            | RuntimeId::Vibe
+            | RuntimeId::DeepSeek
+            | RuntimeId::GithubCopilot
+            | RuntimeId::OpenCode => {}
             RuntimeId::ClaudeCode => {
                 let (path, digest) = resolve_claude_native_program_identity(program, cwd)?;
                 if !claude::admitted_native_executable(&path, &digest) {
@@ -7681,6 +7754,42 @@ impl ExternalProviderProfile {
                         ExternalCodexProfile::read_write(&spec.cwd).with_antigravity_private_devpts(),
                     )
                 }
+                (ExternalAgentInvocation::GithubCopilot, WorkspaceAccess::ReadOnly, _) => {
+                    let config = spec
+                        .runtime_adapter
+                        .as_ref()
+                        .context("read-only GitHub Copilot requires an adapter configuration")?;
+                    config.github_copilot_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })?;
+                    Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
+                }
+                (ExternalAgentInvocation::GithubCopilot, WorkspaceAccess::ReadWrite, _) => {
+                    spec.selected_writable_capabilities(RuntimeId::GithubCopilot, None)?;
+                    Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
+                }
+                (ExternalAgentInvocation::OpenCode, WorkspaceAccess::ReadOnly, _) => {
+                    let config = spec
+                        .runtime_adapter
+                        .as_ref()
+                        .context("read-only OpenCode requires an adapter configuration")?;
+                    config.opencode_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })?;
+                    Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
+                }
+                (ExternalAgentInvocation::OpenCode, WorkspaceAccess::ReadWrite, _) => {
+                    spec.selected_writable_capabilities(RuntimeId::OpenCode, None)?;
+                    Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
+                }
                 (_, WorkspaceAccess::ReadOnly, _) => {
                     Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
                 }
@@ -7842,7 +7951,9 @@ fn external_side_effect_profile_with_claude_relay(
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
         | ExternalAgentInvocation::Vibe
-        | ExternalAgentInvocation::Antigravity => {
+        | ExternalAgentInvocation::Antigravity
+        | ExternalAgentInvocation::GithubCopilot
+        | ExternalAgentInvocation::OpenCode => {
             let mut profile = ExternalProviderProfile::for_command(spec, claude)?;
             let state = external_control_state_binding(&spec.cwd)?;
             if protected_controls.worker_memory_max_bytes.is_some()
@@ -7960,6 +8071,8 @@ fn external_side_effect_profile_with_claude_relay(
                 ExternalAgentInvocation::Grok
                     | ExternalAgentInvocation::DeepSeek
                     | ExternalAgentInvocation::Antigravity
+                    | ExternalAgentInvocation::GithubCopilot
+                    | ExternalAgentInvocation::OpenCode
             ) {
                 // ProtectHome hides custom installations. Expose the executable itself,
                 // not adjacent home files, and keep it read-only even inside the workspace.
@@ -8887,6 +9000,10 @@ impl CredentialRedactor {
             "CODEX_ACCESS_TOKEN",
             "DEEPSEEK_API_KEY",
             "MISTRAL_API_KEY",
+            "XAI_API_KEY",
+            "COPILOT_PROVIDER_BEARER_TOKEN",
+            "COPILOT_GITHUB_TOKEN",
+            "OPENCODE_API_KEY",
         ] {
             if let Some(value) = environment.get(key) {
                 add_credential_pattern(&mut patterns, value.as_bytes())?;
@@ -8896,10 +9013,44 @@ impl CredentialRedactor {
                         .and_then(|value| value.strip_suffix('"'))
                     {
                         add_credential_pattern(&mut patterns, escaped.as_bytes())?;
-                        if key == "DEEPSEEK_API_KEY" || key == "MISTRAL_API_KEY" {
+                        if matches!(
+                            key,
+                            "DEEPSEEK_API_KEY"
+                                | "MISTRAL_API_KEY"
+                                | "XAI_API_KEY"
+                                | "COPILOT_PROVIDER_BEARER_TOKEN"
+                                | "COPILOT_GITHUB_TOKEN"
+                                | "OPENCODE_API_KEY"
+                        ) {
                             // final.text contains a JSON ResearcherReport inside the NDJSON
                             // envelope; tool results can likewise contain JSON text. Redact
                             // that additional wire escaping before the raw stream is persisted.
+                            let nested = serde_json::to_string(escaped)?;
+                            add_credential_pattern(
+                                &mut patterns,
+                                &nested.as_bytes()[1..nested.len() - 1],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(config_content) = environment.get("OPENCODE_CONFIG_CONTENT") {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(config_content) {
+                if let Some(api_key) = parsed
+                    .get("provider")
+                    .and_then(|p| p.get("opencode"))
+                    .and_then(|o| o.get("options"))
+                    .and_then(|opts| opts.get("apiKey"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    add_credential_pattern(&mut patterns, api_key.as_bytes())?;
+                    if let Ok(quoted) = serde_json::to_string(api_key) {
+                        if let Some(escaped) = quoted
+                            .strip_prefix('"')
+                            .and_then(|value| value.strip_suffix('"'))
+                        {
+                            add_credential_pattern(&mut patterns, escaped.as_bytes())?;
                             let nested = serde_json::to_string(escaped)?;
                             add_credential_pattern(
                                 &mut patterns,
@@ -9214,7 +9365,9 @@ fn command_argv_with_controls_and_service_tier_input(
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
         | ExternalAgentInvocation::Vibe
-        | ExternalAgentInvocation::Antigravity => runtime_adapter_argv(spec),
+        | ExternalAgentInvocation::Antigravity
+        | ExternalAgentInvocation::GithubCopilot
+        | ExternalAgentInvocation::OpenCode => runtime_adapter_argv(spec),
     }
 }
 
@@ -9269,6 +9422,8 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             ExternalAgentInvocation::DeepSeek => RuntimeId::DeepSeek,
             ExternalAgentInvocation::Vibe => RuntimeId::Vibe,
             ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
+            ExternalAgentInvocation::GithubCopilot => RuntimeId::GithubCopilot,
+            ExternalAgentInvocation::OpenCode => RuntimeId::OpenCode,
             _ => RuntimeId::Codex,
         })
     });
@@ -9279,6 +9434,26 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             }
             WorkspaceAccess::ReadWrite => {
                 config.validate_immutable_antigravity_writable_descriptor()?
+            }
+        }
+    }
+    if spec.invocation == ExternalAgentInvocation::GithubCopilot {
+        match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                config.validate_immutable_github_copilot_read_only_descriptor()?
+            }
+            WorkspaceAccess::ReadWrite => {
+                config.validate_immutable_github_copilot_writable_descriptor()?
+            }
+        }
+    }
+    if spec.invocation == ExternalAgentInvocation::OpenCode {
+        match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                config.validate_immutable_opencode_read_only_descriptor()?
+            }
+            WorkspaceAccess::ReadWrite => {
+                config.validate_immutable_opencode_writable_descriptor()?
             }
         }
     }

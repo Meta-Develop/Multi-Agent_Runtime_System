@@ -586,6 +586,8 @@ fn collect_child_report_from_source(
                     || runtime == SupervisorRuntime::Antigravity
                     || runtime == SupervisorRuntime::ClaudeCode
                     || runtime == SupervisorRuntime::Vibe
+                    || runtime == SupervisorRuntime::GithubCopilot
+                    || runtime == SupervisorRuntime::OpenCode
                 {
                     read_researcher_native_report(external_run.output_last_message(), report_path)
                 } else {
@@ -873,6 +875,28 @@ fn collect_child_report_from_source(
                     }
                     Ok(())
                 })
+        } else if runtime == SupervisorRuntime::GithubCopilot {
+            external_run
+                .verify_github_copilot_read_only_evidence(external_command)
+                .and_then(|_| {
+                    if !report.commands_run.is_empty() || !report.validation_results.is_empty() {
+                        bail!(
+                            "GitHub Copilot read-only researcher cannot attest shell or check commands"
+                        );
+                    }
+                    Ok(())
+                })
+        } else if runtime == SupervisorRuntime::OpenCode {
+            external_run
+                .verify_opencode_read_only_evidence(external_command)
+                .and_then(|_| {
+                    if !report.commands_run.is_empty() || !report.validation_results.is_empty() {
+                        bail!(
+                            "OpenCode read-only researcher cannot attest shell or check commands"
+                        );
+                    }
+                    Ok(())
+                })
         } else {
             Err(anyhow!(
                 "researcher command evidence requires a trusted read-only Codex launch"
@@ -1030,6 +1054,66 @@ fn collect_child_report_from_source(
             });
         if let Err(error) = native {
             let message = format!("Vibe read-only review custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::GithubCopilot
+        && external_command.workspace_access == WorkspaceAccess::ReadOnly
+        && assignment.role != AgentRole::Researcher
+    {
+        let native = external_run
+            .verify_github_copilot_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("GitHub Copilot read-only review cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            let message = format!("GitHub Copilot read-only review custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::OpenCode
+        && external_command.workspace_access == WorkspaceAccess::ReadOnly
+        && assignment.role != AgentRole::Researcher
+    {
+        let native = external_run
+            .verify_opencode_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("OpenCode read-only review cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            let message = format!("OpenCode read-only review custody rejected: {error:#}");
             report_shape_problems.push(message.clone());
             report.status = ReviewStatus::Failed;
             report.accepted = false;
@@ -1733,6 +1817,56 @@ pub(super) fn collect_parent_auditor_report(
             report.findings.push(Finding {
                 severity: FindingSeverity::Error,
                 message: format!("Vibe native auditor custody rejected: {error:#}"),
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::GithubCopilot {
+        let native = external_run
+            .verify_github_copilot_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("GitHub Copilot native auditor cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!("GitHub Copilot native auditor custody rejected: {error:#}"),
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::OpenCode {
+        let native = external_run
+            .verify_opencode_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("OpenCode native auditor cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!("OpenCode native auditor custody rejected: {error:#}"),
                 paths: vec![report_path.to_path_buf()],
             });
         }

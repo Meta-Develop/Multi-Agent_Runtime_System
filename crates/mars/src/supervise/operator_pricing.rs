@@ -201,6 +201,8 @@ fn selected_account(run_id: &str, runtime: SupervisorRuntime) -> Option<String> 
         SupervisorRuntime::DeepSeek
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::GithubCopilot
+        | SupervisorRuntime::OpenCode
         | SupervisorRuntime::Fake => None,
     }
 }
