@@ -807,7 +807,7 @@ fn billing_uses_each_accounts_own_bearer_and_maps_the_monthly_budget() {
             snapshot.utilization
         );
         assert_eq!(snapshot.window_label.as_deref(), Some("monthly"));
-        assert_eq!(snapshot.resets_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(snapshot.resets_at.as_deref(), Some("2099-01-01T00:00:00Z"));
         assert_eq!(snapshot.source, QuotaSource::Api);
         assert_eq!(
             snapshot.account_incarnation.as_deref(),
@@ -1106,7 +1106,7 @@ fn budget_parser_maps_fixtures_and_fails_closed() {
     )
     .expect("budget");
     assert_eq!(parsed.remaining_basis_points, 5_750);
-    assert_eq!(parsed.reset_time.as_deref(), Some("2027-01-01T00:00:00Z"));
+    assert_eq!(parsed.reset_time.as_deref(), Some("2099-01-01T00:00:00Z"));
     assert!(!parsed.payg_enabled);
     assert_eq!(parsed.plan_name.as_deref(), Some("Pro"));
 

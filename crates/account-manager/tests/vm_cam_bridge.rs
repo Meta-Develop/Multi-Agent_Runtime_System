@@ -1671,3 +1671,269 @@ fn vibe_host_relay_fails_closed_on_malformed_or_header_unsafe_id_token_and_expir
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_native_pkce_login_lands_relay_oauth_and_auto_refreshes_for_live_host_relay() {
+    use axum::body::{Body, Bytes};
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use coding_agent_manager_lib::account_authority::claude_credential::now_unix_millis;
+    use coding_agent_manager_lib::account_authority::vm_relay::{open_host_session, VmHostRelay};
+    use coding_agent_manager_lib::providers::claude_code::claude_oauth::{
+        run_managed_oauth_login_with_url_channel, ClaudeOAuthEndpoints,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    fn json_response(status: StatusCode, value: Value) -> Response<Body> {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&value).unwrap()))
+            .unwrap()
+    }
+
+    let seen_upstream_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_upstream_auth);
+
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new()
+                .route(
+                    "/v1/oauth/token",
+                    post(|raw: Bytes| async move {
+                        let body: Value = serde_json::from_slice(&raw).unwrap();
+                        match body["grant_type"].as_str() {
+                            Some("authorization_code") => json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "access_token": "FAKE-bridge-initial-access",
+                                    "refresh_token": "FAKE-bridge-refresh-1",
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                }),
+                            ),
+                            Some("refresh_token") => {
+                                assert_eq!(body["refresh_token"], "FAKE-bridge-refresh-1");
+                                json_response(
+                                    StatusCode::OK,
+                                    json!({
+                                        "access_token": "FAKE-bridge-refreshed-access",
+                                        "refresh_token": "FAKE-bridge-refresh-2",
+                                        "expires_in": 3600,
+                                        "token_type": "Bearer"
+                                    }),
+                                )
+                            }
+                            other => panic!("unexpected grant_type: {other:?}"),
+                        }
+                    }),
+                )
+                .route(
+                    "/api/oauth/profile",
+                    get(|| async {
+                        json_response(
+                            StatusCode::OK,
+                            json!({
+                                "account": {
+                                    "uuid": "bridge-acct-uuid",
+                                    "email": "bridge@example.invalid"
+                                },
+                                "organization": {
+                                    "uuid": "bridge-org-uuid-1234",
+                                    "billing_type": "pro"
+                                }
+                            }),
+                        )
+                    }),
+                )
+                .route(
+                    "/v1/messages",
+                    post(move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen_clone);
+                        async move {
+                            if let Some(auth) =
+                                headers.get("authorization").and_then(|v| v.to_str().ok())
+                            {
+                                seen.lock().unwrap().push(auth.to_owned());
+                            }
+                            json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "id": "msg_bridge",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "text", "text": "ok"}],
+                                    "model": "FAKE-model",
+                                    "stop_reason": "end_turn"
+                                }),
+                            )
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let server_port = port_rx.recv().unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    add_account(&registry, "claude-pkce");
+    registry
+        .select_complete("claude-code", "claude-pkce")
+        .unwrap();
+    let home = providers::managed_account_dir(data.path(), "claude-code", "claude-pkce");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Complete native PKCE login into the managed home (zero Keychain).
+    let endpoints = ClaudeOAuthEndpoints {
+        authorize_url: "https://claude.ai/oauth/authorize".into(),
+        token_url: format!("http://127.0.0.1:{server_port}/v1/oauth/token"),
+        profile_url: format!("http://127.0.0.1:{server_port}/api/oauth/profile"),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let home_clone = home.clone();
+        let endpoints_clone = endpoints.clone();
+        let login_task = tokio::spawn(async move {
+            run_managed_oauth_login_with_url_channel(
+                &home_clone,
+                cancel_rx,
+                url_tx,
+                &endpoints_clone,
+                Duration::from_secs(15),
+            )
+            .await
+        });
+        let auth_url = url_rx.await.unwrap();
+        assert_eq!(
+            coding_agent_manager_lib::login::vendor_authorization_url("claude-code", &auth_url)
+                .as_deref(),
+            Some(auth_url.as_str())
+        );
+        let parsed = reqwest::Url::parse(&auth_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let redirect = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let cb_port = reqwest::Url::parse(&redirect).unwrap().port().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{cb_port}/callback?code=FAKE-bridge-code&state={state}"
+            ))
+            .header("host", format!("localhost:{cb_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        login_task.await.unwrap().unwrap();
+    });
+
+    let relay_path = home.join(".relay-oauth.json");
+    assert_eq!(
+        fs::metadata(&relay_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Simulate token aging into the 60s skew window and verify VmHostRelay auto-refreshes it.
+    let mut doc: Value = serde_json::from_slice(&fs::read(&relay_path).unwrap()).unwrap();
+    doc["claudeAiOauth"]["expiresAt"] = json!(now_unix_millis().unwrap() + 15_000);
+    fs::write(&relay_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (session, binding) = open_host_session(&registry, "claude-code", "egress").unwrap();
+    let authority_id =
+        coding_agent_manager_lib::account_authority::authority_id_for(registry.metadata_path());
+    let catalog =
+        VmCamCatalog::from_observation(&authority_id, &binding, &observation(binding.clone()))
+            .unwrap();
+
+    let token_url = format!("http://127.0.0.1:{server_port}/v1/oauth/token");
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_endpoints(
+        &session,
+        &registry,
+        catalog,
+        server_port,
+        Some(&token_url),
+    )
+    .unwrap();
+    assert!(relay.is_live());
+
+    let status = rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages",
+                packet.relay_port
+            ))
+            .bearer_auth(&packet.relay_token)
+            .json(&json!({
+                "model": "FAKE-model",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        seen_upstream_auth.lock().unwrap().as_slice(),
+        &["Bearer FAKE-bridge-refreshed-access".to_owned()]
+    );
+
+    let persisted: Value = serde_json::from_slice(&fs::read(&relay_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted["claudeAiOauth"]["accessToken"],
+        "FAKE-bridge-refreshed-access"
+    );
+    assert_eq!(
+        persisted["claudeAiOauth"]["refreshToken"],
+        "FAKE-bridge-refresh-2"
+    );
+    assert_eq!(
+        fs::metadata(&relay_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}

@@ -42,6 +42,9 @@
 //!   tolerates a missing one. A damaged live credentials file is not treated
 //!   as a login; stored copies still list.
 
+#[path = "claude_oauth.rs"]
+#[doc(hidden)]
+pub mod claude_oauth;
 #[path = "claude_switch.rs"]
 mod claude_switch;
 
@@ -326,6 +329,13 @@ impl ClaudeCodeAdapter {
         if let Ok(cred_meta) = fs::symlink_metadata(&paths.credentials) {
             return !cred_meta.file_type().is_symlink() && cred_meta.is_file();
         }
+        let relay_path = home.join(claude_oauth::RELAY_OAUTH_FILE);
+        if let Ok(relay_meta) = fs::symlink_metadata(&relay_path) {
+            return !relay_meta.file_type().is_symlink()
+                && relay_meta.is_file()
+                && read_bounded_regular_credential_bytes(&relay_path)
+                    .is_some_and(|bytes| has_usable_claude_oauth_credentials(&bytes));
+        }
         matches!(
             claude_switch::read_optional_regular_object(&paths.identity, self.id()),
             Ok(Some(_))
@@ -349,15 +359,21 @@ impl ClaudeCodeAdapter {
                 Some(object) => object,
                 None => return Ok(None),
             };
-        let credentials =
+        let (credentials_path, credentials) =
             match claude_switch::read_optional_regular_object(&paths.credentials, self.id())? {
-                Some(object) => object,
-                None => return Ok(None),
+                Some(object) => (paths.credentials, object),
+                None => {
+                    let relay_path = dir.join(claude_oauth::RELAY_OAUTH_FILE);
+                    match claude_switch::read_optional_regular_object(&relay_path, self.id())? {
+                        Some(object) => (relay_path, object),
+                        None => return Ok(None),
+                    }
+                }
             };
         claude_switch::stored_pair_from_objects(
             &credentials,
             &identity,
-            &paths.credentials,
+            &credentials_path,
             &paths.identity,
             self.id(),
         )
@@ -372,14 +388,29 @@ impl ClaudeCodeAdapter {
         self.validate_pending_oauth_account(account)?;
         let home = self.managed_oauth_home(account)?;
         let credentials = claude_switch::stored_paths(&home).credentials;
+        let relay_oauth = home.join(claude_oauth::RELAY_OAUTH_FILE);
         let plan = match fs::symlink_metadata(&credentials) {
             Ok(_) => {
                 self.require_managed_identity(&home)?;
                 PendingOAuthHomePlan::RecoveredExistingMarker
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.prepare_managed_dir(&home)?;
-                PendingOAuthHomePlan::NeedsInteractiveOAuth
+                match fs::symlink_metadata(&relay_oauth) {
+                    Ok(_) => {
+                        self.require_managed_identity(&home)?;
+                        PendingOAuthHomePlan::RecoveredExistingMarker
+                    }
+                    Err(relay_err) if relay_err.kind() == ErrorKind::NotFound => {
+                        self.prepare_managed_dir(&home)?;
+                        PendingOAuthHomePlan::NeedsInteractiveOAuth
+                    }
+                    Err(relay_err) => {
+                        return Err(self.config_write(format!(
+                            "managed .relay-oauth.json cannot be inspected ({})",
+                            relay_err.kind()
+                        )));
+                    }
+                }
             }
             Err(error) => {
                 return Err(self.config_write(format!(
@@ -430,24 +461,32 @@ impl ClaudeCodeAdapter {
                     },
                 )));
             }
-            let mut command = Command::new("claude");
-            command
-                .args(["auth", "login"])
-                .env("CLAUDE_CONFIG_DIR", home)
-                .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
-                .current_dir(home);
-            if let Some(handoff) = handoff {
-                return crate::login::run_vendor_oauth_handoff(
-                    command,
-                    "claude-code",
-                    cancel,
-                    handoff,
-                )
-                .await;
+            #[cfg(target_os = "macos")]
+            {
+                return claude_oauth::run_managed_oauth_login_with_handoff(home, cancel, handoff)
+                    .await;
             }
-            return self
-                .run_cancellable_claude_login(command, cancel, super::LOGIN_DEADLINE)
-                .await;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut command = Command::new("claude");
+                command
+                    .args(["auth", "login"])
+                    .env("CLAUDE_CONFIG_DIR", home)
+                    .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home)
+                    .current_dir(home);
+                if let Some(handoff) = handoff {
+                    return crate::login::run_vendor_oauth_handoff(
+                        command,
+                        "claude-code",
+                        cancel,
+                        handoff,
+                    )
+                    .await;
+                }
+                return self
+                    .run_cancellable_claude_login(command, cancel, super::LOGIN_DEADLINE)
+                    .await;
+            }
         }
         let adapter = self.clone_for_login_task();
         let home = home.to_path_buf();
@@ -461,6 +500,7 @@ impl ClaudeCodeAdapter {
         }
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     async fn run_cancellable_claude_login(
         &self,
         mut command: Command,
@@ -989,7 +1029,21 @@ impl ClaudeCodeAdapter {
         registry: &StoredAccountRegistry,
         account_id: &str,
     ) -> Result<Option<(super::ObservedLegacySlot, Option<RegisteredSlotBinding>)>> {
-        let files = &[".credentials.json", ".claude.json"];
+        self.observe_consistent_managed_slot_files(
+            dir,
+            registry,
+            account_id,
+            &[".credentials.json", ".claude.json"],
+        )
+    }
+
+    fn observe_consistent_managed_slot_files(
+        &self,
+        dir: &Path,
+        registry: &StoredAccountRegistry,
+        account_id: &str,
+        files: &[&str],
+    ) -> Result<Option<(super::ObservedLegacySlot, Option<RegisteredSlotBinding>)>> {
         for _ in 0..2 {
             let reg_before = registered_binding_for(
                 &registry.provider_accounts_snapshot(self.id())?,
@@ -1248,6 +1302,51 @@ impl ClaudeCodeAdapter {
                             }
                             (None, Some(id)) => {
                                 let identity_path = claude_switch::stored_paths(&dir).identity;
+                                if let Some((relay_observed, relay_registered)) = self
+                                    .observe_consistent_managed_slot_files(
+                                        &dir,
+                                        &registry,
+                                        account_id,
+                                        &[claude_oauth::RELAY_OAUTH_FILE, ".claude.json"],
+                                    )?
+                                {
+                                    if let (Some(relay_cred), Some(relay_id)) = (
+                                        relay_observed.files.first().and_then(|b| b.as_deref()),
+                                        relay_observed.files.get(1).and_then(|b| b.as_deref()),
+                                    ) {
+                                        let relay_path = dir.join(claude_oauth::RELAY_OAUTH_FILE);
+                                        if let (Ok(cred_obj), Ok(id_obj)) = (
+                                            claude_switch::parse_object_bytes(
+                                                relay_cred,
+                                                &relay_path,
+                                                self.id(),
+                                            ),
+                                            claude_switch::parse_object_bytes(
+                                                relay_id,
+                                                &identity_path,
+                                                self.id(),
+                                            ),
+                                        ) {
+                                            if let Ok(pair) =
+                                                claude_switch::stored_pair_from_objects(
+                                                    &cred_obj,
+                                                    &id_obj,
+                                                    &relay_path,
+                                                    &identity_path,
+                                                    self.id(),
+                                                )
+                                            {
+                                                slots.push(ManagedSlot::Complete {
+                                                    account_id: account_id.to_string(),
+                                                    pair,
+                                                    legacy_token: relay_observed.token,
+                                                    registered: relay_registered,
+                                                });
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                                 if claude_switch::parse_object_bytes(id, &identity_path, self.id())
                                     .is_ok()
                                 {
@@ -1506,7 +1605,8 @@ impl ClaudeCodeAdapter {
 
     fn slot_holds_identity(&self, dir: &Path) -> bool {
         let paths = claude_switch::stored_paths(dir);
-        for path in [paths.credentials, paths.identity] {
+        let relay = dir.join(claude_oauth::RELAY_OAUTH_FILE);
+        for path in [paths.credentials, relay, paths.identity] {
             match fs::symlink_metadata(path) {
                 Ok(_) => return true,
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -1624,13 +1724,38 @@ impl ClaudeCodeAdapter {
                 Ok(())
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if self.probe_cli_auth_status(Some(dir)).is_some() {
-                    return Ok(());
+                let relay_path = dir.join(claude_oauth::RELAY_OAUTH_FILE);
+                match fs::symlink_metadata(&relay_path) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() || !metadata.is_file() {
+                            return Err(self.config_write(format!(
+                                "{} is not a regular file",
+                                relay_path.display()
+                            )));
+                        }
+                        self.load_stored_pair(dir)?.ok_or_else(|| {
+                            self.config_write(format!(
+                                "Claude Code OAuth finished but {} was not a complete stored pair",
+                                dir.display()
+                            ))
+                        })?;
+                        Ok(())
+                    }
+                    Err(relay_err) if relay_err.kind() == ErrorKind::NotFound => {
+                        if self.probe_cli_auth_status(Some(dir)).is_some() {
+                            return Ok(());
+                        }
+                        Err(self.config_write(format!(
+                            "`claude auth login` finished but {} was not created",
+                            paths.credentials.display()
+                        )))
+                    }
+                    Err(relay_err) => Err(self.config_write(format!(
+                        "{} ({})",
+                        relay_path.display(),
+                        relay_err.kind()
+                    ))),
                 }
-                Err(self.config_write(format!(
-                    "`claude auth login` finished but {} was not created",
-                    paths.credentials.display()
-                )))
             }
             Err(error) => Err(self.config_write(format!(
                 "{} ({})",
@@ -1820,7 +1945,27 @@ impl ClaudeCodeAdapter {
             None => None,
         };
         let now = OffsetDateTime::now_utc();
-        let Some(token) = read_claude_oauth_access_token(config_dir, now) else {
+        let token = match read_claude_oauth_access_token(config_dir, now) {
+            Some(token) => Some(token),
+            None if self.home.is_none()
+                && self.quota_runner.is_none()
+                && account_id != ON_DISK_ACCOUNT_ID =>
+            {
+                let refresh_timeout = match remaining {
+                    Some(left) => left.min(claude_oauth::REFRESH_TIMEOUT),
+                    None => claude_oauth::REFRESH_TIMEOUT,
+                };
+                claude_oauth::try_refresh_expired_relay_oauth_blocking(
+                    config_dir,
+                    None,
+                    refresh_timeout,
+                )
+                .ok()
+                .flatten()
+            }
+            None => None,
+        };
+        let Some(token) = token else {
             // Fallback for Keychain-backed Claude Code accounts (e.g. macOS)
             // where `.credentials.json` is absent: query `claude` via the
             // zero-token `get_usage` stream-json control request. Never spawn
@@ -2179,14 +2324,33 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
         let creds_path = dir.join(".credentials.json");
-        let creds_on_disk = match fs::symlink_metadata(&creds_path) {
+        let relay_path = dir.join(claude_oauth::RELAY_OAUTH_FILE);
+        let cred_file_name = match fs::symlink_metadata(&creds_path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(
                     self.config_read(format!("{} is not a regular file", creds_path.display()))
                 );
             }
-            Ok(_) => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Ok(_) => Some(".credentials.json"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match fs::symlink_metadata(&relay_path) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                        return Err(self.config_read(format!(
+                            "{} is not a regular file",
+                            relay_path.display()
+                        )));
+                    }
+                    Ok(_) => Some(claude_oauth::RELAY_OAUTH_FILE),
+                    Err(relay_err) if relay_err.kind() == ErrorKind::NotFound => None,
+                    Err(relay_err) => {
+                        return Err(self.config_read(format!(
+                            "{} ({})",
+                            relay_path.display(),
+                            relay_err.kind()
+                        )));
+                    }
+                }
+            }
             Err(error) => {
                 return Err(self.config_read(format!(
                     "{} ({})",
@@ -2195,15 +2359,15 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 )));
             }
         };
-        if !creds_on_disk {
+        let Some(cred_file_name) = cred_file_name else {
             if claude_switch::read_optional_regular_object(&identity_path, self.id())?.is_none() {
                 return Ok(None);
             }
             return Ok(self
                 .probe_cli_auth_status(Some(&dir))
                 .and_then(|status| status.plan_label));
-        }
-        let files: &[&str] = &[".credentials.json", ".claude.json"];
+        };
+        let files: &[&str] = &[cred_file_name, ".claude.json"];
         let Some(before) = observe_legacy_slot_once(&dir, files) else {
             return Ok(None);
         };
@@ -2526,19 +2690,10 @@ fn with_extra_usage_label(label: String, extra_usage_enabled: bool) -> String {
     }
 }
 
-/// Read the non-expired OAuth bearer from `<config_dir>/.credentials.json`.
-///
-/// Rejects symlinks, non-regular and oversized files; `None` on any problem or
-/// when `expiresAt` has passed. Token bytes live only in zeroizing buffers and
-/// never reach an error or log.
-fn read_claude_oauth_access_token(
-    config_dir: &Path,
-    now: OffsetDateTime,
-) -> Option<Zeroizing<String>> {
+fn read_bounded_regular_credential_bytes(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
     use std::io::Read;
 
-    let path = config_dir.join(".credentials.json");
-    let metadata = fs::symlink_metadata(&path).ok()?;
+    let metadata = fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || metadata.len() > MAX_CLAUDE_CREDENTIALS_BYTES as u64
@@ -2552,7 +2707,7 @@ fn read_claude_oauth_access_token(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
-    let file = options.open(&path).ok()?;
+    let file = options.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -2563,13 +2718,49 @@ fn read_claude_oauth_access_token(
     if bytes.len() > MAX_CLAUDE_CREDENTIALS_BYTES {
         return None;
     }
-    claude_oauth_access_token_from_credentials(&bytes, now)
+    Some(bytes)
 }
 
+/// Read the non-expired OAuth bearer from `<config_dir>/.credentials.json` or
+/// `<config_dir>/.relay-oauth.json` (preferring a non-expired token, and the
+/// fresher expiry if both are valid).
+///
+/// Rejects symlinks, non-regular and oversized files; `None` on any problem or
+/// when `expiresAt` has passed. Token bytes live only in zeroizing buffers and
+/// never reach an error or log.
+fn read_claude_oauth_access_token(
+    config_dir: &Path,
+    now: OffsetDateTime,
+) -> Option<Zeroizing<String>> {
+    let primary = read_bounded_regular_credential_bytes(&config_dir.join(".credentials.json"))
+        .and_then(|bytes| claude_oauth_access_token_with_expiry(&bytes, now));
+    let relay =
+        read_bounded_regular_credential_bytes(&config_dir.join(claude_oauth::RELAY_OAUTH_FILE))
+            .and_then(|bytes| claude_oauth_access_token_with_expiry(&bytes, now));
+    match (primary, relay) {
+        (Some((primary_tok, primary_exp)), Some((relay_tok, relay_exp))) => {
+            match (primary_exp, relay_exp) {
+                (Some(p_ms), Some(r_ms)) if r_ms > p_ms => Some(relay_tok),
+                _ => Some(primary_tok),
+            }
+        }
+        (Some((tok, _)), None) | (None, Some((tok, _))) => Some(tok),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
 fn claude_oauth_access_token_from_credentials(
     bytes: &[u8],
     now: OffsetDateTime,
 ) -> Option<Zeroizing<String>> {
+    claude_oauth_access_token_with_expiry(bytes, now).map(|(token, _)| token)
+}
+
+fn claude_oauth_access_token_with_expiry(
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> Option<(Zeroizing<String>, Option<i64>)> {
     #[derive(serde::Deserialize)]
     struct Credentials {
         #[serde(rename = "claudeAiOauth")]
@@ -2585,7 +2776,7 @@ fn claude_oauth_access_token_from_credentials(
     let credentials: Credentials = serde_json::from_slice(bytes).ok()?;
     let oauth = credentials.oauth?;
     let token = Zeroizing::new(oauth.access_token?);
-    if let Some(expires_at) = oauth.expires_at {
+    let expires_ms = if let Some(expires_at) = oauth.expires_at {
         let expires_ms = expires_at
             .as_i64()
             .or_else(|| expires_at.as_f64().map(|value| value as i64))?;
@@ -2593,14 +2784,17 @@ fn claude_oauth_access_token_from_credentials(
         if expires_ms <= now_ms {
             return None;
         }
-    }
+        Some(expires_ms)
+    } else {
+        None
+    };
     if token.is_empty()
         || token.trim().len() != token.len()
         || token.bytes().any(|byte| byte.is_ascii_control())
     {
         return None;
     }
-    Some(token)
+    Some((token, expires_ms))
 }
 
 /// Bounded live probe: pinned URL, no redirects, no retries, capped body.
@@ -5871,5 +6065,588 @@ mod tests {
                 String::from_utf8_lossy(case)
             );
         }
+    }
+
+    #[test]
+    fn relay_oauth_file_satisfies_token_read_material_identity_listing_and_launch_without_cli_probe(
+    ) {
+        static AUTH_STATUS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn forbidden_auth_status_runner(managed_dir: Option<&Path>) -> std::io::Result<Vec<u8>> {
+            if managed_dir.is_some() {
+                AUTH_STATUS_CALLS.fetch_add(1, Ordering::SeqCst);
+                panic!(
+                    "claude auth status / Keychain probe must not run for a managed home when .relay-oauth.json is valid"
+                );
+            }
+            Ok(br#"{"loggedIn":false,"authMethod":"none"}"#.to_vec())
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&data).expect("mkdir data");
+
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let account = registry
+            .begin_add(
+                "claude-code",
+                "mac-relay",
+                "Mac Relay",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let slot_dir = managed_account_dir(&data, "claude-code", "mac-relay");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".relay-oauth.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"FAKE-relay-access","refreshToken":"FAKE-relay-refresh","expiresAt":{FAR_FUTURE_MS}}},"organizationUuid":"40339d8a-9a18-4646-9800-099ed77c4321"}}"#
+            ),
+        )
+        .expect("write .relay-oauth.json");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-uuid-1","emailAddress":"user@example.invalid","billingType":"pro"}}"#,
+        )
+        .expect("write .claude.json");
+
+        // read_claude_oauth_access_token reads `.relay-oauth.json` when `.credentials.json` is absent.
+        assert_eq!(
+            read_claude_oauth_access_token(&slot_dir, usage_now())
+                .as_deref()
+                .map(String::as_str),
+            Some("FAKE-relay-access")
+        );
+
+        // When `.credentials.json` is expired and `.relay-oauth.json` is fresh, prefer `.relay-oauth.json`.
+        let both_dir = dir.path().join("both");
+        fs::create_dir_all(&both_dir).expect("mkdir both");
+        fs::write(
+            both_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"FAKE-expired-cred","expiresAt":1000}}"#,
+        )
+        .expect("write expired .credentials.json");
+        fs::write(
+            both_dir.join(".relay-oauth.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"FAKE-fresh-relay","expiresAt":{FAR_FUTURE_MS}}}}}"#
+            ),
+        )
+        .expect("write fresh .relay-oauth.json");
+        assert_eq!(
+            read_claude_oauth_access_token(&both_dir, usage_now())
+                .as_deref()
+                .map(String::as_str),
+            Some("FAKE-fresh-relay")
+        );
+
+        // Symlinked `.relay-oauth.json` is rejected fail-closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked = dir.path().join("linked-relay");
+            fs::create_dir_all(&linked).expect("mkdir linked");
+            symlink(
+                slot_dir.join(".relay-oauth.json"),
+                linked.join(".relay-oauth.json"),
+            )
+            .expect("symlink");
+            assert!(read_claude_oauth_access_token(&linked, usage_now()).is_none());
+        }
+
+        let adapter = ClaudeCodeAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_auth_status_runner(forbidden_auth_status_runner);
+
+        assert!(adapter.has_oauth_material(&slot_dir));
+        adapter
+            .finish_pending_oauth_login(&slot_dir)
+            .expect("require_managed_identity must accept .relay-oauth.json");
+        let prepared = adapter
+            .prepare_pending_oauth_home(&account)
+            .expect("prepare recovers .relay-oauth.json");
+        assert_eq!(prepared.plan, PendingOAuthHomePlan::RecoveredExistingMarker);
+
+        registry
+            .complete_add("claude-code", "mac-relay")
+            .expect("complete");
+        let completed = registry
+            .complete("claude-code", "mac-relay")
+            .expect("complete metadata");
+
+        let listed = adapter.list_accounts().expect("list accounts");
+        let row = listed
+            .iter()
+            .find(|item| item.id == "mac-relay")
+            .expect("managed account listed from .relay-oauth.json");
+        assert!(row.is_stored);
+        assert!(!row.is_incomplete);
+        assert_eq!(row.auth_kind, AuthKind::OAuth);
+        assert_eq!(row.masked_identity.as_deref(), Some("****4321"));
+
+        let spec = adapter
+            .launch_spec(&completed)
+            .expect("launch_spec succeeds from .relay-oauth.json");
+        assert_eq!(spec.program, Path::new("claude"));
+
+        assert_eq!(
+            adapter
+                .plan_label_for_account(&completed)
+                .expect("plan label"),
+            Some("pro".to_string())
+        );
+
+        assert_eq!(
+            AUTH_STATUS_CALLS.load(Ordering::SeqCst),
+            0,
+            "auth_status_runner must never be called when .relay-oauth.json is present"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_claude_pkce_oauth_flow_writes_relay_oauth_and_merges_identity() {
+        use axum::body::{Body, Bytes};
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Response, StatusCode};
+        use axum::routing::{get, post};
+        use axum::Router;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+
+        fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                .unwrap()
+        }
+
+        #[derive(Clone)]
+        struct ServerState {
+            expected_challenge: Arc<Mutex<Option<String>>>,
+            expected_state: Arc<Mutex<Option<String>>>,
+            expected_redirect: Arc<Mutex<Option<String>>>,
+            saw_profile_auth: Arc<Mutex<bool>>,
+            fail_profile: bool,
+        }
+
+        let state = ServerState {
+            expected_challenge: Arc::new(Mutex::new(None)),
+            expected_state: Arc::new(Mutex::new(None)),
+            expected_redirect: Arc::new(Mutex::new(None)),
+            saw_profile_auth: Arc::new(Mutex::new(false)),
+            fail_profile: false,
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/oauth/token",
+                post(|State(s): State<ServerState>, raw: Bytes| async move {
+                    let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(body["grant_type"], "authorization_code");
+                    assert_eq!(body["client_id"], claude_oauth::CLIENT_ID);
+                    assert_eq!(body["code"], "FAKE-auth-code-123");
+                    assert_eq!(
+                        body["state"].as_str(),
+                        s.expected_state.lock().unwrap().as_deref()
+                    );
+                    assert_eq!(
+                        body["redirect_uri"].as_str(),
+                        s.expected_redirect.lock().unwrap().as_deref()
+                    );
+                    let verifier = body["code_verifier"].as_str().expect("code_verifier");
+                    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                    assert_eq!(
+                        Some(computed.as_str()),
+                        s.expected_challenge.lock().unwrap().as_deref()
+                    );
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "access_token": "FAKE-claude-pkce-access-token",
+                            "refresh_token": "FAKE-claude-pkce-refresh-token",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        }),
+                    )
+                }),
+            )
+            .route(
+                "/api/oauth/profile",
+                get(
+                    |State(s): State<ServerState>, headers: HeaderMap| async move {
+                        if s.fail_profile {
+                            return json_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                serde_json::json!({"error": "FAKE-profile-error-secret"}),
+                            );
+                        }
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer FAKE-claude-pkce-access-token")
+                        );
+                        assert_eq!(
+                            headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+                            Some("oauth-2025-04-20")
+                        );
+                        *s.saw_profile_auth.lock().unwrap() = true;
+                        json_response(
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "account": {
+                                    "uuid": "acct-uuid-from-profile",
+                                    "email": "alice@example.invalid"
+                                },
+                                "organization": {
+                                    "uuid": "org-uuid-from-profile-9876",
+                                    "billing_type": "max"
+                                }
+                            }),
+                        )
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let managed_home = dir.path().join("managed-acct");
+        fs::create_dir_all(&managed_home).expect("mkdir");
+        fs::write(
+            managed_home.join(".claude.json"),
+            r#"{"existingSetting":true,"projects":{"/tmp":{"trust":true}}}"#,
+        )
+        .expect("seed .claude.json");
+
+        let endpoints = claude_oauth::ClaudeOAuthEndpoints {
+            authorize_url: claude_oauth::AUTHORIZE_URL.to_owned(),
+            token_url: format!("http://127.0.0.1:{port}/v1/oauth/token"),
+            profile_url: format!("http://127.0.0.1:{port}/api/oauth/profile"),
+        };
+
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let url_slot = Arc::new(Mutex::new(Some(url_tx)));
+        let handoff = crate::login::LoginUrlHandoff::new(move |auth| {
+            if let Some(active) = auth {
+                if let Some(tx) = url_slot.lock().unwrap().take() {
+                    let _ = tx.send(active.public.authorization_url);
+                }
+            }
+            true
+        });
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let home_clone = managed_home.clone();
+        let login_task = tokio::spawn(async move {
+            claude_oauth::run_managed_oauth_login_with_endpoints(
+                &home_clone,
+                cancel_rx,
+                Some(handoff),
+                &endpoints,
+                Duration::from_secs(15),
+            )
+            .await
+        });
+
+        let auth_url = url_rx.await.expect("published authorize url");
+        // Must be accepted verbatim by CAM's strict Claude vendor_authorization_url validator.
+        assert_eq!(
+            crate::login::vendor_authorization_url("claude-code", &auth_url).as_deref(),
+            Some(auth_url.as_str())
+        );
+        let parsed = reqwest::Url::parse(&auth_url).expect("parse auth url");
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some(claude_oauth::CLIENT_ID)
+        );
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some(claude_oauth::SCOPES)
+        );
+
+        let oauth_state = params.get("state").expect("state").clone();
+        let redirect_uri = params.get("redirect_uri").expect("redirect_uri").clone();
+        let challenge = params
+            .get("code_challenge")
+            .expect("code_challenge")
+            .clone();
+        *state.expected_state.lock().unwrap() = Some(oauth_state.clone());
+        *state.expected_redirect.lock().unwrap() = Some(redirect_uri.clone());
+        *state.expected_challenge.lock().unwrap() = Some(challenge);
+
+        let redirect_parsed = reqwest::Url::parse(&redirect_uri).expect("redirect");
+        let cb_port = redirect_parsed.port().expect("callback port");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let cb_resp = client
+            .get(format!(
+                "http://127.0.0.1:{cb_port}/callback?code=FAKE-auth-code-123&state={oauth_state}"
+            ))
+            .header("host", format!("localhost:{cb_port}"))
+            .send()
+            .await
+            .expect("callback request");
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+
+        assert!(login_task.await.expect("join").is_ok());
+        assert!(*state.saw_profile_auth.lock().unwrap());
+
+        // Verify `.relay-oauth.json` contents and 0600 permissions.
+        let relay_path = managed_home.join(".relay-oauth.json");
+        let identity_path = managed_home.join(".claude.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&relay_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let relay_doc: Value =
+            serde_json::from_slice(&fs::read(&relay_path).unwrap()).expect("relay json");
+        assert_eq!(
+            relay_doc["claudeAiOauth"]["accessToken"],
+            "FAKE-claude-pkce-access-token"
+        );
+        assert_eq!(
+            relay_doc["claudeAiOauth"]["refreshToken"],
+            "FAKE-claude-pkce-refresh-token"
+        );
+        assert!(relay_doc["claudeAiOauth"]["expiresAt"].as_u64().unwrap() > 1_700_000_000_000);
+        assert_eq!(relay_doc["organizationUuid"], "org-uuid-from-profile-9876");
+
+        // Verify `.claude.json` preserved existing keys and merged oauthAccount.
+        let identity_doc: Value =
+            serde_json::from_slice(&fs::read(&identity_path).unwrap()).expect("identity json");
+        assert_eq!(identity_doc["existingSetting"], true);
+        assert_eq!(identity_doc["projects"]["/tmp"]["trust"], true);
+        assert_eq!(
+            identity_doc["oauthAccount"]["accountUuid"],
+            "acct-uuid-from-profile"
+        );
+        assert_eq!(
+            identity_doc["oauthAccount"]["emailAddress"],
+            "alice@example.invalid"
+        );
+        assert_eq!(
+            identity_doc["oauthAccount"]["organizationUuid"],
+            "org-uuid-from-profile-9876"
+        );
+        assert_eq!(identity_doc["oauthAccount"]["billingType"], "max");
+
+        let adapter = ClaudeCodeAdapter::with_home(dir.path());
+        assert!(adapter.has_oauth_material(&managed_home));
+        adapter
+            .require_managed_identity(&managed_home)
+            .expect("require_managed_identity passes after PKCE flow");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn native_claude_pkce_rejects_state_mismatch_and_handles_profile_fallback_without_leaking_secrets(
+    ) {
+        use axum::body::Body;
+        use axum::http::{Response, StatusCode};
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                .unwrap()
+        }
+
+        let app = Router::new()
+            .route(
+                "/v1/oauth/token",
+                post(|| async {
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "access_token": "FAKE-fallback-access",
+                            "refresh_token": "FAKE-fallback-refresh",
+                            "expires_in": 1800
+                        }),
+                    )
+                }),
+            )
+            .route(
+                "/api/oauth/profile",
+                get(|| async {
+                    json_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({"detail": "FAKE-profile-failure-secret"}),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        // 1. State mismatch is rejected cleanly with 400 and no files written or secrets leaked.
+        let bad_dir = tempfile::tempdir().expect("tempdir");
+        let bad_home = bad_dir.path().join("bad-state");
+        fs::create_dir_all(&bad_home).expect("mkdir");
+        let endpoints = claude_oauth::ClaudeOAuthEndpoints {
+            authorize_url: claude_oauth::AUTHORIZE_URL.to_owned(),
+            token_url: format!("http://127.0.0.1:{port}/v1/oauth/token"),
+            profile_url: format!("http://127.0.0.1:{port}/api/oauth/profile"),
+        };
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let url_slot = Arc::new(Mutex::new(Some(url_tx)));
+        let handoff = crate::login::LoginUrlHandoff::new(move |auth| {
+            if let Some(active) = auth {
+                if let Some(tx) = url_slot.lock().unwrap().take() {
+                    let _ = tx.send(active.public.authorization_url);
+                }
+            }
+            true
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let bad_home_clone = bad_home.clone();
+        let endpoints_clone = endpoints.clone();
+        let task = tokio::spawn(async move {
+            claude_oauth::run_managed_oauth_login_with_endpoints(
+                &bad_home_clone,
+                cancel_rx,
+                Some(handoff),
+                &endpoints_clone,
+                Duration::from_secs(10),
+            )
+            .await
+        });
+        let auth_url = url_rx.await.expect("auth url");
+        let parsed = reqwest::Url::parse(&auth_url).expect("parse");
+        let redirect_uri = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned())
+            .expect("redirect_uri");
+        let cb_port = reqwest::Url::parse(&redirect_uri).unwrap().port().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{cb_port}/callback?code=FAKE-secret-code&state=FAKE-wrong-state"
+            ))
+            .header("host", format!("localhost:{cb_port}"))
+            .send()
+            .await
+            .expect("callback");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let outcome = task.await.expect("join");
+        let err = match outcome {
+            Err(crate::providers::OAuthLoginRunError::Failed(error)) => error,
+            other => panic!("expected Failed on state mismatch, got {}", other.is_ok()),
+        };
+        assert_no_fake("state mismatch error", &format!("{err} {err:?}"));
+        assert!(!bad_home.join(".relay-oauth.json").exists());
+        assert!(!bad_home.join(".claude.json").exists());
+
+        // 2. Profile failure falls back to a stable non-empty accountUuid and still succeeds.
+        let ok_dir = tempfile::tempdir().expect("tempdir");
+        let ok_home = ok_dir.path().join("profile-fallback");
+        fs::create_dir_all(&ok_home).expect("mkdir");
+        let (url_tx2, url_rx2) = tokio::sync::oneshot::channel::<String>();
+        let url_slot2 = Arc::new(Mutex::new(Some(url_tx2)));
+        let handoff2 = crate::login::LoginUrlHandoff::new(move |auth| {
+            if let Some(active) = auth {
+                if let Some(tx) = url_slot2.lock().unwrap().take() {
+                    let _ = tx.send(active.public.authorization_url);
+                }
+            }
+            true
+        });
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
+        let ok_home_clone = ok_home.clone();
+        let task2 = tokio::spawn(async move {
+            claude_oauth::run_managed_oauth_login_with_endpoints(
+                &ok_home_clone,
+                cancel_rx2,
+                Some(handoff2),
+                &endpoints,
+                Duration::from_secs(10),
+            )
+            .await
+        });
+        let auth_url2 = url_rx2.await.expect("auth url 2");
+        let parsed2 = reqwest::Url::parse(&auth_url2).expect("parse 2");
+        let state2 = parsed2
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("state 2");
+        let redirect2 = parsed2
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned())
+            .expect("redirect 2");
+        let cb_port2 = reqwest::Url::parse(&redirect2).unwrap().port().unwrap();
+        let resp2 = client
+            .get(format!(
+                "http://127.0.0.1:{cb_port2}/callback?code=FAKE-code-2&state={state2}"
+            ))
+            .header("host", format!("localhost:{cb_port2}"))
+            .send()
+            .await
+            .expect("callback 2");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(task2.await.expect("join 2").is_ok());
+
+        let identity_doc: Value =
+            serde_json::from_slice(&fs::read(ok_home.join(".claude.json")).unwrap())
+                .expect("identity");
+        let fallback_uuid = identity_doc["oauthAccount"]["accountUuid"]
+            .as_str()
+            .expect("fallback accountUuid");
+        assert!(!fallback_uuid.trim().is_empty());
+        assert_no_fake("fallback accountUuid", fallback_uuid);
+
+        let adapter = ClaudeCodeAdapter::with_home(ok_dir.path());
+        assert!(adapter.has_oauth_material(&ok_home));
+        adapter
+            .require_managed_identity(&ok_home)
+            .expect("require_managed_identity passes with fallback accountUuid");
+
+        server_task.abort();
     }
 }

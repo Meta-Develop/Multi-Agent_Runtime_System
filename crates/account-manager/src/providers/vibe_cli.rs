@@ -43,9 +43,9 @@ use super::{
     ProviderAdapter, StoredAccountRegistry,
 };
 use crate::account_authority::{
-    validate_observed_models, AuthObservation, CategoryObservation, ModelAccessOutcome,
-    ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation, ObservationError,
-    ObservationErrorKind, ObservedModel,
+    model_has_selectable_efforts, validate_observed_models, AuthObservation, CategoryObservation,
+    ModelAccessOutcome, ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation,
+    ObservationError, ObservationErrorKind, ObservedModel,
 };
 use crate::error::{Error, Result};
 use crate::model::{
@@ -129,6 +129,12 @@ const ALLOWED_API_ORIGINS: [&str; 3] = [
 ];
 /// Vibe's OIDC token entry key inside `oidc_tokens.json` envelopes.
 const OIDC_TOKENS_ENTRY: &str = "cli-oidc:v1:tokens";
+/// Cache key written when CAM persists a live `/v1/models` observation.
+const CAM_MODELS_CACHE_KEY: &str = "cam:v1:models";
+/// Fallback selectable reasoning efforts when Mistral's `/v1/models` entries
+/// do not carry explicit thinking/reasoning effort metadata.
+const DEFAULT_VIBE_SUPPORTED_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+const DEFAULT_VIBE_EFFORT: &str = "high";
 
 type LoginRunner = fn(&Path) -> io::Result<i32>;
 
@@ -142,6 +148,13 @@ pub type BillingBodies = (Vec<u8>, Option<Vec<u8>>);
 /// bounded HTTPS client; tests inject a local fake so no network is touched.
 pub type BillingProbe = Arc<dyn Fn(&str, &str, Duration) -> Option<BillingBodies> + Send + Sync>;
 
+/// Injectable models catalog transport: `(api_base, bearer, timeout) -> body`.
+///
+/// `api_base` has already passed the origin allowlist. Production uses a
+/// bounded HTTPS client against `{api_base}/v1/models`; tests inject a local
+/// fake so no network is touched.
+pub type ModelsProbe = Arc<dyn Fn(&str, &str, Duration) -> Option<Vec<u8>> + Send + Sync>;
+
 #[derive(Default)]
 pub struct VibeCliAdapter {
     /// Injected user home. `Some` is a hermetic context: no process
@@ -154,6 +167,7 @@ pub struct VibeCliAdapter {
     /// Hermetic API key standing in for the native process `MISTRAL_API_KEY`.
     api_key: Option<Vec<u8>>,
     billing_probe: Option<BillingProbe>,
+    models_probe: Option<ModelsProbe>,
 }
 
 impl std::fmt::Debug for VibeCliAdapter {
@@ -217,6 +231,14 @@ impl VibeCliAdapter {
         self
     }
 
+    /// Inject the models catalog transport. Without one, a hermetic adapter
+    /// never touches the network.
+    #[doc(hidden)]
+    pub fn with_models_probe(mut self, probe: ModelsProbe) -> Self {
+        self.models_probe = Some(probe);
+        self
+    }
+
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
             home: self.home.clone(),
@@ -226,6 +248,7 @@ impl VibeCliAdapter {
             login_runner: self.login_runner,
             api_key: self.api_key.clone(),
             billing_probe: self.billing_probe.clone(),
+            models_probe: self.models_probe.clone(),
         }
     }
 
@@ -561,7 +584,11 @@ impl VibeCliAdapter {
         timeout: Duration,
         force_refresh: bool,
     ) -> bool {
-        if self.home.is_some() || self.billing_probe.is_some() || timeout.is_zero() {
+        if self.home.is_some()
+            || self.billing_probe.is_some()
+            || self.models_probe.is_some()
+            || timeout.is_zero()
+        {
             return false;
         }
         let Some(python) = resolve_vibe_python_interpreter(&self.program()) else {
@@ -627,17 +654,7 @@ impl VibeCliAdapter {
                 return None;
             }
         }
-        let api_base =
-            match read_bounded_regular_file(&vibe_home.join(WHOAMI_FILE), MAX_PROBE_BYTES).ok()? {
-                Some(bytes) => {
-                    let root: Value = serde_json::from_slice(&bytes).ok()?;
-                    match whoami_api_base(&root) {
-                        Some(raw) => validate_api_base(raw)?,
-                        None => DEFAULT_API_BASE.to_string(),
-                    }
-                }
-                None => DEFAULT_API_BASE.to_string(),
-            };
+        let api_base = resolve_api_base(vibe_home)?;
         let (budget, subscription) = match &self.billing_probe {
             Some(probe) => {
                 let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -681,6 +698,103 @@ impl VibeCliAdapter {
             }
         };
         parse_vibe_billing_budget(&budget, subscription.as_deref())
+    }
+
+    fn can_probe_models(&self) -> bool {
+        self.home.is_none() || self.models_probe.is_some()
+    }
+
+    fn probe_models(
+        &self,
+        vibe_home: &Path,
+        timeout: Duration,
+    ) -> Option<(ModelsObservation, i64)> {
+        if !self.can_probe_models() {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        let can_refresh = self.home.is_none() && self.models_probe.is_none();
+        let mut bearer = read_bearer(vibe_home)?;
+        let mut refreshed = false;
+
+        if bearer_is_expired(&bearer) {
+            if !can_refresh || !bearer.has_refresh_token {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() || !self.refresh_oidc_tokens(vibe_home, remaining, false) {
+                return None;
+            }
+            refreshed = true;
+            bearer = read_bearer(vibe_home)?;
+            if bearer_is_expired(&bearer) {
+                return None;
+            }
+        }
+        let api_base = resolve_api_base(vibe_home)?;
+        let body = match &self.models_probe {
+            Some(probe) => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                probe(&api_base, bearer.token.as_str(), remaining)?
+            }
+            None if self.home.is_some() => return None,
+            None => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                match http_models_probe(&api_base, &bearer, remaining) {
+                    HttpModelsOutcome::Ok(body) => body,
+                    HttpModelsOutcome::Unauthorized if !refreshed && bearer.has_refresh_token => {
+                        let refresh_remaining = deadline.checked_duration_since(Instant::now())?;
+                        if refresh_remaining.is_zero()
+                            || !self.refresh_oidc_tokens(vibe_home, refresh_remaining, true)
+                        {
+                            return None;
+                        }
+                        let refreshed_bearer = read_bearer(vibe_home)?;
+                        if bearer_is_expired(&refreshed_bearer) {
+                            return None;
+                        }
+                        let retry_remaining = deadline.checked_duration_since(Instant::now())?;
+                        if retry_remaining.is_zero() {
+                            return None;
+                        }
+                        match http_models_probe(&api_base, &refreshed_bearer, retry_remaining) {
+                            HttpModelsOutcome::Ok(body) => body,
+                            HttpModelsOutcome::Unauthorized | HttpModelsOutcome::Failed => {
+                                return None;
+                            }
+                        }
+                    }
+                    HttpModelsOutcome::Unauthorized | HttpModelsOutcome::Failed => return None,
+                }
+            }
+        };
+        let now_ts = OffsetDateTime::now_utc().unix_timestamp();
+        let now = OffsetDateTime::from_unix_timestamp(now_ts).ok()?;
+        let observed = parse_vibe_api_models_observation(&body, now)?;
+        Some((observed, now_ts))
+    }
+
+    fn fetch_and_cache_models(&self, home: &Path) -> Result<Option<ModelsObservation>> {
+        if !self.can_probe_models() {
+            return Ok(None);
+        }
+        let Ok(_operation) = HomeOperationGuard::acquire(home) else {
+            return Ok(None);
+        };
+        if validate_directory(home, "managed Vibe home").is_err() {
+            return Ok(None);
+        }
+        let Some((observed, stored_at_timestamp)) = self.probe_models(home, PROBE_TIMEOUT) else {
+            return Ok(None);
+        };
+        persist_vibe_model_catalog_cache(home, &observed, stored_at_timestamp)?;
+        Ok(Some(observed))
     }
 }
 
@@ -1235,6 +1349,19 @@ pub fn validate_api_base(raw: &str) -> Option<String> {
         .map(|origin| (*origin).to_string())
 }
 
+fn resolve_api_base(vibe_home: &Path) -> Option<String> {
+    match read_bounded_regular_file(&vibe_home.join(WHOAMI_FILE), MAX_PROBE_BYTES).ok()? {
+        Some(bytes) => {
+            let root: Value = serde_json::from_slice(&bytes).ok()?;
+            match whoami_api_base(&root) {
+                Some(raw) => validate_api_base(raw),
+                None => Some(DEFAULT_API_BASE.to_string()),
+            }
+        }
+        None => Some(DEFAULT_API_BASE.to_string()),
+    }
+}
+
 enum BoundedGetOutcome {
     Ok(Vec<u8>),
     Unauthorized,
@@ -1247,12 +1374,19 @@ enum HttpProbeOutcome {
     Failed,
 }
 
+enum HttpModelsOutcome {
+    Ok(Vec<u8>),
+    Unauthorized,
+    Failed,
+}
+
 async fn get_bounded(
     client: &reqwest::Client,
     url: &str,
     authorization: &reqwest::header::HeaderValue,
     organization_id: Option<&reqwest::header::HeaderValue>,
     workspace_id: Option<&reqwest::header::HeaderValue>,
+    max_bytes: usize,
 ) -> BoundedGetOutcome {
     let mut request = client
         .get(url)
@@ -1278,7 +1412,7 @@ async fn get_bounded(
         Ok(chunk) => chunk,
         Err(_) => return BoundedGetOutcome::Failed,
     } {
-        if body.len().saturating_add(chunk.len()) > MAX_PROBE_BYTES {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
             return BoundedGetOutcome::Failed;
         }
         body.extend_from_slice(&chunk);
@@ -1316,6 +1450,7 @@ async fn fetch_billing(
         &authorization,
         org_header.as_ref(),
         ws_header.as_ref(),
+        MAX_PROBE_BYTES,
     )
     .await
     {
@@ -1329,6 +1464,7 @@ async fn fetch_billing(
         &authorization,
         org_header.as_ref(),
         ws_header.as_ref(),
+        MAX_PROBE_BYTES,
     )
     .await
     {
@@ -1336,6 +1472,46 @@ async fn fetch_billing(
         BoundedGetOutcome::Unauthorized | BoundedGetOutcome::Failed => None,
     };
     HttpProbeOutcome::Ok((budget, subscription))
+}
+
+async fn fetch_models(
+    api_base: String,
+    token: Zeroizing<String>,
+    organization_id: Option<String>,
+    workspace_id: Option<String>,
+) -> HttpModelsOutcome {
+    let header = Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let Ok(mut authorization) = reqwest::header::HeaderValue::from_str(&header) else {
+        return HttpModelsOutcome::Failed;
+    };
+    authorization.set_sensitive(true);
+    let org_header = organization_id
+        .as_deref()
+        .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
+    let ws_header = workspace_id
+        .as_deref()
+        .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+    else {
+        return HttpModelsOutcome::Failed;
+    };
+    match get_bounded(
+        &client,
+        &format!("{api_base}/v1/models"),
+        &authorization,
+        org_header.as_ref(),
+        ws_header.as_ref(),
+        MAX_MODEL_CATALOG_BYTES,
+    )
+    .await
+    {
+        BoundedGetOutcome::Ok(body) => HttpModelsOutcome::Ok(body),
+        BoundedGetOutcome::Unauthorized => HttpModelsOutcome::Unauthorized,
+        BoundedGetOutcome::Failed => HttpModelsOutcome::Failed,
+    }
 }
 
 /// Production billing transport. Runs on a dedicated thread with a private
@@ -1375,6 +1551,45 @@ fn http_billing_probe(api_base: &str, bearer: &Bearer, timeout: Duration) -> Htt
     receiver
         .recv_timeout(timeout + Duration::from_millis(500))
         .unwrap_or(HttpProbeOutcome::Failed)
+}
+
+/// Production models catalog transport. Runs on a dedicated thread with a
+/// private current-thread runtime so it is safe to call from any context.
+fn http_models_probe(api_base: &str, bearer: &Bearer, timeout: Duration) -> HttpModelsOutcome {
+    let api_base = api_base.to_string();
+    let token = Zeroizing::new(bearer.token.as_str().to_string());
+    let organization_id = bearer.organization_id.clone();
+    let workspace_id = bearer.workspace_id.clone();
+    let (sender, receiver) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("vibe-models-probe".into())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    match tokio::time::timeout(
+                        timeout,
+                        fetch_models(api_base, token, organization_id, workspace_id),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => HttpModelsOutcome::Failed,
+                    }
+                }),
+                Err(_) => HttpModelsOutcome::Failed,
+            };
+            let _ = sender.send(result);
+        })
+        .is_err()
+    {
+        return HttpModelsOutcome::Failed;
+    }
+    receiver
+        .recv_timeout(timeout + Duration::from_millis(500))
+        .unwrap_or(HttpModelsOutcome::Failed)
 }
 
 /// One parsed monthly Vibe subscription budget.
@@ -1574,9 +1789,8 @@ pub fn parse_vibe_model_catalog_observation(bytes: &[u8]) -> Option<ModelsObserv
             return None;
         }
         let mut efforts = Vec::new();
-        if let Some(raw_efforts) = object
-            .get("parameters")
-            .and_then(Value::as_object)
+        let parameters = object.get("parameters").and_then(Value::as_object);
+        if let Some(raw_efforts) = parameters
             .and_then(|params| params.get("reasoning"))
             .and_then(Value::as_array)
         {
@@ -1589,10 +1803,16 @@ pub fn parse_vibe_model_catalog_observation(bytes: &[u8]) -> Option<ModelsObserv
                 }
             }
         }
+        let default_effort = parameters
+            .and_then(|params| params.get("default_reasoning"))
+            .or_else(|| object.get("default_effort"))
+            .and_then(Value::as_str)
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .filter(|normalized| efforts.iter().any(|effort| effort == normalized));
         models.push(ObservedModel {
             model_id: id,
             supported_efforts: (!efforts.is_empty()).then_some(efforts),
-            default_effort: None,
+            default_effort,
             access: ModelAccessOutcome::UnknownAccess,
         });
     }
@@ -1613,6 +1833,191 @@ pub fn parse_vibe_model_catalog_observation(bytes: &[u8]) -> Option<ModelsObserv
     };
     validate_observed_models(&observed).ok()?;
     Some(observed)
+}
+
+fn extract_api_model_efforts(object: &Map<String, Value>) -> (Vec<String>, Option<String>) {
+    let parameters = object.get("parameters").and_then(Value::as_object);
+    let raw_efforts = parameters
+        .and_then(|params| params.get("reasoning"))
+        .and_then(Value::as_array)
+        .or_else(|| object.get("thinking_levels").and_then(Value::as_array))
+        .or_else(|| object.get("supported_efforts").and_then(Value::as_array))
+        .or_else(|| object.get("reasoning_efforts").and_then(Value::as_array));
+
+    let mut efforts = Vec::new();
+    if let Some(raw_efforts) = raw_efforts {
+        for item in raw_efforts {
+            if let Some(raw_effort) = item.as_str() {
+                let normalized = raw_effort.trim().to_ascii_lowercase();
+                if is_known_vibe_effort(&normalized) && !efforts.contains(&normalized) {
+                    efforts.push(normalized);
+                }
+            }
+        }
+    }
+
+    if !efforts.is_empty() {
+        let explicit_default = object
+            .get("default_effort")
+            .or_else(|| object.get("default_thinking_level"))
+            .or_else(|| parameters.and_then(|params| params.get("default_reasoning")))
+            .and_then(Value::as_str)
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .filter(|normalized| efforts.iter().any(|effort| effort == normalized));
+        let default_effort = explicit_default.or_else(|| {
+            ["high", "medium"]
+                .into_iter()
+                .find(|candidate| efforts.iter().any(|effort| effort == candidate))
+                .map(str::to_string)
+                .or_else(|| efforts.first().cloned())
+        });
+        return (efforts, default_effort);
+    }
+
+    (
+        DEFAULT_VIBE_SUPPORTED_EFFORTS
+            .iter()
+            .map(|effort| (*effort).to_string())
+            .collect(),
+        Some(DEFAULT_VIBE_EFFORT.to_string()),
+    )
+}
+
+/// Parse Mistral's OpenAI-compatible `GET /v1/models` response into a
+/// validated [`ModelsObservation`]. Skips malformed or duplicate model entries
+/// and fails closed (`None`) when the payload is invalid or yields zero valid
+/// models.
+fn parse_vibe_api_models_observation(
+    bytes: &[u8],
+    now: OffsetDateTime,
+) -> Option<ModelsObservation> {
+    if bytes.is_empty() || bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let data = root.as_object()?.get("data")?.as_array()?;
+    if data.is_empty() {
+        return None;
+    }
+    let mut seen_ids = HashSet::new();
+    let mut models = Vec::with_capacity(data.len().min(MAX_MODEL_CATALOG_MODELS));
+    for raw_model in data {
+        let Some(object) = raw_model.as_object() else {
+            continue;
+        };
+        let Some(raw_id) = object.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(valid_id) = validate_vibe_model_id(raw_id) else {
+            continue;
+        };
+        let id = valid_id.to_string();
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let (supported_efforts, default_effort) = extract_api_model_efforts(object);
+        models.push(ObservedModel {
+            model_id: id,
+            supported_efforts: Some(supported_efforts),
+            default_effort,
+            access: ModelAccessOutcome::UnknownAccess,
+        });
+        if models.len() >= MAX_MODEL_CATALOG_MODELS {
+            break;
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let fetched_at = now.format(&Rfc3339).ok()?;
+    let observed = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at: Some(fetched_at),
+            client_version: None,
+            stale: false,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observed).ok()?;
+    Some(observed)
+}
+
+fn serialize_vibe_model_catalog_cache(
+    observed: &ModelsObservation,
+    stored_at_timestamp: i64,
+) -> Option<Vec<u8>> {
+    let models: Vec<Value> = observed
+        .models
+        .iter()
+        .map(|model| {
+            let mut entry = Map::new();
+            entry.insert("id".to_string(), Value::String(model.model_id.clone()));
+            if let Some(efforts) = &model.supported_efforts {
+                let mut parameters = Map::new();
+                parameters.insert(
+                    "reasoning".to_string(),
+                    Value::Array(efforts.iter().cloned().map(Value::String).collect()),
+                );
+                if let Some(default_effort) = &model.default_effort {
+                    parameters.insert(
+                        "default_reasoning".to_string(),
+                        Value::String(default_effort.clone()),
+                    );
+                }
+                entry.insert("parameters".to_string(), Value::Object(parameters));
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let mut payload = Map::new();
+    payload.insert("models".to_string(), Value::Array(models));
+    let mut cache_entry = Map::new();
+    cache_entry.insert(
+        "stored_at_timestamp".to_string(),
+        Value::Number(stored_at_timestamp.into()),
+    );
+    cache_entry.insert("payload".to_string(), Value::Object(payload));
+    let mut root = Map::new();
+    root.insert(CAM_MODELS_CACHE_KEY.to_string(), Value::Object(cache_entry));
+    let bytes = serde_json::to_vec(&Value::Object(root)).ok()?;
+    if bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        return None;
+    }
+    parse_vibe_model_catalog_observation(&bytes)?;
+    Some(bytes)
+}
+
+fn persist_vibe_model_catalog_cache(
+    home: &Path,
+    observed: &ModelsObservation,
+    stored_at_timestamp: i64,
+) -> Result<()> {
+    validate_directory(home, "managed Vibe home")?;
+    let path = home.join(MODELS_CACHE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(config_write(
+                "managed Vibe model_catalog_cache.json is not a regular non-symlink file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(config_write(format!(
+                "managed Vibe model_catalog_cache.json cannot be inspected ({})",
+                error.kind()
+            )));
+        }
+    }
+    let bytes =
+        serialize_vibe_model_catalog_cache(observed, stored_at_timestamp).ok_or_else(|| {
+            config_write("managed Vibe model catalog cache serialization failed validation")
+        })?;
+    fsx::write_atomic(&path, &bytes)
 }
 
 impl ProviderAdapter for VibeCliAdapter {
@@ -1897,14 +2302,39 @@ impl ProviderAdapter for VibeCliAdapter {
         }
         let path = home.join(MODELS_CACHE_FILE);
         match read_bounded_regular_file(&path, MAX_MODEL_CATALOG_BYTES) {
-            Ok(None) => Ok(CategoryObservation::unknown()),
+            Ok(None) => match self.fetch_and_cache_models(&home) {
+                Ok(Some(models)) => Ok(CategoryObservation::observed(models)),
+                Ok(None) => Ok(CategoryObservation::unknown()),
+                Err(error) => Ok(CategoryObservation::failed(
+                    super::observe::observation_error_from_core(&error),
+                )),
+            },
             Ok(Some(bytes)) => match parse_vibe_model_catalog_observation(&bytes) {
-                Some(models) => Ok(CategoryObservation::observed(models)),
-                None => Ok(CategoryObservation::failed(ObservationError {
-                    kind: ObservationErrorKind::ConfigRead,
-                    message: "managed Vibe model_catalog_cache.json has invalid catalog metadata"
-                        .to_string(),
-                })),
+                Some(models) => {
+                    if models.models.iter().any(model_has_selectable_efforts)
+                        || !self.can_probe_models()
+                    {
+                        Ok(CategoryObservation::observed(models))
+                    } else {
+                        match self.fetch_and_cache_models(&home) {
+                            Ok(Some(refreshed)) => Ok(CategoryObservation::observed(refreshed)),
+                            Ok(None) | Err(_) => Ok(CategoryObservation::observed(models)),
+                        }
+                    }
+                }
+                None => {
+                    if self.can_probe_models() {
+                        if let Ok(Some(refreshed)) = self.fetch_and_cache_models(&home) {
+                            return Ok(CategoryObservation::observed(refreshed));
+                        }
+                    }
+                    Ok(CategoryObservation::failed(ObservationError {
+                        kind: ObservationErrorKind::ConfigRead,
+                        message:
+                            "managed Vibe model_catalog_cache.json has invalid catalog metadata"
+                                .to_string(),
+                    }))
+                }
             },
             Err(_) => Ok(CategoryObservation::failed(ObservationError {
                 kind: ObservationErrorKind::ConfigRead,
@@ -2790,5 +3220,406 @@ mod tests {
                 "access_token-only doc must fail closed for bad expires_at={bad_expiry}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    fn setup_private_vibe_home(data: &Path, account_id: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = managed_account_dir(data, PROVIDER_ID, account_id);
+        for path in [
+            data,
+            &data.join("accounts"),
+            &data.join("accounts").join(PROVIDER_ID),
+            home.as_path(),
+        ] {
+            fs::create_dir_all(path).expect("mkdir");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+        home
+    }
+
+    #[cfg(unix)]
+    fn write_private_file(path: &Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, bytes).expect("write private file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+
+    #[cfg(unix)]
+    fn complete_oauth_account(id: &str) -> StoredAccountMetadata {
+        StoredAccountMetadata {
+            id: id.to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            label: "Work".to_string(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: "inc-1".to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_fetches_via_probe_persists_private_cache_and_reuses_disk_offline() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::account_authority::vm_bridge::VmCamCatalog;
+        use crate::account_authority::{
+            AccountObserveResult, ObservationOutcome, SelectedAccountBinding,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let home = setup_private_vibe_home(&data, "work");
+        let oidc_envelope = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "cli-oidc:v1:tokens": serde_json::json!({
+                    "access_token": "FAKE-vibe-access",
+                    "expires_at": 4_200_000_000.0,
+                    "id_token": "FAKE-vibe-id-token",
+                    "id_token_expires_at": 4_102_444_800.0,
+                    "refresh_token": "FAKE-vibe-refresh",
+                    "tenant": {
+                        "organization_id": "org-123",
+                        "workspace_id": "ws-456"
+                    }
+                }).to_string()
+            }
+        });
+        write_private_file(
+            &home.join(TOKENS_FILE),
+            &serde_json::to_vec(&oidc_envelope).expect("encode tokens"),
+        );
+        write_private_file(
+            &home.join(WHOAMI_FILE),
+            br#"{"payload":{"api_base":"https://api.eu.mistral.ai/v1"}}"#,
+        );
+
+        let cache_path = home.join(MODELS_CACHE_FILE);
+        assert!(!cache_path.exists());
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let seen_requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let probe_calls_clone = Arc::clone(&probe_calls);
+        let seen_requests_clone = Arc::clone(&seen_requests);
+        let probe: ModelsProbe = Arc::new(move |api_base, bearer, _timeout| {
+            probe_calls_clone.fetch_add(1, Ordering::SeqCst);
+            seen_requests_clone
+                .lock()
+                .expect("seen lock")
+                .push((api_base.to_string(), bearer.to_string()));
+            Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "devstral-2", "object": "model", "owned_by": "mistralai"},
+                        {"id": "devstral-2", "object": "model"},
+                        {"id": "../malicious-escape"},
+                        42,
+                        {
+                            "id": "mistral-large-latest",
+                            "object": "model",
+                            "thinking_levels": ["minimal", "medium", "max"]
+                        }
+                    ]
+                }))
+                .expect("serialize /v1/models"),
+            )
+        });
+
+        let account = complete_oauth_account("work");
+        let adapter = VibeCliAdapter::with_home(dir.path().join("user"))
+            .with_data_dir(&data)
+            .with_models_probe(probe);
+
+        let first = adapter
+            .observe_models_for_account(&account)
+            .expect("first observe");
+        assert_eq!(first.outcome, ObservationOutcome::Observed);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_requests.lock().expect("seen lock"),
+            vec![(
+                "https://api.eu.mistral.ai".to_string(),
+                "FAKE-vibe-id-token".to_string()
+            )]
+        );
+
+        let first_models = first.content.clone().expect("observed models");
+        assert!(validate_observed_models(&first_models).is_ok());
+        assert_eq!(first_models.models.len(), 2);
+        assert_eq!(first_models.models[0].model_id, "devstral-2");
+        assert_eq!(
+            first_models.models[0].supported_efforts.as_deref(),
+            Some(&["low".to_string(), "medium".to_string(), "high".to_string()][..])
+        );
+        assert_eq!(
+            first_models.models[0].default_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(first_models.models[1].model_id, "mistral-large-latest");
+        assert_eq!(
+            first_models.models[1].supported_efforts.as_deref(),
+            Some(
+                &[
+                    "minimal".to_string(),
+                    "medium".to_string(),
+                    "max".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            first_models.models[1].default_effort.as_deref(),
+            Some("medium")
+        );
+        assert!(first_models.models.iter().all(model_has_selectable_efforts));
+        let provenance = first_models.provenance.as_ref().expect("provenance");
+        assert_eq!(
+            provenance.source_kind,
+            ModelCatalogSourceKind::ManagedHomeCache
+        );
+        assert!(!provenance.stale);
+        assert!(provenance.fetched_at.is_some());
+        assert!(provenance.principal_binding.is_none());
+        assert!(provenance.access_basis.is_none());
+
+        // Persisted cache file must exist as a regular 0600 file.
+        let metadata = fs::symlink_metadata(&cache_path).expect("cache metadata");
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+        // VmCamCatalog::from_observation must accept the observed catalog cleanly.
+        let binding = SelectedAccountBinding {
+            provider_id: PROVIDER_ID.to_string(),
+            account_id: account.id.clone(),
+            account_incarnation: account.account_incarnation.clone(),
+            selection_revision: 1,
+        };
+        let observe_result = AccountObserveResult {
+            binding: binding.clone(),
+            observed_at: provenance.fetched_at.clone().expect("fetched_at rfc3339"),
+            auth: None,
+            models: Some(first.clone()),
+            quota: None,
+        };
+        let vm_catalog = VmCamCatalog::from_observation("auth-1", &binding, &observe_result)
+            .expect("vm catalog from live observation");
+        let selectable: Vec<&str> = vm_catalog.selectable_model_ids().collect();
+        assert_eq!(selectable, vec!["devstral-2", "mistral-large-latest"]);
+
+        // Calling again on the probe-equipped adapter hits disk cache without re-probing.
+        let cached_same_adapter = adapter
+            .observe_models_for_account(&account)
+            .expect("cached observe on same adapter");
+        assert_eq!(cached_same_adapter, first);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // A second adapter WITHOUT any probe reads the persisted cache completely offline.
+        let offline_adapter =
+            VibeCliAdapter::with_home(dir.path().join("user")).with_data_dir(&data);
+        let second = offline_adapter
+            .observe_models_for_account(&account)
+            .expect("offline cached observe");
+        assert_eq!(second.outcome, ObservationOutcome::Observed);
+        assert_eq!(second.content, Some(first_models));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_malformed_or_empty_probe_body_fails_closed_without_writing_cache() {
+        use crate::account_authority::ObservationOutcome;
+
+        let bad_payloads: [Option<Vec<u8>>; 6] = [
+            None,
+            Some(Vec::new()),
+            Some(b"{not-json".to_vec()),
+            Some(br#"{"data":[]}"#.to_vec()),
+            Some(br#"{"data":[{"id":"../bad"},{"id":"   "},123]}"#.to_vec()),
+            Some(br#"{"models":[{"id":"devstral-2"}]}"#.to_vec()),
+        ];
+
+        for (index, payload) in bad_payloads.into_iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let home = setup_private_vibe_home(&data, "work");
+            write_private_file(
+                &home.join(TOKENS_FILE),
+                br#"{"access_token":"FAKE-vibe-valid","expires_at":4102444800.0}"#,
+            );
+
+            let probe: ModelsProbe = Arc::new(move |_api_base, _bearer, _timeout| payload.clone());
+            let adapter = VibeCliAdapter::with_home(dir.path().join("user"))
+                .with_data_dir(&data)
+                .with_models_probe(probe);
+            let account = complete_oauth_account("work");
+
+            let observed = adapter
+                .observe_models_for_account(&account)
+                .expect("observe bad payload");
+            assert_eq!(
+                observed.outcome,
+                ObservationOutcome::Unknown,
+                "case {index} must fail closed"
+            );
+            assert!(
+                !home.join(MODELS_CACHE_FILE).exists(),
+                "case {index} must never write a corrupt cache file"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_hermetic_without_probe_stays_offline_and_returns_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::account_authority::ObservationOutcome;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let home = setup_private_vibe_home(&data, "work");
+
+        // Fake python interpreter that would leave a marker if ever spawned.
+        let marker = dir.path().join("refresh-spawned");
+        let fake_python = dir.path().join("python3");
+        fs::write(
+            &fake_python,
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+        )
+        .expect("write fake python");
+        fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let fake_vibe = dir.path().join("vibe");
+        fs::write(&fake_vibe, format!("#!{}\n", fake_python.display())).expect("write fake vibe");
+        fs::set_permissions(&fake_vibe, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let adapter = VibeCliAdapter::with_home(dir.path().join("user"))
+            .with_data_dir(&data)
+            .with_program(&fake_vibe);
+        let account = complete_oauth_account("work");
+
+        // Valid token, absent cache, no injected probe -> stays offline and returns Unknown.
+        write_private_file(
+            &home.join(TOKENS_FILE),
+            br#"{"access_token":"FAKE-vibe-valid","refresh_token":"FAKE-refresh","expires_at":4102444800.0}"#,
+        );
+        let valid_res = adapter
+            .observe_models_for_account(&account)
+            .expect("hermetic observe with valid token");
+        assert_eq!(valid_res.outcome, ObservationOutcome::Unknown);
+        assert!(!home.join(MODELS_CACHE_FILE).exists());
+        assert!(!marker.exists());
+
+        // Expired token with refresh_token -> still offline, never spawns refresh helper.
+        write_private_file(
+            &home.join(TOKENS_FILE),
+            br#"{"access_token":"FAKE-vibe-expired","refresh_token":"FAKE-refresh","expires_at":1000000.0}"#,
+        );
+        let expired_res = adapter
+            .observe_models_for_account(&account)
+            .expect("hermetic observe with expired token");
+        assert_eq!(expired_res.outcome, ObservationOutcome::Unknown);
+        assert!(!home.join(MODELS_CACHE_FILE).exists());
+        assert!(!marker.exists());
+
+        // API-key account returns Unknown cleanly.
+        let api_account = StoredAccountMetadata {
+            id: "key".to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            label: "API Key".to_string(),
+            auth_kind: AuthKind::ApiKey,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::CredentialStore,
+            is_selected: false,
+            account_incarnation: "inc-key".to_string(),
+        };
+        assert_eq!(
+            adapter
+                .observe_models_for_account(&api_account)
+                .expect("api key observe")
+                .outcome,
+            ObservationOutcome::Unknown
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_rejects_tampered_api_base_and_symlinks_while_recovering_corrupt_regular_cache(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::account_authority::ObservationOutcome;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let home = setup_private_vibe_home(&data, "work");
+        write_private_file(
+            &home.join(TOKENS_FILE),
+            br#"{"access_token":"FAKE-vibe-valid","expires_at":4102444800.0}"#,
+        );
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls_clone = Arc::clone(&probe_calls);
+        let probe: ModelsProbe = Arc::new(move |_api_base, _bearer, _timeout| {
+            probe_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Some(br#"{"data":[{"id":"devstral-2"}]}"#.to_vec())
+        });
+        let adapter = VibeCliAdapter::with_home(dir.path().join("user"))
+            .with_data_dir(&data)
+            .with_models_probe(probe);
+        let account = complete_oauth_account("work");
+
+        // 1. Tampered whoami_cache.json api_base fails closed without calling probe.
+        write_private_file(
+            &home.join(WHOAMI_FILE),
+            br#"{"payload":{"api_base":"https://evil.example/v1"}}"#,
+        );
+        assert_eq!(
+            adapter
+                .observe_models_for_account(&account)
+                .expect("tampered api_base")
+                .outcome,
+            ObservationOutcome::Unknown
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert!(!home.join(MODELS_CACHE_FILE).exists());
+        fs::remove_file(home.join(WHOAMI_FILE)).expect("remove whoami");
+
+        // 2. Corrupt regular model_catalog_cache.json recovers via live probe and replaces atomically.
+        let cache_path = home.join(MODELS_CACHE_FILE);
+        write_private_file(&cache_path, b"{corrupt");
+        let recovered = adapter
+            .observe_models_for_account(&account)
+            .expect("recover corrupt cache");
+        assert_eq!(recovered.outcome, ObservationOutcome::Observed);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::symlink_metadata(&cache_path)
+                .expect("recovered metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 3. Symlinked model_catalog_cache.json fails closed without invoking probe or touching target.
+        let outside = dir.path().join("outside-target.json");
+        fs::write(&outside, b"untouched").expect("write outside");
+        fs::remove_file(&cache_path).expect("remove regular cache");
+        symlink(&outside, &cache_path).expect("symlink cache");
+        let symlink_res = adapter
+            .observe_models_for_account(&account)
+            .expect("symlinked cache");
+        assert!(matches!(
+            symlink_res.outcome,
+            ObservationOutcome::Failed { .. }
+        ));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&outside).expect("read outside"), b"untouched");
     }
 }
