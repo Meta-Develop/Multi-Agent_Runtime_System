@@ -1655,10 +1655,82 @@ def existing_guest_mars_matches(vm, expected_revision, run):
     return True
 
 
-TARGET_CLEANUP_SCRIPT = (
-    'set -eu; '
-    'if [ -d "$1" ] && [ ! -L "$1" ]; then /bin/rm -rf -- "$1"; fi'
-)
+GUEST_CHECKOUT_CLEANUP_SCRIPT = r"""
+import os, re, stat, subprocess, sys
+
+mode, src, checkout, uid_text = sys.argv[1:]
+uid = int(uid_text)
+pattern = re.compile(r'build-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}')
+current = os.path.basename(checkout)
+if (uid != os.geteuid() or not src.startswith('/') or not src.endswith('/mars-src')
+        or not pattern.fullmatch(current) or checkout != os.path.join(src, current)):
+    sys.exit('invalid_checkout')
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+src_fd = os.open('/', flags)
+for part in src.split('/')[1:]:
+    if part in ('', '.', '..'):
+        sys.exit('invalid_source_path')
+    child = os.open(part, flags, dir_fd=src_fd)
+    os.close(src_fd)
+    src_fd = child
+info = os.fstat(src_fd)
+if info.st_uid != uid or info.st_mode & 0o022:
+    sys.exit('unsafe_source_directory')
+
+def remove_tree(parent, name):
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        opened = os.fstat(fd)
+        if opened.st_uid != uid or opened.st_dev != info.st_dev:
+            sys.exit('unsafe_checkout_directory')
+        for entry in os.listdir(fd):
+            item = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(item.st_mode):
+                remove_tree(fd, entry)
+            else:
+                if item.st_uid != uid:
+                    sys.exit('unsafe_checkout_entry')
+                os.unlink(entry, dir_fd=fd)
+        if not os.path.samestat(opened, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            sys.exit('checkout_directory_changed')
+        os.rmdir(name, dir_fd=parent)
+    finally:
+        os.close(fd)
+
+if mode == 'mars-checkout-cleanup':
+    remove_tree(src_fd, current)
+elif mode == 'mars-stale-build-prune':
+    candidates = set(os.listdir(src_fd)) - {current}
+    runtime = '/run/user/' + uid_text
+    units = subprocess.run(
+        ['/usr/bin/systemctl', '--user', 'list-units', 'mars-macos-build-*',
+         '--all', '--no-legend', '--no-pager', '--plain'],
+        env=dict(os.environ, XDG_RUNTIME_DIR=runtime,
+                 DBUS_SESSION_BUS_ADDRESS='unix:path=' + runtime + '/bus'),
+        capture_output=True, text=True, timeout=30)
+    if units.returncode:
+        print('unit_query_failed', file=sys.stderr)
+        sys.exit(3)
+    for line in units.stdout.splitlines():
+        if not line.strip():
+            continue
+        unit = line.split()[0]
+        name = unit.removeprefix('mars-macos-').removesuffix('.scope')
+        if not pattern.fullmatch(name) or unit != 'mars-macos-' + name + '.scope':
+            print('unattributable_build_unit', file=sys.stderr)
+            sys.exit(0)
+        candidates.discard(name)
+    for name in candidates:
+        if not pattern.fullmatch(name):
+            continue
+        item = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        if stat.S_ISDIR(item.st_mode) and item.st_uid == uid:
+            remove_tree(src_fd, name)
+            print(os.path.join(src, name))
+else:
+    sys.exit('invalid_cleanup_mode')
+"""
 
 
 def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
@@ -1714,7 +1786,7 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
             try:
                 run(lima_shell_prefix(vm, '/') + ['/bin/rm', '-f', '--', bundle_path],
                     capture=True, timeout=30)
-            except Exception:
+            except BaseException:
                 pass
 
     guest_head = probe_output(
@@ -1731,7 +1803,21 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
     rustup_bin, rustup_units = ensure_guest_rustup_and_toolchain(
         vm, guest_home, guest_uid, channel, run)
 
-    build_unit = make_scope_unit('build')
+    # The transient build unit shares the checkout nonce so a later run can
+    # attribute guest build-<nonce> directories to a still-active build unit.
+    build_unit = f'mars-macos-build-{nonce}.scope'
+
+    def cleanup(mode, timeout):
+        return run(lima_shell_prefix(vm, '/') +
+                   ['/usr/bin/python3', '-I', '-c', GUEST_CHECKOUT_CLEANUP_SCRIPT,
+                    mode, mars_src, checkout_dir, str(guest_uid)],
+                   capture=True, timeout=timeout)
+
+    try:
+        cleanup('mars-stale-build-prune', 300)
+    except Exception:
+        pass
+
     # Bound compiler memory in the default-sized guest. The release profile
     # still strips debug info and disables development assertions.
     build_script = (
@@ -1745,63 +1831,83 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'CARGO_PROFILE_RELEASE_OPT_LEVEL=1 '
         '"$4" run "$5" cargo build --locked --release --bin mars --jobs 1'
     )
-    build_res = run(
-        lima_shell_prefix(vm, checkout_dir) +
-        ['/bin/sh', '-c', build_script, 'mars-macos-build',
-         str(guest_uid), build_unit, checkout_dir, rustup_bin, channel],
-        capture=True, timeout=3600)
-    require(build_res.returncode == 0,
-            'Guest cargo build failed: ' + (build_res.stderr or '').strip())
-
-    staged_bin = f'/usr/local/bin/.mars.tmp.{nonce}'
-    staged_needs_cleanup = True
+    stop_unit_script = (
+        'export XDG_RUNTIME_DIR="/run/user/$1"; '
+        'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
+        'exec /usr/bin/systemctl --user stop -- "$2"'
+    )
+    build_finished = False
     try:
-        install_res = run(
+        build_res = run(
             lima_shell_prefix(vm, checkout_dir) +
-            ['sudo', '-n', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0755',
-             f'{checkout_dir}/target/release/mars', staged_bin],
-            capture=True, timeout=30)
-        require(install_res.returncode == 0,
-                f'Failed to stage {staged_bin} for /usr/local/bin/mars')
+            ['/bin/sh', '-c', build_script, 'mars-macos-build',
+             str(guest_uid), build_unit, checkout_dir, rustup_bin, channel],
+            capture=True, timeout=3600)
+        require(build_res.returncode == 0,
+                'Guest cargo build failed: ' + (build_res.stderr or '').strip())
+        build_finished = True
 
-        mv_res = run(
-            lima_shell_prefix(vm, checkout_dir) +
-            ['sudo', '-n', '/usr/bin/mv', '-f', '--', staged_bin, '/usr/local/bin/mars'],
-            capture=True, timeout=30)
-        require(mv_res.returncode == 0,
-                'Failed to atomically install /usr/local/bin/mars')
-        staged_needs_cleanup = False
-    finally:
-        if staged_needs_cleanup:
-            try:
-                run(lima_shell_prefix(vm, '/') +
-                    ['sudo', '-n', '/bin/rm', '-f', '--', staged_bin],
-                    capture=True, timeout=30)
-            except Exception:
-                pass
+        staged_bin = f'/usr/local/bin/.mars.tmp.{nonce}'
+        staged_needs_cleanup = True
+        try:
+            install_res = run(
+                lima_shell_prefix(vm, checkout_dir) +
+                ['sudo', '-n', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0755',
+                 f'{checkout_dir}/target/release/mars', staged_bin],
+                capture=True, timeout=30)
+            require(install_res.returncode == 0,
+                    f'Failed to stage {staged_bin} for /usr/local/bin/mars')
 
-    ver_out = probe_output(
-        run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--version'])
-    _, _, installed_rev, installed_state = version_identity(ver_out)
-    require(installed_state == 'clean' and installed_rev == expected_revision,
-            f'Installed guest mars version mismatch: state={installed_state!r}, rev={installed_rev!r}')
-    help_out = probe_output(
-        run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--help'])
-    verify_mars_help_commands(help_out)
+            mv_res = run(
+                lima_shell_prefix(vm, checkout_dir) +
+                ['sudo', '-n', '/usr/bin/mv', '-f', '--', staged_bin, '/usr/local/bin/mars'],
+                capture=True, timeout=30)
+            require(mv_res.returncode == 0,
+                    'Failed to atomically install /usr/local/bin/mars')
+            staged_needs_cleanup = False
+        finally:
+            if staged_needs_cleanup:
+                try:
+                    run(lima_shell_prefix(vm, '/') +
+                        ['sudo', '-n', '/bin/rm', '-f', '--', staged_bin],
+                        capture=True, timeout=30)
+                except BaseException:
+                    pass
 
-    target_dir = f'{checkout_dir}/target'
-    cleanup_res = run(
-        lima_shell_prefix(vm, '/') +
-        ['/bin/sh', '-c', TARGET_CLEANUP_SCRIPT, 'mars-target-cleanup', target_dir],
-        capture=True, timeout=120)
-    require(cleanup_res.returncode == 0,
-            f'Failed to clean up Cargo build artifacts at {target_dir}: '
-            + (cleanup_res.stderr or '').strip())
+        ver_out = probe_output(
+            run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--version'])
+        _, _, installed_rev, installed_state = version_identity(ver_out)
+        require(installed_state == 'clean' and installed_rev == expected_revision,
+                f'Installed guest mars version mismatch: state={installed_state!r}, rev={installed_rev!r}')
+        help_out = probe_output(
+            run, lima_shell_prefix(vm, '/') + ['/usr/local/bin/mars', '--help'])
+        verify_mars_help_commands(help_out)
+
+    except BaseException:
+        # A transport failure can leave cargo running. Only a successful stop
+        # permits deletion in that case. Preserve the original error throughout.
+        try:
+            if not build_finished:
+                stop = run(lima_shell_prefix(vm, '/') +
+                           ['/bin/sh', '-c', stop_unit_script, 'mars-build-unit-stop',
+                            str(guest_uid), build_unit],
+                           capture=True, timeout=120)
+                build_finished = stop.returncode == 0
+            if build_finished:
+                cleanup('mars-checkout-cleanup', 120)
+        except BaseException:
+            pass
+        raise
+
+    checkout_cleanup_res = cleanup('mars-checkout-cleanup', 120)
+    require(checkout_cleanup_res.returncode == 0,
+            f'Failed to remove temporary guest build checkout {checkout_dir}: '
+            + (checkout_cleanup_res.stderr or '').strip())
     return {
         'rustup_bin': rustup_bin,
         'rustup_units': rustup_units,
         'build_unit': build_unit,
-        'checkout_dir': checkout_dir,
+        'checkout_dir': None,
         'installed_revision': installed_rev,
     }
 
