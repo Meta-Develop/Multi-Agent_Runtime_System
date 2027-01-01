@@ -310,9 +310,38 @@ fn merge_capability_overlay(base: &mut ModelCapabilityPolicy, overlay: &ModelCap
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static USE_PRODUCTION_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope the shipped baseline to this thread, isolated from process-wide test overlays.
+#[cfg(test)]
+pub(crate) fn with_production_empty_model_capability_policy_for_test<T>(
+    test: impl FnOnce() -> T,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            USE_PRODUCTION_BASELINE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(USE_PRODUCTION_BASELINE.replace(true));
+    test()
+}
+
+pub(crate) fn model_capability_policy_is_empty() -> bool {
+    current_model_capability_policy().models.is_empty()
+}
+
 pub fn current_model_capability_policy() -> ModelCapabilityPolicy {
     if let Some(policy) = super::prior_input::current_capability_policy() {
         return policy;
+    }
+    #[cfg(test)]
+    if USE_PRODUCTION_BASELINE.get() {
+        return production_default_model_capability_policy();
     }
     let mut policy = default_model_capability_policy();
     if let Ok(guard) = installed_policy().lock() {

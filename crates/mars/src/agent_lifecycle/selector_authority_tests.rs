@@ -7,6 +7,7 @@ use crate::selection::{
     select_with_loaded_routing_policy, selection_test_base_input, CandidateKey, DecisionStatus,
     ReasoningEffort, SelectionProvenance,
 };
+use crate::supervise::with_production_empty_model_capability_policy_for_test;
 use git2::Repository;
 use tempfile::TempDir;
 
@@ -15,6 +16,14 @@ fn selected_candidate(role: AgentRole) -> Result<SelectionProvenance> {
 }
 
 fn selected_candidate_for_model(role: AgentRole, model: &str) -> Result<SelectionProvenance> {
+    selected_runtime_candidate(role, "codex", model)
+}
+
+fn selected_runtime_candidate(
+    role: AgentRole,
+    runtime: &str,
+    model: &str,
+) -> Result<SelectionProvenance> {
     let receipt = RoutingPolicyReceipt {
         frozen: current_routing_policy().context("active test policy")?,
         role: role.as_str().into(),
@@ -32,6 +41,8 @@ fn selected_candidate_for_model(role: AgentRole, model: &str) -> Result<Selectio
     };
     let mut input = selection_test_base_input();
     input.catalogs.truncate(1);
+    input.catalogs[0].runtime = runtime.into();
+    input.pools[0].runtime = runtime.into();
     input.catalogs[0].models.truncate(1);
     input.catalogs[0].models[0].model = model.into();
     input.catalogs[0].models[0].supported_efforts = vec![ReasoningEffort::Xhigh];
@@ -46,7 +57,7 @@ fn selected_candidate_for_model(role: AgentRole, model: &str) -> Result<Selectio
             .candidate,
         CandidateKey {
             account_id: None,
-            runtime: "codex".into(),
+            runtime: runtime.into(),
             model: model.into(),
             effort: ReasoningEffort::Xhigh,
         }
@@ -192,6 +203,60 @@ fn bind_distinct_policy(
     frozen.policy.policy_id = id.into();
     frozen.sha256 = crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&frozen.policy)?);
     bind_routing_policy(Some(frozen))
+}
+
+#[test]
+fn empty_baseline_registration_survives_policy_rotation() -> Result<()> {
+    with_production_empty_model_capability_policy_for_test(|| {
+        assert!(model_capability_policy_is_empty());
+        let temp = TempDir::new()?;
+        Repository::init(temp.path())?;
+        let repo = temp.path().canonicalize()?;
+        let role = AgentRole::ChildOrchestrator;
+        let metadata = metadata(&repo, role)?;
+        #[cfg(target_os = "linux")]
+        let registry = AgentRegistry::open(&repo)?;
+        for (runtime, flag, model) in [
+            ("codex", "-m", "gpt-6.3-astra"),
+            ("claude", "--model", "claude-fable-5"),
+            ("gemini", "-m", "gemini-3-pro"),
+        ] {
+            let argv = [runtime, flag, model].map(str::to_owned).to_vec();
+            let encoded = {
+                let _policy_a = bind_distinct_policy(&repo, "empty-policy-a")?;
+                seal_selected_candidate(
+                    role.as_str(),
+                    &selected_runtime_candidate(role, runtime, model)?,
+                )?;
+                authorize_process_launch_before_spawn(&metadata, &argv, &repo, None)?;
+                #[cfg(target_os = "linux")]
+                let record = registry.register(&metadata, std::process::id(), argv.clone())?;
+                // Live PID incarnation lookup is Linux-only.
+                #[cfg(not(target_os = "linux"))]
+                let record = AgentProcessRecord {
+                    argv: argv.clone(),
+                    ..historical_record(&repo)
+                };
+                assert_eq!(record.launch_authority()?.model_capability, None);
+                serde_json::to_vec(&record)?
+            };
+            let _policy_b = bind_distinct_policy(&repo, "empty-policy-b")?;
+            seal_selected_candidate(role.as_str(), &selected_candidate(role)?)?;
+            let record: AgentProcessRecord = serde_json::from_slice(&encoded)?;
+            record.validate(&repo)?;
+            assert_eq!(serde_json::to_vec(&record)?, encoded);
+            assert!(record.launch_authority().is_err());
+            assert_selector_refusal(authorize_process_launch_before_spawn(
+                &metadata,
+                &record.argv,
+                &repo,
+                None,
+            ));
+            #[cfg(target_os = "linux")]
+            registry.unregister(record.pid, &record.process_start_time)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -379,6 +444,39 @@ fn historical_serde_rejects_forged_authority_argv_unknown_models_and_schema() ->
     }
     let _policy_b = bind_distinct_policy(temp.path(), "forgery-policy-b")?;
     seal_selected_candidate("worker", &selected_candidate(AgentRole::Worker)?)?;
+    assert_historical_forgery_rejected(&encoded)?;
+    let mut forged = encoded.clone();
+    forged["argv"][3] = "unclassified-historical-model".into();
+    forged
+        .as_object_mut()
+        .context("record")?
+        .remove("launch_authority");
+    let error = serde_json::from_value::<AgentProcessRecord>(forged).expect_err("unknown model");
+    assert!(error
+        .to_string()
+        .contains("historical agent model has no trusted capability policy"));
+    let record: AgentProcessRecord = serde_json::from_value(encoded)?;
+    record.validate(temp.path())?;
+    assert!(record.validate(&temp.path().join("foreign-repo")).is_err());
+    let mut invalid = record.clone();
+    invalid.pid = 0;
+    assert!(invalid.validate(temp.path()).is_err());
+    invalid = record;
+    invalid.argv.push("nul\0argument".into());
+    assert!(invalid.validate(temp.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn empty_baseline_rejects_forged_historical_records() -> Result<()> {
+    with_production_empty_model_capability_policy_for_test(|| {
+        let temp = TempDir::new()?;
+        let encoded = serde_json::to_value(historical_record(temp.path()))?;
+        assert_historical_forgery_rejected(&encoded)
+    })
+}
+
+fn assert_historical_forgery_rejected(encoded: &serde_json::Value) -> Result<()> {
     let mut mutations = Vec::new();
     let mut forged = encoded.clone();
     forged["launch_authority"]["may_mutate_git_history"] = true.into();
@@ -393,12 +491,21 @@ fn historical_serde_rejects_forged_authority_argv_unknown_models_and_schema() ->
     ]);
     mutations.push(forged);
     let mut forged = encoded.clone();
-    forged["argv"][3] = "unclassified-historical-model".into();
-    forged
-        .as_object_mut()
-        .context("record")?
-        .remove("launch_authority");
+    forged["launch_authority"]["model_capability"] =
+        serde_json::json!(ModelCapabilityClass::WeakMechanical);
     mutations.push(forged);
+    for argv in [
+        serde_json::json!(["codex", "exec"]),
+        serde_json::json!(["codex", "-m", "  "]),
+    ] {
+        let mut forged = encoded.clone();
+        forged["argv"] = argv;
+        forged
+            .as_object_mut()
+            .context("record")?
+            .remove("launch_authority");
+        mutations.push(forged);
+    }
     let mut forged = encoded.clone();
     forged["argv"] = serde_json::json!([]);
     mutations.push(forged);
@@ -408,15 +515,6 @@ fn historical_serde_rejects_forged_authority_argv_unknown_models_and_schema() ->
     for forged in mutations {
         assert!(serde_json::from_value::<AgentProcessRecord>(forged).is_err());
     }
-    let record: AgentProcessRecord = serde_json::from_value(encoded)?;
-    record.validate(temp.path())?;
-    assert!(record.validate(&temp.path().join("foreign-repo")).is_err());
-    let mut invalid = record.clone();
-    invalid.pid = 0;
-    assert!(invalid.validate(temp.path()).is_err());
-    invalid = record;
-    invalid.argv.push("nul\0argument".into());
-    assert!(invalid.validate(temp.path()).is_err());
     Ok(())
 }
 
@@ -487,6 +585,19 @@ fn historical_mechanical_serde_preserves_evidence_without_minting_live_proof() -
     assert!(error
         .to_string()
         .contains("consumed assignment-child mechanical executor proof"));
+    assert_mechanical_forgery_rejected(&encoded);
+    with_production_empty_model_capability_policy_for_test(|| {
+        let encoded = serde_json::to_value(&record)?;
+        assert_eq!(
+            serde_json::from_value::<AgentProcessRecord>(encoded.clone())?,
+            record
+        );
+        assert_mechanical_forgery_rejected(&encoded);
+        Ok(())
+    })
+}
+
+fn assert_mechanical_forgery_rejected(encoded: &serde_json::Value) {
     for (key, value) in [
         ("role", serde_json::json!("researcher")),
         ("phase", serde_json::json!("implementation")),
@@ -506,5 +617,4 @@ fn historical_mechanical_serde_preserves_evidence_without_minting_live_proof() -
             "{key}"
         );
     }
-    Ok(())
 }

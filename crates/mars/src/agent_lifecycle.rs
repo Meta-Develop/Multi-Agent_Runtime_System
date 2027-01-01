@@ -8,9 +8,10 @@ use crate::{
     },
     safe_state::{AtomicStateWriter, BoundedRegularReader, SafeRoot},
     supervise::{
-        authorize_known_executor_role_model, recorded_model_is_weak_mechanical,
-        trusted_model_capability, validate_known_judgment_role_model, AgentRole,
-        MechanicalTerminalDuty, ModelCapabilityClass, OrchestrationPhase,
+        authorize_known_executor_role_model, model_capability_policy_is_empty,
+        model_is_policy_prohibited, recorded_model_is_weak_mechanical, trusted_model_capability,
+        validate_known_judgment_role_model, AgentRole, MechanicalTerminalDuty,
+        ModelCapabilityClass, OrchestrationPhase,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -479,9 +480,19 @@ fn validate_historical_role_model(
     model: Option<&str>,
     duty: Option<MechanicalTerminalDuty>,
 ) -> Result<()> {
-    let capability = model
-        .and_then(trusted_model_capability)
-        .context("historical agent model has no trusted capability policy")?;
+    let Some(model) = model.filter(|model| !model.trim().is_empty()) else {
+        bail!("historical agent model is missing");
+    };
+    let Some(capability) = trusted_model_capability(model) else {
+        if model_is_policy_prohibited(model) {
+            bail!("historical agent model is prohibited by policy");
+        }
+        if !model_capability_policy_is_empty() {
+            bail!("historical agent model has no trusted capability policy");
+        }
+        // An empty baseline has no descriptive tier for selector-authorized launches.
+        return Ok(());
+    };
     if let Some(duty) = duty {
         crate::supervise::validate_phase_model_binding(
             role,
