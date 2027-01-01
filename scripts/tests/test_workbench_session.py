@@ -1337,6 +1337,16 @@ class HostBrokerPacketTests(unittest.TestCase):
                 packet = self.packet(**fields)
                 self.assertEqual(SESSION.validate_lima_cam_run(packet.copy(), now_millis=1_000), packet)
 
+    def test_relay_deadline_u64_boundary(self):
+        for fields in ({}, {"auth_kind": "api-key", "exclusive": False}):
+            with self.subTest(fields=fields):
+                packet = self.packet(relay_deadline_unix_millis=(1 << 64) - 1, **fields)
+                self.assertEqual(SESSION.validate_lima_cam_run(packet.copy(), now_millis=1_000), packet)
+                overflow = self.packet(relay_deadline_unix_millis=1 << 64, **fields)
+                with self.assertRaises(SESSION.Refusal) as error:
+                    SESSION.validate_lima_cam_run(overflow, now_millis=1_000)
+                self.assertEqual(error.exception.code, "invalid_host_broker")
+
     def test_packet_shape_is_exact_and_unexpired(self):
         self.assertEqual(SESSION.validate_lima_cam_run(self.packet(), now_millis=1_000), self.packet())
         missing_token = self.packet(auth_kind="oauth", exclusive=True)

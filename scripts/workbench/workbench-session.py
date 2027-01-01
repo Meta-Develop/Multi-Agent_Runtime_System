@@ -522,7 +522,7 @@ def validate_lima_cam_run(value, now_millis=None):
             and isinstance(value["relay_token"], str)
             and re.fullmatch(r"[0-9a-f]{64}", value["relay_token"]) is not None
             and type(value["relay_deadline_unix_millis"]) is int
-            and value["relay_deadline_unix_millis"] > now_millis,
+            and now_millis < value["relay_deadline_unix_millis"] <= (1 << 64) - 1,
             "invalid_host_broker", "Host broker attachment is invalid or expired; no run was submitted.")
     return value
 
