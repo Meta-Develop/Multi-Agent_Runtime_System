@@ -40,12 +40,21 @@ impl std::fmt::Debug for AntigravityOAuthSession {
     }
 }
 
+/// Host relay environment pins injected into the Antigravity child process.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+struct HostRelayEnvironment {
+    cloud_code_url: String,
+    user_info_override_url: String,
+}
+
 /// Held private directories for one Antigravity attempt.
 pub(super) struct AntigravityStaging {
     home: SecureOutputRoot,
     tmp: SecureOutputRoot,
     oauth_staged: bool,
     redaction_tokens: Vec<String>,
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    host_relay: Option<HostRelayEnvironment>,
 }
 
 impl AntigravityStaging {
@@ -268,9 +277,73 @@ fn write_private(_directory: &SecureOutputRoot, _name: &str, _bytes: &[u8]) -> R
     bail!("Antigravity OAuth session staging requires a Unix host")
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn build_host_relay_session(relay_token: &str) -> Result<AntigravityOAuthSession> {
+    if relay_token.len() < MIN_TOKEN_BYTES
+        || relay_token.len() > MAX_REDACTION_TOKEN_BYTES
+        || relay_token.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("Lima host Antigravity relay token is outside safe bounds");
+    }
+    let token_bytes = serde_json::to_vec(&serde_json::json!({
+        "unified": true,
+        "auth_method": "consumer",
+        "id_token_email": "relay@local.invalid",
+        "token": {
+            "access_token": relay_token,
+            "token_type": "Bearer",
+            "refresh_token": "mars-host-relay",
+            "expiry": "2099-01-01T00:00:00Z",
+        },
+    }))
+    .context("encode synthetic host-relayed Antigravity token file")?;
+    Ok(AntigravityOAuthSession {
+        files: vec![(TOKEN_FILE, token_bytes), (SESSION_FILE, Vec::new())],
+        redaction_tokens: vec![relay_token.to_string()],
+    })
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn stage_host_relay(
+    staging_root: &mut SecureOutputRoot,
+    relay_address: std::net::SocketAddr,
+    relay_token: &str,
+) -> Result<AntigravityStaging> {
+    let session = build_host_relay_session(relay_token)?;
+    let mut staging = stage_session(staging_root, Some(session))?;
+    staging.host_relay = Some(HostRelayEnvironment {
+        cloud_code_url: format!("http://{relay_address}"),
+        user_info_override_url: format!("http://{relay_address}/userinfo"),
+    });
+    Ok(staging)
+}
+
+/// Checks whether a live host-relayed Antigravity capability is ready on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_usable_credential() -> bool {
+    if let Some(relay) =
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID)
+    {
+        return relay.verify_ready().is_ok();
+    }
+    false
+}
+
 /// Stages the private home and tmp, plus the operator's OAuth session when one
-/// exists. A missing session is refused later by [`apply_environment`].
+/// exists. On Linux with an active Lima host relay for `antigravity-cli`,
+/// verifies relay readiness fail-closed and stages a synthetic non-secret token
+/// store pointing at the host relay. A missing session is refused later by
+/// [`apply_environment`].
 pub(super) fn stage(staging_root: &mut SecureOutputRoot) -> Result<AntigravityStaging> {
+    #[cfg(target_os = "linux")]
+    if let Some(relay) =
+        crate::macos_vm_cam::active_relay_for(crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID)
+    {
+        relay.verify_ready()?;
+        let token = std::str::from_utf8(relay.token.expose())
+            .context("Lima host Antigravity relay token is not valid UTF-8")?;
+        return stage_host_relay(staging_root, relay.address, token);
+    }
     // A managed account assignment never falls back to the ambient operator
     // session. Unit tests never read the real operator home.
     let assigned = assigned_account_home();
@@ -387,6 +460,8 @@ fn stage_session(
         tmp,
         oauth_staged: false,
         redaction_tokens: Vec::new(),
+        #[cfg(any(target_os = "linux", all(test, unix)))]
+        host_relay: None,
     };
     let populated = (|| -> Result<()> {
         let cli = staging
@@ -443,6 +518,14 @@ impl AntigravityCatalogStaging {
     pub(crate) fn stage_in_runtime_root(explicit_home: Option<&Path>) -> Result<Self> {
         let runtime_root = crate::process_runner::trusted_linux_runtime_root()
             .context("owner-private runtime root is unavailable for Antigravity catalog staging")?;
+        if let Some(relay) = crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+        ) {
+            relay.verify_ready()?;
+            let token = std::str::from_utf8(relay.token.expose())
+                .context("Lima host Antigravity relay token is not valid UTF-8")?;
+            return Self::stage_under_host_relay(&runtime_root, relay.address, token);
+        }
         let assigned = explicit_home
             .map(Path::to_path_buf)
             .or_else(assigned_account_home);
@@ -456,14 +539,29 @@ impl AntigravityCatalogStaging {
         )
     }
 
+    #[cfg(any(all(target_os = "linux", not(test)), all(test, unix)))]
+    fn stage_under_host_relay(
+        runtime_root: &Path,
+        relay_address: std::net::SocketAddr,
+        relay_token: &str,
+    ) -> Result<Self> {
+        let session = build_host_relay_session(relay_token)?;
+        let mut created = Self::stage_under_session(runtime_root, session)?;
+        if let Some(staging) = created.staging.as_mut() {
+            staging.host_relay = Some(HostRelayEnvironment {
+                cloud_code_url: format!("http://{relay_address}"),
+                user_info_override_url: format!("http://{relay_address}/userinfo"),
+            });
+        }
+        Ok(created)
+    }
+
     fn stage_under(
         runtime_root: &Path,
         explicit_home: Option<&Path>,
         mars_antigravity_home: Option<&Path>,
         ambient_home: Option<&Path>,
     ) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-
         let source = resolve_session_source_dir(explicit_home, mars_antigravity_home, ambient_home);
         let Some(session) = source
             .as_deref()
@@ -475,6 +573,11 @@ impl AntigravityCatalogStaging {
                 "an authenticated Antigravity OAuth session (~/.gemini/antigravity-cli/{TOKEN_FILE}) is required for the Antigravity catalog probe"
             );
         };
+        Self::stage_under_session(runtime_root, session)
+    }
+
+    fn stage_under_session(runtime_root: &Path, session: AntigravityOAuthSession) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
 
         let mut root_path = None;
         for _ in 0..16 {
@@ -596,6 +699,27 @@ pub(super) fn apply_environment(
     // file-backed OAuth store instead of the desktop keyring. No SSH
     // connection or agent is involved.
     environment.insert("SSH_CONNECTION".to_string(), "1".to_string());
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    if let Some(host_relay) = &staging.host_relay {
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = crate::macos_vm_cam::active_relay_for(
+            crate::account_authority::ANTIGRAVITY_CLI_PROVIDER_ID,
+        ) {
+            relay.verify_ready()?;
+        }
+        environment.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        );
+        environment.insert(
+            "CLOUD_CODE_URL".to_string(),
+            host_relay.cloud_code_url.clone(),
+        );
+        environment.insert(
+            "USER_INFO_OVERRIDE_URL".to_string(),
+            host_relay.user_info_override_url.clone(),
+        );
+    }
     Ok(())
 }
 
@@ -1000,6 +1124,116 @@ mod tests {
             0,
             "failed or dropped catalog staging must leave runtime_root empty"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_host_relay_stages_synthetic_files_env_and_redaction() -> Result<()> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let relay_token = "e5f6a7b8".repeat(8);
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41004);
+        let staged = private_dir()?;
+        let mut root = open_root(&staged)?;
+
+        // Invalid relay tokens fail closed without leaving staged artifacts.
+        assert!(stage_host_relay(&mut root, address, "too-short").is_err());
+        assert!(stage_host_relay(&mut root, address, &format!("{relay_token}\n")).is_err());
+        assert_eq!(fs::read_dir(staged.path())?.count(), 0);
+
+        let staging = stage_host_relay(&mut root, address, &relay_token)?;
+        let mut environment = BTreeMap::new();
+        apply_environment(&staging, &mut environment)?;
+
+        let home = root.path().join("antigravity-home");
+        let tmp = root.path().join("antigravity-tmp");
+        assert_eq!(environment.get("HOME").map(Path::new), Some(home.as_path()));
+        assert_eq!(
+            environment.get("TMPDIR").map(Path::new),
+            Some(tmp.as_path())
+        );
+        assert_eq!(
+            environment.get("SSH_CONNECTION").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            environment
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            environment.get("CLOUD_CODE_URL").map(String::as_str),
+            Some("http://127.0.0.1:41004")
+        );
+        assert_eq!(
+            environment
+                .get("USER_INFO_OVERRIDE_URL")
+                .map(String::as_str),
+            Some("http://127.0.0.1:41004/userinfo")
+        );
+
+        let cli = home.join(".gemini/antigravity-cli");
+        assert_eq!(fs::read_dir(&cli)?.count(), 2);
+        let token_bytes = fs::read(cli.join(TOKEN_FILE))?;
+        let token_json: serde_json::Value = serde_json::from_slice(&token_bytes)?;
+        assert_eq!(token_json["unified"], true);
+        assert_eq!(token_json["auth_method"], "consumer");
+        assert_eq!(token_json["id_token_email"], "relay@local.invalid");
+        assert_eq!(token_json["token"]["access_token"], relay_token);
+        assert_eq!(token_json["token"]["token_type"], "Bearer");
+        assert_eq!(token_json["token"]["refresh_token"], "mars-host-relay");
+        assert_eq!(token_json["token"]["expiry"], "2099-01-01T00:00:00Z");
+        assert!(fs::read(cli.join(SESSION_FILE))?.is_empty());
+        for name in [TOKEN_FILE, SESSION_FILE] {
+            let mode = fs::metadata(cli.join(name))?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+
+        assert_eq!(
+            staging.redaction_tokens(),
+            std::slice::from_ref(&relay_token)
+        );
+        let redactor =
+            CredentialRedactor::default().with_vibe_oidc_tokens(staging.redaction_tokens())?;
+        let redacted = redactor.redact_string(&format!("Bearer {relay_token}"));
+        assert!(!redacted.contains(&relay_token));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let mut spec = process_spec(environment);
+        seal_private_runtime_home(&mut spec)?;
+        assert!(!spec.private_runtime_home);
+
+        staging.cleanup()?;
+        assert!(!home.exists() && !tmp.exists());
+
+        // Catalog staging also supports host-relayed Antigravity without ambient guest files.
+        let runtime_dir = private_dir()?;
+        let runtime_root = fs::canonicalize(runtime_dir.path())?;
+        {
+            let cat_staging = AntigravityCatalogStaging::stage_under_host_relay(
+                &runtime_root,
+                address,
+                &relay_token,
+            )?;
+            let mut cat_env = BTreeMap::new();
+            cat_staging.apply_environment(&mut cat_env)?;
+            assert_eq!(
+                cat_env
+                    .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                    .map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                cat_env.get("CLOUD_CODE_URL").map(String::as_str),
+                Some("http://127.0.0.1:41004")
+            );
+            assert_eq!(
+                cat_env.get("USER_INFO_OVERRIDE_URL").map(String::as_str),
+                Some("http://127.0.0.1:41004/userinfo")
+            );
+        }
+        assert_eq!(fs::read_dir(&runtime_root)?.count(), 0);
         Ok(())
     }
 }

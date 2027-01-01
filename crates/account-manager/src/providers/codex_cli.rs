@@ -2128,8 +2128,28 @@ impl ProviderAdapter for CodexCliAdapter {
         }
         #[cfg(unix)]
         {
-            let path = self.managed_oauth_home(account)?.join("models_cache.json");
-            match read_managed_model_cache(&path) {
+            let home = self.managed_oauth_home(account)?;
+            let path = home.join("models_cache.json");
+            let read_result = match read_managed_model_cache(&path) {
+                Ok(None) if self.home.is_none() => {
+                    let auth_exists = fs::symlink_metadata(home.join("auth.json"))
+                        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+                    if auth_exists {
+                        if let Some(program) = resolve_binary_on_path("codex") {
+                            populate_codex_models_cache(
+                                &program,
+                                &home,
+                                CODEX_MODELS_CACHE_TIMEOUT,
+                            );
+                        }
+                        read_managed_model_cache(&path)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                other => other,
+            };
+            match read_result {
                 Ok(None) => Ok(CategoryObservation::unknown()),
                 Ok(Some(bytes)) => match parse_managed_model_cache(&bytes) {
                     Ok(models) => Ok(CategoryObservation::observed(models)),
@@ -3091,6 +3111,53 @@ fn cache_metadata_string(
 }
 
 #[cfg(unix)]
+const CODEX_MODELS_CACHE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(unix)]
+fn populate_codex_models_cache(program: &Path, codex_home: &Path, timeout: std::time::Duration) {
+    use std::os::unix::process::CommandExt;
+
+    let home_ok = fs::symlink_metadata(codex_home)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+    if !home_ok {
+        return;
+    }
+    let mut command = Command::new(program);
+    command
+        .args(["debug", "models"])
+        .current_dir(codex_home)
+        .env("CODEX_HOME", codex_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                if let Ok(pgid) = i32::try_from(child.id()) {
+                    // SAFETY: `child` was spawned into its own process group (`process_group(0)`)
+                    // and has not been reaped yet.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn read_managed_model_cache(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::ffi::CString;
     use std::io::{self, Read};
@@ -3229,6 +3296,79 @@ mod managed_model_metadata_tests {
         assert!(
             parse_managed_model_cache(&read_managed_model_cache(&real).unwrap().unwrap()).is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn populate_codex_models_cache_runs_bounded_debug_models_and_kills_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().canonicalize().unwrap();
+        let home = dir_path.join("managed-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = dir_path.join("fake-codex");
+        fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ] || exit 9\numask 077\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-5.4\",\"supported_reasoning_levels\":[\"high\"],\"default_reasoning_level\":\"high\"}]}' > \"$CODEX_HOME/models_cache.json\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        populate_codex_models_cache(&script, &home, std::time::Duration::from_secs(5));
+        let bytes = read_managed_model_cache(&home.join("models_cache.json"))
+            .unwrap()
+            .expect("models_cache.json populated");
+        let observed = parse_managed_model_cache(&bytes).unwrap();
+        assert_eq!(observed.models[0].model_id, "gpt-5.4");
+
+        // Hanging stub is killed and reaped within the bounded timeout.
+        let hang_script = dir_path.join("hang-codex");
+        fs::write(&hang_script, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        populate_codex_models_cache(&hang_script, &home, std::time::Duration::from_millis(150));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "hanging codex debug models must be killed promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_for_account_stays_offline_when_home_is_injected() {
+        use crate::account_authority::{ObservationOutcome, StoredAccountRegistry};
+        use crate::providers::ProviderAdapter;
+
+        let ambient = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let data_path = data.path().canonicalize().unwrap();
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data_path));
+        registry
+            .begin_add(
+                "codex-cli",
+                "offline-acct",
+                "Offline",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .unwrap();
+        registry.complete_add("codex-cli", "offline-acct").unwrap();
+        let account = registry.complete("codex-cli", "offline-acct").unwrap();
+        let managed = managed_account_dir(&data_path, "codex-cli", "offline-acct");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(
+            managed.join("auth.json"),
+            br#"{"tokens":{"access_token":"FAKE-offline-token"}}"#,
+        )
+        .unwrap();
+
+        let adapter = CodexCliAdapter::with_home(ambient.path()).with_data_dir(&data_path);
+        let obs = adapter.observe_models_for_account(&account).unwrap();
+        assert_eq!(obs.outcome, ObservationOutcome::Unknown);
+        assert!(!managed.join("models_cache.json").exists());
     }
 }
 

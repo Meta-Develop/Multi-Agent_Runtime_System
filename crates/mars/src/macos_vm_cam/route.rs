@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 const MAX_PACKET_BYTES: usize = coding_agent_manager_lib::account_authority::MAX_RESPONSE_BYTES;
 #[cfg(target_os = "macos")]
-const HOST_BROKERABLE_PROVIDERS: [&str; 2] = ["claude-code", "vibe-cli"];
+const HOST_BROKERABLE_PROVIDERS: [&str; 4] =
+    ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"];
 
 #[cfg(target_os = "macos")]
 pub(crate) struct BridgeAttachment {
@@ -630,7 +631,10 @@ mod guest {
         for attachment in packet.relays {
             let provider_id = attachment.catalog.binding.provider_id.clone();
             ensure!(
-                matches!(provider_id.as_str(), "claude-code" | "vibe-cli"),
+                matches!(
+                    provider_id.as_str(),
+                    "claude-code" | "vibe-cli" | "codex-cli" | "antigravity-cli"
+                ),
                 "Lima host CAM run has no supported broker binding for {provider_id}"
             );
             let address = resolve_route(attachment.relay_port)?;
@@ -853,12 +857,12 @@ mod tests {
     fn lima_cam_doctor_classifies_all_guest_login_providers_and_refuses_broker_claims() -> Result<()>
     {
         for provider in [
-            "codex-cli",
             "gemini-cli",
             "grok-cli",
             "cursor",
-            "antigravity-cli",
             "github-copilot",
+            "deepseek-cli",
+            "opencode-cli",
         ] {
             let mut packet = DoctorPacket {
                 readiness: VmCamReadiness {
@@ -900,6 +904,47 @@ mod tests {
                 relay_deadline_unix_millis: None,
             });
             assert!(observe(&packet, true).is_err(), "{provider}");
+        }
+        for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+            assert_eq!(
+                super::super::execution_support(brokered),
+                super::super::VmCamExecutionSupport::HostBrokerRequired,
+                "{brokered}"
+            );
+            let mut packet = DoctorPacket {
+                readiness: VmCamReadiness {
+                    authority_id: "fixture-authority".into(),
+                    binding: SelectedAccountBinding {
+                        provider_id: brokered.into(),
+                        account_id: "fixture-private-account".into(),
+                        account_incarnation: "fixture-incarnation".into(),
+                        selection_revision: 3,
+                    },
+                    metadata_bridge_ready: true,
+                    catalog_observed: false,
+                    execution_support: super::super::VmCamExecutionSupport::HostBrokerRequired,
+                    vm_execution_ready: false,
+                },
+                catalog: None,
+                host_broker: Some(HostBrokerDoctor {
+                    state: VmHostBrokerState::HostSignInRequired,
+                    relay_deadline_unix_millis: None,
+                }),
+            };
+            let obs = observe(&packet, true)?;
+            assert_eq!(obs.provider_id, brokered);
+            assert_eq!(
+                obs.execution_support,
+                super::super::VmCamExecutionSupport::HostBrokerRequired
+            );
+            assert!(!obs.guest_login_required);
+            assert_eq!(
+                obs.host_broker_state,
+                Some(VmHostBrokerState::HostSignInRequired)
+            );
+            // Brokered providers without host custody evidence are refused.
+            packet.host_broker = None;
+            assert!(observe(&packet, true).is_err(), "{brokered}");
         }
         Ok(())
     }
@@ -975,6 +1020,8 @@ mod tests {
         let claude_cat = make_catalog("claude-code", "claude-fixture")?;
         let vibe_cat = make_catalog("vibe-cli", "devstral-latest")?;
         let codex_cat = make_catalog("codex-cli", "gpt-5-codex")?;
+        let antigravity_cat = make_catalog("antigravity-cli", "gemini-2.5-pro")?;
+        let gemini_cat = make_catalog("gemini-cli", "gemini-2.5-pro")?;
         let v2 = VmRunPacketV2 {
             schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
             relays: vec![
@@ -988,6 +1035,18 @@ mod tests {
                     catalog: vibe_cat.clone(),
                     relay_port: 41002,
                     relay_token: "b".repeat(64),
+                    relay_deadline_unix_millis: u64::MAX,
+                },
+                VmRelayAttachment {
+                    catalog: codex_cat.clone(),
+                    relay_port: 41003,
+                    relay_token: "c".repeat(64),
+                    relay_deadline_unix_millis: u64::MAX,
+                },
+                VmRelayAttachment {
+                    catalog: antigravity_cat.clone(),
+                    relay_port: 41004,
+                    relay_token: "e".repeat(64),
                     relay_deadline_unix_millis: u64::MAX,
                 },
             ],
@@ -1006,7 +1065,7 @@ mod tests {
                 |_| Ok(()),
             )?;
             assert!(!guest::active_catalog_is_exclusive());
-            assert_eq!(guest::active_catalogs().len(), 2);
+            assert_eq!(guest::active_catalogs().len(), 4);
             assert_eq!(
                 guest::active_relay().unwrap().catalog.binding.provider_id,
                 "claude-code"
@@ -1015,31 +1074,44 @@ mod tests {
                 guest::active_relay_for("vibe-cli").unwrap().address.port(),
                 41002
             );
-            assert!(guest::active_catalog_for("codex-cli").is_none());
             assert_eq!(
-                guest::active_catalog_for("claude-code")
-                    .unwrap()
-                    .binding
-                    .provider_id,
-                "claude-code"
+                guest::active_relay_for("codex-cli").unwrap().address.port(),
+                41003
             );
+            assert_eq!(
+                guest::active_relay_for("antigravity-cli")
+                    .unwrap()
+                    .address
+                    .port(),
+                41004
+            );
+            assert!(guest::active_catalog_for("gemini-cli").is_none());
+            for provider in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+                assert_eq!(
+                    guest::active_catalog_for(provider)
+                        .unwrap()
+                        .binding
+                        .provider_id,
+                    provider
+                );
+            }
         }
         assert!(guest::active_catalogs().is_empty());
 
-        // Host-brokered codex-cli attachments are refused so guest-local Codex is never shadowed.
-        let codex_v2 = VmRunPacketV2 {
+        // Guest-login providers (e.g. gemini-cli) are refused in host-brokered run packets.
+        let guest_login_v2 = VmRunPacketV2 {
             schema_version: VM_RUN_PACKET_V2_SCHEMA_VERSION,
             relays: vec![VmRelayAttachment {
-                catalog: codex_cat,
-                relay_port: 41003,
-                relay_token: "c".repeat(64),
+                catalog: gemini_cat,
+                relay_port: 41005,
+                relay_token: "f".repeat(64),
                 relay_deadline_unix_millis: u64::MAX,
             }],
             exclusive: false,
         };
-        let codex_bytes = serde_json::to_vec(&codex_v2)?;
+        let guest_login_bytes = serde_json::to_vec(&guest_login_v2)?;
         assert!(guest::decode_and_bind_run_bytes(
-            &codex_bytes,
+            &guest_login_bytes,
             |port| {
                 Ok(SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
@@ -1053,7 +1125,7 @@ mod tests {
         // Legacy VmRunPacket also decodes and binds cleanly.
         let legacy = VmRunPacket {
             catalog: claude_cat,
-            relay_port: 41004,
+            relay_port: 41006,
             relay_token: "d".repeat(64),
             relay_deadline_unix_millis: u64::MAX,
             exclusive: true,
@@ -1072,14 +1144,14 @@ mod tests {
             )?;
             assert!(guest::active_catalog_is_exclusive());
             assert_eq!(guest::active_catalogs().len(), 1);
-            assert_eq!(guest::active_relay().unwrap().address.port(), 41004);
+            assert_eq!(guest::active_relay().unwrap().address.port(), 41006);
         }
         Ok(())
     }
 
     #[test]
     fn plan_bridge_action_covers_all_supported_providers_and_distinguishes_guest_auth() {
-        for brokered in ["claude-code", "vibe-cli"] {
+        for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
             assert_eq!(
                 plan_bridge_action("doctor", brokered).unwrap(),
                 BridgeAction::Doctor,
@@ -1090,14 +1162,21 @@ mod tests {
                 BridgeAction::RunBroker,
                 "{brokered}"
             );
+            for passthrough in ["plan", "status", "steer", "feedback", "collect"] {
+                assert_eq!(
+                    plan_bridge_action(passthrough, brokered).unwrap(),
+                    BridgeAction::Passthrough,
+                    "{brokered}/{passthrough}"
+                );
+            }
         }
         for provider in [
-            "codex-cli",
             "gemini-cli",
             "grok-cli",
             "cursor",
-            "antigravity-cli",
             "github-copilot",
+            "deepseek-cli",
+            "opencode-cli",
         ] {
             assert_eq!(
                 plan_bridge_action("doctor", provider).unwrap(),
@@ -1138,19 +1217,18 @@ mod tests {
         let missing = StoredAccountRegistry::new(temp.path().join("absent/stored-accounts.json"));
         // Offline / unknown network profiles refuse before touching metadata.
         for profile in ["none", "unknown"] {
-            assert!(prepare_doctor_packet_from_registry(&missing, "claude-code", profile).is_err());
-            assert!(prepare_doctor_packet_from_registry(&missing, "vibe-cli", profile).is_err());
+            for brokered in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
+                assert!(
+                    prepare_doctor_packet_from_registry(&missing, brokered, profile).is_err(),
+                    "{brokered}/{profile}"
+                );
+            }
         }
         assert!(!temp.path().join("absent").exists());
 
         let registry = StoredAccountRegistry::new(paths::stored_accounts_path(temp.path()));
         // Register and select all 6 guest-login providers.
         for (provider, auth_kind, material) in [
-            (
-                "codex-cli",
-                AuthKind::OAuth,
-                StoredAccountMaterial::VendorHome,
-            ),
             (
                 "gemini-cli",
                 AuthKind::ApiKey,
@@ -1163,13 +1241,18 @@ mod tests {
             ),
             ("cursor", AuthKind::OAuth, StoredAccountMaterial::VendorHome),
             (
-                "antigravity-cli",
-                AuthKind::OAuth,
-                StoredAccountMaterial::VendorHome,
-            ),
-            (
                 "github-copilot",
                 AuthKind::OAuth,
+                StoredAccountMaterial::CredentialStore,
+            ),
+            (
+                "deepseek-cli",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            ),
+            (
+                "opencode-cli",
+                AuthKind::ApiKey,
                 StoredAccountMaterial::CredentialStore,
             ),
         ] {
@@ -1192,30 +1275,51 @@ mod tests {
             assert!(!report.contains("private-acct"));
         }
 
-        // vibe-cli is host-brokerable; without stored credentials it reports HostSignInRequired.
-        registry.begin_add(
-            "vibe-cli",
-            "private-vibe",
-            "Vibe",
-            AuthKind::ApiKey,
-            StoredAccountMaterial::CredentialStore,
-        )?;
-        registry.complete_add("vibe-cli", "private-vibe")?;
-        registry.select_complete_revision("vibe-cli", "private-vibe", None)?;
-        let vibe_att = prepare_doctor_packet_from_registry(&registry, "vibe-cli", "egress")?;
-        let vibe_obs = read_doctor_observation_with_route(vibe_att.packet.as_slice(), || true)?;
-        assert_eq!(vibe_obs.provider_id, "vibe-cli");
-        assert!(!vibe_obs.host_signed_in);
-        assert!(!vibe_obs.guest_login_required);
-        assert_eq!(
-            vibe_obs.host_broker_state,
-            Some(VmHostBrokerState::HostSignInRequired)
-        );
-        assert_eq!(
-            vibe_obs.execution_state,
-            VmExecutionState::HostSignInRequired
-        );
-        assert!(!vibe_obs.vm_execution_ready);
+        // Host-brokerable providers without stored credentials report HostSignInRequired.
+        for (provider, account_id, label, auth_kind, material) in [
+            (
+                "vibe-cli",
+                "private-vibe",
+                "Vibe",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            ),
+            (
+                "codex-cli",
+                "private-codex",
+                "Codex",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+            (
+                "antigravity-cli",
+                "private-agy",
+                "Antigravity",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            ),
+        ] {
+            registry.begin_add(provider, account_id, label, auth_kind, material)?;
+            registry.complete_add(provider, account_id)?;
+            registry.select_complete_revision(provider, account_id, None)?;
+            let att = prepare_doctor_packet_from_registry(&registry, provider, "egress")?;
+            let obs = read_doctor_observation_with_route(att.packet.as_slice(), || true)?;
+            assert_eq!(obs.provider_id, provider);
+            assert_eq!(
+                obs.execution_support,
+                super::super::VmCamExecutionSupport::HostBrokerRequired
+            );
+            assert!(!obs.host_signed_in);
+            assert!(!obs.guest_login_required);
+            assert_eq!(
+                obs.host_broker_state,
+                Some(VmHostBrokerState::HostSignInRequired)
+            );
+            assert_eq!(obs.execution_state, VmExecutionState::HostSignInRequired);
+            assert!(!obs.vm_execution_ready);
+            let report = serde_json::to_string(&obs)?;
+            assert!(!report.contains(account_id));
+        }
 
         // Unselected Claude fails closed with actionable message, never falling back.
         let unselected_err =

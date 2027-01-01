@@ -23,7 +23,7 @@ use crate::account_authority::{authority_id_for, StoredAccountRegistry};
 use crate::session_client::{failure, SessionError, SessionRun};
 use crate::session_routes::{Execution, Identity, RouteHandle, RouteKind, SessionState};
 
-const BROKERED_PROVIDERS: [&str; 2] = ["claude-code", "vibe-cli"];
+const BROKERED_PROVIDERS: [&str; 4] = ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"];
 const KEYCHAIN_CUSTODY_REASON: &str = "Host Claude OAuth sign-in is backed by macOS Keychain; Lima brokering requires file-backed relay custody (.credentials.json or .relay-oauth.json) or an API-key Claude account.";
 
 /// Renderer-selected host broker for a Start. It carries no account id: the
@@ -160,7 +160,7 @@ pub(crate) fn attach_start(
     if !selection.valid() {
         return Err(failure(
             "host_broker_invalid",
-            "Only claude-code and vibe-cli host accounts can be brokered into a Lima VM.",
+            "Only claude-code, vibe-cli, codex-cli, and antigravity-cli host accounts can be brokered into a Lima VM.",
             false,
         ));
     }
@@ -492,11 +492,9 @@ mod tests {
             panic!("guest-login providers never open the host store")
         };
         for provider in [
-            "codex-cli",
             "gemini-cli",
             "grok-cli",
             "cursor",
-            "antigravity-cli",
             "github-copilot",
             "deepseek-cli",
             "opencode-cli",
@@ -530,22 +528,22 @@ mod tests {
                 "expected guest login guidance for {provider}"
             );
         }
-        let agy = readiness("antigravity-cli", None, &state, no_store, |_| {
+        let gemini = readiness("gemini-cli", None, &state, no_store, |_| {
             panic!("no guest probe")
         });
-        assert!(agy
+        assert!(gemini
             .guest_login_guidance
             .as_deref()
             .unwrap()
-            .contains("mars account add agy"));
-        let codex = readiness("codex-cli", None, &state, no_store, |_| {
+            .contains("mars account add gemini"));
+        let grok = readiness("grok-cli", None, &state, no_store, |_| {
             panic!("no guest probe")
         });
-        assert!(codex
+        assert!(grok
             .guest_login_guidance
             .as_deref()
             .unwrap()
-            .contains("mars account add codex"));
+            .contains("mars account add grok"));
 
         let other = readiness("future-runtime", None, &state, no_store, |_| {
             panic!("no guest probe")
@@ -559,23 +557,30 @@ mod tests {
     }
 
     #[test]
-    fn vibe_cli_is_host_brokerable_in_readiness_and_selection() {
+    fn host_brokerable_providers_are_brokerable_in_readiness_and_selection() {
         let state = SessionState::for_test(Vec::new());
         let data = tempfile::tempdir().unwrap();
         let metadata = crate::paths::stored_accounts_path(data.path());
-        let view = readiness(
-            "vibe-cli",
-            None,
-            &state,
-            || Ok(StoredAccountRegistry::new(&metadata)),
-            |_| panic!("no guest probe without a route"),
-        );
-        assert_eq!(
-            view.execution_support,
-            VmCamExecutionSupport::HostBrokerRequired
-        );
-        assert_eq!(view.state, VmExecutionState::HostSignInRequired);
-        assert!(view.guest_login_guidance.is_none());
+        for provider in BROKERED_PROVIDERS {
+            let view = readiness(
+                provider,
+                None,
+                &state,
+                || Ok(StoredAccountRegistry::new(&metadata)),
+                |_| panic!("no guest probe without a route"),
+            );
+            assert_eq!(
+                view.execution_support,
+                VmCamExecutionSupport::HostBrokerRequired,
+                "{provider}"
+            );
+            assert_eq!(
+                view.state,
+                VmExecutionState::HostSignInRequired,
+                "{provider}"
+            );
+            assert!(view.guest_login_guidance.is_none(), "{provider}");
+        }
     }
 
     #[test]
@@ -605,7 +610,7 @@ mod tests {
 
     #[test]
     fn broker_selection_accepts_host_brokerable_providers_with_a_digest_fence() {
-        for provider in ["claude-code", "vibe-cli"] {
+        for provider in ["claude-code", "vibe-cli", "codex-cli", "antigravity-cli"] {
             let valid = HostBrokerSelection {
                 provider_id: provider.into(),
                 binding_sha256: "0123456789abcdef".repeat(4),
@@ -618,11 +623,15 @@ mod tests {
         };
         for invalid in [
             HostBrokerSelection {
-                provider_id: "codex-cli".into(),
+                provider_id: "grok-cli".into(),
                 ..base.clone()
             },
             HostBrokerSelection {
-                provider_id: "antigravity-cli".into(),
+                provider_id: "deepseek-cli".into(),
+                ..base.clone()
+            },
+            HostBrokerSelection {
+                provider_id: "github-copilot".into(),
                 ..base.clone()
             },
             HostBrokerSelection {

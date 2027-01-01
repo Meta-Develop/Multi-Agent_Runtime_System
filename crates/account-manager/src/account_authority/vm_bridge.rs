@@ -237,11 +237,11 @@ pub fn execution_support_for(
     _auth_kind: Option<AuthKind>,
 ) -> VmCamExecutionSupport {
     match provider_id {
-        "claude-code" | "vibe-cli" => VmCamExecutionSupport::HostBrokerRequired,
-        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "antigravity-cli"
-        | "github-copilot" | "deepseek-cli" | "opencode-cli" => {
-            VmCamExecutionSupport::GuestLoginRequired
+        "claude-code" | "vibe-cli" | "codex-cli" | "antigravity-cli" => {
+            VmCamExecutionSupport::HostBrokerRequired
         }
+        "gemini-cli" | "grok-cli" | "cursor" | "github-copilot" | "deepseek-cli"
+        | "opencode-cli" => VmCamExecutionSupport::GuestLoginRequired,
         _ => VmCamExecutionSupport::UnsupportedProvider,
     }
 }
@@ -253,10 +253,6 @@ pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
 /// Crisp setup instructions for providers that require a CAM-managed guest login.
 pub fn guest_login_guidance(provider_id: &str) -> Option<&'static str> {
     match provider_id {
-        "antigravity-cli" => {
-            Some("Run `mars account add agy --label <name>` inside the Linux guest.")
-        }
-        "codex-cli" => Some("Run `mars account add codex --label <name>` inside the Linux guest."),
         "gemini-cli" => {
             Some("Run `mars account add gemini --label <name>` inside the Linux guest.")
         }

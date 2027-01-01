@@ -211,14 +211,7 @@ fn offline_profile_refuses_before_registry_access() {
 fn assessment_classifies_providers_without_touching_host_state() {
     let data = tempfile::tempdir().unwrap();
     let registry = StoredAccountRegistry::new(data.path().join("missing/stored-accounts.json"));
-    for provider in [
-        "codex-cli",
-        "gemini-cli",
-        "grok-cli",
-        "cursor",
-        "antigravity-cli",
-        "github-copilot",
-    ] {
+    for provider in ["gemini-cli", "grok-cli", "cursor", "github-copilot"] {
         let assessment = assess_host_broker(&registry, provider, "egress");
         assert_eq!(
             assessment.state,
@@ -246,23 +239,34 @@ fn assessment_classifies_providers_without_touching_host_state() {
             VmExecutionState::Unsupported
         );
     }
-    assert_eq!(
-        execution_support("vibe-cli"),
-        VmCamExecutionSupport::HostBrokerRequired
-    );
+    for provider in [CLAUDE_CODE, VIBE_CLI, CODEX_CLI, ANTIGRAVITY_CLI] {
+        assert_eq!(
+            execution_support(provider),
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}"
+        );
+    }
     assert!(!data.path().join("missing").exists());
 
-    // Host-brokerable providers (claude-code and vibe-cli) require a selected host sign-in.
-    let vibe_assessment = assess_host_broker(&registry, "vibe-cli", "egress");
-    assert_eq!(
-        vibe_assessment.execution_support,
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(vibe_assessment.state, VmHostBrokerState::HostSignInRequired);
-    assert_eq!(
-        vibe_assessment.execution_state(true),
-        VmExecutionState::HostSignInRequired
-    );
+    // Host-brokerable providers require a selected host sign-in.
+    for provider in [CLAUDE_CODE, VIBE_CLI, CODEX_CLI, ANTIGRAVITY_CLI] {
+        let assessment = assess_host_broker(&registry, provider, "egress");
+        assert_eq!(
+            assessment.execution_support,
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.state,
+            VmHostBrokerState::HostSignInRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.execution_state(true),
+            VmExecutionState::HostSignInRequired,
+            "{provider}"
+        );
+    }
 }
 
 #[test]
@@ -271,7 +275,7 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
     let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
     for (provider, auth_kind, material) in [
         (
-            "antigravity-cli",
+            "gemini-cli",
             AuthKind::OAuth,
             StoredAccountMaterial::VendorHome,
         ),
@@ -311,41 +315,59 @@ fn open_host_session_and_assess_session_cover_guest_login_providers() {
         session.revoke();
     }
 
-    // vibe-cli is host-brokerable; without stored credentials it reports HostSignInRequired.
-    registry
-        .begin_add(
-            "vibe-cli",
-            ACCOUNT,
-            "Test account",
+    // Host-brokerable providers without stored credentials report HostSignInRequired.
+    for (provider, auth_kind, material) in [
+        (
+            VIBE_CLI,
             AuthKind::ApiKey,
             StoredAccountMaterial::CredentialStore,
-        )
-        .unwrap();
-    registry.complete_add("vibe-cli", ACCOUNT).unwrap();
-    registry
-        .select_complete_revision("vibe-cli", ACCOUNT, None)
-        .unwrap();
-    let (vibe_session, vibe_binding) = open_host_session(&registry, "vibe-cli", "egress").unwrap();
-    let vibe_assessment = assess_session(&vibe_session, &registry);
-    assert_eq!(
-        vibe_assessment.execution_support,
-        VmCamExecutionSupport::HostBrokerRequired
-    );
-    assert_eq!(vibe_assessment.state, VmHostBrokerState::HostSignInRequired);
-    assert_eq!(
-        vibe_assessment.execution_state(true),
-        VmExecutionState::HostSignInRequired
-    );
-    assert_eq!(
-        vibe_assessment.selection_revision,
-        Some(vibe_binding.selection_revision)
-    );
-    assert!(vibe_assessment.binding_sha256.is_some());
-    assert!(vibe_assessment.relay_deadline_unix_millis.is_none());
-    let vibe_report = serde_json::to_string(&vibe_assessment).unwrap();
-    assert!(!vibe_report.contains(ACCOUNT));
-    assert!(!vibe_report.contains(&vibe_binding.account_incarnation));
-    vibe_session.revoke();
+        ),
+        (
+            CODEX_CLI,
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        ),
+        (
+            ANTIGRAVITY_CLI,
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        ),
+    ] {
+        registry
+            .begin_add(provider, ACCOUNT, "Test account", auth_kind, material)
+            .unwrap();
+        registry.complete_add(provider, ACCOUNT).unwrap();
+        registry
+            .select_complete_revision(provider, ACCOUNT, None)
+            .unwrap();
+        let (session, binding) = open_host_session(&registry, provider, "egress").unwrap();
+        let assessment = assess_session(&session, &registry);
+        assert_eq!(
+            assessment.execution_support,
+            VmCamExecutionSupport::HostBrokerRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.state,
+            VmHostBrokerState::HostSignInRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.execution_state(true),
+            VmExecutionState::HostSignInRequired,
+            "{provider}"
+        );
+        assert_eq!(
+            assessment.selection_revision,
+            Some(binding.selection_revision)
+        );
+        assert!(assessment.binding_sha256.is_some());
+        assert!(assessment.relay_deadline_unix_millis.is_none());
+        let report = serde_json::to_string(&assessment).unwrap();
+        assert!(!report.contains(ACCOUNT));
+        assert!(!report.contains(&binding.account_incarnation));
+        session.revoke();
+    }
 }
 
 #[test]
@@ -1115,6 +1137,490 @@ fn claude_relay_revoked_or_superseded_session_never_refreshes_or_mutates_relay_o
         "selection-superseded session must leave .relay-oauth.json untouched"
     );
 
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+fn synthetic_jwt_with_exp(exp_secs: u64) -> String {
+    let header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!(r#"{{"sub":"user-1","exp":{exp_secs}}}"#).as_bytes());
+    format!("{header}.{payload}.FAKE-signature")
+}
+
+fn write_private_overwrite(path: &Path, value: &serde_json::Value) {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    serde_json::to_writer(file, value).unwrap();
+}
+
+#[test]
+fn codex_oauth_host_relay_forwards_backend_api_strips_spoofed_account_id_and_rejects_expired_jwt() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            CODEX_CLI,
+            ACCOUNT,
+            "Codex OAuth",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add(CODEX_CLI, ACCOUNT).unwrap();
+    registry
+        .select_complete_revision(CODEX_CLI, ACCOUNT, None)
+        .unwrap();
+    let (session, binding) = open_host_session(&registry, CODEX_CLI, "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), CODEX_CLI, ACCOUNT);
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth_path = home.join("auth.json");
+    let good = catalog(&registry, &binding);
+
+    let now_secs = now_unix_millis().unwrap() / 1000;
+
+    // 1. Expired and within-skew JWT `exp` values are rejected cleanly.
+    for bad_exp in [now_secs.saturating_sub(120), now_secs + 10] {
+        write_private_overwrite(
+            &auth_path,
+            &serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": synthetic_jwt_with_exp(bad_exp),
+                    "account_id": "acct-host-123"
+                }
+            }),
+        );
+        assert_eq!(
+            preflight_relay(&session, &registry, &good),
+            Err(VmRelayError::HostCredentialUnavailable)
+        );
+    }
+
+    // 2. Header-unsafe `account_id` fails closed.
+    let valid_jwt = synthetic_jwt_with_exp(now_secs + 1800);
+    write_private_overwrite(
+        &auth_path,
+        &serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": &valid_jwt,
+                "account_id": "acct\r\nX-Injected: 1"
+            }
+        }),
+    );
+    assert_eq!(
+        preflight_relay(&session, &registry, &good),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+
+    // 3. Valid OAuth auth.json forwards `/backend-api/codex/responses` with host JWT + ChatGPT-Account-Id,
+    //    strips spoofed guest ChatGPT-Account-Id, rejects disallowed paths, and revokes on file replacement.
+    let valid_doc = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": &valid_jwt,
+            "account_id": "acct-host-123",
+            "refresh_token": "FAKE-codex-refresh-must-stay-on-host"
+        }
+    });
+    write_private_overwrite(&auth_path, &valid_doc);
+
+    let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new().route(
+                "/backend-api/codex/responses",
+                post(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_clone);
+                    async move {
+                        let mut guard = seen.lock().unwrap();
+                        for (k, v) in &headers {
+                            if let Ok(val) = v.to_str() {
+                                guard.push((k.as_str().to_owned(), val.to_owned()));
+                            }
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"id":"resp_codex","status":"completed"}"#))
+                            .unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let upstream_port = port_rx.recv().unwrap();
+
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_upstream(
+        &session,
+        &registry,
+        good,
+        upstream_port,
+    )
+    .unwrap();
+    assert!(relay.is_live());
+    let encoded_packet = serde_json::to_string(&packet).unwrap();
+    assert!(!encoded_packet.contains(&valid_jwt));
+    assert!(!encoded_packet.contains("FAKE-codex-refresh"));
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", packet.relay_port);
+
+        // Allowed `/backend-api/codex/responses` succeeds and strips spoofed `ChatGPT-Account-Id`.
+        let ok = client
+            .post(format!("{base}/backend-api/codex/responses"))
+            .bearer_auth(&packet.relay_token)
+            .header("ChatGPT-Account-Id", "spoofed-guest-acct")
+            .json(&serde_json::json!({"model": "gpt-5.4", "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // Disallowed paths and path traversal are refused with 404.
+        for bad in [
+            "/v1/unauthorized",
+            "/backend-api/../v1/secret",
+            "/backend-api/%2e%2e/secret",
+            "/userinfo",
+        ] {
+            let status = client
+                .post(format!("{base}{bad}"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
+        }
+    });
+    drop(client_rt);
+
+    let captured = seen_headers.lock().unwrap().clone();
+    assert!(
+        captured
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == &format!("Bearer {valid_jwt}")),
+        "expected host JWT authorization header, got: {captured:?}"
+    );
+    let acct_headers: Vec<&str> = captured
+        .iter()
+        .filter(|(k, _)| k == "chatgpt-account-id")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(acct_headers, vec!["acct-host-123"]);
+    assert!(!captured.iter().any(|(_, v)| v == "spoofed-guest-acct"));
+
+    // Replacing auth.json revokes live relay admission.
+    let replacement = home.join("auth.replacement.json");
+    write_private(&replacement, &valid_doc);
+    fs::rename(replacement, &auth_path).unwrap();
+    assert_eq!(
+        readiness_status(&packet),
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    );
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn antigravity_oauth_host_relay_forwards_v1internal_and_userinfo_rejects_expired_and_revokes() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+    use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+    registry
+        .begin_add(
+            ANTIGRAVITY_CLI,
+            ACCOUNT,
+            "Antigravity OAuth",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    registry.complete_add(ANTIGRAVITY_CLI, ACCOUNT).unwrap();
+    registry
+        .select_complete_revision(ANTIGRAVITY_CLI, ACCOUNT, None)
+        .unwrap();
+    let (session, binding) = open_host_session(&registry, ANTIGRAVITY_CLI, "egress").unwrap();
+    let home = providers::managed_account_dir(data.path(), ANTIGRAVITY_CLI, ACCOUNT);
+    let token_dir = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&token_dir).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let token_path = token_dir.join("antigravity-oauth-token-unified");
+    let good = catalog(&registry, &binding);
+
+    let now = OffsetDateTime::now_utc();
+    let expired_rfc3339 = (now - TimeDuration::seconds(120)).format(&Rfc3339).unwrap();
+    let skewed_rfc3339 = (now + TimeDuration::seconds(15)).format(&Rfc3339).unwrap();
+    let future_rfc3339 = (now + TimeDuration::seconds(1800))
+        .format(&Rfc3339)
+        .unwrap();
+
+    // 1. Expired and within-60s-skew tokens are refused cleanly.
+    for bad_expiry in [&expired_rfc3339, &skewed_rfc3339] {
+        write_private_overwrite(
+            &token_path,
+            &serde_json::json!({
+                "unified": true,
+                "auth_method": "consumer",
+                "id_token_email": "user@example.invalid",
+                "token": {
+                    "access_token": "FAKE-google-access-token",
+                    "token_type": "Bearer",
+                    "refresh_token": "FAKE-google-refresh-must-stay-on-host",
+                    "expiry": bad_expiry
+                }
+            }),
+        );
+        assert_eq!(
+            preflight_relay(&session, &registry, &good),
+            Err(VmRelayError::HostCredentialUnavailable)
+        );
+    }
+
+    // 2. Valid Google OAuth token forwards POST /v1internal:loadCodeAssist and GET /userinfo.
+    let valid_doc = serde_json::json!({
+        "unified": true,
+        "auth_method": "consumer",
+        "id_token_email": "user@example.invalid",
+        "token": {
+            "access_token": "FAKE-google-live-token",
+            "token_type": "Bearer",
+            "refresh_token": "FAKE-google-refresh-must-stay-on-host",
+            "expiry": future_rfc3339
+        }
+    });
+    write_private_overwrite(&token_path, &valid_doc);
+
+    let seen_primary: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_userinfo: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_primary_clone = Arc::clone(&seen_primary);
+    let seen_userinfo_clone = Arc::clone(&seen_userinfo);
+
+    let (ports_tx, ports_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let primary_app = Router::new().route(
+                "/v1internal:loadCodeAssist",
+                post(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_primary_clone);
+                    async move {
+                        let mut guard = seen.lock().unwrap();
+                        for (k, v) in &headers {
+                            if let Ok(val) = v.to_str() {
+                                guard.push((k.as_str().to_owned(), val.to_owned()));
+                            }
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"cloudaicompanionProject":"proj-1"}"#))
+                            .unwrap()
+                    }
+                }),
+            );
+            let userinfo_app = Router::new().route(
+                "/oauth2/v2/userinfo",
+                get(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_userinfo_clone);
+                    async move {
+                        let mut guard = seen.lock().unwrap();
+                        for (k, v) in &headers {
+                            if let Ok(val) = v.to_str() {
+                                guard.push((k.as_str().to_owned(), val.to_owned()));
+                            }
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"email":"user@example.invalid"}"#))
+                            .unwrap()
+                    }
+                }),
+            );
+            let primary_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let userinfo_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let primary_port = primary_listener.local_addr().unwrap().port();
+            let userinfo_port = userinfo_listener.local_addr().unwrap().port();
+            ports_tx.send((primary_port, userinfo_port)).unwrap();
+            let (s1, r1) = tokio::sync::oneshot::channel::<()>();
+            let (s2, r2) = tokio::sync::oneshot::channel::<()>();
+            let t1 = tokio::spawn(async move {
+                axum::serve(primary_listener, primary_app)
+                    .with_graceful_shutdown(async move {
+                        let _ = r1.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            let t2 = tokio::spawn(async move {
+                axum::serve(userinfo_listener, userinfo_app)
+                    .with_graceful_shutdown(async move {
+                        let _ = r2.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            let _ = shutdown_rx.await;
+            let _ = s1.send(());
+            let _ = s2.send(());
+            let _ = t1.await;
+            let _ = t2.await;
+        });
+    });
+    let (primary_port, userinfo_port) = ports_rx.recv().unwrap();
+    let userinfo_url = format!("http://127.0.0.1:{userinfo_port}/oauth2/v2/userinfo");
+
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_upstream_and_userinfo(
+        &session,
+        &registry,
+        good,
+        primary_port,
+        Some(&userinfo_url),
+    )
+    .unwrap();
+    assert!(relay.is_live());
+    let encoded_packet = serde_json::to_string(&packet).unwrap();
+    assert!(!encoded_packet.contains("FAKE-google-live-token"));
+    assert!(!encoded_packet.contains("FAKE-google-refresh"));
+
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{}", packet.relay_port);
+
+        // Primary route: POST /v1internal:loadCodeAssist
+        let load = client
+            .post(format!("{base}/v1internal:loadCodeAssist"))
+            .bearer_auth(&packet.relay_token)
+            .header("chatgpt-account-id", "spoofed")
+            .json(&serde_json::json!({"metadata": {"ideType": "ANTIGRAVITY"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(load.status(), StatusCode::OK);
+        let load_json: serde_json::Value = load.json().await.unwrap();
+        assert_eq!(load_json["cloudaicompanionProject"], "proj-1");
+
+        // Secondary exact route: GET /userinfo
+        let info = client
+            .get(format!("{base}/userinfo"))
+            .bearer_auth(&packet.relay_token)
+            .header("chatgpt-account-id", "spoofed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info.status(), StatusCode::OK);
+        let info_json: serde_json::Value = info.json().await.unwrap();
+        assert_eq!(info_json["email"], "user@example.invalid");
+
+        // Disallowed routes are refused with 404.
+        for bad in ["/v1/evil", "/v1internal:../evil", "/userinfo?extra=1"] {
+            let status = client
+                .post(format!("{base}{bad}"))
+                .bearer_auth(&packet.relay_token)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
+        }
+        let post_userinfo = client
+            .post(format!("{base}/userinfo"))
+            .bearer_auth(&packet.relay_token)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(post_userinfo, StatusCode::NOT_FOUND);
+    });
+    drop(client_rt);
+
+    let primary_headers = seen_primary.lock().unwrap().clone();
+    assert!(primary_headers
+        .iter()
+        .any(|(k, v)| k == "authorization" && v == "Bearer FAKE-google-live-token"));
+    assert!(!primary_headers
+        .iter()
+        .any(|(k, _)| k == "chatgpt-account-id"));
+
+    let userinfo_headers = seen_userinfo.lock().unwrap().clone();
+    assert!(userinfo_headers
+        .iter()
+        .any(|(k, v)| k == "authorization" && v == "Bearer FAKE-google-live-token"));
+    assert!(!userinfo_headers
+        .iter()
+        .any(|(k, _)| k == "chatgpt-account-id"));
+
+    // Replacing antigravity-oauth-token-unified revokes relay admission.
+    let replacement = token_dir.join("token.replacement");
+    write_private(&replacement, &valid_doc);
+    fs::rename(replacement, &token_path).unwrap();
+    assert_eq!(
+        readiness_status(&packet),
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    );
+
+    drop(relay);
     let _ = shutdown_tx.send(());
     server_thread.join().unwrap();
 }

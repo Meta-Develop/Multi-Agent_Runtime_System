@@ -34,12 +34,17 @@ export interface VmCamReadiness {
 
 /** Explicit Start selection; the digest fences the launch to the reviewed binding. */
 export interface HostBrokerSelection {
-  provider_id: 'claude-code' | 'vibe-cli'
+  provider_id: 'claude-code' | 'vibe-cli' | 'codex-cli' | 'antigravity-cli'
   binding_sha256: string
 }
 
 export const BROKERED_PROVIDER = 'claude-code'
-export const HOST_BROKERED_PROVIDERS = ['claude-code', 'vibe-cli'] as const
+export const HOST_BROKERED_PROVIDERS = [
+  'claude-code',
+  'vibe-cli',
+  'codex-cli',
+  'antigravity-cli',
+] as const
 const DIGEST = /^[0-9a-f]{64}$/
 
 /** Read-only. May verify the selected Lima route; never starts a relay or run. */
@@ -133,11 +138,9 @@ export function vmReadinessSummary(readiness: VmCamReadiness): string {
 }
 
 export const GUEST_LOGIN_PROVIDERS = [
-  'codex-cli',
   'gemini-cli',
   'grok-cli',
   'cursor',
-  'antigravity-cli',
   'github-copilot',
   'deepseek-cli',
   'opencode-cli',
