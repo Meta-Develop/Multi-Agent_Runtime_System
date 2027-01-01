@@ -177,7 +177,7 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(doc['mode'], 'plan')
         self.assertEqual(doc['argv'][:6],
                          ['limactl', 'shell', '--workdir', '/home/user/repo', 'mars-linux', '--'])
-        self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"', doc['argv'][8])
+        self.assertIn('systemd-run --user --scope --collect --expand-environment=no --unit="$unit"', doc['argv'][8])
         self.assertIn('unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT',
                       doc['argv'][8])
         self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
@@ -192,7 +192,7 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         doc = json.loads(out)
         self.assertTrue(doc['scope_unit'].startswith('mars-macos-doctor-'))
-        self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"', doc['argv'][8])
+        self.assertIn('systemd-run --user --scope --collect --expand-environment=no --unit="$unit"', doc['argv'][8])
 
         dispatched = []
         publication = None
@@ -271,7 +271,7 @@ class MarsMacosRunTests(unittest.TestCase):
                     continue
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(len(dispatched), 1)
-                self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"',
+                self.assertIn('systemd-run --user --scope --collect --expand-environment=no --unit="$unit"',
                               dispatched[0][8])
                 self.assertEqual(dispatched[0][12:],
                                  expected + ['/usr/local/bin/mars', 'doctor', '--repo', '.', '--json'])
