@@ -1212,7 +1212,7 @@ fn live_catalog_selection_input(
             RuntimeModelCatalog::Codex(codex)
                 if role == AgentRole::Researcher && priors.models.is_empty() =>
             {
-                codex_unpriored_runtime_catalog(runtime_id, codex)?
+                codex_unpriored_runtime_catalog(runtime_id, &priors, codex)?
             }
             _ => runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?,
         };
@@ -8065,8 +8065,7 @@ fn catalog_model_from_observed(
         add_public_terminal_capabilities(&mut capabilities, prior, priors, task);
     }
     if prior.is_none() {
-        selection::effective_task_shape_ceiling(runtime, &observed.model_id, None)?
-            .constrain(&mut capabilities);
+        priors.constrain_unpriored_model(runtime, &observed.model_id, &mut capabilities)?;
     }
     Ok(Some(CatalogModel {
         model: observed.model_id.clone(),
@@ -9795,8 +9794,7 @@ fn runtime_catalog_from_scanned_models<'a>(
                 maximum_horizon: TaskHorizon::Long,
                 long_context: entry.long_context_hint,
             };
-            selection::effective_task_shape_ceiling(runtime_name, entry.model_id, None)?
-                .constrain(&mut capabilities);
+            priors.constrain_unpriored_model(runtime_name, entry.model_id, &mut capabilities)?;
             models.push(CatalogModel {
                 model: entry.model_id.to_string(),
                 available: true,
@@ -10364,6 +10362,7 @@ fn effective_model_capability_policy_is_empty() -> bool {
 
 fn codex_unpriored_runtime_catalog(
     runtime_name: &str,
+    priors: &selection::PriorDataset,
     codex: &CodexRuntimeModelCatalog,
 ) -> Result<RuntimeCatalog> {
     let mut models = Vec::new();
@@ -10409,8 +10408,7 @@ fn codex_unpriored_runtime_catalog(
             maximum_horizon: TaskHorizon::Long,
             long_context: true,
         };
-        selection::effective_task_shape_ceiling(runtime_name, slug, None)?
-            .constrain(&mut capabilities);
+        priors.constrain_unpriored_model(runtime_name, slug, &mut capabilities)?;
         models.push(CatalogModel {
             model: slug.to_string(),
             available: true,
@@ -13231,6 +13229,76 @@ pub(super) mod tests {
                             .contains(&AuthorityRole::ReviewAuditor)
                 })
         }));
+        Ok(())
+    }
+
+    fn assert_cold_start_selection(role: AgentRole, model: CatalogModel) -> Result<()> {
+        let caps = &model.capabilities;
+        assert!(caps.boundedness.contains(&Boundedness::CrossCutting));
+        assert_eq!(caps.maximum_risk, RiskLevel::Critical);
+        assert_eq!(caps.maximum_context, ContextSize::Long);
+        assert_eq!(caps.maximum_horizon, TaskHorizon::Long);
+        assert!(caps.long_context);
+        let mut input = selection::selection_test_base_input();
+        input.priors = selection::production_built_in_prior_dataset()?;
+        assert!(input.priors.models.is_empty());
+        input.task = task_profile_for_role(role);
+        input.catalogs.truncate(1);
+        input.pools.truncate(1);
+        input.catalogs[0].models = vec![model];
+        let receipt = selection::routing_policy::RoutingPolicyReceipt {
+            frozen: default_routing_policy()?,
+            role: role.as_str().into(),
+            features: routing_features_from_plan(&test_plan()),
+        };
+        let decision = selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        assert_eq!(
+            decision
+                .choice
+                .as_ref()
+                .map(|choice| &choice.candidate.model),
+            Some(&input.catalogs[0].models[0].model),
+            "{role:?}: {:?}",
+            decision.candidate_set
+        );
+        assert_eq!(decision.normalized_input.catalogs, input.catalogs);
+        assert_eq!(
+            selection::select_with_loaded_routing_policy(
+                &decision.normalized_input,
+                &[],
+                Some(&receipt)
+            )?,
+            decision
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scanned_cold_start_preserves_live_task_shape_for_all_intake_roles() -> Result<()> {
+        let priors = selection::production_built_in_prior_dataset()?;
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::GateClassifier,
+            AgentRole::Auditor,
+            AgentRole::Worker,
+        ] {
+            let catalog = runtime_catalog_from_scanned_models(
+                "codex",
+                [ScannedModelEntry {
+                    model_id: "live-unpriored-model",
+                    observed_efforts: &["high".into()],
+                    long_context_hint: true,
+                }],
+                "live".into(),
+                "2026-10-29".into(),
+                &task_profile_for_role(role),
+                &priors,
+            )?;
+            assert_cold_start_selection(
+                role,
+                catalog.models.into_iter().next().context("live model")?,
+            )?;
+        }
         Ok(())
     }
 

@@ -992,21 +992,29 @@ fn automatic_normal_intake_excludes_cursor_and_gemini_cli_runtimes() {
 
 #[test]
 fn catalog_model_from_observed_without_prior_allows_long_context_by_default() -> Result<()> {
-    let observed = ObservedModel {
-        model_id: FRONTIER_PROFILE_MODEL.to_string(),
-        access: ModelAccessOutcome::Available,
-        supported_efforts: Some(vec!["low".into(), "high".into()]),
-        default_effort: Some("high".into()),
-    };
-    let mut priors = selector_priors_with_terminal_worker_economics()?;
-    priors.models.clear();
-    let task = task_profile_for_role(AgentRole::Supervisor);
-    let catalog_model = catalog_model_from_observed("codex", &observed, &task, &priors)?
-        .context("unpriored live-advertised model should be admitted into catalog")?;
-    assert_eq!(catalog_model.capabilities.maximum_context, ContextSize::Long);
-    assert!(
-        catalog_model.capabilities.long_context,
-        "fallback capabilities without a prior must align long_context with maximum_context"
-    );
+    let priors = selection::production_built_in_prior_dataset()?;
+    for model_id in [FRONTIER_PROFILE_MODEL, "live-unpriored-model"] {
+        let observed = ObservedModel {
+            model_id: model_id.into(),
+            access: ModelAccessOutcome::Available,
+            supported_efforts: Some(vec!["high".into()]),
+            default_effort: Some("high".into()),
+        };
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::GateClassifier,
+            AgentRole::Auditor,
+            AgentRole::Worker,
+        ] {
+            let model = catalog_model_from_observed(
+                "codex",
+                &observed,
+                &task_profile_for_role(role),
+                &priors,
+            )?
+            .context("unpriored live-advertised model")?;
+            assert_cold_start_selection(role, model)?;
+        }
+    }
     Ok(())
 }
