@@ -11,10 +11,14 @@
 //!   pointing at it; a launch sets `VIBE_HOME` to it and removes any inherited
 //!   `MISTRAL_API_KEY` so an ambient key cannot override the selected account.
 //!   This adapter never rewrites, refreshes or deletes `oidc_tokens.json`.
-//! - **API key (`CredentialStore`)** — the key lives only in the credential
-//!   store; a launch injects it as `MISTRAL_API_KEY` at spawn time. Vibe prefers
-//!   an explicit API key over any OIDC session, so `VIBE_HOME` is left as the
-//!   operator configured it and no vendor file is written.
+//! - **API key (`VendorHome`)** — the key is stored atomically with `0600`
+//!   permissions at `{data_dir}/accounts/vibe-cli/{id}/api-key` inside a
+//!   private `0700` managed directory (no OS keychain access); a launch injects
+//!   it as `MISTRAL_API_KEY` via `LaunchSpec::set_private_file_secret_env` at
+//!   spawn time. Vibe prefers an explicit API key over any OIDC session, so
+//!   `VIBE_HOME` is left as the operator configured it. Legacy
+//!   `CredentialStore`-backed API-key accounts remain readable, observable,
+//!   launchable, and deletable.
 //!
 //! Live quota (OAuth accounts only) is the monthly Vibe subscription budget from
 //! Mistral's `/v1/billing/budget` (+ best-effort `/v1/billing/subscription`).
@@ -59,6 +63,8 @@ const PROVIDER_ID: &str = "vibe-cli";
 /// Stable id of the read-only row for the operator's own on-disk OIDC session.
 const AMBIENT_ACCOUNT_ID: &str = "vibe-cli-on-disk";
 const API_KEY_ENV: &str = "MISTRAL_API_KEY";
+const API_KEY_FILE: &str = "api-key";
+const MAX_API_KEY_BYTES: usize = 4096;
 const HOME_ENV: &str = "VIBE_HOME";
 const TOKEN_STORE_ENV: &str = "VIBE_TOKEN_STORE";
 const TOKEN_STORE_FILE: &str = "file";
@@ -451,7 +457,7 @@ impl VibeCliAdapter {
         validate_metadata(account)?;
         if account.material != StoredAccountMaterial::VendorHome {
             return Err(config_write(
-                "only an OAuth Vibe account owns a managed vendor home",
+                "only a vendor-home Vibe account owns a managed directory",
             ));
         }
         Ok(managed_account_dir(
@@ -505,8 +511,9 @@ impl VibeCliAdapter {
                 "MISTRAL_API_KEY is not set for this native process".to_string(),
             ));
         };
-        let valid = std::str::from_utf8(&bytes)
-            .is_ok_and(|text| !text.chars().any(|c| c.is_whitespace() || c.is_control()));
+        let valid = bytes.len() <= MAX_API_KEY_BYTES
+            && std::str::from_utf8(&bytes)
+                .is_ok_and(|text| !text.chars().any(|c| c.is_whitespace() || c.is_control()));
         if !valid {
             return Err(Error::CredentialStoreUnavailable(
                 "MISTRAL_API_KEY is not a valid header-safe key".to_string(),
@@ -556,7 +563,8 @@ impl VibeCliAdapter {
         deadline: Option<Instant>,
     ) -> Result<Option<VibeBudget>> {
         validate_metadata(account)?;
-        if account.material != StoredAccountMaterial::VendorHome
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
             || account.state != StoredAccountState::Complete
         {
             return Ok(None);
@@ -805,6 +813,13 @@ fn config_write(reason: impl Into<String>) -> Error {
     }
 }
 
+fn config_read(reason: impl Into<String>) -> Error {
+    Error::ConfigRead {
+        provider: PROVIDER_ID.to_string(),
+        reason: reason.into(),
+    }
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
@@ -965,13 +980,178 @@ fn validate_metadata(account: &StoredAccountMetadata) -> Result<()> {
     let matches_oauth = account.auth_kind == AuthKind::OAuth
         && account.material == StoredAccountMaterial::VendorHome;
     let matches_api_key = account.auth_kind == AuthKind::ApiKey
-        && account.material == StoredAccountMaterial::CredentialStore;
+        && matches!(
+            account.material,
+            StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore
+        );
     if !matches_oauth && !matches_api_key {
         return Err(config_write(
             "stored account metadata does not match a Vibe lifecycle",
         ));
     }
     Ok(())
+}
+
+fn validate_api_key_bytes(bytes: &[u8]) -> Result<()> {
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_API_KEY_BYTES
+        && std::str::from_utf8(bytes)
+            .is_ok_and(|text| !text.chars().any(|c| c.is_whitespace() || c.is_control()));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::CredentialStoreUnavailable(
+            "MISTRAL_API_KEY is not a valid header-safe key".to_string(),
+        ))
+    }
+}
+
+fn validate_existing_api_key_slot(home: &Path) -> Result<()> {
+    let key_path = home.join(API_KEY_FILE);
+    match fs::symlink_metadata(&key_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(config_write(
+                    "managed Vibe API key is not a regular non-symlink file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(config_write("managed Vibe API key is not owner-only"));
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(config_write(format!(
+            "managed Vibe API key cannot be inspected ({})",
+            error.kind()
+        ))),
+    }
+}
+
+fn write_private_api_key(data_dir: &Path, home: &Path, key: &[u8]) -> Result<()> {
+    validate_api_key_bytes(key)?;
+    ensure_private_managed_home(data_dir, home)?;
+    validate_existing_api_key_slot(home)?;
+    fsx::write_atomic(&home.join(API_KEY_FILE), key)
+}
+
+fn read_private_api_key(data_dir: &Path, home: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let accounts = data_dir.join("accounts");
+    let provider = accounts.join(PROVIDER_ID);
+    for (directory, label) in [
+        (data_dir, "application data directory"),
+        (accounts.as_path(), "managed accounts directory"),
+        (provider.as_path(), "Vibe provider directory"),
+        (home, "managed Vibe home"),
+    ] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => validate_directory(directory, label)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(config_read(format!(
+                    "{label} cannot be inspected ({})",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    let path = home.join(API_KEY_FILE);
+    let link_meta = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_read(format!(
+                "managed Vibe API key cannot be inspected ({})",
+                error.kind()
+            )))
+        }
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(config_read(
+            "managed Vibe API key is not a regular non-symlink file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if link_meta.permissions().mode() & 0o077 != 0 {
+            return Err(config_read("managed Vibe API key is not owner-only"));
+        }
+    }
+    if usize::try_from(link_meta.len()).map_or(true, |len| len == 0 || len > MAX_API_KEY_BYTES) {
+        return Err(config_read(
+            "managed Vibe API key does not meet size bounds",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(|error| {
+        config_read(format!(
+            "managed Vibe API key cannot be opened ({})",
+            error.kind()
+        ))
+    })?;
+    let fd_meta = file.metadata().map_err(|error| {
+        config_read(format!(
+            "managed Vibe API key cannot be verified ({})",
+            error.kind()
+        ))
+    })?;
+    if !fd_meta.is_file() {
+        return Err(config_read("managed Vibe API key is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(config_read("managed Vibe API key changed while opening"));
+        }
+        if fd_meta.permissions().mode() & 0o077 != 0 {
+            return Err(config_read("managed Vibe API key is not owner-only"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let file_identity = file
+            .try_clone()
+            .and_then(same_file::Handle::from_file)
+            .map_err(|error| {
+                config_read(format!(
+                    "managed Vibe API key identity cannot be verified ({})",
+                    error.kind()
+                ))
+            })?;
+        let path_identity = same_file::Handle::from_path(&path).map_err(|error| {
+            config_read(format!(
+                "managed Vibe API key identity cannot be rechecked ({})",
+                error.kind()
+            ))
+        })?;
+        if file_identity != path_identity {
+            return Err(config_read("managed Vibe API key changed while opening"));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_API_KEY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            config_read(format!(
+                "managed Vibe API key cannot be read ({})",
+                error.kind()
+            ))
+        })?;
+    validate_api_key_bytes(&bytes)
+        .map_err(|_| config_read("managed Vibe API key is not a valid header-safe key"))?;
+    Ok(Some(bytes))
 }
 
 fn validate_directory(path: &Path, label: &str) -> Result<()> {
@@ -2057,8 +2237,12 @@ impl ProviderAdapter for VibeCliAdapter {
                     .filter(|account| account.material == StoredAccountMaterial::VendorHome)
                 {
                     let home = managed_account_dir(&data_dir, PROVIDER_ID, &account.id);
-                    config_paths.push(home.join(TOKENS_FILE));
-                    config_paths.push(home.join(WHOAMI_FILE));
+                    if account.auth_kind == AuthKind::ApiKey {
+                        config_paths.push(home.join(API_KEY_FILE));
+                    } else {
+                        config_paths.push(home.join(TOKENS_FILE));
+                        config_paths.push(home.join(WHOAMI_FILE));
+                    }
                 }
             }
         }
@@ -2084,6 +2268,7 @@ impl ProviderAdapter for VibeCliAdapter {
                 let binding_matches = matches!(
                     (stored.auth_kind, stored.material),
                     (AuthKind::OAuth, StoredAccountMaterial::VendorHome)
+                        | (AuthKind::ApiKey, StoredAccountMaterial::VendorHome)
                         | (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore)
                 );
                 let complete = stored.state == StoredAccountState::Complete && binding_matches;
@@ -2138,6 +2323,18 @@ impl ProviderAdapter for VibeCliAdapter {
         }
         let cwd = self.resolved_working_directory()?;
         if account.auth_kind == AuthKind::ApiKey {
+            if account.material == StoredAccountMaterial::VendorHome {
+                let data_dir = self.resolved_data_dir()?;
+                let home = self.managed_home(account)?;
+                let _operation = HomeOperationGuard::acquire(&home)?;
+                if read_private_api_key(&data_dir, &home)?.is_none() {
+                    return Err(config_write("managed Vibe API key is missing"));
+                }
+                return Ok(LaunchSpec::new(self.program())
+                    .current_dir(cwd)
+                    .credential_environment_inputs([API_KEY_ENV])
+                    .set_private_file_secret_env(API_KEY_ENV, home.join(API_KEY_FILE)));
+            }
             return Ok(LaunchSpec::new(self.program())
                 .current_dir(cwd)
                 .credential_environment_inputs([API_KEY_ENV])
@@ -2169,7 +2366,7 @@ impl ProviderAdapter for VibeCliAdapter {
             }),
             AuthKind::ApiKey => Some(ManagedAccountPlan {
                 auth_kind: AuthKind::ApiKey,
-                material: StoredAccountMaterial::CredentialStore,
+                material: StoredAccountMaterial::VendorHome,
             }),
             AuthKind::Unknown => None,
         }
@@ -2183,6 +2380,14 @@ impl ProviderAdapter for VibeCliAdapter {
             ));
         }
         if account.auth_kind == AuthKind::ApiKey {
+            if account.material == StoredAccountMaterial::VendorHome {
+                let data_dir = self.resolved_data_dir()?;
+                let home = self.managed_home(account)?;
+                let _operation = HomeOperationGuard::acquire(&home)?;
+                let secret = self.import_api_key()?;
+                write_private_api_key(&data_dir, &home, secret.expose())?;
+                return Ok(None);
+            }
             return self.import_api_key().map(Some);
         }
         let home = self.managed_home(account)?;
@@ -2218,7 +2423,11 @@ impl ProviderAdapter for VibeCliAdapter {
             Ok(_) => {
                 let _operation = HomeOperationGuard::acquire(&home)?;
                 // Delete means forget metadata: the vendor home stays put.
-                gate_managed_home(&home, false)
+                gate_managed_home(&home, false)?;
+                if account.auth_kind == AuthKind::ApiKey {
+                    validate_existing_api_key_slot(&home)?;
+                }
+                Ok(())
             }
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -2285,7 +2494,9 @@ impl ProviderAdapter for VibeCliAdapter {
                 "model metadata requires a complete managed Vibe account",
             ));
         }
-        if account.material != StoredAccountMaterial::VendorHome {
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
             return Ok(CategoryObservation::unknown());
         }
         let home = self.managed_home(account)?;
@@ -2355,6 +2566,35 @@ impl ProviderAdapter for VibeCliAdapter {
             ));
         }
         if account.auth_kind == AuthKind::ApiKey {
+            if account.material == StoredAccountMaterial::VendorHome {
+                let data_dir = match self.resolved_data_dir() {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        return Ok(CategoryObservation::failed(
+                            super::observe::observation_error_from_core(&error),
+                        ));
+                    }
+                };
+                let home = match self.managed_home(account) {
+                    Ok(home) => home,
+                    Err(error) => {
+                        return Ok(CategoryObservation::failed(
+                            super::observe::observation_error_from_core(&error),
+                        ));
+                    }
+                };
+                return match read_private_api_key(&data_dir, &home) {
+                    Ok(Some(_)) => Ok(CategoryObservation::observed(AuthObservation {
+                        auth_kind: AuthKind::ApiKey,
+                        masked_identity: None,
+                        expires_at: None,
+                    })),
+                    Ok(None) => Ok(CategoryObservation::unknown()),
+                    Err(error) => Ok(CategoryObservation::failed(
+                        super::observe::observation_error_from_core(&error),
+                    )),
+                };
+            }
             let Some(store) = credential_store else {
                 return Ok(CategoryObservation::unknown());
             };

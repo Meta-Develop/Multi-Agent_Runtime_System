@@ -101,6 +101,10 @@ impl AntigravityCatalogCommandSpec {
 
     /// Run the command against one managed multi-account Antigravity `HOME`
     /// instead of the ambient operator home (`<HOME>/.gemini/antigravity-cli`).
+    ///
+    /// Also pins `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `SSH_CONNECTION=1`
+    /// so `agy` reads the isolated file-backed token store and never probes a
+    /// missing `$HOME/Library/Keychains/login.keychain-db` on macOS.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_home(mut self, home: &Path) -> Result<Self> {
         let home = home
@@ -109,6 +113,12 @@ impl AntigravityCatalogCommandSpec {
             .context("managed Antigravity home must be an absolute UTF-8 path")?;
         self.environment
             .insert("HOME".to_string(), home.to_string());
+        self.environment.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        );
+        self.environment
+            .insert("SSH_CONNECTION".to_string(), "1".to_string());
         Ok(self)
     }
 
@@ -2789,7 +2799,25 @@ mod tests {
             homed.environment().get("HOME").map(String::as_str),
             Some("/data/accounts/agy/work")
         );
+        assert_eq!(
+            homed
+                .environment()
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            homed
+                .environment()
+                .get("SSH_CONNECTION")
+                .map(String::as_str),
+            Some("1")
+        );
         assert!(spec.environment().get("HOME").is_none());
+        assert!(spec
+            .environment()
+            .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .is_none());
         assert!(spec.clone().with_home(Path::new("relative")).is_err());
         let discovered = discover_antigravity_usage_with_home(
             &FakeUsageRunner(real_json.to_vec()),

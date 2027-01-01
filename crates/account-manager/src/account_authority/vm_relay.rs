@@ -860,7 +860,7 @@ fn claude_custody(
             StoredAccountMaterial::VendorHome | StoredAccountMaterial::CredentialStore,
         ) => {
             let (secret, file_guard) = if let Some((secret, path, file, identity)) =
-                try_private_api_key_in_home(data, &home, &["api_key", ".api-key"])?
+                try_private_api_key_in_home(data, &home, &["api-key", "api_key", ".api-key"])?
             {
                 (
                     secret,
@@ -1125,7 +1125,7 @@ fn vibe_custody(
                 try_private_api_key_in_home(
                     data,
                     &home,
-                    &["mistral_api_key", "api_key", ".api-key"],
+                    &["api-key", "mistral_api_key", "api_key", ".api-key"],
                 )? {
                 (
                     secret,

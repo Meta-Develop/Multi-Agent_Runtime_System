@@ -1584,15 +1584,15 @@ where
     }
     let authority = load_authority()?;
     let registry = authority.in_process_registry()?;
-    let store = load_store()?;
     let policies = load_policies()?;
     // `Auto` (default) relays through every complete account of a rule's
     // provider with usage-aware ranking and sibling 429 failover; `Pinned`
-    // resolves only the pinned account.
-    let managed = relay::resolve_managed_account_relay_targets_with_policy(
+    // resolves only the pinned account. `load_store` runs lazily ONLY when a
+    // matched account actually uses `StoredAccountMaterial::CredentialStore`.
+    let managed = relay::resolve_managed_account_relay_targets_with_policy_lazy(
         &remaining_rules,
         registry,
-        store.as_ref(),
+        load_store,
         endpoints,
         &policies,
     )?;
@@ -2657,6 +2657,44 @@ mod tests {
             auth_err,
             Error::AccountAuthorityUnavailable { .. }
         ));
+
+        // 4. Opt-in with zero CredentialStore accounts (empty registry or VendorHome-only
+        // accounts) NEVER invokes `load_store` (zero macOS Keychain prompts).
+        let vendor_only_dir = tempfile::tempdir().expect("vendor-only tempdir");
+        let vendor_only_meta = crate::paths::stored_accounts_path(vendor_only_dir.path());
+        let vendor_registry =
+            crate::account_authority::StoredAccountRegistry::new(vendor_only_meta.clone());
+        vendor_registry
+            .begin_add(
+                "claude-code",
+                "claude-vendor-api",
+                "Claude Vendor API",
+                AuthKind::ApiKey,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin vendor-home claude api key");
+        vendor_registry
+            .complete_add("claude-code", "claude-vendor-api")
+            .expect("complete vendor-home claude api key");
+        let vendor_err = resolve_desktop_routed_targets(
+            &rules,
+            &opt_in,
+            || {
+                Ok(AccountAuthority::InProcess(
+                    crate::account_authority::StoredAccountRegistry::new(vendor_only_meta.clone()),
+                ))
+            },
+            || panic!("store must NEVER be opened when zero CredentialStore accounts exist"),
+            || SelectionPolicyStore::load(vendor_only_dir.path()),
+            &relay::ManagedRelayEndpointPolicy::new(),
+        )
+        .err()
+        .expect("vendor-home-only registry must fail closed without touching CredentialStore");
+        assert!(
+            vendor_err.to_string().contains("no complete managed account")
+                || vendor_err.to_string().contains("vendor home"),
+            "unexpected error: {vendor_err}"
+        );
     }
 
     #[test]

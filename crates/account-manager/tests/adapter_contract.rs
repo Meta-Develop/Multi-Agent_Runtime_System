@@ -493,10 +493,7 @@ fn github_copilot_plans_match_auth_kind_and_never_read_vendor_state() {
         .managed_account_plan_for(AuthKind::ApiKey)
         .expect("github-copilot must manage ApiKey accounts");
     assert_eq!(api_key_plan.auth_kind, AuthKind::ApiKey);
-    assert_eq!(
-        api_key_plan.material,
-        StoredAccountMaterial::CredentialStore
-    );
+    assert_eq!(api_key_plan.material, StoredAccountMaterial::VendorHome);
 
     assert!(adapter
         .managed_account_plan_for(AuthKind::Unknown)
