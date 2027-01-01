@@ -1709,3 +1709,27 @@ fn claude_and_vibe_api_key_custody_accepts_hyphenated_api_key_file_without_crede
         assert!(deadline > now_unix_millis().unwrap());
     }
 }
+
+#[test]
+fn antigravity_refresh_command_strips_relay_override_env_vars() {
+    let home = tempfile::tempdir().unwrap();
+    let command = antigravity_refresh_command(Path::new("/usr/bin/agy"), home.path());
+    let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("HOME")),
+        Some(&Some(home.path().as_os_str()))
+    );
+    for removed in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "CLOUD_CODE_URL",
+        "USER_INFO_OVERRIDE_URL",
+    ] {
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(removed)),
+            Some(&None),
+            "{removed} must be removed from host-side Antigravity token refresh"
+        );
+    }
+}
