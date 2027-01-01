@@ -435,29 +435,49 @@ fn append_phase_heartbeat(
         | OrchestrationEventKind::Escalate => {}
         OrchestrationEventKind::Journal | OrchestrationEventKind::Claim => return,
     }
+    let phase = heartbeat_kind_name(kind);
     let status = payload
         .get("status")
         .and_then(Value::as_str)
-        .map(str::to_string)
         .or_else(|| {
             payload
                 .get("success")
                 .and_then(Value::as_bool)
-                .map(|success| {
-                    if success {
-                        "ok".to_string()
-                    } else {
-                        "failed".to_string()
-                    }
-                })
+                .map(|success| if success { "ok" } else { "failed" })
         })
-        .unwrap_or_else(|| heartbeat_kind_status(kind).to_string());
+        .unwrap_or_else(|| heartbeat_kind_status(kind));
     crate::run_ops::append_run_heartbeat_best_effort(
         writer,
-        heartbeat_kind_name(kind),
+        phase,
         Some(node.to_string()),
         status,
         None,
+    );
+    #[cfg(not(test))]
+    eprintln!("{}", format_stderr_phase_heartbeat(phase, node, status));
+}
+
+fn format_stderr_phase_heartbeat(phase: &str, node: &str, status: &str) -> String {
+    format!("mars: heartbeat phase={phase} assignment={node} status={status}")
+        .replace(['\r', '\n'], " ")
+}
+
+#[test]
+fn stderr_phase_heartbeat_is_single_line() {
+    for (phase, status) in [
+        ("spawn", "started"),
+        ("status", "running"),
+        ("accept", "accepted"),
+        ("reject", "rejected"),
+    ] {
+        assert_eq!(
+            format_stderr_phase_heartbeat(phase, "worker-1", status),
+            format!("mars: heartbeat phase={phase} assignment=worker-1 status={status}")
+        );
+    }
+    assert_eq!(
+        format_stderr_phase_heartbeat("sta\rtus", "worker\n1", "in\r\nprogress"),
+        "mars: heartbeat phase=sta tus assignment=worker 1 status=in  progress"
     );
 }
 
