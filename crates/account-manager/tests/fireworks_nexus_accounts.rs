@@ -298,6 +298,7 @@ fn oauth_port_uses_isolated_home_and_replays() {
         login::{LoginBrowserMode, LoginService, LoginStartRequest, LoginState},
         providers::{claude_code::ClaudeCodeAdapter, gemini_cli::GeminiCliAdapter},
     };
+    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     const FAKE_LOGIN: &str = r#"
  test "$HOME" = "$PWD"
@@ -307,7 +308,6 @@ fn oauth_port_uses_isolated_home_and_replays() {
  test "$XDG_CACHE_HOME" = "$HOME/cache"
  test -z "${FIREWORKS_API_KEY+x}"
  test "$BROWSER" = /bin/true
- umask 077
  echo https://nexus.fireworks.ai/login
  mkdir -p "$XDG_CONFIG_HOME/nexus"
  printf '%s' '{"access_token":"FAKE-fireworks-integration-key"}' > "$XDG_CONFIG_HOME/nexus/credentials.json"
@@ -358,6 +358,14 @@ fn oauth_port_uses_isolated_home_and_replays() {
             port.status(&status.handle, &status.binding).unwrap().state,
             LoginState::Ready
         );
+        for (relative, mode) in [
+            ("config", 0o700),
+            ("config/nexus", 0o700),
+            ("config/nexus/credentials.json", 0o600),
+        ] {
+            let permissions = fs::metadata(f.home.join(relative)).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o777, mode, "{relative}");
+        }
     }
     assert_eq!(
         f.registry.complete(PROVIDER_ID, "work").unwrap().auth_kind,

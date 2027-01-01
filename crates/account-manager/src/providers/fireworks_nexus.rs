@@ -1,7 +1,9 @@
 //! Fireworks Nexus external inference provider adapter.
 //!
-//! Credentials remain in the host VendorHome. The execution harness receives
-//! only a scoped relay endpoint, never a launch environment with the key.
+//! For guest runs, the host keeps the key and gives OpenCode only an ephemeral
+//! relay token and loopback URL. Direct local runs inject only the selected
+//! provider's key into OpenCode's scoped environment and redact it from output.
+//! Fireworks requires no OpenCode Zen account or OPENCODE_API_KEY.
 
 use super::{
     account_id_is_safe, catalog_refresh as catalog, managed_account_dir, ActivationMechanism,
@@ -203,20 +205,27 @@ pub(crate) fn decode_credential(
     path: &Path,
     bytes: Zeroizing<Vec<u8>>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    fn decode_key<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, D::Error> {
+        String::deserialize(deserializer).map(|key| Zeroizing::new(key.into_bytes()))
+    }
+
     #[derive(Deserialize)]
     struct Credentials {
         #[serde(
             alias = "apiKey",
             alias = "access_token",
             alias = "accessToken",
-            alias = "token"
+            alias = "token",
+            deserialize_with = "decode_key"
         )]
-        api_key: String,
+        api_key: Zeroizing<Vec<u8>>,
     }
     let key = if path.extension().is_some_and(|ext| ext == "json") {
         let parsed: Credentials =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid Nexus credential JSON"))?;
-        Zeroizing::new(parsed.api_key.into_bytes())
+        parsed.api_key
     } else {
         bytes
     };
@@ -456,6 +465,17 @@ impl FireworksNexusAdapter {
                 cmd
             }
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: The child only calls async-signal-safe umask before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
+        }
         cmd.env_clear().current_dir(home).env("HOME", home);
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);

@@ -307,9 +307,11 @@ stored observations or add `--refresh` to request an update.
 
 MARS runs `opencode run --pure` with a `fireworks-ai/<model>` selection and
 injects provider routing and permissions through `OPENCODE_CONFIG_CONTENT`.
-Local execution reads the selected managed Fireworks credential. In a Lima
-guest, the host-to-guest relay supplies a temporary capability and endpoint.
-Both API key variables are removed and the Fireworks credential stays on the host.
+For host-relayed Lima or VM runs, raw Fireworks credentials stay on the host.
+The guest receives only an ephemeral relay token and a loopback relay URL.
+For direct local runs, MARS injects only the selected provider's credential into
+the scoped OpenCode environment and redacts it from output, as it does for
+OpenCode Zen. Fireworks requires no Zen account or `OPENCODE_API_KEY`.
 
 ## Live assignment steering
 

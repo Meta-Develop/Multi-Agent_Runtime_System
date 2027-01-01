@@ -690,8 +690,9 @@ pub fn launch_spec_for(
     Ok(spec)
 }
 
-/// Relay-only providers validate host custody without constructing a local
-/// launch spec that could put the credential in a harness environment.
+/// Validate host custody before launch. Guests receive only an ephemeral relay
+/// token and loopback URL. Direct local OpenCode runs scope the selected key to
+/// the child and redact output. Fireworks needs no OpenCode Zen key.
 pub fn validate_selection_for(
     adapter: &dyn ProviderAdapter,
     account: &StoredAccountMetadata,

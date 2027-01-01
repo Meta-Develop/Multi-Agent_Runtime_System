@@ -3707,6 +3707,8 @@ impl SelectedReviewLens {
                         run_id,
                         crate::account_authority::OPENCODE_CLI_PROVIDER_ID,
                     )?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::FireworksNexus) {
+                    bail!("Fireworks Nexus review requires a selected account");
                 } else {
                     require_local_auth_review(run_id)?;
                 }
