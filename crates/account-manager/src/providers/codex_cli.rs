@@ -2130,29 +2130,58 @@ impl ProviderAdapter for CodexCliAdapter {
         {
             let home = self.managed_oauth_home(account)?;
             let path = home.join("models_cache.json");
-            let read_result = match read_managed_model_cache(&path) {
-                Ok(None) if self.home.is_none() => {
-                    let auth_exists = fs::symlink_metadata(home.join("auth.json"))
-                        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
-                    if auth_exists {
-                        if let Some(program) = resolve_binary_on_path("codex") {
-                            populate_codex_models_cache(
-                                &program,
-                                &home,
-                                CODEX_MODELS_CACHE_TIMEOUT,
-                            );
-                        }
-                        read_managed_model_cache(&path)
+            let try_populate = || {
+                if self.home.is_some() {
+                    return false;
+                }
+                let auth_exists = fs::symlink_metadata(home.join("auth.json"))
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+                if !auth_exists {
+                    return false;
+                }
+                let Some(program) = resolve_binary_on_path("codex") else {
+                    return false;
+                };
+                populate_codex_models_cache(&program, &home, CODEX_MODELS_CACHE_TIMEOUT);
+                true
+            };
+            let parse_read_result =
+                |read_result: std::io::Result<Option<Vec<u8>>>| match read_result {
+                    Ok(None) => Ok(CategoryObservation::unknown()),
+                    Ok(Some(bytes)) => match parse_managed_model_cache(&bytes) {
+                        Ok(models) => Ok(CategoryObservation::observed(models)),
+                        Err(()) => Ok(CategoryObservation::failed(ObservationError {
+                            kind: ObservationErrorKind::Other,
+                            message: "managed Codex model cache has invalid model/effort metadata"
+                                .to_string(),
+                        })),
+                    },
+                    Err(_) => Ok(CategoryObservation::failed(ObservationError {
+                        kind: ObservationErrorKind::Other,
+                        message: "managed Codex model cache failed bounded no-follow read"
+                            .to_string(),
+                    })),
+                };
+            match read_managed_model_cache(&path) {
+                Ok(None) => {
+                    if try_populate() {
+                        parse_read_result(read_managed_model_cache(&path))
                     } else {
-                        Ok(None)
+                        Ok(CategoryObservation::unknown())
                     }
                 }
-                other => other,
-            };
-            match read_result {
-                Ok(None) => Ok(CategoryObservation::unknown()),
                 Ok(Some(bytes)) => match parse_managed_model_cache(&bytes) {
-                    Ok(models) => Ok(CategoryObservation::observed(models)),
+                    Ok(models) => {
+                        let is_stale = models
+                            .provenance
+                            .as_ref()
+                            .is_some_and(|provenance| provenance.stale);
+                        if is_stale && try_populate() {
+                            parse_read_result(read_managed_model_cache(&path))
+                        } else {
+                            Ok(CategoryObservation::observed(models))
+                        }
+                    }
                     Err(()) => Ok(CategoryObservation::failed(ObservationError {
                         kind: ObservationErrorKind::Other,
                         message: "managed Codex model cache has invalid model/effort metadata"
@@ -3003,11 +3032,25 @@ pub fn parse_codex_rate_limits_response(
 const MAX_MANAGED_MODEL_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(any(unix, test))]
 const MAX_MANAGED_MODEL_CACHE_MODELS: usize = 512;
+#[cfg(any(unix, test))]
+const MANAGED_MODEL_CACHE_MAX_AGE: time::Duration = time::Duration::days(7);
+#[cfg(any(unix, test))]
+const MANAGED_MODEL_CACHE_MAX_FUTURE_SKEW: time::Duration = time::Duration::minutes(5);
 
 /// Cache advertisement is metadata, not proof of entitlement or judgment quality.
 #[cfg(any(unix, test))]
 fn parse_managed_model_cache(
     bytes: &[u8],
+) -> std::result::Result<crate::account_authority::ModelsObservation, ()> {
+    parse_managed_model_cache_at(bytes, time::OffsetDateTime::now_utc())
+}
+
+/// Deterministic variant of [`parse_managed_model_cache`] that evaluates cache
+/// freshness against an explicit reference timestamp.
+#[cfg(any(unix, test))]
+fn parse_managed_model_cache_at(
+    bytes: &[u8],
+    now: time::OffsetDateTime,
 ) -> std::result::Result<crate::account_authority::ModelsObservation, ()> {
     use crate::account_authority::{validate_observed_models, ModelsObservation, ObservedModel};
     use std::collections::BTreeSet;
@@ -3064,13 +3107,22 @@ fn parse_managed_model_cache(
             default_effort,
         });
     }
+    let fetched_at = cache_metadata_string(&value, "fetched_at", |text| {
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).is_ok()
+    })?;
+    let stale = match fetched_at.as_deref() {
+        Some(ts) => {
+            let dt =
+                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| ())?;
+            dt - now > MANAGED_MODEL_CACHE_MAX_FUTURE_SKEW || now - dt > MANAGED_MODEL_CACHE_MAX_AGE
+        }
+        None => true,
+    };
     let observed = ModelsObservation {
         provenance: Some(crate::account_authority::ModelCatalogProvenance {
             source_kind: crate::account_authority::ModelCatalogSourceKind::ManagedHomeCache,
-            fetched_at: cache_metadata_string(&value, "fetched_at", |text| {
-                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                    .is_ok()
-            })?,
+            fetched_at,
             client_version: cache_metadata_string(&value, "client_version", |text| {
                 text.len() <= 128
                     && text
@@ -3081,8 +3133,7 @@ fn parse_managed_model_cache(
                         parts.len() == 3 && parts.iter().all(|part| part.parse::<u64>().is_ok())
                     })
             })?,
-            // Cache freshness and principal semantics are not qualified by this reader.
-            stale: true,
+            stale,
             principal_binding: None,
             access_basis: None,
         }),
@@ -3114,23 +3165,31 @@ fn cache_metadata_string(
 const CODEX_MODELS_CACHE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(unix)]
-fn populate_codex_models_cache(program: &Path, codex_home: &Path, timeout: std::time::Duration) {
+fn codex_models_cache_command(program: &Path, codex_home: &Path) -> Command {
     use std::os::unix::process::CommandExt;
 
-    let home_ok = fs::symlink_metadata(codex_home)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
-    if !home_ok {
-        return;
-    }
     let mut command = Command::new(program);
     command
         .args(["debug", "models"])
         .current_dir(codex_home)
         .env("CODEX_HOME", codex_home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    command
+}
+
+#[cfg(unix)]
+fn populate_codex_models_cache(program: &Path, codex_home: &Path, timeout: std::time::Duration) {
+    let home_ok = fs::symlink_metadata(codex_home)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+    if !home_ok {
+        return;
+    }
+    let mut command = codex_models_cache_command(program, codex_home);
     let Ok(mut child) = command.spawn() else {
         return;
     };
@@ -3253,6 +3312,103 @@ mod managed_model_metadata_tests {
             .unwrap();
         assert!(legacy.fetched_at.is_none());
         assert!(legacy.client_version.is_none());
+        assert!(legacy.stale);
+    }
+
+    #[test]
+    fn parse_managed_model_cache_at_computes_freshness_and_admits_vm_cam_catalog() {
+        use crate::account_authority::vm_bridge::VmCamCatalog;
+        use crate::account_authority::{
+            AccountObserveResult, CategoryObservation, ModelAccessOutcome, ModelCatalogSourceKind,
+            SelectedAccountBinding,
+        };
+        use time::format_description::well_known::Rfc3339;
+
+        let now = time::OffsetDateTime::parse("2027-01-01T12:00:00Z", &Rfc3339).unwrap();
+
+        // Real Codex 0.177.4 shape with `persistent` effort alongside selectable efforts.
+        let fresh_bytes = br#"{"fetched_at":"2027-01-01T11:30:00Z","client_version":"0.177.4","models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"medium","description":"Balanced"},{"effort":"high","description":"Deep"},{"effort":"xhigh","description":"Extra high"},{"effort":"persistent","description":"Persistent"}],"default_reasoning_level":"medium"}]}"#;
+        let observed = parse_managed_model_cache_at(fresh_bytes, now).unwrap();
+        let provenance = observed.provenance.as_ref().unwrap();
+        assert_eq!(
+            provenance.source_kind,
+            ModelCatalogSourceKind::ManagedHomeCache
+        );
+        assert_eq!(
+            provenance.fetched_at.as_deref(),
+            Some("2027-01-01T11:30:00Z")
+        );
+        assert_eq!(provenance.client_version.as_deref(), Some("0.177.4"));
+        assert!(!provenance.stale);
+        assert!(provenance.principal_binding.is_none());
+        assert!(provenance.access_basis.is_none());
+        assert_eq!(observed.models[0].access, ModelAccessOutcome::UnknownAccess);
+        assert_eq!(observed.models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            observed.models[0].supported_efforts.as_ref().unwrap(),
+            &vec![
+                "high".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "persistent".to_string(),
+                "xhigh".to_string(),
+            ]
+        );
+
+        let binding = SelectedAccountBinding {
+            provider_id: "codex-cli".to_string(),
+            account_id: "work".to_string(),
+            account_incarnation: "inc-1".to_string(),
+            selection_revision: 1,
+        };
+        let catalog = VmCamCatalog::from_observation(
+            "test-authority",
+            &binding,
+            &AccountObserveResult {
+                binding: binding.clone(),
+                observed_at: "2027-01-01T12:00:00Z".to_string(),
+                auth: None,
+                models: Some(CategoryObservation::observed(observed)),
+                quota: None,
+            },
+        )
+        .expect("fresh managed Codex cache must produce a valid VmCamCatalog");
+        assert_eq!(
+            catalog.selectable_model_ids().collect::<Vec<_>>(),
+            vec!["gpt-6.3-astra"]
+        );
+
+        // Exactly at max age (7 days) and max future skew (5 minutes) remain fresh.
+        for (label, ts, expected_stale) in [
+            ("at max age", "2026-12-25T12:00:00Z", false),
+            ("expired (> 7 days)", "2026-12-25T11:59:59Z", true),
+            ("at max future skew", "2027-01-01T12:05:00Z", false),
+            ("future-skewed (> 5 min)", "2027-01-01T12:05:01Z", true),
+        ] {
+            let doc = serde_json::json!({
+                "fetched_at": ts,
+                "client_version": "0.177.4",
+                "models": [{
+                    "slug": "gpt-6.3-astra",
+                    "supported_reasoning_levels": ["high"],
+                    "default_reasoning_level": "high"
+                }]
+            });
+            let parsed =
+                parse_managed_model_cache_at(&serde_json::to_vec(&doc).unwrap(), now).unwrap();
+            let prov = parsed.provenance.unwrap();
+            assert_eq!(prov.stale, expected_stale, "{label}");
+            assert_eq!(parsed.models[0].access, ModelAccessOutcome::UnknownAccess);
+        }
+
+        // Missing fetched_at stays stale.
+        let missing = parse_managed_model_cache_at(
+            br#"{"client_version":"0.177.4","models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":["high"]}]}"#,
+            now,
+        )
+        .unwrap();
+        assert!(missing.provenance.unwrap().stale);
+        assert_eq!(missing.models[0].access, ModelAccessOutcome::UnknownAccess);
     }
 
     #[test]
@@ -3312,10 +3468,22 @@ mod managed_model_metadata_tests {
         let script = dir_path.join("fake-codex");
         fs::write(
             &script,
-            "#!/bin/sh\n[ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ] || exit 9\numask 077\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-5.4\",\"supported_reasoning_levels\":[\"high\"],\"default_reasoning_level\":\"high\"}]}' > \"$CODEX_HOME/models_cache.json\"\n",
+            "#!/bin/sh\n[ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ] || exit 9\n[ -z \"${OPENAI_API_KEY+x}\" ] && [ -z \"${CODEX_API_KEY+x}\" ] || exit 10\numask 077\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-5.4\",\"supported_reasoning_levels\":[\"high\"],\"default_reasoning_level\":\"high\"}]}' > \"$CODEX_HOME/models_cache.json\"\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cmd = codex_models_cache_command(&script, &home);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("CODEX_HOME")),
+            Some(&Some(home.as_os_str()))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("OPENAI_API_KEY")),
+            Some(&None)
+        );
+        assert_eq!(envs.get(std::ffi::OsStr::new("CODEX_API_KEY")), Some(&None));
 
         populate_codex_models_cache(&script, &home, std::time::Duration::from_secs(5));
         let bytes = read_managed_model_cache(&home.join("models_cache.json"))
@@ -3369,6 +3537,17 @@ mod managed_model_metadata_tests {
         let obs = adapter.observe_models_for_account(&account).unwrap();
         assert_eq!(obs.outcome, ObservationOutcome::Unknown);
         assert!(!managed.join("models_cache.json").exists());
+
+        // Even when a stale cache exists, injected-home mode stays strictly offline.
+        use std::os::unix::fs::PermissionsExt;
+        let stale_cache = br#"{"fetched_at":"2020-01-01T00:00:00Z","client_version":"0.177.4","models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":["high"]}]}"#;
+        let cache_path = managed.join("models_cache.json");
+        fs::write(&cache_path, stale_cache).unwrap();
+        fs::set_permissions(&cache_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let obs = adapter.observe_models_for_account(&account).unwrap();
+        assert_eq!(obs.outcome, ObservationOutcome::Observed);
+        assert!(obs.content.unwrap().provenance.unwrap().stale);
+        assert_eq!(fs::read(&cache_path).unwrap(), stale_cache);
     }
 }
 
