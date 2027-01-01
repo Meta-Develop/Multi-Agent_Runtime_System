@@ -24,7 +24,7 @@ use coding_agent_manager_lib::providers::opencode_cli::OpencodeCliAdapter;
 use coding_agent_manager_lib::providers::vibe_cli::VibeCliAdapter;
 use coding_agent_manager_lib::providers::{self, ProviderAdapter};
 
-const PROVIDER_IDS: [&str; 10] = [
+const PROVIDER_IDS: [&str; 11] = [
     "claude-code",
     "codex-cli",
     "cursor",
@@ -35,6 +35,7 @@ const PROVIDER_IDS: [&str; 10] = [
     "vibe-cli",
     "deepseek-cli",
     "opencode-cli",
+    "fireworks-nexus",
 ];
 const CLAUDE_PLAN_LABEL: &str = "FAKE-CLAUDE-PLAN";
 const MALFORMED_MARKER: &str = "FAKE-CLAUDE-MALFORMED";
@@ -245,6 +246,11 @@ fn adapter_for_fixture(id: &str, root: &Path) -> Box<dyn ProviderAdapter> {
             root.join("system-defaults.json"),
             None,
         )),
+        "fireworks-nexus" => Box::new(
+            coding_agent_manager_lib::providers::fireworks_nexus::FireworksNexusAdapter::with_home(
+                home,
+            ),
+        ),
         "github-copilot" => Box::new(GithubCopilotAdapter::with_home(home)),
         "antigravity-cli" => Box::new(
             AntigravityCliAdapter::with_home(home)

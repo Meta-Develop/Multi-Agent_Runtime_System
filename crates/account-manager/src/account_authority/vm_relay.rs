@@ -55,6 +55,18 @@ const ANTIGRAVITY_CLI: &str = "antigravity-cli";
 const GROK_CLI: &str = "grok-cli";
 const DEEPSEEK_CLI: &str = "deepseek-cli";
 const GITHUB_COPILOT: &str = "github-copilot";
+const FIREWORKS_NEXUS: &str = "fireworks-nexus";
+const FIREWORKS_INFERENCE_API_BASE_URL: &str = "https://api.fireworks.ai/inference/";
+const FIREWORKS_ALLOWED_PATHS: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/models",
+    "/chat/completions",
+    "/responses",
+    "/messages",
+    "/models",
+];
 const OPENCODE_CLI: &str = "opencode-cli";
 const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com/";
 const DEFAULT_VIBE_API_ORIGIN: &str = "https://api.mistral.ai";
@@ -338,6 +350,10 @@ fn authority_context_for_registry(
                 crate::providers::deepseek_cli::DeepSeekCliAdapter::default()
                     .with_data_dir(data_dir)
             })),
+            FIREWORKS_NEXUS => Some(Arc::new(
+                crate::providers::fireworks_nexus::FireworksNexusAdapter::default()
+                    .with_data_dir(data_dir),
+            )),
             "opencode-cli" => Some(Arc::new(if is_production_data_dir {
                 crate::providers::opencode_cli::OpencodeCliAdapter::default()
             } else {
@@ -2209,6 +2225,49 @@ fn github_copilot_custody(
     })
 }
 
+fn fireworks_nexus_custody(
+    session: &VmCamSession,
+    data: &Path,
+    account: &StoredAccountMetadata,
+) -> Result<Custody, VmRelayError> {
+    use crate::providers::fireworks_nexus;
+    if account.material != StoredAccountMaterial::VendorHome
+        || !matches!(account.auth_kind, AuthKind::ApiKey | AuthKind::OAuth)
+    {
+        return Err(VmRelayError::HostSignInRequired);
+    }
+    let unavailable = VmRelayError::HostCredentialUnavailable;
+    let home = crate::providers::managed_account_dir(data, FIREWORKS_NEXUS, &account.id);
+    fireworks_nexus::check_home(data, &home, false)
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+        .then_some(())
+        .ok_or(unavailable)?;
+    let (path, mut file) = fireworks_nexus::credential_source(&home)
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+        .ok_or(VmRelayError::HostCredentialUnavailable)?;
+    let (bytes, identity) = read_private_file_bytes(&mut file)?;
+    let mut key = fireworks_nexus::decode_credential(&path, Zeroizing::new(bytes))
+        .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    session.verify_active()?;
+    Ok(Custody {
+        upstream_base_url: FIREWORKS_INFERENCE_API_BASE_URL.into(),
+        dialect: WireFormat::OpenAiChatCompletions,
+        upstream_auth: RelayUpstreamAuth::bearer(Secret::new(std::mem::take(&mut *key))),
+        allowed_paths: FIREWORKS_ALLOWED_PATHS,
+        allowed_path_prefixes: vec![],
+        userinfo_upstream_url: None,
+        extra_headers: vec![],
+        deadline_unix_millis: now_unix_millis()
+            .map_err(|_| VmRelayError::HostCredentialUnavailable)?
+            + MAX_RELAY_LIFETIME_MILLIS,
+        file_guard: Some(CustodyFileGuard::PrivateFile {
+            path,
+            file: Mutex::new(file),
+            identity,
+        }),
+    })
+}
+
 fn opencode_custody(
     session: &VmCamSession,
     data: &Path,
@@ -2296,6 +2355,7 @@ fn account_custody(
         GROK_CLI => grok_custody(session, data, &account),
         DEEPSEEK_CLI => deepseek_custody(session, data, &account),
         GITHUB_COPILOT => github_copilot_custody(session, data, &account, mode),
+        FIREWORKS_NEXUS => fireworks_nexus_custody(session, data, &account),
         OPENCODE_CLI => opencode_custody(session, data, &account),
         _ => Err(VmRelayError::HostSignInRequired),
     }
@@ -2383,7 +2443,7 @@ pub struct VmHostRelay {
 impl VmHostRelay {
     /// Start a host relay for any host-brokerable provider (`claude-code`,
     /// `vibe-cli`, `codex-cli`, `antigravity-cli`, `grok-cli`, `deepseek-cli`,
-    /// `github-copilot`, or `opencode-cli`) on a private runtime.
+    /// `github-copilot`, `fireworks-nexus`, or `opencode-cli`) on a private runtime.
     pub fn start_for_provider(
         session: &Arc<VmCamSession>,
         registry: &StoredAccountRegistry,

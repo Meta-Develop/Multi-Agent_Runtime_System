@@ -1271,13 +1271,14 @@ fn selection_set(
             if let Some(current) = current {
                 if current.id != target.id {
                     if let Err(error) =
-                        crate::providers::launch_spec_for(adapter.as_ref(), &current)
+                        crate::providers::validate_selection_for(adapter.as_ref(), &current)
                     {
                         return map_core_error(request_id, &error);
                     }
                 }
             }
-            if let Err(error) = crate::providers::launch_spec_for(adapter.as_ref(), &target) {
+            if let Err(error) = crate::providers::validate_selection_for(adapter.as_ref(), &target)
+            {
                 return map_core_error(request_id, &error);
             }
         }
@@ -1381,22 +1382,11 @@ fn login_start(
     request: LoginStartRequest,
     browser_mode: LoginBrowserMode,
 ) -> AuthorityResponse {
-    if ![
-        "gemini-cli",
-        "codex-cli",
-        "claude-code",
-        "grok-cli",
-        "cursor",
-        "github-copilot",
-        "antigravity-cli",
-        "vibe-cli",
-    ]
-    .contains(&request.provider_id.as_str())
-    {
+    if !crate::login::supports_managed_login(&request.provider_id) {
         return AuthorityResponse::error(
             request_id,
             ErrorCode::UnsupportedOperation,
-            "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, and Vibe only",
+            "login.start is implemented for Gemini, Codex, Claude, Grok, Cursor, GitHub Copilot, Antigravity, Fireworks Nexus, and Vibe only",
         );
     }
     let Some(login) = ctx.login.as_ref() else {

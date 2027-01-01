@@ -306,9 +306,10 @@ fn advertised_capabilities_match_method_implementation() {
                 },
                 ProviderCapability::SwitchAccount => match adapter.activation_mechanism() {
                     ActivationMechanism::ToolConfiguration => adapter.activate_account(PROBE),
-                    ActivationMechanism::LaunchEnvironment => adapter
-                        .launch_spec(&contract_probe_metadata_for(adapter.as_ref(), PROBE))
-                        .map(|_| ()),
+                    ActivationMechanism::LaunchEnvironment => providers::validate_selection_for(
+                        adapter.as_ref(),
+                        &contract_probe_metadata_for(adapter.as_ref(), PROBE),
+                    ),
                 },
                 ProviderCapability::DeleteAccount => match adapter.managed_account_plan() {
                     Some(plan) => adapter
@@ -382,9 +383,8 @@ fn contract_probe_metadata(
     }
 }
 
-/// Environment selection is useful only through the app-owned launcher, and
-/// launching must use an explicitly selected complete account. Advertising
-/// either half alone would expose a dead-end UI path (NFR-8).
+/// A selected account must be usable by the app-owned launcher or by an
+/// external harness via host relay (NFR-8).
 #[test]
 fn launch_environment_pairs_switch_and_launch_capabilities() {
     for adapter in providers::registry() {
@@ -398,7 +398,8 @@ fn launch_environment_pairs_switch_and_launch_capabilities() {
             adapter.id()
         );
         assert!(
-            capabilities.contains(&ProviderCapability::LaunchTool),
+            capabilities.contains(&ProviderCapability::LaunchTool)
+                || adapter.default_execution_harness().is_some(),
             "`{}` uses launch-environment activation without launch-tool",
             adapter.id()
         );
@@ -527,6 +528,11 @@ fn adapter_for_home(id: &str, home: impl Into<PathBuf>) -> Box<dyn ProviderAdapt
         "cursor" => Box::new(CursorAdapter::with_home(home)),
         "grok-cli" => Box::new(GrokCliAdapter::with_home(home)),
         "gemini-cli" => Box::new(GeminiCliAdapter::with_home(home)),
+        "fireworks-nexus" => Box::new(
+            coding_agent_manager_lib::providers::fireworks_nexus::FireworksNexusAdapter::with_home(
+                home,
+            ),
+        ),
         "github-copilot" => Box::new(GithubCopilotAdapter::with_home(home)),
         "antigravity-cli" => Box::new(AntigravityCliAdapter::with_home(home)),
         "vibe-cli" => Box::new(VibeCliAdapter::with_home(home)),

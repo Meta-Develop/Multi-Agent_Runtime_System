@@ -470,6 +470,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         "deepseek-cli",
         "github-copilot",
         "opencode-cli",
+        "fireworks-nexus",
     ] {
         assert_eq!(
             execution_support(brokered),
@@ -519,6 +520,7 @@ fn execution_support_for_distinguishes_codex_api_key_vs_oauth_and_vibe_and_agy()
         "deepseek-cli",
         "github-copilot",
         "opencode-cli",
+        "fireworks-nexus",
     ] {
         assert_eq!(
             execution_support_for(provider, None),
@@ -2141,7 +2143,14 @@ fn integration_assess_session_stays_offline_for_tempdir_registry_without_catalog
     }))
     .unwrap();
 
-    let cases: [(&str, AuthKind, &str, &[u8], &str); 4] = [
+    let cases: [(&str, AuthKind, &str, &[u8], &str); 5] = [
+        (
+            "fireworks-nexus",
+            AuthKind::ApiKey,
+            "api-key",
+            b"FAKE-fireworks-integration-0123",
+            "model_catalog_cache.json",
+        ),
         (
             "github-copilot",
             AuthKind::OAuth,
