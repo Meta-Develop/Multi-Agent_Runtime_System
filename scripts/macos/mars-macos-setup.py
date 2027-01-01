@@ -485,7 +485,7 @@ if [ "$owner" != "$uid" ] || [ "$perm" != "700" ]; then
 fi
 export XDG_RUNTIME_DIR="$rt"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus"
-/usr/bin/systemd-run --user --scope --expand-environment=no --quiet -p Delegate=yes -- /bin/true
+/usr/bin/systemd-run --user --scope --collect --expand-environment=no --quiet -p Delegate=yes -- /bin/true
 printf 'ok\\n'
 '''
 
@@ -1025,7 +1025,7 @@ def install_guest_apt_packages(vm, run):
         ' '.join(REQUIRED_APT_PACKAGES)
     )
     res = run(lima_shell_prefix(vm, '/') +
-              ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--expand-environment=no',
+              ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--collect', '--expand-environment=no',
                f'--unit={unit}', '--quiet', '--', '/bin/sh', '-c', apt_script],
               capture=True, timeout=600)
     require(res.returncode == 0,
@@ -1097,7 +1097,7 @@ RUSTUP_BOOTSTRAP_OUTER = (
     'set -eu; '
     'export XDG_RUNTIME_DIR="/run/user/$1"; '
     'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-    'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+    'exec /usr/bin/systemd-run --user --scope --collect --expand-environment=no --unit="$2" '
     '--quiet -p Delegate=yes -- /bin/sh -c "$3" mars-rustup-install "$4"'
 )
 
@@ -1123,7 +1123,7 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
         'set -eu; '
         'export XDG_RUNTIME_DIR="/run/user/$1"; '
         'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-        'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+        'exec /usr/bin/systemd-run --user --scope --collect --expand-environment=no --unit="$2" '
         '--quiet -p Delegate=yes -- "$3" toolchain install "$4" --profile minimal '
         '--component clippy --component rustfmt'
     )
@@ -1439,7 +1439,7 @@ def publish_guest_rust_toolchain(vm, guest_home, guest_uid, rustup_bin, channel,
     unit = make_scope_unit('rust-publish')
     res = run(
         lima_shell_prefix(vm, '/') +
-        ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--expand-environment=no',
+        ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--collect', '--expand-environment=no',
          f'--unit={unit}', '--quiet', '--', '/usr/bin/python3', '-I', '-c',
          GUEST_PUBLISH_RUST_SCRIPT, f'{sysroot_base}/{toolchain_id}', toolchain_id, channel, str(guest_uid)],
         capture=True, timeout=600)
@@ -1625,7 +1625,7 @@ def publish_guest_cargo_vendor(vm, source, guest_uid, run):
         unit = make_scope_unit('cargo-publish')
         result = run(
             lima_shell_prefix(vm, '/') +
-            ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--expand-environment=no',
+            ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--collect', '--expand-environment=no',
              f'--unit={unit}', '--quiet', '--', '/usr/bin/python3', '-I', '-c',
              GUEST_PUBLISH_CARGO_SCRIPT, str(guest_uid), *CARGO_CREDENTIAL_NAMES],
             capture=True, timeout=600, stdin_file=transfer)
@@ -1738,7 +1738,7 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'set -eu; '
         'export XDG_RUNTIME_DIR="/run/user/$1"; '
         'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-        'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+        'exec /usr/bin/systemd-run --user --scope --collect --expand-environment=no --unit="$2" '
         '--quiet -p Delegate=yes --working-directory="$3" -- '
         '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION -u MARS_CLI_TREE_SHA256 '
         'CARGO_INCREMENTAL=0 '
@@ -1817,7 +1817,7 @@ def remaining_user_prerequisites(vm, guest_repo=None):
     quoted_vm = shlex.quote(vm)
     if guest_repo:
         doctor_step = (
-            f'Run `limactl shell --workdir / {quoted_vm} -- systemd-run --user --scope '
+            f'Run `limactl shell --workdir / {quoted_vm} -- systemd-run --user --scope --collect '
             f'--expand-environment=no --quiet -p Delegate=yes -- /usr/local/bin/mars doctor '
             f'--repo {shlex.quote(guest_repo)} --json` to verify live host readiness.'
         )

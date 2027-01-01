@@ -627,7 +627,7 @@ while :; do
         *) break ;;
     esac
 done
-exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
+exec /usr/bin/systemd-run --user --scope --collect --expand-environment=no --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
 '''
 
 GUEST_RUNTIME_IDENTITY_VERIFY = r'''

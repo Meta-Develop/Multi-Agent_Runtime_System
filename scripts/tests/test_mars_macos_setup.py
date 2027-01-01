@@ -474,8 +474,8 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, rustc + '\n')
             if MOD.GUEST_PUBLISH_RUST_SCRIPT in argv:
                 self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
-                self.assertEqual(argv[argv.index('sudo'):argv.index('--scope') + 1],
-                                 ['sudo', '-n', '/usr/bin/systemd-run', '--scope'])
+                self.assertEqual(argv[argv.index('sudo'):argv.index('--scope') + 2],
+                                 ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--collect'])
                 self.assertIn('--expand-environment=no', argv)
                 self.assertEqual(argv[-4:], [rustc.rsplit('/', 2)[0],
                                             '1.94.1-aarch64-unknown-linux-gnu', '1.94.1', '501'])
@@ -525,11 +525,11 @@ class MarsMacosSetupTests(unittest.TestCase):
         prereq_text = '\n'.join(doc['remaining_prerequisites'])
         self.assertIn(checkout_dir, prereq_text)
         self.assertNotIn('mars-src/checkout', prereq_text)
-        # Every systemd-run invocation must pass --expand-environment=no
+        self.assertIn('systemd-run --user --scope --collect --expand-environment=no', prereq_text)
         systemd_calls = [' '.join(a) for a in calls if 'systemd-run' in ' '.join(a)]
         self.assertGreaterEqual(len(systemd_calls), 4)
         for cmd_text in systemd_calls:
-            self.assertIn('--expand-environment=no', cmd_text)
+            self.assertIn('--scope --collect --expand-environment=no', cmd_text)
         # Verify two-manager check happened BEFORE apt-get
         apt_idx = next(i for i, a in enumerate(calls) if 'apt-get' in ' '.join(a))
         pre_apt_systemctl = [a for a in calls[:apt_idx] if '/usr/bin/systemctl' in a]
@@ -633,6 +633,9 @@ class MarsMacosSetupTests(unittest.TestCase):
         manifest.chmod(0o777)
         published = root / 'rust' / 'cargo'
         published.parent.mkdir(mode=0o755)
+        # macOS can inherit a different group from the temporary directory.
+        if published.parent.stat().st_gid != os.getegid():
+            os.chown(published.parent, -1, os.getegid())
         script = MOD.GUEST_PUBLISH_CARGO_SCRIPT
         self.assertIn('renameat2', script)
         self.assertIn('CARGO_HOME=/opt/rust/cargo', script)
@@ -641,7 +644,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         script = (script.replace("Path('/opt/rust/cargo')", f'Path({str(published)!r})')
                   .replace("'CARGO_HOME=/opt/rust/cargo'", repr(f'CARGO_HOME={published}'))
                   .replace("'/usr/bin/python3'", repr(sys.executable))
-                  .replace('root_uid, root_gid = 0, 0', f'root_uid, root_gid = os.getuid(), {root.stat().st_gid}')
+                  .replace('root_uid, root_gid = 0, 0', 'root_uid, root_gid = os.getuid(), os.getegid()')
                   .replace('reversed(published.parents)', '(published.parent,)')
                   .replace('user=guest_uid, group=guest_gid, extra_groups=[],', ''))
         if sys.platform == 'darwin':
@@ -652,6 +655,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         def publish(fail=False):
             def runner(argv, **kwargs):
                 self.assertIn('--scope', argv)
+                self.assertIn('--collect', argv)
                 self.assertIn('--expand-environment=no', argv)
                 self.assertIn('-n', argv)
                 code = script
@@ -1092,7 +1096,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         # Exercise the production RUSTUP_BOOTSTRAP_OUTER script directly, replacing only systemd-run
         inner_probe = 'printf "%s" "$1"'
         outer_with_shim = MOD.RUSTUP_BOOTSTRAP_OUTER.replace(
-            'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+            'exec /usr/bin/systemd-run --user --scope --collect --expand-environment=no --unit="$2" '
             '--quiet -p Delegate=yes -- ',
             'exec ',
         )
@@ -1356,7 +1360,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('CARGO_PROFILE_RELEASE_OPT_LEVEL=1', build_cmds[0])
         self.assertIn('--bin mars --jobs 1', build_cmds[0])
         self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', build_cmds[0])
-        self.assertIn('--expand-environment=no', build_cmds[0])
+        self.assertIn('--scope --collect --expand-environment=no', build_cmds[0])
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX symlinks and shell required')
