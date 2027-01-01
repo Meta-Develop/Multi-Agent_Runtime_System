@@ -2691,7 +2691,9 @@ mod tests {
         .err()
         .expect("vendor-home-only registry must fail closed without touching CredentialStore");
         assert!(
-            vendor_err.to_string().contains("no complete managed account")
+            vendor_err
+                .to_string()
+                .contains("no complete managed account")
                 || vendor_err.to_string().contains("vendor home"),
             "unexpected error: {vendor_err}"
         );
