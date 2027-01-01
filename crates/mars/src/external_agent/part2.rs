@@ -480,15 +480,15 @@ fn build_codex_host_relay_dummy_jwt() -> Result<String> {
         "exp": 4_102_444_800u64,
         "sub": "mars-host-relay",
         "https://api.openai.com/auth": {
-            "chatgpt_account_id": "mars-host-relay",
             "chatgpt_plan_type": "pro",
         },
     }))
     .context("encode synthetic Codex relay JWT payload")?;
     Ok(format!(
-        "{}.{}.",
+        "{}.{}.{}",
         URL_SAFE_NO_PAD.encode(header),
-        URL_SAFE_NO_PAD.encode(payload)
+        URL_SAFE_NO_PAD.encode(payload),
+        URL_SAFE_NO_PAD.encode(b"mars-host-relay")
     ))
 }
 
@@ -507,7 +507,6 @@ fn codex_host_relay_auth_json(relay_token: &str) -> Result<Vec<u8>> {
             "id_token": id_token,
             "access_token": relay_token,
             "refresh_token": "mars-host-relay",
-            "account_id": "mars-host-relay",
         },
         "last_refresh": "2027-01-01T00:00:00Z",
     }))
@@ -517,7 +516,7 @@ fn codex_host_relay_auth_json(relay_token: &str) -> Result<Vec<u8>> {
 #[cfg(any(target_os = "linux", test))]
 fn codex_host_relay_config_toml(relay_address: std::net::SocketAddr) -> String {
     format!(
-        "chatgpt_base_url = \"http://{relay_address}/backend-api\"\nopenai_base_url = \"http://{relay_address}/v1\"\n"
+        "chatgpt_base_url = \"http://{relay_address}/backend-api\"\nopenai_base_url = \"http://{relay_address}/backend-api/codex\"\n"
     )
 }
 
@@ -9736,7 +9735,7 @@ fn codex_hardened_argv_with_service_tier(
         argv.push(OsString::from("-c"));
         argv.push(OsString::from(format!(
             "openai_base_url={}",
-            toml_basic_string(&format!("http://{}/v1", relay.address))
+            toml_basic_string(&format!("http://{}/backend-api/codex", relay.address))
         )));
     }
     argv
@@ -11650,14 +11649,15 @@ mod output_summary_tests {
         assert_eq!(auth["last_refresh"], "2027-01-01T00:00:00Z");
         assert_eq!(auth["tokens"]["access_token"], relay_token);
         assert_eq!(auth["tokens"]["refresh_token"], "mars-host-relay");
-        assert_eq!(auth["tokens"]["account_id"], "mars-host-relay");
+        assert!(auth["tokens"].get("account_id").is_none());
 
         let id_token = auth["tokens"]["id_token"]
             .as_str()
             .expect("synthetic id_token");
         let parts: Vec<&str> = id_token.split('.').collect();
-        assert_eq!(parts.len(), 3, "unsigned JWT must have 3 dot-separated parts");
-        assert!(parts[2].is_empty(), "unsigned dummy JWT has empty signature");
+        assert_eq!(parts.len(), 3);
+        assert!(!parts[2].is_empty());
+        assert_eq!(URL_SAFE_NO_PAD.decode(parts[2])?, b"mars-host-relay");
         let header: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0])?)?;
         assert_eq!(header["alg"], "none");
         assert_eq!(header["typ"], "JWT");
@@ -11665,10 +11665,9 @@ mod output_summary_tests {
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
         assert_eq!(payload["exp"], 4_102_444_800u64);
         assert_eq!(payload["sub"], "mars-host-relay");
-        assert_eq!(
-            payload["https://api.openai.com/auth"]["chatgpt_account_id"],
-            "mars-host-relay"
-        );
+        assert!(payload["https://api.openai.com/auth"]
+            .get("chatgpt_account_id")
+            .is_none());
         assert_eq!(
             payload["https://api.openai.com/auth"]["chatgpt_plan_type"],
             "pro"
@@ -11677,7 +11676,7 @@ mod output_summary_tests {
         let config = std::str::from_utf8(&config_bytes)?;
         assert_eq!(
             config,
-            "chatgpt_base_url = \"http://127.0.0.1:41003/backend-api\"\nopenai_base_url = \"http://127.0.0.1:41003/v1\"\n"
+            "chatgpt_base_url = \"http://127.0.0.1:41003/backend-api\"\nopenai_base_url = \"http://127.0.0.1:41003/backend-api/codex\"\n"
         );
 
         // Short or control-containing relay tokens fail closed.
