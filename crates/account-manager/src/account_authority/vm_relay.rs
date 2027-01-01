@@ -3,8 +3,9 @@
 //! Shared by the `mars` CLI bridge and MARS Desktop. The host keeps the selected
 //! account's OAuth material and selected-use lease; one guest run receives only
 //! an expiring random relay capability plus the verified, digest-bound catalog.
-//! Refresh tokens, cookies, passwords and vendor homes never leave the host, and
-//! nothing here refreshes, copies or writes a login.
+//! Refresh tokens, cookies, passwords and vendor homes never leave the host;
+//! expired file-backed Claude OAuth grants may be refreshed in place into
+//! `.relay-oauth.json` (`0600`) on the host.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -587,11 +588,103 @@ fn try_private_api_key_in_home(
     Ok(None)
 }
 
+enum ClaudeCredentialCandidate {
+    Fresh {
+        path: PathBuf,
+        file: File,
+        bearer: Secret,
+        identity: CredentialIdentity,
+        expires: u64,
+    },
+    ExpiringSoon {
+        path: PathBuf,
+        file: File,
+        bearer: Secret,
+        identity: CredentialIdentity,
+        expires: u64,
+        refresh: Option<crate::providers::claude_code::claude_oauth::RefreshCandidate>,
+    },
+    Expired {
+        refresh: Option<crate::providers::claude_code::claude_oauth::RefreshCandidate>,
+    },
+}
+
+fn inspect_claude_credential_candidate(
+    path: &Path,
+    now: u64,
+) -> Result<Option<ClaudeCredentialCandidate>, VmRelayError> {
+    use crate::providers::claude_code::claude_oauth::{
+        read_refresh_candidate_from_file, REFRESH_SKEW_MILLIS,
+    };
+
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+    }
+    let mut file =
+        open_credential_file(path).map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+    if let Ok((bearer, identity, expires)) = read_oauth_grant(&mut file, now + GRANT_MARGIN_MILLIS)
+    {
+        if expires > now.saturating_add(REFRESH_SKEW_MILLIS) {
+            return Ok(Some(ClaudeCredentialCandidate::Fresh {
+                path: path.to_path_buf(),
+                file,
+                bearer,
+                identity,
+                expires,
+            }));
+        }
+        let refresh = read_refresh_candidate_from_file(&mut file);
+        return Ok(Some(ClaudeCredentialCandidate::ExpiringSoon {
+            path: path.to_path_buf(),
+            file,
+            bearer,
+            identity,
+            expires,
+            refresh,
+        }));
+    }
+    let refresh = read_refresh_candidate_from_file(&mut file);
+    Ok(Some(ClaudeCredentialCandidate::Expired { refresh }))
+}
+
+fn build_claude_oauth_custody(
+    session: &VmCamSession,
+    path: PathBuf,
+    file: File,
+    bearer: Secret,
+    identity: CredentialIdentity,
+    expires: u64,
+    now: u64,
+) -> Result<Custody, VmRelayError> {
+    session.verify_active()?;
+    Ok(Custody {
+        upstream_base_url: ANTHROPIC_API_BASE_URL.to_owned(),
+        dialect: WireFormat::AnthropicMessages,
+        upstream_auth: RelayUpstreamAuth::bearer(bearer),
+        allowed_paths: CLAUDE_ALLOWED_PATHS,
+        extra_headers: Vec::new(),
+        deadline_unix_millis: expires.min(now + MAX_RELAY_LIFETIME_MILLIS),
+        file_guard: Some(CustodyFileGuard::Claude {
+            path,
+            file: Mutex::new(file),
+            identity,
+        }),
+    })
+}
+
 fn claude_custody(
     session: &VmCamSession,
     data: &Path,
     account: &StoredAccountMetadata,
+    oauth_token_url_override: Option<&str>,
 ) -> Result<Custody, VmRelayError> {
+    use crate::providers::claude_code::claude_oauth::{
+        is_loopback_url, refresh_oauth_token_and_persist_blocking, REFRESH_TIMEOUT,
+        RELAY_OAUTH_FILE,
+    };
+
     let binding = session.binding();
     let home =
         crate::providers::managed_account_dir(data, &binding.provider_id, &binding.account_id);
@@ -600,54 +693,124 @@ fn claude_custody(
         (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
             require_private_managed_home(data, &home)
                 .map_err(|_| VmRelayError::HostSignInRequired)?;
-            let primary = home.join(".credentials.json");
-            let fallback = home.join(".relay-oauth.json");
-            let credential_path = match fs::symlink_metadata(&primary) {
-                Ok(_) => primary,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    match fs::symlink_metadata(&fallback) {
-                        Ok(_) => fallback,
-                        Err(error) if error.kind() == ErrorKind::NotFound => {
-                            #[cfg(target_os = "macos")]
-                            {
-                                let claude_json = home.join(".claude.json");
-                                let has_claude_json =
-                                    fs::symlink_metadata(&claude_json).is_ok_and(|meta| {
-                                        !meta.file_type().is_symlink() && meta.is_file()
-                                    });
-                                if has_claude_json
-                                    && crate::providers::claude_code::ClaudeCodeAdapter::default()
-                                        .has_oauth_material(&home)
-                                {
-                                    return Err(VmRelayError::HostKeychainBackedOAuth);
-                                }
-                            }
-                            return Err(VmRelayError::HostCredentialUnavailable);
-                        }
-                        Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+            let primary_path = home.join(".credentials.json");
+            let relay_path = home.join(RELAY_OAUTH_FILE);
+            let primary = inspect_claude_credential_candidate(&primary_path, now)?;
+            let relay = inspect_claude_credential_candidate(&relay_path, now)?;
+
+            if primary.is_none() && relay.is_none() {
+                #[cfg(target_os = "macos")]
+                {
+                    let claude_json = home.join(".claude.json");
+                    let has_claude_json = fs::symlink_metadata(&claude_json)
+                        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+                    if has_claude_json
+                        && crate::providers::claude_code::ClaudeCodeAdapter::default()
+                            .has_oauth_material(&home)
+                    {
+                        return Err(VmRelayError::HostKeychainBackedOAuth);
                     }
                 }
-                Err(_) => return Err(VmRelayError::HostCredentialUnavailable),
+                return Err(VmRelayError::HostCredentialUnavailable);
+            }
+
+            // Pick the freshest non-expiring file-backed grant without refreshing.
+            let fresh_choice = match (&primary, &relay) {
+                (
+                    Some(ClaudeCredentialCandidate::Fresh { expires: p_exp, .. }),
+                    Some(ClaudeCredentialCandidate::Fresh { expires: r_exp, .. }),
+                ) => Some(*r_exp > *p_exp),
+                (Some(ClaudeCredentialCandidate::Fresh { .. }), _) => Some(false),
+                (_, Some(ClaudeCredentialCandidate::Fresh { .. })) => Some(true),
+                _ => None,
             };
-            let mut file = open_credential_file(&credential_path)
-                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-            let (bearer, identity, expires) =
-                read_oauth_grant(&mut file, now + GRANT_MARGIN_MILLIS)
-                    .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
-            session.verify_active()?;
-            Ok(Custody {
-                upstream_base_url: ANTHROPIC_API_BASE_URL.to_owned(),
-                dialect: WireFormat::AnthropicMessages,
-                upstream_auth: RelayUpstreamAuth::bearer(bearer),
-                allowed_paths: CLAUDE_ALLOWED_PATHS,
-                extra_headers: Vec::new(),
-                deadline_unix_millis: expires.min(now + MAX_RELAY_LIFETIME_MILLIS),
-                file_guard: Some(CustodyFileGuard::Claude {
-                    path: credential_path,
-                    file: Mutex::new(file),
+            if let Some(use_relay) = fresh_choice {
+                let chosen = if use_relay { relay } else { primary };
+                return match chosen {
+                    Some(ClaudeCredentialCandidate::Fresh {
+                        path,
+                        file,
+                        bearer,
+                        identity,
+                        expires,
+                    }) => build_claude_oauth_custody(
+                        session, path, file, bearer, identity, expires, now,
+                    ),
+                    _ => Err(VmRelayError::HostCredentialUnavailable),
+                };
+            }
+
+            // Otherwise, the available file-backed grant is expired or within the
+            // 60s refresh skew window. Refresh into `.relay-oauth.json` when a
+            // refresh token is present and network refresh is permitted.
+            let refresh_allowed = match oauth_token_url_override {
+                Some(url) => {
+                    if !is_loopback_url(url) {
+                        return Err(VmRelayError::HostCredentialUnavailable);
+                    }
+                    true
+                }
+                None => !cfg!(test),
+            };
+            if refresh_allowed {
+                let refresh_candidate =
+                    [&relay, &primary]
+                        .into_iter()
+                        .find_map(|candidate| match candidate {
+                            Some(
+                                ClaudeCredentialCandidate::ExpiringSoon { refresh, .. }
+                                | ClaudeCredentialCandidate::Expired { refresh },
+                            ) => refresh.as_ref(),
+                            _ => None,
+                        });
+                if let Some(candidate) = refresh_candidate {
+                    if refresh_oauth_token_and_persist_blocking(
+                        &home,
+                        &candidate.refresh_token,
+                        candidate.organization_uuid.as_deref(),
+                        oauth_token_url_override,
+                        REFRESH_TIMEOUT,
+                    )
+                    .is_ok()
+                    {
+                        let refreshed_now = now_unix_millis()
+                            .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                        let mut file = open_credential_file(&relay_path)
+                            .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                        let (bearer, identity, expires) =
+                            read_oauth_grant(&mut file, refreshed_now + GRANT_MARGIN_MILLIS)
+                                .map_err(|_| VmRelayError::HostCredentialUnavailable)?;
+                        return build_claude_oauth_custody(
+                            session,
+                            relay_path,
+                            file,
+                            bearer,
+                            identity,
+                            expires,
+                            refreshed_now,
+                        );
+                    }
+                }
+            }
+
+            // If refresh could not run or failed, fall back to a still-valid
+            // ExpiringSoon grant (> 30s remaining) when present; otherwise fail closed.
+            for candidate in [relay, primary] {
+                if let Some(ClaudeCredentialCandidate::ExpiringSoon {
+                    path,
+                    file,
+                    bearer,
                     identity,
-                }),
-            })
+                    expires,
+                    ..
+                }) = candidate
+                {
+                    return build_claude_oauth_custody(
+                        session, path, file, bearer, identity, expires, now,
+                    );
+                }
+            }
+            Err(VmRelayError::HostCredentialUnavailable)
         }
         (
             AuthKind::ApiKey,
@@ -950,10 +1113,12 @@ fn vibe_custody(
 }
 
 /// Verify the bound account's private managed home and current access grant
-/// without exposing either. Never refreshes or rewrites the login.
+/// without exposing either. Expired file-backed Claude OAuth grants with a
+/// refresh token are refreshed into `.relay-oauth.json` (`0600`) on the host.
 fn account_custody(
     session: &VmCamSession,
     registry: &StoredAccountRegistry,
+    oauth_token_url_override: Option<&str>,
 ) -> Result<Custody, VmRelayError> {
     let binding = session.binding();
     if !safe_account_component(&binding.account_id) {
@@ -975,7 +1140,7 @@ fn account_custody(
         .parent()
         .ok_or(VmRelayError::HostSignInRequired)?;
     match binding.provider_id.as_str() {
-        CLAUDE_CODE => claude_custody(session, data, &account),
+        CLAUDE_CODE => claude_custody(session, data, &account, oauth_token_url_override),
         VIBE_CLI => vibe_custody(session, data, &account),
         _ => Err(VmRelayError::HostSignInRequired),
     }
@@ -1015,12 +1180,33 @@ pub fn preflight_relay(
     registry: &StoredAccountRegistry,
     catalog: &VmCamCatalog,
 ) -> Result<u64, VmRelayError> {
+    preflight_relay_inner(session, registry, catalog, None)
+}
+
+/// Test helper: preflight a relay with an explicit loopback OAuth token refresh
+/// URL override.
+#[doc(hidden)]
+pub fn preflight_relay_with_oauth_token_url(
+    session: &VmCamSession,
+    registry: &StoredAccountRegistry,
+    catalog: &VmCamCatalog,
+    oauth_token_url_override: &str,
+) -> Result<u64, VmRelayError> {
+    preflight_relay_inner(session, registry, catalog, Some(oauth_token_url_override))
+}
+
+fn preflight_relay_inner(
+    session: &VmCamSession,
+    registry: &StoredAccountRegistry,
+    catalog: &VmCamCatalog,
+    oauth_token_url_override: Option<&str>,
+) -> Result<u64, VmRelayError> {
     catalog.validate(
         &authority_id_for(registry.metadata_path()),
         session.binding(),
     )?;
     relay_models(catalog)?;
-    Ok(account_custody(session, registry)?.deadline_unix_millis)
+    Ok(account_custody(session, registry, oauth_token_url_override)?.deadline_unix_millis)
 }
 
 /// One host relay for one guest run. Dropping it revokes the session lease and
@@ -1040,7 +1226,7 @@ impl VmHostRelay {
         registry: &StoredAccountRegistry,
         catalog: VmCamCatalog,
     ) -> Result<(Self, VmRunPacket), VmRelayError> {
-        Self::start_for_provider_inner(session, registry, catalog, None)
+        Self::start_for_provider_inner(session, registry, catalog, None, None)
     }
 
     /// Test helper: start a host relay routed strictly to a local loopback
@@ -1052,6 +1238,25 @@ impl VmHostRelay {
         catalog: VmCamCatalog,
         upstream_port: u16,
     ) -> Result<(Self, VmRunPacket), VmRelayError> {
+        Self::start_for_provider_with_loopback_endpoints(
+            session,
+            registry,
+            catalog,
+            upstream_port,
+            None,
+        )
+    }
+
+    /// Test helper: start a host relay routed strictly to a local loopback
+    /// upstream with an explicit loopback OAuth token refresh URL override.
+    #[doc(hidden)]
+    pub fn start_for_provider_with_loopback_endpoints(
+        session: &Arc<VmCamSession>,
+        registry: &StoredAccountRegistry,
+        catalog: VmCamCatalog,
+        upstream_port: u16,
+        oauth_token_url_override: Option<&str>,
+    ) -> Result<(Self, VmRunPacket), VmRelayError> {
         if upstream_port == 0 {
             return Err(VmRelayError::RelayUnavailable);
         }
@@ -1060,6 +1265,7 @@ impl VmHostRelay {
             registry,
             catalog,
             Some(format!("http://127.0.0.1:{upstream_port}/")),
+            oauth_token_url_override,
         )
     }
 
@@ -1068,6 +1274,7 @@ impl VmHostRelay {
         registry: &StoredAccountRegistry,
         catalog: VmCamCatalog,
         loopback_upstream_override: Option<String>,
+        oauth_token_url_override: Option<&str>,
     ) -> Result<(Self, VmRunPacket), VmRelayError> {
         catalog.validate(
             &authority_id_for(registry.metadata_path()),
@@ -1082,7 +1289,7 @@ impl VmHostRelay {
             extra_headers,
             deadline_unix_millis: deadline,
             file_guard,
-        } = account_custody(session, registry)?;
+        } = account_custody(session, registry, oauth_token_url_override)?;
         let upstream_base_url = loopback_upstream_override.unwrap_or(upstream_base_url);
         let relay_token = relay_token()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1385,7 +1592,7 @@ pub fn assess_session(
     // Sign-in custody is checked before the catalog so a missing login is never
     // reported as a catalog problem.
     let mut outcome = || -> Result<u64, VmRelayError> {
-        let deadline = account_custody(session, registry)?.deadline_unix_millis;
+        let deadline = account_custody(session, registry, None)?.deadline_unix_millis;
         let catalog = session.catalog()?;
         assessment.catalog_sha256 = Some(catalog.sha256.clone());
         assessment.catalog_observed_at = Some(catalog.observed_at.clone());

@@ -699,3 +699,270 @@ fn vibe_oidc_parser_fails_closed_on_malformed_or_header_unsafe_tokens_and_expiry
         );
     }
 }
+
+#[test]
+fn claude_relay_auto_refreshes_expired_relay_oauth_and_updates_file_atomically() {
+    use axum::body::{Body, Bytes};
+    use axum::http::{HeaderMap, Response, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&value).unwrap()))
+            .unwrap()
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let home = private_home(data.path());
+    let relay_path = home.join(".relay-oauth.json");
+    let expired_at = now_unix_millis().unwrap().saturating_sub(5_000);
+    write_private(
+        &relay_path,
+        &serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "FAKE-stale-claude-access",
+                "refreshToken": "FAKE-valid-claude-refresh",
+                "expiresAt": expired_at
+            },
+            "organizationUuid": "40339d8a-9a18-4646-9800-099ed77c5555"
+        }),
+    );
+
+    let seen_refresh_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let seen_upstream_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let refresh_body_clone = Arc::clone(&seen_refresh_body);
+    let upstream_auth_clone = Arc::clone(&seen_upstream_auth);
+
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new()
+                .route(
+                    "/v1/oauth/token",
+                    post(move |raw: Bytes| {
+                        let slot = Arc::clone(&refresh_body_clone);
+                        async move {
+                            let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            *slot.lock().unwrap() = Some(body);
+                            json_response(
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "access_token": "FAKE-refreshed-claude-access",
+                                    "refresh_token": "FAKE-rotated-claude-refresh",
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                }),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/messages",
+                    post(move |headers: HeaderMap| {
+                        let auth_slot = Arc::clone(&upstream_auth_clone);
+                        async move {
+                            *auth_slot.lock().unwrap() = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            json_response(
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "id": "msg_test",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "text", "text": "ok"}],
+                                    "model": "claude-fixture",
+                                    "stop_reason": "end_turn"
+                                }),
+                            )
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let server_port = port_rx.recv().unwrap();
+    let token_url = format!("http://127.0.0.1:{server_port}/v1/oauth/token");
+
+    // Non-loopback token URL override is refused fail-closed.
+    let good = catalog(&registry, &binding);
+    assert_eq!(
+        preflight_relay_with_oauth_token_url(
+            &session,
+            &registry,
+            &good,
+            "https://example.invalid/v1/oauth/token"
+        ),
+        Err(VmRelayError::HostCredentialUnavailable)
+    );
+
+    // Loopback refresh succeeds, atomically updates `.relay-oauth.json` (0600),
+    // and starts a live Claude host relay forwarding the refreshed access token.
+    let (relay, packet) = VmHostRelay::start_for_provider_with_loopback_endpoints(
+        &session,
+        &registry,
+        good,
+        server_port,
+        Some(&token_url),
+    )
+    .unwrap();
+    assert!(relay.is_live());
+    assert!(relay.deadline_unix_millis() > now_unix_millis().unwrap() + 60_000);
+
+    let refresh_req = seen_refresh_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("refresh request sent");
+    assert_eq!(refresh_req["grant_type"], "refresh_token");
+    assert_eq!(refresh_req["refresh_token"], "FAKE-valid-claude-refresh");
+    assert_eq!(
+        refresh_req["client_id"],
+        crate::providers::claude_code::claude_oauth::CLIENT_ID
+    );
+
+    // Persisted `.relay-oauth.json` is 0600 and holds the refreshed credentials.
+    assert_eq!(
+        fs::metadata(&relay_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let updated: serde_json::Value =
+        serde_json::from_slice(&fs::read(&relay_path).unwrap()).unwrap();
+    assert_eq!(
+        updated["claudeAiOauth"]["accessToken"],
+        "FAKE-refreshed-claude-access"
+    );
+    assert_eq!(
+        updated["claudeAiOauth"]["refreshToken"],
+        "FAKE-rotated-claude-refresh"
+    );
+    assert!(
+        updated["claudeAiOauth"]["expiresAt"].as_u64().unwrap()
+            > now_unix_millis().unwrap() + 3_000_000
+    );
+    assert_eq!(
+        updated["organizationUuid"],
+        "40339d8a-9a18-4646-9800-099ed77c5555"
+    );
+
+    // Issue a live request through the relay and verify it forwards the refreshed token.
+    let client_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let status = client_rt.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages",
+                packet.relay_port
+            ))
+            .bearer_auth(&packet.relay_token)
+            .json(&serde_json::json!({
+                "model": "claude-fixture",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    drop(client_rt);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        seen_upstream_auth.lock().unwrap().as_deref(),
+        Some("Bearer FAKE-refreshed-claude-access")
+    );
+
+    drop(relay);
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn claude_relay_refresh_failure_fails_closed_without_corrupting_relay_oauth() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::mpsc;
+
+    let data = tempfile::tempdir().unwrap();
+    let registry = registry_with_selected_account(data.path());
+    let (session, binding) = open_host_session(&registry, CLAUDE_CODE, "egress").unwrap();
+    let home = private_home(data.path());
+    let relay_path = home.join(".relay-oauth.json");
+    let original = serde_json::json!({
+        "claudeAiOauth": {
+            "accessToken": "FAKE-expired-access",
+            "refreshToken": "FAKE-revoked-refresh",
+            "expiresAt": now_unix_millis().unwrap().saturating_sub(10_000)
+        }
+    });
+    write_private(&relay_path, &original);
+    let original_bytes = fs::read(&relay_path).unwrap();
+
+    let (port_tx, port_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new().route(
+                "/v1/oauth/token",
+                post(|| async { (StatusCode::UNAUTHORIZED, "FAKE-secret-upstream-error") }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            port_tx.send(port).unwrap();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let server_port = port_rx.recv().unwrap();
+    let token_url = format!("http://127.0.0.1:{server_port}/v1/oauth/token");
+
+    let good = catalog(&registry, &binding);
+    let err = preflight_relay_with_oauth_token_url(&session, &registry, &good, &token_url)
+        .expect_err("revoked refresh token must fail closed");
+    assert_eq!(err, VmRelayError::HostCredentialUnavailable);
+    assert!(!err.to_string().contains("FAKE-"));
+    assert_eq!(
+        fs::read(&relay_path).unwrap(),
+        original_bytes,
+        "failed refresh must leave .relay-oauth.json untouched"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+}
