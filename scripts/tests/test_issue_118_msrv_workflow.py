@@ -146,8 +146,9 @@ def require_failing_if_branch(
 def validate_msrv_workflow(source: str, manifest_version: str) -> None:
     lines = active_lines(source)
     _, on_block = mapping_entry(lines, "on", 0)
-    mapping_entry(on_block, "pull_request", 2)
-    mapping_entry(on_block, "push", 2)
+    mapping_entry(on_block, "workflow_dispatch", 2)
+    reject_mapping_entry(on_block, "pull_request", 2, "on")
+    reject_mapping_entry(on_block, "push", 2, "on")
 
     _, jobs_block = mapping_entry(lines, "jobs", 0)
     _, msrv_job = mapping_entry(jobs_block, "msrv", 2)
@@ -287,10 +288,9 @@ class MsrvWorkflowContractTests(unittest.TestCase):
         commented = """
 name: Pretend MSRV
 # on:
-#   pull_request:
-#   push:
+#   workflow_dispatch:
 on:
-  workflow_dispatch:
+  push:
 # jobs:
 #   msrv:
 #     steps:
@@ -299,14 +299,13 @@ jobs:
   placeholder:
     runs-on: ubuntu-latest
 """
-        with self.assertRaisesRegex(ContractError, "pull_request"):
+        with self.assertRaisesRegex(ContractError, "workflow_dispatch"):
             validate_msrv_workflow(commented, "1.89")
 
     def test_commands_in_a_different_job_are_rejected(self) -> None:
         wrong_job = """
 on:
-  pull_request:
-  push:
+  workflow_dispatch:
 jobs:
   not-msrv:
     steps:

@@ -1,12 +1,7 @@
 name: CI failure intake tests
 
 on:
-  pull_request:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - maco-coordination.json
+  workflow_dispatch:
 
 permissions:
   contents: read

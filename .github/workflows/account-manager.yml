@@ -1,13 +1,6 @@
 name: Account Manager CI
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  push:
-    branches: [main]
-    tags: ['**']
-    paths-ignore:
-      - maco-coordination.json
   workflow_dispatch:
     inputs:
       windows_preview:

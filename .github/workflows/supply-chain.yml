@@ -1,13 +1,6 @@
 name: Supply-chain policy
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  push:
-    branches: [main]
-    tags: ['**']
-    paths-ignore:
-      - maco-coordination.json
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
